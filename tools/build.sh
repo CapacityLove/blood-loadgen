@@ -5,6 +5,6 @@ set -e; cd "$(dirname "$0")/.."
 c=${1:-$(git rev-parse --short=12 HEAD)}; [ -n "$1" ] || [ -z "$(git status --porcelain)" ] || c=$c-dirty
 [[ $c =~ ^[0-9a-f]{7,40}(-dirty)?$ ]] || { echo "не коммит: $c" >&2; exit 2; }
 keep=$(mktemp); cp src/version.blood "$keep"; trap 'cp "$keep" src/version.blood; rm -f "$keep"' EXIT
-sed -i "s/^pub const ENGINE_COMMIT: str = .*/pub const ENGINE_COMMIT: str = \"$c\"/" src/version.blood
+sed "s/^pub const ENGINE_COMMIT: str = .*/pub const ENGINE_COMMIT: str = \"$c\"/" "$keep" > src/version.blood
 [ "$PGO" = off ] || pgo="--pgo use=tools/release.profdata"
 blood build --release $pgo ${TARGET:+--target "$TARGET"} ${OUT:+-o "$OUT"}
