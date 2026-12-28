@@ -51,7 +51,7 @@ jobs:
 
   # The engine reads Linux's /proc and epoll in places: this job says how far it gets on a Mac.
   mac:
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 60
     continue-on-error: true
     steps:
