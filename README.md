@@ -1,14 +1,14 @@
 # blood-loadgen
 
 A load generator written in [Blood](https://github.com/anomalyco/blood): the second engine of
-[CapacityLab](https://github.com/CapacityLove/capacitylab). It plays the same plans as the engine in Go and can do more.
+[CapacityLab](https://github.com/CapacityLove/capacitylab). It took the place of an engine in Go; the tag `go-engine-last` of that repository keeps it, and the checks here compare with it.
 
 **Experimental.** Blood is pre-alpha, and the TLS, DTLS and SRTP code here has had no outside audit. Use it for load tests
 of systems you are allowed to load, not as a TLS library.
 
 ## Run it
 
-Linux x86_64 or arm64. `tools/setup.sh` downloads the pinned Blood 0.0.22 into `.toolchain/` and checks its sum.
+Linux or macOS, x86_64 or arm64. `tools/setup.sh` downloads the pinned Blood 0.0.22 into `.toolchain/` and checks its sum.
 
 ```bash
 tools/setup.sh
@@ -54,7 +54,7 @@ you rely on it.
 ## Tests
 
 ```bash
-git clone --depth 1 https://github.com/CapacityLove/capacitylab .oracle/edge
+git clone --depth 1 --branch go-engine-last https://github.com/CapacityLove/capacitylab .oracle/edge
 blood check
 blood test
 ```

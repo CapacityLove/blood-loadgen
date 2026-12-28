@@ -1,5 +1,5 @@
 /// Версия движка. Коммит вписывает `tools/build.sh`; сборка без него коммита не знает.
 namespace loadgen
 
-pub const ENGINE_VERSION: str = "0.1.1"
+pub const ENGINE_VERSION: str = "0.1.2"
 pub const ENGINE_COMMIT: str = ""
