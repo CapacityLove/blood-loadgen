@@ -1,7 +1,8 @@
 /// Условие target_stop: движок перестаёт нагружать цель, которая не отвечает или предъявляет чужой сертификат.
 /// По адресу — серия из `NO_RESPONSE_STREAK` запросов без ответа подряд, растянутая не меньше чем на
 /// `NO_RESPONSE_SPAN_NS`; или `CERT_ERRORS` ошибок сертификата за прогон. Считаются только завершившиеся запросы.
-/// Перенос internal/stop.
+/// Рукопожатия, сорванные адресом, с которым TLS ни разу не удался, считаются вместе с сертификатами: имя цели может
+/// отдавать и свой адрес, и чужой, и тогда ответы своего прятали бы чужой от счёта молчания.
 namespace loadgen
 
 pub const NO_RESPONSE_STREAK: u64 = 10
@@ -26,6 +27,8 @@ pub enum StopResult {
     NoAnswer
     /// Ошибка TLS-сертификата или запрещённый частный адрес.
     CertError
+    /// Рукопожатие TLS сорвал адрес, с которым оно ни разу не удалось.
+    Stranger
 }
 
 /// Завершившийся запрос остального потока — для детектора главного.
@@ -64,10 +67,11 @@ pub fn Detector.reason(d: Detector) -> Option<StopReason> { d.fired }
 pub fn Detector.observe(mut d: Detector, addr: str, r: StopResult, sent: u64, ended: u64) -> Option<StopReason> {
     if d.fired is .Some(_) { return d.fired }
     if sent < d.from { return .None }
-    if r is .CertError {
+    if r is .CertError | .Stranger {
         d.certs += 1
         if d.certs >= CERT_ERRORS { d.fired = .Some(.Cert) }
-        return d.fired
+        // Срыв рукопожатия — ещё и молчание: редким запросам хватит серии.
+        if r is .CertError || d.fired is .Some(_) { return d.fired }
     }
     let a = d.addrs.lookup(addr) ?? StopAddress {}
     if r is .Answered {

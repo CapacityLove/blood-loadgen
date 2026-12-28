@@ -1,7 +1,9 @@
 name: ci
+# A tag v<version> also publishes the static files of that version.
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -22,14 +24,64 @@ jobs:
       - name: The CLI plays a new scenario with this engine
         run: |
           (cd .oracle/edge && bun install --frozen-lockfile)
-          export CAPACITYLAB_ENGINE_BIN="$PWD/loadgen"
-          cli="bun $PWD/.oracle/edge/cli/cli.ts"
-          cd "$(mktemp -d)"
-          $cli echo --port 8099 > /dev/null 2>&1 &
-          for _ in $(seq 20); do curl -fs http://127.0.0.1:8099/ > /dev/null && break; sleep 1; done
-          $cli init LOAD > /dev/null
-          $cli local run LOAD --target http://127.0.0.1:8099 --smoke --debug
-          $cli local run LOAD --target http://127.0.0.1:8099 --rps 20 --duration 10s --report report.html 2>&1 | tee out || true
-          grep -q 'Done: 200 reqs.* errors=0.00%' out && test -s report.html
+          tools/smoke.sh "$PWD/loadgen" "bun $PWD/.oracle/edge/cli/cli.ts"
       - run: ulimit -n 65535; blood test
         if: always()
+
+  # One static file for each architecture: glibc, Alpine and an empty image run it.
+  files:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    container: debian:trixie
+    timeout-minutes: 60
+    steps:
+      - run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates curl git python3 clang lld llvm libc6-dev musl-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: git config --global --add safe.directory "$PWD"
+      - run: tools/setup.sh && echo "$PWD/.toolchain/bin" >> "$GITHUB_PATH"
+      - run: NO_IMAGE=1 COMMIT=$(git rev-parse --short=12 HEAD) image/build.sh out ${{ matrix.arch }}
+      - run: rm out/*.SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "files-${{ matrix.arch }}", path: out, if-no-files-found: error, retention-days: 7 }
+
+  # The engine reads Linux's /proc and epoll in places: this job says how far it gets on a Mac.
+  mac:
+    runs-on: macos-14
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: CapacityLove/capacitylab, path: .oracle/edge }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.3 }
+      - run: tools/setup.sh && echo "$PWD/.toolchain/bin" >> "$GITHUB_PATH"
+      - run: BLOOD_CPU=generic OUT=loadgen tools/build.sh "$(git rev-parse --short=12 HEAD)"
+      - run: otool -L loadgen; ./loadgen version
+      - run: |
+          (cd .oracle/edge && bun install --frozen-lockfile)
+          tools/smoke.sh "$PWD/loadgen" "bun $PWD/.oracle/edge/cli/cli.ts"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: mac-arm64, path: loadgen, retention-days: 7 }
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [engine, files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { contents: write, id-token: write, attestations: write }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "files-*", path: out, merge-multiple: true }
+      - name: The tag names the version of the files
+        run: test -s "out/loadgen-${GITHUB_REF_NAME#v}-linux-amd64" && test -s "out/loadgen-${GITHUB_REF_NAME#v}-linux-arm64"
+      - run: cd out && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: "out/*" }
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes out/*
+        env: { GH_TOKEN: "${{ github.token }}" }

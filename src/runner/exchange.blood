@@ -503,7 +503,8 @@ priv fn OpenCall.trouble(oc: OpenCall, status: u64, ran_out: bool) -> Option<Net
 
 /// Чем неудачный запрос был для детектора: чужой сертификат и запрещённый адрес считаются вместе.
 fn stop_result(error: Option<NetError>) -> StopResult {
-    if error is .Some(e) && (e.kind == .Cert || e.kind == .Forbidden) { .CertError } else { .NoAnswer }
+    let .Some(e) = error else { return .NoAnswer }
+    if e.kind == .Cert || e.kind == .Forbidden { .CertError } else if e.stranger { .Stranger } else { .NoAnswer }
 }
 
 /// Ответ готов: детектор, учёт времени и событие сценарию. Запрос с итерации снят.

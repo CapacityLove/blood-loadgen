@@ -71,3 +71,24 @@ test "stop: certificate errors survive a reset, a streak does not" {
     for i in 0..10u64 { let _ = n.observe("a", .NoAnswer, from + i * 2 * SECOND_NS, from + i * 2 * SECOND_NS + SECOND_NS) }
     assert n.reason() is .Some(x) && x.text() == "no_response"
 }
+
+test "stop: a stranger behind the target's name stops the run although the target answers" {
+    let d = Detector.new()
+    let fired: u64 = 0
+    // Имя отдаёт два адреса: свой отвечает, чужой рвёт рукопожатие.
+    for i in 0..100u64 {
+        let sent = T0 + i * 10 * STOP_MS
+        let got = if i % 2 == 0 { d.observe("shop:443", .Answered, sent, sent + STOP_MS) } else { d.observe("shop:443", .Stranger, sent, sent + STOP_MS) }
+        if got is .Some(r) { assert r is .Cert; fired = i; break }
+    }
+    assert fired == 39
+    // Новая ступень поиска счёта не прощает.
+    let s = Detector.new()
+    for i in 0..19u64 { assert s.observe("shop:443", .Stranger, T0, T0) is .None }
+    s.reset(T0 + SECOND_NS)
+    assert s.observe("shop:443", .Stranger, T0 + SECOND_NS, T0 + SECOND_NS) is .Some(_)
+    // Редкие срывы ловит серия молчания.
+    let slow = Detector.new()
+    for i in 0..9u64 { assert slow.observe("shop:443", .Stranger, T0 + i * 2 * SECOND_NS, T0 + i * 2 * SECOND_NS) is .None }
+    assert slow.observe("shop:443", .Stranger, T0 + 18 * SECOND_NS, T0 + 18 * SECOND_NS) is .Some(r) && r is .NoResponse
+}

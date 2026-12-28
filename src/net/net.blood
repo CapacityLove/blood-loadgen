@@ -130,6 +130,8 @@ pub struct NetError {
     /// Адрес или имя сервера; у запроса на соединении место и фазу ставит [[Net.finish]].
     pub place: str = "",
     pub certificate: Option<CertFault> = .None,
+    /// Рукопожатие TLS сорвал адрес, с которым оно ни разу не удалось: возможно, чужой сервер за именем цели.
+    pub stranger: bool = false,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -500,6 +502,8 @@ pub struct Net {
     pub h2: H2Tuning = H2Tuning {},
     /// Цели («имя:порт»), которые последний раз согласились на HTTP/2: их открываемого соединения стоит подождать.
     priv speaks_h2: Map<str, bool> = Map.new(),
+    /// Адреса, с которыми рукопожатие TLS хоть раз удалось.
+    priv shaken: Map<str, bool> = Map.new(),
     pub dns: DnsBook,
     /// Имена служебных пулов: настройки `dns` плана на них не действуют.
     priv own_dns: DnsBook,
@@ -1471,6 +1475,7 @@ priv fn Net.shake_step(mut n: Net, c: u64, move hs: vtls.io.Handshake, now: u64)
         }
         .Ok(vtls.io.Drive.Open { stream }) => {
             n.conns[c].timing.tls = now - n.conns[c].step_at
+            if n.conns[c].detour.len() == 0 { n.shaken.insert(n.place(c), true) }
             if mine {
                 let resumed = stream.peer() is .Some(p) && p.resumed
                 if resumed { n.counts.tls_resumed += 1 } else { n.counts.tls_full += 1 }
@@ -1505,7 +1510,8 @@ priv fn Net.shake_step(mut n: Net, c: u64, move hs: vtls.io.Handshake, now: u64)
             let peer = n.pool_of(c).peer
             if peer is .Target | .Unchecked && n.tls.refusal(e) is .Some(more) { why.detail = "${why.detail}: $more" }
             if e is .Io { .. } || e is .Truncated { .. } { n.conns[c].end = .Reset }
-            n.fail_conn(c, NetError { phase: .Tls, place: if e is .Cert { .. } { n.conns[c].host.clone() } else { n.place(c) }, ..why }, now)
+            let stranger = !(e is .Cert { .. }) && peer is .Target | .Unchecked && n.conns[c].detour.len() == 0 && !n.shaken.contains(n.place(c))
+            n.fail_conn(c, NetError { phase: .Tls, place: if e is .Cert { .. } { n.conns[c].host.clone() } else { n.place(c) }, stranger, ..why }, now)
         }
     }
 }

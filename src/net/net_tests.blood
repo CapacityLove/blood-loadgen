@@ -816,3 +816,23 @@ test "sockets: the header goes first, and connections of different sources do no
         assert r.net.dials == 2
     }
 }
+
+test "net: a broken handshake names a stranger until the address has once shaken hands" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for known in [false, true] {
+            let r = Rig.open()?
+            defer r.close()
+            if known { r.net.shaken.insert("127.0.0.1:${r.port}", true) }
+            let call = r.call("/")
+            call.url = "https://localhost:${r.port}/"
+            let _ = r.send(move call)
+            let _ = r.net.take_questions()
+            r.net.resolved(DnsAnswer { host: "localhost", addrs: ["127.0.0.1"] }, std.sys.Clock.now())
+            let peer = r.accept()?
+            r.put_peer(peer, .None)
+            let out = r.reply()?
+            assert out.status == 0
+            if out.error is .Some(x) { assert x.phase == .Tls && x.stranger == !known } else { assert false }
+        }
+    }
+}
