@@ -1,0 +1,62 @@
+namespace loadgen
+
+priv fn server_of(text: str) -> str { let s = DetourServer.parse(text, true) catch { e => return e.detail }; "${std.text.show(s.kind)} ${s.place()} ${std.text.show(s.login)}" }
+
+test "proxy: the address, and a login only from the environment" {
+    assert server_of("http://proxy.corp:3128") == "DetourKind.Http proxy.corp:3128 []"
+    assert server_of("proxy.corp") == "DetourKind.Http proxy.corp:80 []"
+    assert server_of("socks5h://u:p%40ss@10.0.0.1") == "DetourKind.SocksRemote 10.0.0.1:1080 [(u, p@ss)]"
+    assert server_of("socks5://[fd00::1]") == "DetourKind.Socks [fd00::1]:1080 []" && server_of("http://[fd00::1]:3128") == "DetourKind.Http [fd00::1]:3128 []"
+    assert server_of("ftp://proxy") == "proxy \"ftp://proxy\": write http://host:port, https://host:port, socks5://host:port or socks5h://host:port"
+    assert server_of("http://u:secret@proxy/path") == "proxy \"proxy/path\": write http://host:port, https://host:port, socks5://host:port or socks5h://host:port"
+    assert closed_of("http://u:secret@proxy") == "proxy \"proxy\": the login goes to auth, not to the address"
+}
+
+test "proxy: NO_PROXY=* turns the proxy off for names too" {
+    let b = DetourBook {}
+    let _ = b.from_env("http://proxy:3128", "http://proxy:3128", "*")?
+    assert b.rule_for("shop.example.com", 443, true, false) is .None && b.rule_for("10.0.0.1", 80, false, true) is .None
+    let c = DetourBook {}
+    let _ = c.from_env("http://proxy:3128", "", ".test")?
+    assert c.rule_for("a.test", 80, false, false) is .None && c.blind("shop.example.com", 80, false, false)
+}
+
+priv fn closed_of(text: str) -> str { let s = DetourServer.parse(text) catch { e => return e.detail }; s.place() }
+
+priv fn talk(mut d: Detour, answers: [str]) -> str {
+    let _ = d.hello()
+    for a in answers {
+        for i in 0..a.len() {
+            if d.wants() == 0 { return "read past the end" }
+            d.rx.push_bytes([a.byte(i)])
+            match d.heard() { .More | .Send { .. } => {}, .Ready => return "ready", .Refused { code, why } => return "${code.name()}: $why" }
+        }
+    }
+    "more"
+}
+
+priv fn through(url: str) -> Detour fails { BadPlan } { Detour { server: DetourServer.parse(url, true)?, tunnel: true, to: "shop.test", port: 443 } }
+
+test "proxy: CONNECT reads not one byte of the target" {
+    let d = through("http://p:1")?
+    assert talk(mut d, ["HTTP/1.1 200 OK\r\nX: y\r\n\r\n"]) == "ready"
+    let early = through("http://p:1")?
+    assert talk(mut early, ["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"]) == "ready"
+    let bad = through("http://p:1")?
+    assert talk(mut bad, ["HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\n\r\n"]) == "proxy_refused: CONNECT was answered with 502"
+    let ntlm = through("http://p:1")?
+    assert talk(mut ntlm, ["HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nProxy-Authenticate: Negotiate x\r\n\r\n"]) == "proxy_auth: 407: the proxy asks for NTLM, Negotiate, the generator knows Basic"
+}
+
+test "proxy: SOCKS5 with a login, a name and a refusal" {
+    let d = through("socks5h://u:p@p:1")?
+    assert d.hello() == [5, 2, 0, 2]
+    d.rx.push_bytes([5u8, 2])
+    assert d.heard() is .Send { bytes } && bytes == [1, 1, 'u', 1, 'p']
+    d.rx.push_bytes([1u8, 0])
+    assert d.heard() is .Send { bytes: ask } && ask == [5, 1, 0, 3, 9, 's', 'h', 'o', 'p', '.', 't', 'e', 's', 't', 1, 187]
+    d.rx.push_bytes([5u8, 5, 0, 1, 0])
+    assert d.wants() == 5
+    d.rx.push_bytes([0u8, 0, 0, 0, 0])
+    assert d.heard() is .Refused { code, why } && code == .ProxyRefused && why.starts_with("SOCKS5 answer 5")
+}

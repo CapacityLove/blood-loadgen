@@ -1,0 +1,65 @@
+/// Запрет адресов облачного движка: частные, loopback, link-local, CGNAT, групповые и служебные сети.
+/// Перенос internal/httpc/policy.go.
+namespace loadgen
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AddressPolicy {
+    Public,
+    /// Офлайн-вход: цель клиента живёт в его частной сети.
+    Any,
+    /// Замер предела: только loopback, куда бы ни вели имена и переходы.
+    Loopback,
+}
+
+pub fn AddressPolicy.allows(p: AddressPolicy, ip: std.sys.IpAddr) -> bool {
+    if p is .Any { return true }
+    if p is .Loopback {
+        return match ip {
+            std.sys.IpAddr.V4(v4) => in4(v4.bits(), 127, 0, 0, 8)
+            std.sys.IpAddr.V6(v6) => v6.hi == 0 && v6.lo == 1
+        }
+    }
+    match ip {
+        std.sys.IpAddr.V4(v4) => !forbidden4(v4.bits())
+        std.sys.IpAddr.V6(v6) => {
+            if embedded4(v6) is .Some(v4) { return !forbidden4(v4) }
+            !forbidden6(v6)
+        }
+    }
+}
+
+/// Адреса, по которым облако отдаёт машине её ключи: 169.254.0.0/16, `fd00:ec2::254`.
+fn cloud_metadata(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        std.sys.IpAddr.V4(v4) => in4(v4.bits(), 169, 254, 0, 16)
+        std.sys.IpAddr.V6(v6) => if embedded4(v6) is .Some(v4) { in4(v4, 169, 254, 0, 16) } else { v6.hi == 0xfd00_0ec2_0000_0000 && v6.lo == 0x254 }
+    }
+}
+
+priv fn in4(ip: u32, a: u32, b: u32, c: u32, bits: u32) -> bool {
+    let shift: u32 = 32 - bits
+    (ip >> shift) == (((a << 24) | (b << 16) | (c << 8)) >> shift)
+}
+
+priv fn forbidden4(ip: u32) -> bool {
+    in4(ip, 0, 0, 0, 8) || in4(ip, 10, 0, 0, 8) || in4(ip, 100, 64, 0, 10) || in4(ip, 127, 0, 0, 8)
+        || in4(ip, 169, 254, 0, 16) || in4(ip, 172, 16, 0, 12) || in4(ip, 192, 0, 0, 24)
+        || in4(ip, 192, 168, 0, 16) || in4(ip, 198, 18, 0, 15) || in4(ip, 224, 0, 0, 3)
+}
+
+/// Teredo и локальный NAT64 запрещены целиком: IPv4 внутри них надёжно не извлечь.
+priv fn forbidden6(ip: std.sys.Ipv6Addr) -> bool {
+    let h = ip.hi
+    (h >> 57) == 0x7e || (h >> 54) == 0x3fa || (h >> 56) == 0xff || h == 0x0100_0000_0000_0000
+        || (h >> 32) == 0x2001_0db8 || (h >> 32) == 0x2001_0000 || (h >> 16) == 0x0064_ff9b_0001
+}
+
+/// IPv4 внутри IPv6: ::ffff:, IPv4-compatible, NAT64 64:ff9b::/96 и 6to4.
+priv fn embedded4(ip: std.sys.Ipv6Addr) -> Option<u32> {
+    let low = (ip.lo & 0xffff_ffff).to_u32()
+    let mid = ip.lo >> 32
+    if ip.hi == 0 && (mid == 0 || mid == 0xffff) { return .Some(low) }
+    if ip.hi == 0x0064_ff9b_0000_0000 && mid == 0 { return .Some(low) }
+    if (ip.hi >> 48) == 0x2002 { return .Some(((ip.hi >> 16) & 0xffff_ffff).to_u32()) }
+    .None
+}

@@ -1,0 +1,111 @@
+/// Факты сценария для журнала: ожидания и итоги шагов. `Flow` выдаёт их, только когда журнал включён.
+namespace loadgen
+
+pub enum TraceFact {
+    Wait { step: str, why: str, took: u64 }
+    /// `outputs` — имя, признак секрета и значение.
+    StepEnd { step: str, end: StepFate, code: str, outputs: Vec<TracedValue>, action: Option<TracedAction> }
+    /// Изменившиеся переменные; пустой `step` — начало итерации.
+    /// Ресурсы страницы; `foreign` — адреса чужих хостов, их не запрашивали.
+    Resources { step: str, requests: u64, failed: u64, bytes: u64, filtered: u64, over: u64, foreign: Vec<str> }
+    Vars { step: str, set: Vec<TracedVar>, unset: Vec<str> }
+}
+
+pub struct TracedValue { pub name: str, pub secret: bool, pub value: Val }
+pub struct TracedAction { pub kind: str, pub name: str, pub target: str }
+
+/// Имя шага для человека: шаги вызванных workflow — с именем своего.
+pub fn Program.step_label(p: Program, wf: u64, node: u64) -> str {
+    let id = p.wfs[wf].nodes[node].id
+    if !p.structured { return if p.wfs[wf].nodes[node].request is .Some(r) { r.id.clone() } else { id.clone() } }
+    let root = p.wfs[wf].root
+    if root == p.wfs[p.entry].root { id.clone() } else { "${p.wfs[root].id}/$id" }
+}
+
+/// То же по имени запроса в учёте.
+pub fn Program.request_label(p: Program, name: str) -> str {
+    for w in 0..p.wfs.len() {
+        for n in 0..p.wfs[w].nodes.len() { if p.wfs[w].nodes[n].request is .Some(r) && r.name == name { return p.step_label(w, n) } }
+    }
+    name.clone()
+}
+
+/// Чем занята ветка: имя шага и почему она ждёт.
+priv fn Flow.trace_place(f: Flow, p: Program, task: u64) -> (str, str) {
+    if f.tasks[task].stack.len() == 0 { return ("", "pause") }
+    match f.tasks[task].stack[f.tasks[task].stack.len() - 1] {
+        .Request { run: held } => { let run = held.view(); (p.step_label(run.wf, run.node), if run.stage is .Retry { "retry" } else { "pause" }) }
+        .Attempt { at } => (p.step_label(at.wf, at.node), "pause")
+        .Repeat { at } => (p.step_label(at.wf, at.node), "pause")
+        .Controlled { at } => (p.step_label(at.wf, at.node), "retry")
+        .Node { at } => (p.step_label(at.wf, at.node), "retry")
+        _ => ("", "pause")
+    }
+}
+
+/// Номер ветки для [[IterationBar]].
+fn branch_word(task: u64) -> u16 { std.num.min(task, 0xffff).to_u16() }
+
+/// Стоянка ветки для `iterations` сводки. Чтение из кеша — не стоянка, а паузу и повтор различает сама ветка.
+fn Flow.stood(mut f: Flow, task: u64, since: u64, kind: BarKind) {
+    if !f.start.timed || f.now <= since { return }
+    let node = NOBODYS_BAR
+    let kind = kind
+    let n = f.tasks[task].stack.len()
+    if n > 0 {
+        match f.tasks[task].stack[n - 1] {
+            .Request { run: held } => {
+                let run = held.view()
+                if run.stage is .Cached { return }
+                node = node_word(run.wf, run.node)
+                if kind == .Pause && run.stage is .Retry { kind = .Backoff }
+            }
+            .Attempt { at } => node = node_word(at.wf, at.node)
+            .Repeat { at } => node = node_word(at.wf, at.node)
+            .Controlled { at } => { node = node_word(at.wf, at.node); if kind == .Pause { kind = .Backoff } }
+            .Node { at } => { node = node_word(at.wf, at.node); if kind == .Pause { kind = .Backoff } }
+            _ => {}
+        }
+    }
+    f.out.push(.Stood { node, branch: branch_word(task), kind, since })
+}
+
+/// Ветка дождалась; `why` — "" для паузы и повтора: причину знает сама ветка.
+fn Flow.trace_wait(mut f: Flow, p: Program, task: u64, since: u64, why: str) {
+    if !(f.start.traced || f.start.spans) || f.now <= since { return }
+    let (step, own) = f.trace_place(p, task)
+    f.out.push(.Trace { fact: .Wait { step, why: if why == "" { own } else { why.clone() }, took: f.now - since } })
+}
+
+/// Итог шага; выходы — из слотов кадра, а каких там нет, из самого итога.
+fn Flow.trace_end(mut f: Flow, p: Program, wf: u64, node: u64, frame: u64, res: StepRes, end: StepFate, action: Option<TracedAction> = .None) {
+    if !f.start.traced { return }
+    let n = p.wfs[wf].nodes[node]
+    let outputs: Vec<TracedValue> = []
+    let base = f.frames[frame].over
+    for s in n.slots {
+        let v = f.frames[base].outs[s.1].clone()
+        if v.is_undefined() && res.outputs.get(s.0) is .Some(x) { v = x.to_owned() }
+        if !v.is_undefined() { outputs.push(TracedValue { name: s.0.clone(), secret: p.secrets.output(wf, s.1), value: v }) }
+    }
+    for i in 0..res.outputs.len() {
+        let name = res.outputs.keys[i]
+        if res.outputs.vals[i].is_undefined() || n.slots.any(|s| s.0 == name) { continue }
+        outputs.push(TracedValue { name: name.clone(), secret: false, value: res.outputs.vals[i].clone() })
+    }
+    let code = if !res.code.is_empty() { res.code.clone() } else if res.refused { "refused" } else if res.not_run { "input_unavailable" } else { "" }
+    f.out.push(.Trace { fact: .StepEnd { step: p.step_label(wf, node), end, code, outputs, action: action.clone() } })
+    f.trace_vars(p, p.step_label(wf, node), frame)
+}
+
+fn StepRes.fate(r: StepRes) -> StepFate { if r.refused { .Refused } else if r.not_run { .NotRun } else if r.ok { .Ok } else { .Failed } }
+
+/// Действие `onSuccess`/`onFailure` для журнала.
+fn Program.traced_action(p: Program, wf: u64, a: FlowAct) -> TracedAction {
+    let target = match a.target {
+        .Step { node } => p.step_label(wf, node)
+        .Workflow { wf: to } => p.wfs[to].id.clone()
+        _ => ""
+    }
+    TracedAction { kind: match a.kind { .End => "end", .Goto => "goto", .Retry => "retry", .Break => "break", .Continue => "continue", .Stop => "stop", .Unknown => "" }, name: a.name.clone(), target }
+}

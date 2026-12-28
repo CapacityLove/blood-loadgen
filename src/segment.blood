@@ -1,0 +1,181 @@
+/// Доля прогона этой части (`executionSegment`, «0:1/3») внутри последовательности частей
+/// (`executionSegmentSequence`, «0,1/3,2/3,1»). При общем знаменателе `l` часть берёт тик `k`, если `(k mod l)·m mod l`
+/// лежит в `[lo, hi)`: `m` взаимно просто с `l`, поэтому это перестановка — части не пересекаются, вместе берут все
+/// тики, а свои тики каждой идут ровно, а не подряд. Поток машины берёт каждый n-й из её тиков.
+namespace loadgen
+
+const SEGMENT_MAX_DENOMINATOR: u64 = 1_000_000
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Segment {
+    pub l: u64 = 1,
+    pub lo: u64 = 0,
+    pub hi: u64 = 1,
+    /// Множитель перестановки: зависит только от `l`, у всех частей он один.
+    pub m: u64 = 1,
+    /// Поток машины и сколько их.
+    pub shard: u64 = 0,
+    pub shards: u64 = 1,
+}
+
+/// Доля этой машины от `n` вещей, которые прогон делит между машинами целиком.
+pub fn Segment.portion(s: Segment, n: u64) -> u64 { n * s.hi / s.l - n * s.lo / s.l }
+
+/// Прогон из одной части.
+pub fn Segment.whole() -> Segment { Segment {} }
+
+/// Разбирает поля плана; пустой сегмент — весь прогон.
+pub fn Segment.parse(segment: str, sequence: str) -> Segment fails { BadPlan } {
+    if segment == "" { return Segment.whole() }
+    let cut = segment.find(":") catch { _ => fail BadPlan { detail: "plan: bad executionSegment ${quoted(segment)}" } }
+    let points: Vec<(u64, u64)> = [segment_point(segment[0..cut])?, segment_point(segment[cut + 1..segment.len()])?]
+    if sequence != "" { for p in sequence.split(",") { points.push(segment_point(p)?) } }
+    let l: u64 = 1
+    for p in points {
+        // Общий знаменатель считается до проверки пересечения границ: сами знаменатели уже ограничены.
+        l = l / gcd_u64(l, p.1) * p.1
+        if l > SEGMENT_MAX_DENOMINATOR { fail BadPlan { detail: "plan: execution segment denominator too large" } }
+    }
+    let lo = points[0].0 * (l / points[0].1)
+    let hi = points[1].0 * (l / points[1].1)
+    if lo >= hi { fail BadPlan { detail: "plan: empty executionSegment ${quoted(segment)}" } }
+    Segment { l, lo, hi, m: spread_factor(l) }
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd_u64(b, a % b) } }
+
+/// Число от 0 до 1 — «1», «1/3» или «0.25» — несократимой дробью.
+priv fn segment_point(text: str) -> (u64, u64) fails { BadPlan } {
+    let s = text.trim()
+    let slash = s.split("/")
+    let dot = s.split(".")
+    let (num, den): (Option<u64>, Option<u64>) = if slash.len() == 2 {
+        (segment_digits(slash[0]), segment_digits(slash[1]))
+    } else if dot.len() == 2 {
+        let scale = "1"
+        for _d in 0..dot[1].len() { scale.push("0") }
+        (segment_digits("${dot[0]}${dot[1]}"), segment_digits(scale))
+    } else {
+        (segment_digits(s), .Some(1))
+    }
+    if num is .Some(n) && den is .Some(d) && d > 0 && n <= d {
+        let g = gcd_u64(n, d)
+        return (n / g, d / g)
+    }
+    fail BadPlan { detail: "plan: bad execution segment value ${quoted(text)}" }
+}
+
+priv fn segment_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .None } }
+    .Some(std.num.parse_u64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+/// Место части в последовательности и число частей.
+pub fn segment_place(segment: str, sequence: str) -> (u64, u64) fails { BadPlan } {
+    let points: Vec<(u64, u64)> = [segment_point(p)? for p in sequence.split(",")]
+    let from = segment_point(segment.split(":")[0])?
+    let at: u64 = 0
+    while at + 1 < points.len() && points[at] != from { at += 1 }
+    (at, std.num.max(points.len(), 2) - 1)
+}
+
+/// Доля потока от `maxPerTarget` прогона; доли частей и потоков вместе дают ровно предел.
+pub fn pool_share(s: Segment, max: u64, shard: u64, shards: u64, key: str = "maxPerTarget") -> u64 fails { BadPlan } {
+    if max == 0 { return 0 }
+    let mine = s.portion(max)
+    if mine == 0 { fail BadPlan { detail: "plan: pool.$key $max is less than one connection for each machine: raise it or run on fewer machines" } }
+    wire_share(mine, shard, shards)
+}
+
+/// Часть последовательности, а не целый прогон.
+pub fn Segment.partial(s: Segment) -> bool { s.l > 1 || s.lo != 0 || s.hi != s.l }
+
+/// Взаимно простое с `l`, ближайшее к `l/φ` (при равенстве меньшее), кроме 1 и `l − 1`; таких нет — 1.
+priv fn spread_factor(l: u64) -> u64 {
+    let ideal = l.to_f64() / 1.618_033_988_749_895
+    let best: u64 = 1
+    let gap = l.to_f64()
+    let near = ideal.to_u64()
+    for d in 0..l {
+        if d.to_f64() - 1.0 > gap { break }
+        for m in [near.saturating_sub(d), near + d] {
+            if m < 2 || m + 1 >= l || gcd_u64(m, l) != 1 { continue }
+            let off = std.f64.abs(m.to_f64() - ideal)
+            if off < gap { best = m; gap = off }
+        }
+    }
+    best
+}
+
+priv fn Segment.place(s: Segment, k: u64) -> u64 { k % s.l * s.m % s.l }
+
+/// Берёт ли эта часть (и её поток) тик `k`.
+pub fn Segment.owns(s: Segment, k: u64) -> bool {
+    let at = s.place(k)
+    at >= s.lo && at < s.hi && (s.shards == 1 || s.machine_below(k) % s.shards == s.shard)
+}
+
+/// Сколько тиков из [0, n) берёт машина.
+fn Segment.machine_below(s: Segment, n: u64) -> u64 {
+    if s.l == 1 { return n }
+    n / s.l * (s.hi - s.lo) + s.placed_below(n % s.l, s.hi) - s.placed_below(n % s.l, s.lo)
+}
+
+/// Сколько k из [0, n), n < l, встаёт на место меньше `x`: Σ ⌊(k·m + l)/l⌋ − ⌊(k·m + l − x)/l⌋.
+priv fn Segment.placed_below(s: Segment, n: u64, x: u64) -> u64 { floor_sum(n, s.l, s.m, s.l) - floor_sum(n, s.l, s.m, s.l - x) }
+
+/// Σ ⌊(a·i + b)/l⌋ по i из [0, n), за O(log l).
+priv fn floor_sum(n: u64, l: u64, a: u64, b: u64) -> u64 {
+    if n == 0 { return 0 }
+    let whole = a / l * (n * (n - 1) / 2) + b / l * n
+    let top = a % l * n + b % l
+    whole + if top < l { 0 } else { floor_sum(top / l, a % l, l, top % l) }
+}
+
+/// Сколько тиков из [0, n) берёт эта часть и её поток.
+pub fn Segment.owned_below(s: Segment, n: u64) -> u64 { (s.machine_below(n) + s.shards - 1 - s.shard) / s.shards }
+
+/// Наибольшее число тиков машины среди `n` подряд.
+pub fn Segment.most(s: Segment, n: u64) -> u64 {
+    let width = n % s.l
+    let own: u64 = 0
+    let best: u64 = 0
+    for k in 0..s.l + width {
+        let at = s.place(k)
+        if at >= s.lo && at < s.hi { own += 1 }
+        if k >= width {
+            let gone = s.place(k - width)
+            if gone >= s.lo && gone < s.hi { own -= 1 }
+        }
+        best = std.num.max(best, own)
+    }
+    n / s.l * (s.hi - s.lo) + best
+}
+
+/// Общий номер `c`-го своего тика: обратное к `owned_below`.
+pub fn Segment.nth(s: Segment, c: u64) -> u64 {
+    let own = c * s.shards + s.shard
+    if s.l == 1 { return own }
+    let w = s.hi - s.lo
+    let rest = own % w
+    let (lo, hi): (u64, u64) = (0, s.l - 1)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.machine_below(mid + 1) > rest { hi = mid } else { lo = mid + 1 }
+    }
+    own / w * s.l + lo
+}
+
+/// Номер по всему прогону для `c`-го своего номера: у всех частей и потоков номера разные. С номером тика не связан.
+pub fn Segment.global(s: Segment, c: u64) -> u64 {
+    let own = c * s.shards + s.shard
+    let w = s.hi - s.lo
+    own / w * s.l + s.lo + own % w
+}
+
+/// Доля части, для частот и in-flight.
+pub fn Segment.share(s: Segment) -> f64 { (s.hi - s.lo).to_f64() / s.l.to_f64() }
+
+/// Часть с началом в нуле и её главный поток: только он исполняет arrivals once.
+pub fn Segment.first(s: Segment) -> bool { s.lo == 0 && s.shard == 0 }

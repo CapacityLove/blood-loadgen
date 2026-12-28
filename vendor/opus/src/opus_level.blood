@@ -1,0 +1,81 @@
+/// Audio level from Opus packets, e.g. for deciding whether the other side is speaking.
+namespace opus
+
+/// Samples per measurement: 20 ms.
+pub const OPUS_LEVEL_SAMPLES: u64 = 960
+/// A single packet never yields more measurements than this.
+pub const OPUS_LEVEL_MAX: u64 = 6
+
+/// Stream of one speaker: the decoder and the incomplete tail.
+pub struct OpusLevel {
+    decoder: OpusDecoder
+    /// Sum of squares and sample count of the incomplete measurement.
+    sum: i64 = 0
+    count: u64 = 0
+}
+
+/// New stream, mono; switches to stereo by itself.
+pub fn OpusLevel.new() -> OpusLevel { OpusLevel { decoder: OpusDecoder.new(1) } }
+
+/// Takes a packet and writes the level of every 20 ms of audio to `out`, in dBFS; returns the number of measurements written.
+/// Stereo is mixed down to mono; the tail waits for the next packet. A channel count change restarts the decoder and the tail.
+/// Empty and corrupt packets yield nothing.
+@overflow(wrap)
+pub fn OpusLevel.push(mut s: OpusLevel, mut k: OpusScratch, packet: [u8], mut out: [f64; 6]) -> u64 {
+    if packet.len() == 0 { return 0 }
+    let channels: u64 = if (packet[0] & 4) != 0 { 2 } else { 1 }
+    if channels != s.decoder.channels {
+        s.decoder = OpusDecoder.new(channels)
+        s.sum = 0
+        s.count = 0
+    }
+    let p = match opus_parse_packet(packet) { .Some(p) => p, .None => return 0 }
+    if !opus_run_packet(mut s.decoder, mut k, packet, p) { return 0 }
+    let n = p.count * p.frame
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let left = OPUS_LEVEL_SAMPLES - s.count
+        let len = if n - at < left { n - at } else { left }
+        s.sum += if channels == 1 { level_mono(k.pcm0[at..at + len]) } else { level_stereo(k.pcm0[at..at + len], k.pcm1[at..at + len]) }
+        s.count += len
+        at += len
+        if s.count == OPUS_LEVEL_SAMPLES {
+            out[done] = level_db(s.sum, s.count)
+            done += 1
+            s.sum = 0
+            s.count = 0
+        }
+    }
+    done
+}
+
+/// Level in dBFS from a sum of i16 squares; silence and empty input give -120.
+priv fn level_db(sum: i64, count: u64) -> f64 {
+    if count == 0 { return -120.0 }
+    let rms = (sum.to_f64() / 1073741824.0 / count.to_f64()).sqrt()
+    if rms <= 1.0e-9 { return -120.0 }
+    20.0 * rms.log10()
+}
+
+/// Sum of squares of samples rounded to i16.
+@overflow(wrap)
+priv fn level_mono(x: [f32]) -> i64 {
+    let sum: i64 = 0
+    for v in x {
+        let s = opus_to_i16(v)
+        sum += (s * s).to_i64()
+    }
+    sum
+}
+
+/// Same for the average of the two channels.
+@overflow(wrap)
+priv fn level_stereo(x: [f32], y: [f32]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..x.len() {
+        let s = (opus_to_i16(x[i]) + opus_to_i16(y[i])) / 2
+        sum += (s * s).to_i64()
+    }
+    sum
+}

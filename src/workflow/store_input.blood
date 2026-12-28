@@ -1,0 +1,252 @@
+/// Хранилища в сценарии. Вход `take`, `peek`, `get` или `size` запрашивается перед шагом, который первым его упоминает; действие
+/// `put` держит итог шага, пока его не примут, если это обещано. Всё это — до запроса или после его учёта, во время ответа не входит.
+namespace loadgen
+
+@derive(Copy, Eq)
+pub enum StoreRead { Take, Peek, Size, Get, Any }
+@derive(Copy, Eq)
+pub enum StoreEmpty { Skip, Fail }
+
+const STORE_KEY_MAX: u64 = 256
+const STORE_SKIP: str = "store_skip"
+
+/// Вход из хранилища `store`; `key` пуст или один.
+pub struct StoreInput { store: u64, read: StoreRead, wait: u64, empty: StoreEmpty, key: Vec<Expr>, fallback: Option<Val>, map: bool }
+
+/// Что шаг делает с хранилищем; `to` — слот выхода для нового числа.
+pub struct StorePut { store: u64, key: Vec<Expr>, value: Vec<Expr>, add: Vec<Expr>, delete: bool, to: Option<u64>, hold: bool }
+
+/// Чего ждёт ветка: вход слота `slot` или квитанцию за действие.
+priv enum StoreWant { Input { frame: u64, slot: u64 }, Receipt { frame: u64, to: Option<u64>, step: str } }
+priv struct StoreWait { id: u64, want: StoreWant }
+/// Итог ветки, чьи действия ещё не приняты.
+priv struct StoreHeld { task: u64, left: u64, sig: Option<FlowSignal>, why: str = "", step: str = "" }
+
+fn StoreInput.of(at_where: str, def: Val, site: ExprSite, mut l: Layout) -> StoreInput fails { BadPlan } {
+    let name = field_str(def, "store")
+    let at = l.stores.find_index({ s => s.name == name }) ?? fail BadPlan { detail: "$at_where: no store ${quoted(name)}" }
+    let map = l.stores[at].kind == .Map
+    let read: StoreRead = match field_str(def, "kind") {
+        "take" => .Take, "peek" => .Peek, "size" => .Size
+        _ => if def.field("random") is .Some(.Bool { value: true }) { .Any } else { .Get }
+    }
+    if (read is .Take | .Peek) && map || (read is .Get | .Any) && !map { fail BadPlan { detail: "$at_where: ${field_str(def, "kind")} does not go with store ${quoted(name)}" } }
+    let wait = if def.field("waitMs") is .Some(x) { x.as_num() ?? -1.0 } else { 0.0 }
+    if wait < 0.0 || wait > 60_000.0 { fail BadPlan { detail: "$at_where: waitMs is 0 to 60000" } }
+    let empty: StoreEmpty = match field_str(def, "onEmpty") { "skip" => .Skip, "" | "fail" => .Fail, x => fail BadPlan { detail: "$at_where: onEmpty ${quoted(x)}" } }
+    let key: Vec<Expr> = if read == .Get { [Expr.compile(mut l, site, def.field("key") ?? fail BadPlan { detail: "$at_where: get needs a key" })?] } else { [] }
+    StoreInput { store: at, read, wait: (wait * 1e6).to_u64(), empty, key: move key, fallback: if def.field("default") is .Some(v) { .Some(v.to_owned()) } else { .None }, map }
+}
+
+/// Шаг отправил ключ: счёт идёт с начала отправки, а письмо уходит по её концу — неудачная отправка в счёт не попадает.
+fn Flow.deliver(mut f: Flow, e: Engine, p: Program, frame: u64, at: u64, key: Expr, hold: bool, step: str) fails { Fault } {
+    let text = delivery_key(f.eval(e, p, frame, key)?)
+    if text == "" { fail plain_fault("delivery_key_missing") }
+    let task = f.task
+    let ask = StoreAsk.Track { key: text, began: f.tasks[task].sent_at, stage: NO_STAGE }
+    if !hold { f.out.push(.Store { id: 0, store: at, ask }); return }
+    let id = f.wait_for(task, .Store)
+    f.store_waits.push(StoreWait { id, want: .Receipt { frame, to: .None, step: step.clone() } })
+    if f.store_held.find_index({ h => h.task == task }) is .Some(k) { f.store_held[k].left += 1 } else { f.store_held.push(StoreHeld { task, left: 1, sig: .None }) }
+    f.out.push(.Store { id, store: at, ask })
+}
+
+fn StorePut.of(mut l: Layout, site: ExprSite, x: PlanEffect) -> StorePut fails { BadPlan } {
+    let at = l.stores.find_index({ s => s.name == x.store }) ?? fail site.bad("no store ${quoted(x.store)}")
+    let map = l.stores[at].kind == .Map
+    let keyed = !x.key.is_absent()
+    if map != keyed { fail site.bad("store ${quoted(x.store)}: a key goes with a map and only with it") }
+    let what: u64 = (if x.value.is_undefined() { 0 } else { 1 }) + (if x.add.is_absent() { 0 } else { 1 }) + if x.delete { 1 } else { 0 }
+    if what != 1 || (!map && x.value.is_undefined()) { fail site.bad("put to store ${quoted(x.store)} takes one of value, add and delete") }
+    let to: Option<u64> = if x.as_ == "" { .None } else { l.output(site.step, x.as_) }
+    StorePut {
+        store: at, delete: x.delete, to, hold: map || l.stores[at].full == .Wait,
+        key: if keyed { [Expr.compile(mut l, site, x.key)?] } else { [] },
+        value: if x.value.is_undefined() { [] } else { [effect_value(mut l, site, x.value)?] },
+        add: if x.add.is_absent() { [] } else { [Expr.compile(mut l, site, x.add)?] },
+    }
+}
+
+/// Имя выхода, куда шаг кладёт новое число.
+fn Layout.add_effect_outputs(mut l: Layout, step: str, list: Vec<PlanEffect>) { for x in list { if x.as_ != "" { l.add_output(step, x.as_) } } }
+
+/// Слоты хранилищ, нужные ссылкам `touched`, — вместе с теми, что читаются через шаблоны и выбор; кто нужен раньше, стоит раньше.
+fn store_slots(inputs: Vec<Option<InputGen>>, deps: Vec<Vec<u64>>, touched: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen = [false for _ in inputs]
+    for slot in touched { reach_store(inputs, deps, slot, mut seen, mut out) }
+    out
+}
+priv fn reach_store(inputs: Vec<Option<InputGen>>, deps: Vec<Vec<u64>>, slot: u64, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    if slot >= seen.len() || seen[slot] { return }
+    seen[slot] = true
+    if slot < deps.len() { for d in deps[slot] { reach_store(inputs, deps, d, mut seen, mut out) } }
+    if inputs[slot] is .Some(g) && g.kind is .Store { .. } { out.push(slot) }
+}
+
+/// Входы узла: до его условия и перебора, до его действий, до запроса.
+fn FlowNode.settle_stores(mut n: FlowNode, inputs: Vec<Option<InputGen>>, deps: Vec<Vec<u64>>) {
+    n.asks_first = store_slots(inputs, deps, n.asks_first)
+    n.asks_acts = store_slots(inputs, deps, n.asks_acts)
+    n.asks = store_slots(inputs, deps, n.asks)
+}
+
+/// Чего ещё не хватает верхней записи ветки: кадр и слот.
+priv fn Flow.store_need(f: Flow, p: Program, task: u64) -> Option<(u64, u64, u64, u64)> {
+    let stack = f.tasks[task].stack
+    let (wf, node, frame, when): (u64, u64, u64, u64) = match stack[stack.len() - 1] {
+        .Node { at } => (if at.at_door() is .Some(x) { (x.0, x.1, x.2, 0) } else { return .None })
+        .Controlled { at } => (if at.at_door() is .Some(x) { (x.0, x.1, x.2, 1) } else { return .None })
+        .Attempt { at } => (if at.at_door() is .Some(x) { (x.0, x.1, x.2, 2) } else { return .None })
+        .Request { run } => (if !p.structured && run.view().at_door() is .Some(x) { (x.0, x.1, x.2, 2) } else { return .None })
+        _ => return .None
+    }
+    let n = p.wfs[wf].nodes[node]
+    let list = if when == 0 { n.asks_first } else if when == 1 { n.asks_acts } else { n.asks }
+    for slot in list { if f.input_frame(frame, slot) is .None { return .Some((wf, node, frame, slot)) } }
+    .None
+}
+
+/// Перед каждым ходом ветки: держит итог шага до квитанций и запрашивает недостающие входы. `None` — ветка ждёт.
+fn Flow.at_store(mut f: Flow, e: Engine, p: Program, task: u64, move s: FlowSignal) -> Option<FlowSignal> {
+    for h in mut f.store_held { if h.task == task { h.sig = .Some(move s); return .None } }
+    if !(s is .Go | .Woke { .. }) { return .Some(move s) }
+    let need = f.store_need(p, task) ?? return .Some(move s)
+    if move s is .Woke { fault: .Some(fault) } {
+        let _ = f.tasks[task].stack.try_pop()
+        return .Some(.Err { fault: move fault })
+    }
+    let own = f.frames[need.2].scope
+    // Соседняя ветка уже попросила тот же вход.
+    for w in f.store_waits { if w.want is .Input { frame, slot } && frame == own && slot == need.3 { let _ = f.wait_store(task, w.id); return .None } }
+    let .Some(g) = p.wfs[f.frames[need.2].wf].inputs[need.3] else { return .Some(.Go) }
+    let .Store { plan } = g.kind else { return .Some(.Go) }
+    let key = ""
+    if plan.key.len() > 0 {
+        key = f.store_key(e, p, need.2, plan.key[0]) catch { Fault { code, .. } => {
+            let _ = f.tasks[task].stack.try_pop()
+            return .Some(.Res { res: StepRes { business: true, code: move code, breaking: p.wfs[need.0].nodes[need.1].blamed(), answer_kept: true } })
+        } }
+    }
+    let id = f.wait_for(task, .Store)
+    f.store_waits.push(StoreWait { id, want: .Input { frame: own, slot: need.3 } })
+    let ask: StoreAsk = match plan.read {
+        .Take => .Take { wait: plan.wait, keep: false }, .Peek => .Take { wait: plan.wait, keep: true }
+        .Size => .Size, .Any => .Any, .Get => .Get { key: move key, wait: plan.wait }
+    }
+    f.out.push(.Store { id, store: plan.store, ask })
+    .None
+}
+
+/// Ветка ждёт того же ответа, что и `id`.
+priv fn Flow.wait_store(mut f: Flow, task: u64, id: u64) -> u64 {
+    f.store_join.push((id, task))
+    id
+}
+
+priv fn Flow.store_key(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> str fails { Fault } {
+    let v = f.eval(e, p, frame, x)?
+    if v.is_absent() || v.is_container() { fail plain_fault("input_unavailable") }
+    let key = v.js_string()
+    if key.len() > STORE_KEY_MAX { fail plain_fault("value_rejected") }
+    key
+}
+
+/// Ответ хранилища. Никто не ждёт — забранный элемент возвращается.
+fn Flow.stored(mut f: Flow, p: Program, id: u64, store: u64, move got: StoreGot) {
+    let k = f.store_waits.find_index({ w => w.id == id })
+    let waited = f.take_wait(id)
+    if k is .None || waited is .None {
+        if got is .Value { value, taken: true } { f.out.push(.Store { id: 0, store, ask: .Back { value: value.clone() } }) }
+        return
+    }
+    let task = if waited is .Some(w) { w.task } else { 0 }
+    let .Some(one) = f.store_waits.try_remove(k ?? 0) else { return }
+    match one.want {
+        .Receipt { frame, to, step } => {
+            if got is .Refused { why } { for h in mut f.store_held { if h.task == task && h.why == "" { h.why = why.clone(); h.step = step.clone() } } }
+            if to is .Some(slot) && got is .Value { value, .. } {
+                let over = f.frames[frame].over
+                f.frames[over].outs[slot] = parse_val(value) catch { _ => Val.Undefined }
+            }
+            f.receipt(task)
+        }
+        .Input { frame, slot } => {
+            if waited is .Some(w) { f.trace_wait(p, task, w.since, "store") }
+            let tasks: Vec<u64> = [task]
+            for j in f.store_join { if j.0 == id { tasks.push(j.1) } }
+            f.store_join.retain(|j| j.0 != id)
+            let why = f.store_input(p, frame, slot, move got)
+            for t in tasks {
+                if why == "" { f.ready.push_back((t, .Go)); continue }
+                let breaking = f.store_step(p, t)
+                let _ = f.tasks[t].stack.try_pop()
+                f.ready.push_back((t, .Res { res: StepRes { refused: why == STORE_SKIP, business: why != STORE_SKIP, code: why.clone(), breaking, answer_kept: true } }))
+            }
+        }
+    }
+}
+
+/// Имя шага в учёте.
+priv fn FlowNode.blamed(n: FlowNode) -> str { if n.request is .Some(r) { r.name.clone() } else { n.id.clone() } }
+
+priv fn Flow.store_step(f: Flow, p: Program, task: u64) -> str { if f.store_need(p, task) is .Some(n) { p.wfs[n.0].nodes[n.1].blamed() } else { "" } }
+
+/// Значение — в слот; пусто или причина, почему его нет.
+priv fn Flow.store_input(mut f: Flow, p: Program, frame: u64, slot: u64, move got: StoreGot) -> str {
+    let w = p.wfs[f.frames[frame].wf]
+    let .Some(g) = w.inputs[slot] else { return "input_unavailable" }
+    let .Store { plan } = g.kind else { return "input_unavailable" }
+    let v = if move got is .Value { value, .. } { parse_val(value) catch { _ => Val.Undefined } } else if plan.fallback is .Some(d) { d.clone() } else { Val.Undefined }
+    if v.is_undefined() { return if plan.empty == .Skip { STORE_SKIP } else if plan.map { "store_missing" } else { "store_empty" } }
+    if g.schema is .Some(schema) {
+        let one = Obj.new()
+        one.set(w.input_names[slot], v.clone())
+        if !input_values_valid_with(w.patterns, schema, Val.object(move one)) { return "workflow_input_schema_failed" }
+    }
+    f.frames[frame].ins[slot] = move v
+    ""
+}
+
+/// Действия приняты: итог шага идёт дальше.
+priv fn Flow.receipt(mut f: Flow, task: u64) {
+    let .Some(k) = f.store_held.find_index({ h => h.task == task }) else { return }
+    f.store_held[k].left -= 1
+    if f.store_held[k].left > 0 { return }
+    let .Some(h) = f.store_held.try_remove(k) else { return }
+    let StoreHeld { sig, why, step, .. } = move h
+    if move sig is .Some(s) {
+        // Шаг удался, а отправленное не дошло: дальше итерации идти незачем.
+        let failed = why != "" && s is .Res { res } && res.ok
+        f.ready.push_back((task, if failed { FlowSignal.Res { res: StepRes { business: true, code: move why, breaking: move step, answer_kept: true } } } else { move s }))
+    }
+}
+
+/// Остановка: ждавшие входа просыпаются с причиной, обещания квитанций больше не держат.
+fn Flow.store_cancelled(mut f: Flow, id: u64, task: u64) {
+    let .Some(k) = f.store_waits.find_index({ w => w.id == id }) else { return }
+    let .Some(one) = f.store_waits.try_remove(k) else { return }
+    if one.want is .Receipt { .. } { f.receipt(task); return }
+    f.ready.push_back((task, .Woke { fault: .Some(plain_fault("context canceled")) }))
+    for j in f.store_join { if j.0 == id { f.ready.push_back((j.1, .Woke { fault: .Some(plain_fault("context canceled")) })) } }
+    f.store_join.retain(|j| j.0 != id)
+}
+
+/// Действие шага над хранилищем. Не вычислилось — причина провала шага, хранилище прежнее.
+fn Flow.store_put(mut f: Flow, e: Engine, p: Program, frame: u64, x: StorePut) fails { Fault } {
+    let key = if x.key.len() > 0 { f.store_key(e, p, frame, x.key[0])? } else { "" }
+    let ask: StoreAsk = if x.delete { .Delete { key: move key } } else if x.add.len() > 0 {
+        .Add { key: move key, by: numeric(f.eval(e, p, frame, x.add[0])?) ?? fail plain_fault("value_rejected") }
+    } else {
+        let v = f.eval(e, p, frame, x.value[0])?
+        let size = v.byte_len() ?? fail plain_fault("output_unavailable")
+        if size > p.limits.max_value_bytes { fail plain_fault("value_rejected") }
+        .Put { key: move key, value: v.json() }
+    }
+    if !x.hold && x.to is .None { f.out.push(.Store { id: 0, store: x.store, ask }); return }
+    let task = f.task
+    let id = f.wait_for(task, .Store)
+    f.store_waits.push(StoreWait { id, want: .Receipt { frame, to: x.to, step: "" } })
+    if f.store_held.find_index({ h => h.task == task }) is .Some(k) { f.store_held[k].left += 1 } else { f.store_held.push(StoreHeld { task, left: 1, sig: .None }) }
+    f.out.push(.Store { id, store: x.store, ask })
+}

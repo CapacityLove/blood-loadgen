@@ -1,0 +1,174 @@
+/// A self-signed P-256 certificate, its SDP fingerprint, and the public key from the peer's certificate.
+namespace dtls
+
+/// A key and its certificate. Created once, shared by any number of connections.
+pub struct DtlsIdentity {
+    priv key: [u8; 32]
+    /// The X.509 certificate in DER.
+    pub cert: Vec<u8>
+    /// SHA-256 of `cert`.
+    pub fingerprint: [u8; 32]
+}
+
+/// A new key and certificate. `random` is 48 bytes from the OS, `now_unix_s` is wall-clock time; the certificate is valid from a day
+/// ago to `days` days ahead. It has no extensions, like libwebrtc's: OpenSSL and BoringSSL check KeyUsage when it is present.
+pub fn DtlsIdentity.generate(random: [u8; 48], now_unix_s: i64, days: u16) -> DtlsIdentity {
+    let key = dtls_scalar(random[0..32])
+    let algorithm = dtls_der(0x30, [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
+
+    let serial = random[32..48].to_vec()
+    // A positive, non-zero serial number of constant length.
+    serial[0] = (serial[0] & 0x7f) | 0x40
+    let name = dtls_der(0x30, dtls_der(0x31, dtls_der(0x30, dtls_join([dtls_der(0x06, [0x55, 0x04, 0x03]), dtls_der(0x0c, "WebRTC")]))))
+    let validity = dtls_join([dtls_der_time(now_unix_s - 86400), dtls_der_time(now_unix_s + days.to_i64() * 86400)])
+    let bits: [u8; 66] = [0; 66]
+    vtls.p256_public_into(key, mut bits[1..66])
+    let key_kind = dtls_der(0x30, [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
+    let body = dtls_der(0x30, dtls_join([
+        dtls_der(0xa0, [0x02, 0x01, 0x02]),
+        dtls_der(0x02, serial),
+        algorithm.clone(),
+        name.clone(),
+        dtls_der(0x30, validity),
+        name.clone(),
+        dtls_der(0x30, dtls_join([key_kind.clone(), dtls_der(0x03, bits)])),
+    ]))
+
+    let signature: Vec<u8> = [0]
+    signature.append_copy(vtls.ecdsa_p256_sign(key, std.crypto.sha256(body)))
+    let cert = dtls_der(0x30, dtls_join([body.clone(), algorithm.clone(), dtls_der(0x03, signature)]))
+    let fingerprint = std.crypto.sha256(cert)
+    DtlsIdentity { key, cert, fingerprint }
+}
+
+/// Erases the private key.
+pub fn DtlsIdentity.wipe(mut id: DtlsIdentity) { std.mem.volatile_zero(mut id.key) }
+
+/// The value for `a=fingerprint:` in SDP: `sha-256 AB:CD:…`.
+pub fn DtlsIdentity.sdp_fingerprint(id: DtlsIdentity) -> str {
+    let out = std.bytes.Bytes.with_capacity(103)
+    out.push_str("sha-256 ")
+    let digits = "0123456789ABCDEF"
+    for i: u64 in 0..32 {
+        if i > 0 { out.push_byte(':') }
+        out.push_byte(digits.byte((id.fingerprint[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((id.fingerprint[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads `sha-256 AB:CD:…` from SDP; case-insensitive. Another hash or garbage gives `None`.
+pub fn dtls_parse_fingerprint(value: str) -> Option<[u8; 32]> {
+    let text: [u8] = value
+    if text.len != 103 { return .None }
+    let name = "sha-256 "
+    for i: u64 in 0..8 { if (text[i] | 0x20) != name.byte(i) { return .None } }
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 {
+        let at = 8 + i * 3
+        if i > 0 && text[at - 1] != ':' { return .None }
+        let .Some(hi) = std.enc.hex_nibble(text[at]) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(text[at + 1]) else { return .None }
+        out[i] = hi << 4 | lo
+    }
+    .Some(out)
+}
+
+/// A P-256 private key from 32 random bytes. An invalid value (one in 2^32) is rehashed.
+priv fn dtls_scalar(seed: [u8]) -> [u8; 32] requires seed.len == 32 {
+    let d = vtls.array32(seed)
+    while !vtls.p256_scalar_valid(d) { d = std.crypto.sha256(d) }
+    d
+}
+
+/// A DER value: tag, length, content (at most 65535 bytes).
+priv fn dtls_der(tag: u8, body: [u8]) -> Vec<u8> requires body.len <= 0xffff {
+    let out = std.bytes.Bytes.with_capacity(body.len + 4)
+    out.push_byte(tag)
+    if body.len >= 0x100 {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        if body.len >= 0x80 { out.push_byte(0x81) }
+        out.push_byte(body.len.to_u8())
+    }
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn dtls_join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    out.into_vec()
+}
+
+/// UTCTime, up to the year 2050.
+priv fn dtls_der_time(unix_s: i64) -> Vec<u8> {
+    let t = std.time.utc(std.time.Timestamp { ns: unix_s * 1_000_000_000 })
+    let text: Vec<u8> = []
+    for v in [t.date.year.to_u64() % 100, t.date.month.to_u64(), t.date.day.to_u64(), t.time.hour.to_u64(), t.time.minute.to_u64(), t.time.second.to_u64()] {
+        text.push('0' + (v / 10).to_u8())
+        text.push('0' + (v % 10).to_u8())
+    }
+    text.push('Z')
+    dtls_der(0x17, text)
+}
+
+/// The peer's public key: a P-256 point, or an RSA modulus and exponent.
+enum DtlsPeerKey {
+    None
+    Ec { point: Vec<u8> }
+    Rsa { n: Vec<u8>, e: Vec<u8> }
+}
+
+/// Extracts the public key from a certificate. Dates, names and extensions are ignored: trust comes from the SDP fingerprint.
+priv fn dtls_peer_key(cert: [u8]) -> DtlsPeerKey fails { DtlsFail } {
+    try {
+        let top = vtls.DerReader.new(cert)
+        let outer = top.enter(top.expect(cert, 0x30)?)?
+        let tbs = outer.enter(outer.expect(cert, 0x30)?)?
+        if tbs.peek(cert) is .Some(tag) && tag == 0xa0 { let _ = tbs.next(cert)? }
+        // Serial number, algorithm, issuer, validity, subject.
+        for _ in 0..5 { let _ = tbs.next(cert)? }
+        let spki = tbs.enter(tbs.expect(cert, 0x30)?)?
+        let kind = spki.enter(spki.expect(cert, 0x30)?)?
+        let kind_oid = vtls.der_oid(cert, kind.expect(cert, 0x06)?)?
+        let bits = vtls.der_bits(cert, spki.expect(cert, 0x03)?)?
+        if bits.unused != 0 { fail DtlsFail.BadCertificate }
+        let oid = dtls_span(cert, kind_oid)
+        if std.bytes.eq(oid, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+            let curve = vtls.der_oid(cert, kind.expect(cert, 0x06)?)?
+            let point = dtls_span(cert, bits.bytes)
+            if !std.bytes.eq(dtls_span(cert, curve), [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]) || point.len != 65 { fail DtlsFail.BadCertificate }
+            return DtlsPeerKey.Ec { point: point.to_vec() }
+        }
+        if std.bytes.eq(oid, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]) {
+            let inner = spki.over(bits.bytes)?
+            let pair = inner.enter(inner.expect(cert, 0x30)?)?
+            let n = vtls.der_uint(cert, pair.expect(cert, 0x02)?)?
+            let e = vtls.der_uint(cert, pair.expect(cert, 0x02)?)?
+            return DtlsPeerKey.Rsa { n: dtls_span(cert, n).to_vec(), e: dtls_span(cert, e).to_vec() }
+        }
+        fail DtlsFail.BadCertificate
+    } catch {
+        vtls.BadDer { .. } => fail DtlsFail.BadCertificate
+        err => fail err
+    }
+}
+
+priv fn dtls_span(src: [u8], s: std.bytes.Span) -> [u8] { src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Verifies the signature `sig` made with `scheme` over the SHA-256 hash `digest`.
+fn DtlsPeerKey.verify(k: DtlsPeerKey, scheme: u16, digest: [u8; 32], sig: [u8]) fails { DtlsFail } {
+    try {
+        match k {
+            .Ec { point } if scheme == DTLS_SIG_ECDSA => vtls.ecdsa_verify(vtls.Curve.P256, point, digest, sig)?
+            .Rsa { n, e } if scheme == DTLS_SIG_RSA_PSS => vtls.rsa_pss_verify(n, e, vtls.HashAlg.Sha256, digest, sig)?
+            .Rsa { n, e } if scheme == DTLS_SIG_RSA_PKCS1 => vtls.rsa_pkcs1_verify(n, e, vtls.HashAlg.Sha256, digest, sig)?
+            _ => fail DtlsFail.IllegalParameter
+        }
+    } catch {
+        vtls.BadSignature { .. } => fail DtlsFail.BadSignature
+        err => fail err
+    }
+}

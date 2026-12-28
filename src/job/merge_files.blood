@@ -1,0 +1,123 @@
+/// `merge --out summary.json part-0.json …`: сводки частей одного прогона — в одну.
+namespace loadgen
+
+const MERGE_USAGE: str = "usage: capacitylab-engine merge --out FILE PART..."
+
+pub struct MergeDone {
+    /// Строка stdout; пусто — отказ.
+    pub line: str = "",
+    pub log: Vec<str> = [],
+    pub code: u8 = OFFLINE_OK,
+}
+
+priv struct PartFile { path: str, mark: PartMark, segment: Segment, version: str, summary: Val }
+
+pub fn merge_files(args: Vec<str>) -> MergeDone needs { std.sys.Fs } {
+    try { merged_files(args)? } catch { e => MergeDone { log: ["merge: ${e.detail}"], code: OFFLINE_USAGE } }
+}
+
+priv fn merged_files(args: Vec<str>) -> MergeDone needs { std.sys.Fs } fails { UsageError } {
+    let out = ""
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.starts_with("--out=") { out = a["--out=".len..].clone(); continue }
+        if a == "--out" || a == "-out" {
+            if i == args.len() { fail UsageError { detail: MERGE_USAGE.clone() } }
+            out = args[i].clone()
+            i += 1
+            continue
+        }
+        if a.starts_with("-") { fail UsageError { detail: MERGE_USAGE.clone() } }
+        paths.push(a)
+    }
+    if out == "" || paths.len() == 0 { fail UsageError { detail: MERGE_USAGE.clone() } }
+    let files: Vec<PartFile> = []
+    for p in paths {
+        let f = part_file(p)?
+        if files.len() > 0 {
+            let first = files[0]
+            if f.mark.plan_digest != first.mark.plan_digest { fail UsageError { detail: "$p: another plan (${f.mark.plan_digest}, ${first.path} has ${first.mark.plan_digest})" } }
+            if f.mark.run_id != first.mark.run_id { fail UsageError { detail: "$p: another run (${f.mark.run_id}, ${first.path} has ${first.mark.run_id})" } }
+            if f.version != first.version { fail UsageError { detail: "$p: another engine (${f.version}, ${first.path} has ${first.version})" } }
+            for o in files {
+                if f.overlaps(o) { fail UsageError { detail: "$p: the same share of the run as ${o.path} (${f.mark.segment} and ${o.mark.segment})" } }
+            }
+        }
+        files.push(f)
+    }
+    files.sort_by { (a: PartFile, b: PartFile) -> Ordering => (a.segment.lo * b.segment.l).cmp(b.segment.lo * a.segment.l) }
+    let missing = missing_shares(files)
+    let parts: Vec<MergePart> = []
+    for f in files {
+        let (at, _) = segment_place(f.mark.segment, f.mark.sequence) catch { e => fail UsageError { detail: "${f.path}: ${e.detail}" } }
+        let named = if f.mark.name == "" { file_stem(f.path) } else { f.mark.name }
+        parts.push(MergePart { name: named[..named.floor_char_boundary(std.num.min(named.len(), PART_NAME_MAX))].clone(), share: f.segment.share(), summary: .Some(f.summary.clone()), at: .Some(at) })
+    }
+    // Недостающая доля — потерянная часть: от неё зависит, как судить ступени остановленного прогона.
+    let lost = 0.0
+    for m in missing { lost += m.1 - m.0 }
+    let done = MergeDone {}
+    let .Some(m) = merge_summaries(parts, lost) else { fail UsageError { detail: "nothing to merge" } }
+    if m.unknown.len() > 0 { done.log.push("merge: fields this version cannot merge are left out: ${std.text.join(m.unknown, ", ")}") }
+    let .Some(text) = m.fit(SUMMARY_MAX_BYTES) else { fail UsageError { detail: "the summary does not fit $SUMMARY_MAX_BYTES bytes" } }
+    std.sys.Fs.write_atomic(out, text) catch { e => fail UsageError { detail: "$out: cannot write (${e.kind})" } }
+    done.line = "merge: ${files.len()} parts, ${spaced(num_or0(m.summary, "requests").to_u64())} requests"
+    if missing.len() > 0 {
+        done.code = OFFLINE_ABORTED
+        done.log.push("merge: incomplete: ${js_number(r3(lost * 100.0))} % of the run is missing (${std.text.join(missing.map({ x => "${js_number(r3(x.0))}:${js_number(r3(x.1))}" }), ", ")})")
+    }
+    done
+}
+
+priv fn part_file(path: str) -> PartFile needs { std.sys.Fs } fails { UsageError } {
+    let text = std.sys.Fs.read(path) catch { e => fail UsageError { detail: "$path: cannot read (${e.kind})" } }
+    let v = parse_val_bytes(text) catch { _ => fail UsageError { detail: "$path: not JSON" } }
+    if row_text(v, "schema") != SUMMARY_SCHEMA { fail UsageError { detail: "$path: not a $SUMMARY_SCHEMA file" } }
+    let .Some(p) = v.field("part") else { fail UsageError { detail: "$path: a summary of a whole run, not of a part" } }
+    let mark = PartMark { segment: row_text(p, "segment"), sequence: row_text(p, "sequence"), plan_digest: row_text(p, "plan_digest"), run_id: row_text(p, "run_id"), name: row_text(p, "name") }
+    let segment = Segment.parse(mark.segment, mark.sequence) catch { e => fail UsageError { detail: "$path: ${e.detail}" } }
+    let version = if v.field("engine") is .Some(e) { "${row_text(e, "name")} ${row_text(e, "version")} ${row_text(e, "commit")}".trim().clone() } else { "" }
+    PartFile { path: path.clone(), mark, segment, version, summary: v }
+}
+
+fn Segment.from(s: Segment) -> f64 { s.lo.to_f64() / s.l.to_f64() }
+fn Segment.until(s: Segment) -> f64 { s.hi.to_f64() / s.l.to_f64() }
+
+/// Границы сравниваются дробями: у частей бывают разные знаменатели.
+priv fn PartFile.overlaps(a: PartFile, b: PartFile) -> bool {
+    a.segment.lo * b.segment.l < b.segment.hi * a.segment.l && b.segment.lo * a.segment.l < a.segment.hi * b.segment.l
+}
+
+/// Промежутки от 0 до 1, которых нет ни у одной части; файлы — по порядку долей.
+priv fn missing_shares(files: Vec<PartFile>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let (num, den): (u64, u64) = (0, 1)
+    for f in files {
+        if num * f.segment.l < f.segment.lo * den { out.push((num.to_f64() / den.to_f64(), f.segment.from())) }
+        num = f.segment.hi
+        den = f.segment.l
+    }
+    if num < den { out.push((num.to_f64() / den.to_f64(), 1.0)) }
+    out
+}
+
+/// Имя файла без папки и расширения.
+priv fn file_stem(path: str) -> str {
+    let name = path[(path.rfind("/") catch { _ => 0 })..].clone()
+    if name.starts_with("/") { name = name[1..].clone() }
+    if name.ends_with(".json") { name[..name.len() - ".json".len()].clone() } else { name }
+}
+
+/// 184220 → «184 220».
+fn spaced(n: u64) -> str {
+    let digits = std.text.show(n)
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(" ") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

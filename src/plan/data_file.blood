@@ -1,0 +1,64 @@
+/// Таблица вне плана: в плане её размер, отпечаток и столбцы, строки — в файле рядом или по ссылке задания.
+namespace loadgen
+
+const DATA_FILES_MAX: u64 = 10
+const DATA_FILE_BYTES: u64 = 1_073_741_824
+pub const DATA_FILE_UNPACKED: u64 = 2_147_483_648
+const DATA_FILE_ROWS: u64 = 50_000_000
+const DATA_FILE_COLUMNS: u64 = 200
+
+@derive(Copy, Eq)
+pub enum CellType { Text, Integer, Number, Boolean, Json }
+
+pub struct DataColumn { pub name: str, pub kind: CellType, pub nullable: bool }
+
+pub struct DataFilePlan {
+    pub name: str,
+    /// Размер файла как он лежит, то есть сжатого.
+    pub bytes: u64,
+    /// Развёрнутый размер: по нему судят о памяти до загрузки.
+    pub unpacked: u64,
+    /// `sha256:<hex>` файла как он лежит.
+    pub sha256: str,
+    pub csv: bool,
+    /// `gzip`, `zstd` или пусто.
+    pub compression: str,
+    pub rows: u64,
+    pub columns: Vec<DataColumn>,
+    pub delimiter: u8,
+}
+
+fn data_files(v: Val) -> Vec<DataFilePlan> fails { BadPlan } {
+    let out: Vec<DataFilePlan> = []
+    let .Some(all) = plan_part(v, "dataFiles")? else { return out }
+    let .Some(o) = all.as_obj() else { return out }
+    if o.len() > DATA_FILES_MAX { fail BadPlan { detail: "plan: dataFiles has at most $DATA_FILES_MAX tables" } }
+    for i in 0..o.len() {
+        let x = o.vals[i]
+        let place = "plan: dataFiles ${quoted(o.keys[i])}"
+        plan_struct(x, "dataFiles ${o.keys[i]}", ["bytes", "unpackedBytes", "sha256", "format", "compression", "rows", "columns", "delimiter"])?
+        let f = DataFilePlan {
+            name: o.keys[i].clone(), bytes: plan_count(x, "bytes")?, unpacked: 0, sha256: plan_str(x, "sha256")?, csv: plan_choice(x, "format", ["csv", "jsonl"])? != "jsonl",
+            compression: plan_choice(x, "compression", ["gzip", "zstd"])?, rows: plan_count(x, "rows")?, columns: [], delimiter: 44,
+        }
+        f.unpacked = if f.compression == "" { f.bytes } else { plan_count(x, "unpackedBytes")? }
+        if f.bytes > DATA_FILE_BYTES || f.unpacked > DATA_FILE_UNPACKED { fail BadPlan { detail: "$place: data_file_too_large: at most $DATA_FILE_BYTES bytes, $DATA_FILE_UNPACKED unpacked" } }
+        if f.bytes == 0 || f.unpacked == 0 { fail BadPlan { detail: "$place needs bytes, and unpackedBytes with compression" } }
+        if f.rows == 0 || f.rows > DATA_FILE_ROWS { fail BadPlan { detail: "$place needs 1 to $DATA_FILE_ROWS rows" } }
+        if !f.sha256.starts_with("sha256:") || f.sha256.len() != 71 { fail BadPlan { detail: "$place: sha256 must be sha256:<64 hex digits>" } }
+        for c in std.bytes.of_str(f.sha256[7..]) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { fail BadPlan { detail: "$place: sha256 must be sha256:<64 hex digits>" } } }
+        let mark = plan_str(x, "delimiter")?
+        if mark != "" {
+            if mark.len() != 1 || mark == "\"" || mark == "\n" { fail BadPlan { detail: "$place: delimiter is one ASCII character" } }
+            f.delimiter = std.bytes.of_str(mark)[0]
+        }
+        for c in plan_items(x, "columns")? {
+            plan_struct(c, "columns", ["name", "type", "nullable"])?
+            let kind: CellType = match plan_choice(c, "type", ["string", "integer", "number", "boolean", "json"])? { "integer" => .Integer, "number" => .Number, "boolean" => .Boolean, "json" => .Json, _ => .Text }
+            f.columns.push(DataColumn { name: plan_str(c, "name")?, kind, nullable: plan_bool(c, "nullable", false)? })
+        }
+        if f.columns.len() == 0 || f.columns.len() > DATA_FILE_COLUMNS { fail BadPlan { detail: "$place needs 1 to $DATA_FILE_COLUMNS columns" } }
+        out.push(move f)
+    }
+    out
+}

@@ -1,0 +1,191 @@
+/// Cookie итерации по RFC 6265, как net/http/cookiejar: Path, Domain, Max-Age и Expires соблюдаются.
+namespace loadgen
+
+/// Схема и хост адреса без порта.
+pub struct Site { pub https: bool, pub host: str }
+
+/// Origin цели: http(s) без учётных данных, пути, запроса и фрагмента.
+pub fn Site.origin(raw: str) -> Option<Site> {
+    let l = raw.lower()
+    let https = l.starts_with("https://")
+    if !https && !l.starts_with("http://") { return .None }
+    let authority = raw[(if https { 8 } else { 7 })..raw.len()].clone()
+    if authority.ends_with("/") { authority = authority[0..authority.len() - 1].clone() }
+    let port = authority.len()
+    for i in 0..authority.len() {
+        let c = authority.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c == '"' || c == '<' || c == '>' || c <= ' ' || c == 0x7f { return .None }
+        if c == ']' { port = authority.len() } else if c == ':' { port = i }
+    }
+    if port == 0 { return .None }
+    for i in port..authority.len() { if i > port && !std.text.is_ascii_digit(authority.byte(i)) { return .None } }
+    let host = authority[0..port].lower()
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    .Some(Site { https, host: move host })
+}
+
+struct Cookie {
+    name: str,
+    value: str,
+    domain: str,
+    path: str,
+    host_only: bool,
+    secure: bool,
+    /// Мс Unix; `None` — до конца итерации.
+    expires: Option<i64>,
+}
+
+/// Порядок списка — порядок появления cookie.
+pub struct CookieJar {
+    list: Vec<Cookie> = [],
+    /// Начальные cookie сценария уже здесь.
+    pub seeded: bool = false,
+}
+
+priv fn covers(host: str, domain: str) -> bool {
+    host == domain || (host.ends_with(domain) && host.byte(host.len() - domain.len() - 1) == '.')
+}
+
+priv fn path_fits(path: str, at: str) -> bool {
+    path == at || (path.starts_with(at) && (at.ends_with("/") || path.byte(at.len()) == '/'))
+}
+
+priv fn is_ip(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let dots: u64 = 0
+    for i in 0..host.len() {
+        if host.byte(i) == '.' { dots += 1 } else if !std.text.is_ascii_digit(host.byte(i)) { return false }
+    }
+    dots == 3
+}
+
+/// Cookie, которые уйдут на адрес: `path` — путь с запросом.
+pub fn CookieJar.matching(j: CookieJar, site: Site, path: str, now_ms: i64) -> Vec<(str, str)> {
+    if j.list.len() == 0 { return [] }
+    let at = url_path(path)
+    let secure = site.https || site.host == "localhost" || site.host.ends_with(".localhost") || site.host.starts_with("127.") || site.host == "[::1]"
+    let found: Vec<u64> = []
+    for i in 0..j.list.len() {
+        let c = j.list[i]
+        if c.expires is .Some(t) && t <= now_ms { continue }
+        let here = if c.host_only { site.host == c.domain } else { covers(site.host, c.domain) }
+        if here && (secure || !c.secure) && path_fits(at, c.path) { found.push(i) }
+    }
+    // Go сравнивает пути строками, по убыванию; дальше — порядок появления.
+    found.sort_by(|a, b| std.text.cmp(j.list[b].path, j.list[a].path))
+    [(j.list[i].name.clone(), j.list[i].value.clone()) for i in found]
+}
+
+priv fn url_path(path: str) -> str {
+    let end = std.num.min(find_at(path, "?", 0) ?? path.len(), find_at(path, "#", 0) ?? path.len())
+    if end == 0 { "/" } else { path[0..end].clone() }
+}
+
+/// Байты `name=value; ` cookie, которые уйдут на адрес.
+pub fn CookieJar.bytes(j: CookieJar, site: Site, path: str, now_ms: i64) -> u64 {
+    let n: u64 = 0
+    for c in j.matching(site, path, now_ms) { n += c.0.len() + c.1.len() + 3 }
+    n
+}
+
+/// Принимает `Set-Cookie` ответа на `path`.
+pub fn CookieJar.keep(mut j: CookieJar, site: Site, path: str, headers: Vec<(str, str)>, now_ms: i64) {
+    for h in headers {
+        if !h.0.eq_ignore_ascii_case("set-cookie") { continue }
+        let c = parse_cookie(h.1, site, path, now_ms) ?? continue
+        if c.expires is .Some(t) && t <= now_ms { if j.place_of(c) is .Some(i) { j.list.remove(i) ?? continue } } else { j.put(c) }
+    }
+}
+
+priv fn CookieJar.place_of(j: CookieJar, c: Cookie) -> Option<u64> {
+    for i in 0..j.list.len() { if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path { return .Some(i) } }
+    .None
+}
+
+/// Та же cookie заменяется на своём месте.
+fn CookieJar.put(mut j: CookieJar, c: Cookie) {
+    if j.place_of(c) is .Some(i) { j.list[i] = c.clone() } else { j.list.push(c.clone()) }
+}
+
+/// Байты имён и значений живых cookie.
+pub fn CookieJar.size(j: CookieJar, now_ms: i64) -> u64 {
+    let n: u64 = 0
+    for c in j.list { if !(c.expires is .Some(t) && t <= now_ms) { n += c.name.len() + c.value.len() } }
+    n
+}
+
+/// Живые cookie: имя и значение.
+pub fn CookieJar.pairs(j: CookieJar, now_ms: i64) -> Vec<(str, str)> { [(c.name.clone(), c.value.clone()) for c in j.list if !(c.expires is .Some(t) && t <= now_ms)] }
+pub fn CookieJar.purge(mut j: CookieJar, now_ms: i64) { j.list.retain(|c| !(c.expires is .Some(t) && t <= now_ms)) }
+
+/// Значение, которое шаг вправе задать сам: байты cookie по RFC 6265.
+fn cookie_value_ok(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) >= 0x7f || one_of(s.byte(i), "\",;\\") { return false } }
+    true
+}
+
+priv fn cookie_text(s: str, quotes: bool) -> Option<str> {
+    let v = if quotes && s.len() > 1 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c < ' ' || c >= 0x7f || c == '"' || c == ';' || c == '\\' { return .None }
+    }
+    .Some(move v)
+}
+
+fn cookie_name_ok(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= ' ' || c >= 0x7f || one_of(c, "()<>@,;:\\\"/[]?={}") { return false }
+    }
+    !s.is_empty()
+}
+
+/// Имя и значение из `Set-Cookie`.
+pub fn cookie_pair(line: str) -> Option<(str, str)> {
+    let parts = line.trim().split(";")
+    let eq = find_at(parts[0], "=", 0) ?? return .None
+    let name = parts[0][0..eq].trim()
+    if !cookie_name_ok(name) { return .None }
+    let value = cookie_text(parts[0][eq + 1..parts[0].len()].trim(), true) ?? return .None
+    .Some((move name, move value))
+}
+
+priv fn parse_cookie(line: str, site: Site, path: str, now_ms: i64) -> Option<Cookie> {
+    let parts = line.trim().split(";")
+    let (name, value) = cookie_pair(line) ?? return .None
+    let c = Cookie { name: move name, value: move value, domain: "", path: "", host_only: false, secure: false, expires: .None }
+    let max_age: Option<i64> = .None
+    for i in 1..parts.len() {
+        let part = parts[i].trim()
+        let cut = find_at(part, "=", 0) ?? part.len()
+        let v = cookie_text(if cut < part.len() { part[cut + 1..part.len()].clone() } else { "" }, false) ?? continue
+        match part[0..cut].lower() {
+            "secure" => { c.secure = true }
+            "domain" => { c.domain = move v }
+            "path" => { c.path = move v }
+            "max-age" => {
+                let secs = std.num.parse_i64(v) ?? continue
+                if secs == 0 || !v.starts_with("0") { max_age = .Some(secs) }
+            }
+            // Кроме RFC 1123 бывает запись с дефисами: `02-Jan-2006`.
+            "expires" => if http.parse_date(v.replace("-", " ")) is .Some(t) { c.expires = .Some(t.ns / 1_000_000) }
+            _ => {}
+        }
+    }
+    if max_age is .Some(secs) { c.expires = .Some(if secs > 0 { now_ms + secs * 1000 } else { now_ms }) }
+    if !c.path.starts_with("/") {
+        let at = url_path(path)
+        let slash = at.rfind("/") ?? 0
+        c.path = if slash == 0 { "/" } else { at[0..slash].clone() }
+    }
+    if c.domain.is_empty() { c.domain = site.host.clone(); c.host_only = true }
+    else if c.domain.starts_with(".") { c.domain = c.domain[1..c.domain.len()].clone() }
+    c.domain = c.domain.lower()
+    if c.domain.is_empty() || c.domain.starts_with(".") || c.domain.ends_with(".") { return .None }
+    if is_ip(site.host) {
+        if c.domain != site.host { return .None }
+        c.host_only = true
+    } else if !covers(site.host, c.domain) { return .None }
+    .Some(move c)
+}

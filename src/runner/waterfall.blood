@@ -1,0 +1,51 @@
+/// Отрезки итерации по ходу её дела: запросы и стоянки, для `iterations` сводки.
+namespace loadgen
+
+/// Отрезок идущей итерации. Дальше предела они не пишутся: цикл показывается началом.
+priv fn Runner.bar(mut r: Runner, i: u64, move b: IterationBar) {
+    if r.iters[i].bars.len() >= ITERATION_BARS { r.iters[i].bars_cut = true; return }
+    r.iters[i].bars.push(b)
+}
+
+/// Ветка дождалась.
+fn Runner.stood(mut r: Runner, i: u64, node: u32, branch: u16, kind: BarKind, since: u64, now: u64) {
+    let begin = r.iters[i].begin
+    r.bar(i, IterationBar { start: bar_time(since.saturating_sub(begin)), took: bar_time(now.saturating_sub(since)), node, branch, kind })
+}
+
+/// Запрос учтён; до него он мог стоять под потолком.
+fn Runner.request_bar(mut r: Runner, i: u64, s: SentInfo, rec: CallRecord) {
+    if !r.iters[i].timed { return }
+    if s.held > 0 { r.stood(i, rec.node, rec.branch, .Throttle, s.sent - std.num.min(s.held, s.sent), s.sent) }
+    if rec.failed && r.iters[i].bars.len() < ITERATION_BARS { r.iters[i].bar_whys.push((r.iters[i].bars.len(), rec.reason.clone())) }
+    let begin = r.iters[i].begin
+    r.bar(i, IterationBar {
+        start: bar_time(s.sent.saturating_sub(begin)), took: bar_time(s.actual), node: rec.node, branch: rec.branch, status: std.num.min(rec.answer.status, 999).to_u16(),
+        phases: s.timing.bar_phases(), kind: if rec.attempt is .Some(a) && a.n > 1 { .Retry } else { .Request },
+    })
+}
+
+/// Итерация кончилась не остановкой: взять ли её в сводку.
+fn Runner.keep_bars(mut r: Runner, info: RunInfo, i: u64, o: IterationOutcome, ended: u64) {
+    if !r.iters[i].timed { return }
+    let flow = info.scenarios[r.iters[i].scenario].id
+    let (begin, stage) = (r.iters[i].begin, r.iters[i].stage)
+    let failed = o.outcome != "completed" && o.outcome != "refused"
+    if !r.col.wants_iteration(flow, stage, failed, ended - begin) { return }
+    let bars = std.mem.take(mut r.iters[i].bars)
+    let whys = std.mem.take(mut r.iters[i].bar_whys)
+    let spans: Vec<IterationSpan> = []
+    if r.program(info, i) is .Some(p) {
+        for k in 0..bars.len() {
+            let b = bars[k]
+            let why = ""
+            for w in whys { if w.0 == k { why = w.1.clone() } }
+            spans.push(b.row(if b.node == NOBODYS_BAR { "" } else { p.step_label((b.node >> 16).to_u64(), (b.node & 0xffff).to_u64()) }, why))
+        }
+    }
+    spans.sort_by { (a: IterationSpan, b: IterationSpan) -> Ordering => if a.start_ms < b.start_ms { .Less } else if a.start_ms > b.start_ms { .Greater } else { .Equal } }
+    r.col.keep_iteration(flow, stage, failed, IterationRow {
+        workflow: flow.clone(), stage: "", at_ms: r3(ns_to_ms(begin.saturating_sub(r.start))), duration_ms: r3(ns_to_ms(ended - begin)), outcome: o.outcome.clone(), trace_id: hex_text(r.iters[i].trace[..16]),
+        sampled: r.iters[i].sampled, spans, truncated: if r.iters[i].bars_cut { .Some(true) } else { .None },
+    })
+}

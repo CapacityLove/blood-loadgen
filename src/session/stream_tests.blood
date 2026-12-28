@@ -1,0 +1,604 @@
+namespace loadgen
+
+priv fn stream_spec_of(format: str, text: str) -> StreamSpec fails { BadPlan } {
+    let v = if text.is_empty() { Val.Undefined } else { parse_val(text) catch { _ => fail BadPlan { detail: "bad JSON: $text" } } }
+    let s = StreamSpec.parse(format, v)?
+    s ?? fail BadPlan { detail: "no spec" }
+}
+
+/// Поток с сервером в памяти.
+priv struct StreamRig {
+    spec: StreamSpec,
+    s: StreamSession,
+    now: u64 = 0,
+    reopened: Vec<str> = [],
+    calls: Vec<SideCall> = [],
+    closed: bool = false,
+    live: Vec<str> = [],
+}
+
+priv fn StreamRig.pump(mut r: StreamRig, move out: Vec<SessionAct>) {
+    for a in move out {
+        match a {
+            .Open { call } => r.reopened.push(header_value(call.headers, "Last-Event-ID") ?? "")
+            .Side { call } => r.calls.push(call)
+            .Close => r.closed = true
+            .FirstEvent { took } => r.live.push("event:${took / MS}")
+            .FirstText { took } => r.live.push("text:${took / MS}")
+            .FirstTool { took } => r.live.push("tool:${took / MS}")
+            .Part { end } => r.live.push("part:$end")
+            .CommandReply { took } => r.live.push(if took is .Some(d) { "reply:${d / MS}" } else { "unanswered" })
+            _ => r.live.push("?")
+        }
+    }
+}
+
+priv fn stream_dial(format: str, text: str, move env: StreamEnv) -> StreamRig fails { BadPlan } {
+    let spec = stream_spec_of(format, text)?
+    spec.step = "mcp"
+    let s = StreamSession.start(spec, env, 0, mut [])
+    StreamRig { spec, s }
+}
+
+priv fn stream_open(format: str, text: str, move env: StreamEnv) -> StreamRig fails { BadPlan } {
+    let r = stream_dial(format, text, env)?
+    r.status(200)
+    r
+}
+
+priv fn StreamRig.status(mut r: StreamRig, status: u64) {
+    let out: Vec<SessionAct> = []
+    r.s.opened(r.spec, r.spec, status, 2, r.now, mut out)
+    r.pump(out)
+}
+
+priv fn StreamRig.body(mut r: StreamRig, text: str) {
+    let out: Vec<SessionAct> = []
+    r.s.receive(r.spec, r.spec, std.bytes.of_str(text), r.now, mut out)
+    r.pump(out)
+}
+
+priv fn StreamRig.eof(mut r: StreamRig) {
+    let out: Vec<SessionAct> = []
+    r.s.eof(r.spec, r.spec, r.now, mut out)
+    r.pump(out)
+}
+
+priv fn StreamRig.fail_now(mut r: StreamRig) {
+    let out: Vec<SessionAct> = []
+    r.s.failed(r.spec, r.spec, r.now, mut out)
+    r.pump(out)
+}
+
+priv fn StreamRig.answer(mut r: StreamRig, status: u64) {
+    let out: Vec<SessionAct> = []
+    r.s.answered(r.spec, r.spec, status, r.now, mut out)
+    r.pump(out)
+}
+
+/// Ждёт до `t` миллисекунд от начала.
+priv fn StreamRig.at(mut r: StreamRig, t: u64) {
+    while r.s.wake_at() is .Some(at) && at <= t * MS {
+        r.now = std.num.max<u64>(at, r.now)
+        let out: Vec<SessionAct> = []
+        r.s.wake(r.spec, r.spec, r.now, mut out)
+        r.pump(out)
+    }
+    r.now = t * MS
+}
+
+/// Готовое тело: как ReadWithOptions в Go, разбитое на куски по `chunk` байт.
+priv fn read_stream(format: str, text: str, body: str, chunk: u64) -> StreamResult fails { BadPlan } {
+    let r = stream_open(format, text, StreamEnv {})?
+    r.now = 20 * MS
+    let bytes = std.bytes.of_str(body)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let to = std.num.min<u64>(i + chunk, bytes.len())
+        let out: Vec<SessionAct> = []
+        r.s.receive(r.spec, r.spec, bytes[i..to], r.now, mut out)
+        r.pump(out)
+        i = to
+    }
+    r.eof()
+    r.s.into_result()
+}
+
+priv fn read_sse(text: str, body: str) -> StreamResult fails { BadPlan } { read_stream("sse", text, body, 1 << 16)? }
+
+/// События `data:` через заданные паузы, потом конец тела.
+priv fn timed(text: str, events: Vec<(u64, str)>) -> StreamResult fails { BadPlan } {
+    let r = stream_open("sse", text, StreamEnv { hold: 5 * SECOND })?
+    let t: u64 = 0
+    for e in events {
+        t += e.0
+        r.at(t)
+        r.body("data: ${e.1}\n\n")
+    }
+    r.eof()
+    r.s.into_result()
+}
+
+priv fn delta(s: str) -> str { "{\"choices\":[{\"delta\":{\"content\":\"$s\"}}]}" }
+
+priv fn stream_at(doc: Val, pointer: str) -> str { if resolve_pointer(doc, pointer) is .Some(v) { v.json() } else { "none" } }
+
+test "stream: event kinds" {
+    let cases: Vec<(str, str, StreamKind, Option<u64>)> = [
+        ("", r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, .Meta, .None),
+        ("", r#"{"choices":[{"delta":{"content":"Hi"}}]}"#, .Text, .None),
+        ("", r#"{"choices":[],"usage":{"completion_tokens":42}}"#, .Meta, .Some(42)),
+        ("", "[DONE]", .Meta, .None), ("", "", .Meta, .None), ("error", "{}", .Error, .None), ("ping", r#"{"x":1}"#, .Meta, .None),
+        ("", r#"{"error":{"message":"overloaded"}}"#, .Error, .None),
+        ("", r#"{"type":"content_block_delta","delta":{"text":"a"}}"#, .Text, .None),
+        ("", r#"{"type":"message_start","message":{"usage":{"output_tokens":1}}}"#, .Meta, .Some(1)),
+        ("", r#"{"type":"response.output_text.delta","delta":"a"}"#, .Text, .None),
+        ("", r#"{"type":"response.failed"}"#, .Error, .None), ("", r#"{"type":"my-own"}"#, .Text, .None), ("", r#"{"type":7}"#, .Text, .None),
+        ("", r#"{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#, .Text, .None),
+        ("", "plain text", .Text, .None), ("", "\"quoted\"", .Text, .None)]
+    for c in cases {
+        let ev = parse_stream_event("sse", if c.0.is_empty() { "message" } else { c.0.clone() }, c.1, parse_val(c.1) catch { BadJson { .. } => Val.Undefined })
+        assert ev.kind == c.2 && ev.output == c.3
+    }
+}
+
+test "stream: reading, endings and any split of the bytes" {
+    let body = ": hi\nretry: 10\nevent: ping\ndata: {}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\ndata: \"usage\":{\"completion_tokens\":3}}\n\nnonsense\n\ndata: x\r\n\r\n"
+    for chunk in [1u64, 2, 7, 1000] {
+        let res = read_stream("sse", "", body, chunk)?
+        assert res.end == END_DONE && res.events == 2 && res.tokens == 3 && res.has_first && res.first_event == 20 * MS
+    }
+    let broken = stream_open("sse", "", StreamEnv {})?
+    broken.body("data: x\n\ndata: y")
+    broken.fail_now()
+    assert broken.s.result().end == END_BROKEN && broken.s.result().events == 1
+    for hold in [0u64, 1] {
+        let cut = stream_open("sse", "", StreamEnv { hold: hold * SECOND, timeout: 2 * SECOND })?
+        cut.at(3000)
+        assert cut.s.result().end == (if hold == 1 { END_HELD } else { END_TIMEOUT }) && cut.closed
+        assert cut.s.took == (2 - hold) * SECOND
+    }
+    let error = read_sse("", "data: ${delta("a")}\n\nevent: error\ndata: boom\n\ndata: z\n\n")?
+    assert error.end == END_ERROR && error.events == 1
+    // Первое событие — первое с выводом, один раз.
+    let live = stream_open("sse", "", StreamEnv {})?
+    live.at(50)
+    live.body("event: ping\ndata: {}\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: ${delta("hi")}\n\ndata: ${delta("!")}\n\n")
+    assert std.text.join(live.live, " ") == "event:50 text:50"
+    assert !read_sse("", "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n")?.has_first
+}
+
+test "stream: a request that never opened or got a wrong status" {
+    let none = stream_dial("sse", "", StreamEnv { timeout: SECOND })?
+    none.at(1000)
+    assert none.s.result().end == END_TIMEOUT && none.s.result().final is .Undefined
+    let refused = stream_dial("sse", "", StreamEnv {})?
+    refused.fail_now()
+    assert refused.s.result().end == END_BROKEN && refused.s.result().final is .Undefined
+    let bad = stream_dial("sse", r#"{"reconnect":{"maxAttempts":2}}"#, StreamEnv { expected: [200] })?
+    bad.status(503)
+    assert bad.s.result().end == END_DONE && bad.closed && bad.reopened.is_empty()
+    let stopped = stream_open("sse", "", StreamEnv {})?
+    let out: Vec<SessionAct> = []
+    stopped.s.cancel(stopped.spec, stopped.spec, stopped.now, mut out)
+    assert stopped.s.result().end == END_ABORTED
+}
+
+test "stream: caps on a line and an event" {
+    let part = "data: ${"y".repeat(MAX_LINE_BYTES / 4)}\n"
+    assert read_sse("", "data: ${"x".repeat(MAX_LINE_BYTES)}\n\n")?.end == END_BROKEN
+    assert read_sse("", "${part.repeat(5)}\n")?.end == END_BROKEN
+    let ok = read_sse("", "${part.repeat(3)}\n")?
+    assert ok.end == END_DONE && ok.events == 1
+    assert read_stream("ndjson", "", "{\"k\":\"${"a".repeat(MAX_LINE_BYTES + 10)}\"}\n", 1 << 16)?.end == END_BROKEN
+}
+
+test "stream: ndjson" {
+    let ollama = read_stream("ndjson", "", "\n  \n{\"message\":{\"thinking\":\"let me think\",\"content\":\"\"},\"done\":false}\n{\"message\":{\"content\":\"Hello\"},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"eval_count\":42}", 5)?
+    assert ollama.end == END_DONE && ollama.has_first && ollama.events == 2 && ollama.tokens == 42
+    let tools = read_stream("ndjson", "", "{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"search\"}}]},\"done\":false}\n{\"response\":\"ok\",\"done\":false}\n{\"response\":\"\",\"done\":true,\"eval_count\":7}\n", 99)?
+    assert tools.end == END_DONE && tools.events == 2 && tools.tokens == 7 && tools.tool_calls == 1
+    let generic = read_stream("ndjson", "", "{\"type\":\"start\",\"id\":1}\n{\"type\":\"file\",\"name\":\"a.txt\"}\n", 99)?
+    assert generic.end == END_DONE && generic.events == 2 && generic.has_first
+    for bad in ["<html>502 Bad Gateway</html>\n", "[1,2,3]\n", "\"hello\"\n", "123\n"] {
+        let res = read_stream("ndjson", "", bad, 99)?
+        assert res.end == END_BROKEN && res.events == 0
+    }
+}
+
+test "stream: capture, tally, expect and error in order" {
+    let cfg = r#"{"capture":[{"when":{"event":"meta"},"on":"first","set":{"cid":"/conversation_id"}},
+            {"when":{"event":"meta"},"set":{"last_id":"/seq"}},
+            {"when":{"all":[{"event":"meta"},{"session":"cid","equals":"c-1"}]},"set":{"chained":"$data"}},
+            {"when":{"event":"endpoint"},"set":{"ep":"$data"}}],
+        "tally":{"quota_errors":{"all":[{"contains":"quota"},{"pointer":"/code","equals":"quota"}]},"default_msgs":{"event":"message"}},
+        "expect":[{"all":[{"event":"meta"},{"pointer":"/conversation_id","equals":"$inputs.want_cid"}]}],
+        "error":[{"event":"failed"},{"pointer":"/status","equals":"error"}]}"#
+    let env = StreamEnv {}
+    env.values.insert("$$inputs.want_cid", Val.str("c-1"))
+    let r = stream_open("sse", cfg, env)?
+    let refs = r.spec.references()
+    assert refs.len() == 1 && refs[0] == "$$inputs.want_cid"
+    r.body("event: meta\ndata: {\"conversation_id\":\"c-1\",\"seq\":1}\n\nevent: meta\ndata: {\"conversation_id\":\"c-2\",\"seq\":2}\n\nevent: endpoint\ndata: /messages?session_id=xyz\n\ndata: {\"status\":\"error\",\"code\":\"quota\"}\n\ndata: {\"ignored\":true}\n\n")
+    let res = r.s.into_result()
+    assert res.end == END_ERROR && (res.tally.get("quota_errors") ?? 0) == 1 && (res.tally.get("default_msgs") ?? 0) == 1
+    assert res.captured.get_view_str("cid") is .Some(cid) && cid.json() == "\"c-1\""
+    assert res.captured.get_view_str("last_id") is .Some(last) && last.json() == "2"
+    assert res.captured.get_view_str("ep") is .Some(ep) && ep.json() == "\"/messages?session_id=xyz\""
+    assert res.captured.contains_str("chained")
+    // Слишком большое значение не затирает прежнее.
+    let big = read_sse(r#"{"capture":[{"set":{"v":"/v"}}]}"#, "data: {\"v\":\"small\"}\n\ndata: {\"v\":\"${"x".repeat(MAX_VARIABLE_BYTES + 10)}\"}\n\n")?
+    assert big.end == END_DONE && big.captured.get_view_str("v") is .Some(v) && v.json() == "\"small\""
+    let want = r#"{"expect":[{"all":[{"event":"done"},{"pointer":"/status","equals":"ok"}]}]}"#
+    assert read_sse(want, "data: {\"x\":1}\n\n")?.expect_failed
+    let met = read_sse(want, "event: done\ndata: {\"type\":\"finish\",\"status\":\"ok\"}\n\n")?
+    assert met.end == END_DONE && !met.expect_failed && met.events == 0
+}
+
+test "stream: refused specs" {
+    for c in [("ndjson", r#"{"expect":[{"event":"done"}]}"#), ("sse", r#"{"expect":[{"event":"done","pointer":"/a","equals":1}]}"#),
+        ("sse", r#"{"accumulate":{"summary":[{"pointer":"/x"}]}}"#), ("sse", r#"{"assert":[{"pointer":"/text","equals":"x","present":true}]}"#),
+        ("sse", r#"{"pricing":{}}"#), ("sse", r#"{"pricing":{"input_per_mtok":-1}}"#), ("sse", r#"{"pricing":{"input_per_mtok":100001}}"#),
+        ("sse", r#"{"pricing":{"output_per_mtok":"0.6"}}"#), ("sse", r#"{"pricing":{"input_per_mtok":0.1,"unknown":1}}"#),
+        ("ndjson", r#"{"reconnect":{"maxAttempts":1}}"#), ("xml", "{}")] {
+        assert (try stream_spec_of(c.0, c.1)) is .Err(_)
+    }
+    assert stream_spec_of("sse", r#"{"pricing":{"output_per_mtok":0.6}}"#)?.pricing is .Some(p) && p.output_per_mtok is .Some(_)
+}
+
+test "stream: reconnect sends the committed id and obeys retry" {
+    let r = stream_open("sse", r#"{"reconnect":{"maxAttempts":3,"delayMs":200}}"#, StreamEnv { hold: 2 * SECOND, expected: [200] })?
+    // id: 43 не отдан пустой строкой — в Last-Event-ID его нет.
+    r.body("id: 42\nretry: 300\ndata: first\n\nid: 43\ndata: partial")
+    r.fail_now()
+    r.at(299)
+    assert r.reopened.is_empty()
+    r.at(300)
+    assert r.reopened.len() == 1 && r.reopened[0] == "42"
+    r.status(200)
+    r.body("id: 44\ndata: resumed\n\n")
+    r.at(2000)
+    let res = r.s.result()
+    assert res.end == END_HELD && res.reconnects == 1 && res.reconnect_failed == 0 && res.events == 2 && res.proto_major == 2
+}
+
+test "stream: reconnect limits" {
+    let text = r#"{"reconnect":{"maxAttempts":3,"delayMs":5000}}"#
+    // Срок ленты вышел в паузе — это held, а не отказ.
+    let held = stream_open("sse", text, StreamEnv { hold: 2 * SECOND })?
+    held.at(1000)
+    held.fail_now()
+    held.at(9000)
+    assert held.s.result().end == END_HELD && held.s.took == 2 * SECOND && held.reopened.is_empty()
+    let out = stream_open("sse", r#"{"reconnect":{"maxAttempts":2,"delayMs":100}}"#, StreamEnv { hold: 10 * SECOND, expected: [200] })?
+    out.fail_now()
+    out.at(100)
+    out.status(503)
+    out.at(200)
+    out.status(503)
+    assert out.s.result().end == END_BROKEN && out.s.result().reconnects == 2 && out.s.result().reconnect_failed == 2 && out.closed
+    // Свой предел строки — не повод переподключаться.
+    let huge = stream_open("sse", r#"{"reconnect":{"maxAttempts":2,"delayMs":100}}"#, StreamEnv { hold: 10 * SECOND })?
+    huge.body("data: ${"a".repeat(MAX_LINE_BYTES + 10)}\n\n")
+    assert huge.s.result().end == END_BROKEN && huge.s.result().reconnects == 0 && huge.closed
+    // Конец тела переподключает ленту только с on: eof.
+    let eof = stream_open("sse", r#"{"reconnect":{"maxAttempts":1,"delayMs":100,"on":["eof"]}}"#, StreamEnv { hold: SECOND })?
+    eof.eof()
+    eof.at(100)
+    assert eof.reopened.len() == 1 && eof.reopened[0] == ""
+    let plain = stream_open("sse", r#"{"reconnect":{"maxAttempts":1}}"#, StreamEnv { hold: SECOND })?
+    plain.eof()
+    assert plain.s.result().end == END_DONE
+}
+
+test "stream: retry values and a buffered stream" {
+    assert parse_retry("50") == .Some(MIN_RETRY_DELAY) && parse_retry("999999999999999999999999999999") == .Some(MAX_RETRY_DELAY)
+    assert parse_retry("12ms") is .None && parse_retry("") is .None
+    assert timed("", [(1500, "tok"), (0, "tok"), (0, "tok"), (0, "tok"), (0, "tok")])?.buffered
+    assert !timed("", [(3000, "tok"), (250, "tok"), (250, "tok"), (250, "tok"), (250, "tok")])?.buffered
+}
+
+test "stream: OpenAI tool calls, text and assert" {
+    let body = r#"data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"sea","arguments":"{\"ci"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"rch","arguments":"ty\":\"Moscow\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"content":"Hello"}}]}
+
+data: {"choices":[{"delta":{"content":" world"}}],"usage":{"prompt_tokens":12,"completion_tokens":34}}
+
+data: [DONE]
+"#
+    let res = read_sse(r#"{"assert":[{"pointer":"/tool_calls/0/name","equals":"search"},{"pointer":"/tool_calls/0/arguments/city","equals":"Moscow"},{"pointer":"/text","contains":"Hello world"}]}"#, body)?
+    assert !res.assert_failed && !res.limit_exceeded && res.tool_calls == 1 && res.has_first_text && res.has_first_tool
+    assert res.input_tokens == 12 && res.tokens == 34
+    assert res.final.json() == r#"{"text":"Hello world","reasoning":"","tool_calls":[{"id":"call_1","name":"search","arguments":{"city":"Moscow"}}],"usage":{"input_tokens":12,"output_tokens":34}}"#
+}
+
+test "stream: Anthropic reasoning and tool use" {
+    let body = r#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":0}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}
+
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"lookup"}}
+
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"x\"}"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}
+"#
+    let res = read_sse("", body)?
+    assert res.tool_calls == 1 && res.input_tokens == 7 && res.tokens == 5 && res.finish == "tool_use"
+    assert stream_at(res.final, "/reasoning") == "\"plan\"" && stream_at(res.final, "/text") == "\"Hi\"" && stream_at(res.final, "/tool_calls/0/arguments/q") == "\"x\""
+}
+
+test "stream: accumulate" {
+    let body = r#"data: {"type":"session","session_token":"emb_session_1"}
+
+: keep-alive
+
+data: {"type":"message","message":{"text":"How can I "}}
+
+data: {"type":"message","message":{"text":"help?"}}
+
+data: {"type":"complete"}
+"#
+    let res = read_sse(r#"{"accumulate":{"text":[{"when":{"pointer":"/type","equals":"message"},"pointer":"/message/text"}]},"assert":[{"pointer":"/text","contains":"How can I help?"},{"pointer":"/reasoning","equals":""}]}"#, body)?
+    assert !res.assert_failed && res.has_first_text && res.tool_calls == 0 && !res.has_first_tool && stream_at(res.final, "/text") == "\"How can I help?\""
+    // Текст, набранный правилом на событии инструмента, — это первый текст.
+    for event in [r#"{"type":"tool-input-start","toolCallId":"c1","toolName":"search","note":"looking"}"#,
+        r#"{"type":"tool-input-delta","toolCallId":"c1","inputTextDelta":"{}","note":"looking"}"#,
+        r#"{"type":"tool-input-delta","toolCallId":"c1","note":"looking"}"#,
+        r#"{"type":"tool-input-available","toolCallId":"c1","toolName":"search","input":{},"note":"looking"}"#] {
+        let one = read_sse(r#"{"accumulate":{"text":[{"pointer":"/note"}]}}"#, "data: $event\n\n")?
+        assert one.has_first_text && stream_at(one.final, "/text") == "\"looking\""
+    }
+}
+
+test "stream: final assertions, limit and odd providers" {
+    assert read_sse(r#"{"assert":[{"pointer":"/tool_calls/0/name","equals":"search"}]}"#, "data: ${delta("hi")}\n\n")?.assert_failed
+    assert read_sse("", "data: ${delta("x".repeat(FINAL_STREAM_LIMIT + 10))}\n\n")?.limit_exceeded
+    let responses = read_sse("", r#"data: {"type":"response.function_call_arguments.delta","call_id":"call_1","output_index":0,"delta":"{\"q\":"}
+
+data: {"type":"response.function_call_arguments.done","call_id":"call_1","output_index":0,"arguments":"{\"q\":\"x\"}"}
+"#)?
+    assert responses.tool_calls == 1 && stream_at(responses.final, "/tool_calls/0/arguments/q") == "\"x\""
+    let ping = read_sse("", "event: ping\ndata: {}\n\ndata: ${delta("Hi")}\n\nevent: ping\ndata: {}\n\n")?
+    assert ping.events == 1 && stream_at(ping.final, "/text") == "\"Hi\""
+    for event in [r#"{"type":"text-delta","textDelta":"Hi"}"#, r#"{"type":"reasoning-delta","textDelta":"Hi"}"#, r#"{"type":"tool-input-delta","toolCallId":"c1","inputTextDelta":"{}"}"#] {
+        assert read_sse("", "data: $event\n\n")?.events == 1
+    }
+    let bare = read_sse("", r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}"#)?
+    assert bare.tool_calls == 1 && bare.has_first
+}
+
+test "stream: ITL, TPOT, finish and cost" {
+    let res = timed(r#"{"pricing":{"input_per_mtok":0.15,"output_per_mtok":0.6}}"#, [(0, r#"{"choices":[{"delta":{"role":"assistant"}}]}"#), (100, delta("Hello")), (50, delta(" world")),
+        (250, r#"{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":5}}"#)])?
+    assert res.itl_gaps == 2 && res.has_tpot && res.tpot == 75 * MS && !res.no_tpot && res.finish == "stop"
+    assert res.has_pricing && res.has_cost && res.cost_micros == 153 && !res.no_cost
+    let rules = timed(r#"{"accumulate":{"text":[{"when":{"pointer":"/type","equals":"message"},"pointer":"/message/text"}]}}"#, [(10, r#"{"type":"session"}"#), (90, r#"{"type":"message","message":{"text":"Hello"}}"#),
+        (80, r#"{"type":"message","message":{"text":" world"}}"#), (40, r#"{"type":"complete","usage":{"completion_tokens":2}}"#)])?
+    assert rules.itl_gaps == 1 && rules.has_tpot && rules.tpot == 80 * MS
+    let generic = timed("", [(50, "a"), (100, "b")])?
+    assert generic.itl_gaps == 1 && !generic.has_tpot && generic.no_tpot
+    let mixed = timed("", [(50, r#"{"choices":[{"delta":{"reasoning_content":"plan"}}]}"#), (40, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search","arguments":"{}"}}]}}]}"#),
+        (110, r#"{"choices":[{"delta":{"content":"done"}}],"usage":{"completion_tokens":4}}"#)])?
+    assert mixed.itl_gaps == 2 && mixed.has_tpot && mixed.tpot == 50 * MS
+    let error = timed("", [(20, delta("one")), (30, delta("two")), (10, r#"{"error":{"message":"overloaded"}}"#)])?
+    assert error.end == END_ERROR && error.itl_gaps == 1 && !error.has_tpot && error.no_tpot
+    // Пауза переподключения в ITL не входит, а TPOT у такого потока нет.
+    let r = stream_open("sse", r#"{"reconnect":{"maxAttempts":1,"delayMs":300}}"#, StreamEnv {})?
+    r.body("id: 1\ndata: ${delta("one")}\n\n")
+    r.at(10)
+    r.fail_now()
+    r.at(310)
+    r.status(200)
+    r.body("data: ${delta("two")}\n\n")
+    r.eof()
+    assert r.s.result().reconnects == 1 && r.s.result().itl_gaps == 0 && !r.s.result().has_tpot && r.s.result().no_tpot
+    assert normalize_finish("") == "" && normalize_finish("  ") == "" && normalize_finish("STOP") == "stop" && normalize_finish("bad!") == "other"
+}
+
+priv fn with_ep(ep: str) -> SessionState {
+    let st = SessionState {}
+    st.vars.insert("ep", Val.str(ep))
+    st
+}
+
+priv fn target_env() -> StreamEnv { StreamEnv { base_url: "https://t.test", expected: [200] } }
+
+test "commands: paths stay inside the base" {
+    let base = "https://api.example.com"
+    let tenant = "https://api.example.com/tenant-a"
+    let good: Vec<(str, str, str, str)> = [("$$session.ep", base.clone(), "/messages?session_id=abc&range=1..10", "https://api.example.com/messages?session_id=abc&range=1..10"),
+        ("/sessions/{$$session.ep}/commands", base.clone(), "s_42", "https://api.example.com/sessions/s_42/commands"),
+        ("/find?q={$$session.ep}", base.clone(), "a b/c", "https://api.example.com/find?q=a+b%2Fc"),
+        ("/tenant-a/messages?q=a..b", tenant.clone(), "", "https://api.example.com/tenant-a/messages?q=a..b"), ("/tenant-a", tenant.clone(), "", "https://api.example.com/tenant-a")]
+    for c in good {
+        let url = with_ep(c.2).command_url(c.0, c.1)
+        assert (url ?? "refused") == c.3
+    }
+    for bad in ["/%2e%2e/admin", "/%2E%2E/admin", "/a/../admin", "/\\evil.com/x", "/a/%5c/b", "/a/%5C/b", "https://169.254.169.254/latest/meta-data",
+        "//evil.com/path", "/msg#frag", "/msg path", "/msg\r\nX-Inject: 1", "/msg%00", "/msg%2", "/${"a".repeat(4096)}"] {
+        assert with_ep(bad).command_url("$$session.ep", base) is .None
+    }
+    for bad in ["", "a/b", ".."] { assert with_ep(bad).command_url("/sessions/{$$session.ep}/commands", base) is .None }
+    for bad in ["/admin", "/tenant-ab/messages"] { assert with_ep(bad).command_url("$$session.ep", tenant) is .None }
+    let st = SessionState {}
+    st.values.insert("$$steps.a.outputs.id", Val.Undefined)
+    assert st.command_url("$$session.missing", base) is .None && st.command_url("/items/{$$steps.a.outputs.id}", base) is .None
+    assert st.fill_json(Val.str("$$steps.a.outputs.id")) is .None
+}
+
+test "commands: an early reply counts from the send" {
+    let r = stream_open("sse", r#"{"capture":[{"when":{"event":"endpoint"},"set":{"endpoint":"$data"}}],
+        "commands":[{"expect":{"event":"endpoint"},"timeoutMs":5000},
+            {"send":{"method":"POST","path":"$session.endpoint","body":{"id":1,"ep":"$session.endpoint"},"headers":{"X-Limit":1000000},"statuses":[200,202]},
+                "reply":{"pointer":"/id","equals":1},"timeoutMs":5000,"name":"tools_call"}]}"#, StreamEnv { base_url: "https://mcp.example.com" })?
+    r.body("event: endpoint\ndata: /messages?session_id=abc\n\n")
+    assert r.calls.len() == 1 && r.calls[0].method == "POST" && r.calls[0].url == "https://mcp.example.com/messages?session_id=abc"
+    assert r.calls[0].body == .Some(r#"{"id":1,"ep":"/messages?session_id=abc"}"#)
+    assert r.calls[0].headers.len() == 2 && r.calls[0].headers[0] == ("X-Limit", "1000000") && r.calls[0].headers[1] == ("Content-Type", "application/json")
+    r.at(15)
+    r.body("data: {\"id\":1,\"result\":{}}\n\n")
+    assert !r.s.finished()
+    r.at(20)
+    r.answer(202)
+    let res = r.s.result()
+    assert res.end == END_DONE && r.closed && res.has_reply_spec && res.step == "mcp" && res.skip_timing && res.itl_gaps == 0 && !res.no_tpot
+    assert res.replies.len() == 1 && res.replies[0] == 15 * MS && res.reply_unanswered == 0
+    assert res.moves.get_view_str("tools_call") is .Some(m) && m.sent == 1 && m.replies.len() == 1 && m.unanswered == 0
+}
+
+test "commands: endings" {
+    let slow = stream_open("sse", r#"{"commands":[{"send":{"path":"/slow","statuses":[200]},"timeoutMs":120000}]}"#, target_env())?
+    slow.at(75000)
+    slow.answer(200)
+    assert slow.s.result().end == END_DONE && slow.s.took == 75 * SECOND
+    let ssrf = stream_open("sse", r#"{"capture":[{"set":{"e":"$data"}}],"commands":[{"expect":{"contains":"/"},"timeoutMs":2000},{"send":{"path":"$session.e"},"reply":{"contains":"x"}}]}"#, target_env())?
+    ssrf.body("data: /%2e%2e/admin\n\n")
+    assert ssrf.s.result().end == END_REFUSED && ssrf.calls.is_empty() && ssrf.s.result().reply_unanswered == 0
+    let early = stream_open("sse", r#"{"commands":[{"holdMs":30000}]}"#, target_env())?
+    early.at(5000)
+    early.eof()
+    assert early.s.result().end == END_CLOSED_EARLY && early.s.took == 5 * SECOND
+    let held = stream_open("sse", r#"{"commands":[{"holdMs":30000}]}"#, target_env())?
+    held.at(30000)
+    assert held.s.result().end == END_HELD
+    let text = r#"{"commands":[{"send":{"path":"/cmd","statuses":[200,202]},"reply":{"pointer":"/ok","equals":true},"timeoutMs":2000,"name":"do_cmd"}]}"#
+    let busy = stream_open("sse", text, target_env())?
+    busy.answer(503)
+    assert busy.s.result().end == END_ERROR && busy.s.result().command_status == 503 && busy.s.result().reply_unanswered == 1
+    assert busy.s.result().moves.get_view_str("do_cmd") is .Some(m) && m.sent == 1 && m.unanswered == 1
+    let mute = stream_open("sse", text, target_env())?
+    mute.answer(200)
+    mute.at(2000)
+    assert mute.s.result().end == END_TIMEOUT && std.text.join(mute.live, " ") == "unanswered"
+    let lost = stream_open("sse", text, target_env())?
+    let out: Vec<SessionAct> = []
+    lost.s.call_failed(lost.spec, lost.spec, lost.now, mut out)
+    assert lost.s.result().end == END_BROKEN && lost.s.result().command_transport_err
+    // События до своей команды ждут в буфере на тысячу; старшие вытесняются.
+    for want in [1079u64, 80, 79] {
+        let ring = stream_open("sse", "{\"commands\":[{\"send\":{\"path\":\"/a\"}},{\"expect\":{\"pointer\":\"/seq\",\"equals\":$want},\"timeoutMs\":3000}]}", target_env())?
+        for i in 0..1080 { ring.body("data: {\"seq\":$i}\n\n") }
+        ring.answer(200)
+        ring.at(3000)
+        assert ring.s.result().end == (if want == 79 { END_TIMEOUT } else { END_DONE })
+    }
+}
+
+test "commands: correlation headers belong to the run" {
+    let send = StreamSend { path: "/say", headers: [("Traceparent", "mine"), ("tracestate", "mine"), ("baggage", "mine"), ("x-capacitylab-load-run-id", "mine"), ("x-own", "kept")] }
+    let outer: Vec<(str, str)> = [("Accept", "text/event-stream"), ("traceparent", "00-run"), ("X-CapacityLab-Load-Run-Id", "run_1")]
+    let .Some(call) = command_request(SessionState {}, send, "https://target.test", outer) else { assert false; return }
+    let names: Vec<str> = []
+    for h in call.headers { names.push("${h.0}=${h.1}") }
+    assert std.text.join(names, " ") == "x-own=kept traceparent=00-run X-CapacityLab-Load-Run-Id=run_1"
+}
+
+/// Шаг команд с переподключением: адрес живёт одно соединение.
+priv const MCP_AGAIN: str = r#"{"reconnect":{"maxAttempts":3,"delayMs":200},"capture":[{"when":{"event":"endpoint"},"set":{"ep":"$data"}}],
+    "commands":[{"send":{"path":"$session.ep","statuses":[202]},"reply":{"pointer":"/id","equals":1},"timeoutMs":1000,"name":"list"},{"send":{"path":"$session.ep","statuses":[202]},"timeoutMs":1000}]}"#
+
+test "commands: a dropped stream comes back and the command waits its own time" {
+    for replayed in [true, false] {
+        let text = MCP_AGAIN.replace(r#""commands":["#, r#""commands":[{"expect":{"event":"endpoint"},"timeoutMs":1000},"#)
+        let r = stream_open("sse", text, target_env())?
+        r.body("id: 7\nevent: endpoint\ndata: /one\n\n")
+        r.answer(202)
+        r.at(10)
+        r.fail_now()
+        r.at(210)
+        assert r.reopened == ["7"] && r.calls.len() == 1 && !r.s.finished()
+        r.status(200)
+        r.body(if replayed { "data: {\"id\":1}\n\n" } else { "data: {\"id\":2}\n\n" })
+        if replayed {
+            // Ответ нашёлся; вторая команда ждёт адреса нового соединения, первую заново не шлют.
+            r.live.retain({ x => x.starts_with("reply") })
+            assert r.live == ["reply:210"] && r.calls.len() == 1
+            r.body("event: endpoint\ndata: /two\n\n")
+            assert r.calls.len() == 2 && r.calls[1].url == "https://t.test/two"
+            r.answer(202)
+            assert r.s.result().end == END_DONE && r.s.result().reconnects == 1 && r.s.result().reply_unanswered == 0
+        } else {
+            r.at(1000)
+            r.live.retain({ x => x == "unanswered" })
+            assert r.live == ["unanswered"] && r.s.result().end == END_TIMEOUT && r.s.result().reply_unanswered == 1 && r.calls.len() == 1
+        }
+    }
+}
+
+priv fn stream_named(op: str, text: str) -> StreamSpec fails { BadPlan } {
+    let v = parse_val(text) catch { _ => fail BadPlan { detail: "bad JSON: $text" } }
+    let n = PlanSession { name: "feed", op: op.clone(), messages: if op == "open" { 3 } else { 0 }, age: 10 * SECOND }
+    StreamSpec.parse("sse", v, .Some(n))? ?? fail BadPlan { detail: "no spec" }
+}
+
+test "stream: a session between steps lives on, looks back, and counts each step apart" {
+    let spec = stream_named("open", "{}")?
+    let r = StreamRig { spec: spec.clone(), s: StreamSession.start(spec, target_env(), 0, mut []) }
+    r.at(5)
+    r.status(200)
+    assert r.live == ["part:done"] && !r.s.finished()
+    let opened = r.s.take_part(r.spec, END_DONE, r.now)
+    assert opened.part == .Opened && opened.named.opened == 1 && opened.proto_major == 2 && r.s.part_took(r.now) == 5 * MS
+    for i in 0..5 { r.body("data: {\"n\":$i}\n\n") }
+    r.live = []
+    let part = stream_named("use", r#"{"commands":[{"expect":{"pointer":"/n","equals":3},"timeoutMs":50},{"expect":{"pointer":"/n","equals":9},"timeoutMs":50}]}"#)?
+    r.s.resume(r.spec, part, Map.new(), r.now, mut Vec.new())
+    assert !r.s.finished()
+    r.now = 7 * MS
+    let out: Vec<SessionAct> = []
+    r.s.receive(r.spec, part, std.bytes.of_str("data: {\"n\":9}\n\n"), r.now, mut out)
+    r.pump(out)
+    r.live.retain({ x => x.starts_with("part") })
+    assert r.live == ["part:done"]
+    let used = r.s.take_part(r.spec, END_DONE, r.now)
+    assert used.part == .Used && used.named.hits == 1 && used.named.evicted == 2 && used.named.opened == 0 && used.events == 0 && r.s.part_took(r.now) == 2 * MS
+    assert r.s.wake_at() == .Some(std.u64.MAX)
+    r.eof()
+    let end = r.s.result()
+    assert r.s.finished() && end.end == END_CLOSED_EARLY && end.part == .Ended && end.named.dropped_idle == 1 && end.events == 6
+    assert (try stream_named("open", r#"{"commands":[{"holdMs":1}]}"#)) is .Err(_) && (try stream_named("use", "{}")) is .Err(_)
+}
+
+/// Поток из событий `data:`.
+priv fn usage_told(spec: str, events: Vec<str>) -> StreamResult fails { BadPlan } { read_sse(spec, std.text.join(events.map({ e => "data: $e\n\n" }), ""))? }
+
+test "stream: cache and reasoning of four providers" {
+    let price = r#"{"pricing":{"input_per_mtok":3,"output_per_mtok":15,"cache_read_per_mtok":0.3,"cache_write_per_mtok":3.75,"reasoning_per_mtok":20}}"#
+    // Anthropic: кеш рядом со входом, usage дважды; 0*3 + 900*0.3 + 0 + 100*3 = 570, 40*15 + 10*20 = 800.
+    let anthropic = usage_told(price, [r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":0,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":0,"output_tokens":50,"output_tokens_details":{"thinking_tokens":10}}}"#])?
+    assert anthropic.total_input == .Some(1000) && anthropic.detail.cache_read == .Some(900) && anthropic.input_tokens == 100 && anthropic.tokens == 50
+    assert anthropic.total_output == .Some(50) && anthropic.detail.reasoning == .Some(10) && anthropic.cost_micros == 1370
+    assert anthropic.final.json().contains(r#""usage":{"input_tokens":100,"output_tokens":50,"cache_read_tokens":900,"cache_write_tokens":0,"reasoning_tokens":10}"#)
+    let text = r#"{"choices":[{"delta":{"content":"a"}}]}"#
+    let chat = usage_told(price, [text.clone(), r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens_details":{"reasoning_tokens":10}}}"#])?
+    assert chat.total_input == .Some(1000) && chat.detail.cache_read == .Some(900) && chat.total_output == .Some(50) && chat.cost_micros == 1370
+    let responses = usage_told(price, [r#"{"type":"response.output_text.delta","delta":"a"}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":10}}}}"#])?
+    assert responses.total_input == .Some(1000) && responses.detail.cache_read == .Some(900) && responses.cost_micros == 1370
+    // Gemini: рассуждения рядом с выходом.
+    let gemini = usage_told(price, [r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":900,"candidatesTokenCount":40,"thoughtsTokenCount":10}}"#])?
+    assert gemini.total_output == .Some(50) && gemini.tokens == 40 && gemini.detail.reasoning == .Some(10) && gemini.cost_micros == 1370
+    // Сервер без полей: «неизвестно», цена — по общей.
+    let plain = usage_told(price, [text, r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}"#])?
+    assert plain.detail == (TokenDetail {}) && plain.has_cost && plain.cost_micros == 3750
+    // Прокси отдаёт оба вида полей: кеш уже внутри `prompt_tokens`.
+    let proxy = usage_told(price, [r#"{"choices":[{"delta":{"content":"a"}}]}"#, r#"{"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900},"cache_read_input_tokens":900,"completion_tokens":50}}"#])?
+    assert proxy.total_input == .Some(1000) && proxy.detail.cache_read == .Some(900) && proxy.cost_micros == 1320
+    // Невозможное число — как будто его нет, а не переполнение.
+    let wild = usage_told(price, [r#"{"choices":[{"delta":{"content":"a"}}]}"#, r#"{"usage":{"input_tokens":1,"cache_read_input_tokens":1e30,"output_tokens":1e300}}"#])?
+    assert wild.total_input == .Some(1) && wild.detail.cache_read is .None && wild.total_output is .None
+    // Своей цены у кеша нет — идёт по цене входа.
+    assert usage_told(r#"{"pricing":{"input_per_mtok":3}}"#, [r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900}}}"#])?.cost_micros == 3000
+}

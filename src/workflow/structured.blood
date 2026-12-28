@@ -1,0 +1,1468 @@
+/// Структурная программа: вызовы workflow, retry/goto/end, foreach, wait, параллельные шаги и общие пределы одной
+/// корневой итерации. Каждая функция Go, которая ждёт внутри, здесь — продолжение на стеке ветки.
+namespace loadgen
+
+@derive(Copy, Eq)
+priv enum NodeStage { Enter, Claiming, Running, Waiting, Pacing }
+/// Узел целиком: условие, его повторения и действия, повтор блока и что делать с провалом.
+pub struct NodeRun {
+    wf: u64,
+    node: u64,
+    frame: u64,
+    depth: u64,
+    stage: NodeStage = NodeStage.Enter,
+    /// Кадр попытки повторяемого блока, его зона провалов и куки до первой попытки.
+    local: u64 = 0,
+    zone: u64 = 0,
+    tries: u64 = 0,
+    jar: Option<CookieJar> = .None, banks: Vec<CookieJar> = [], group: Option<u64> = .None,
+    /// Исход группы по её условию.
+    verdict: Option<GroupEnd> = .None,
+    /// Начало узла и его итог, пока блок выжидает темп.
+    begun: u64 = 0,
+    res: StepRes = StepRes {},
+}
+
+/// Перебор foreach.
+pub struct EachRun {
+    wf: u64,
+    node: u64,
+    frame: u64,
+    depth: u64,
+    /// Оставшиеся элементы, последний — следующий.
+    left: Vec<Val> = [],
+    collected: Vec<Val> = [],
+    local: u64 = 0,
+    /// Номер следующего элемента в исходном списке.
+    index: u64 = 0,
+}
+
+/// Параллельный foreach: идущие проходы — ветки, место освободившегося сразу занимает следующий элемент.
+pub struct PoolRun {
+    wf: u64,
+    node: u64,
+    frame: u64,
+    depth: u64,
+    left: Vec<Val>,
+    index: u64,
+    /// Итог каждого начатого прохода по порядку списка; `None` — ещё идёт.
+    values: Vec<Option<Val>> = [],
+    /// Ветка, её проход и кадр.
+    kids: Vec<PoolKid> = [],
+    /// Новых проходов нет: первый провал, выход из цикла или отказ.
+    halted: bool = false,
+    last: Option<FlowSignal> = .None,
+}
+@derive(Copy)
+priv struct PoolKid { task: u64, pass: u64, frame: u64 }
+
+/// Узлу не хватило значения.
+priv fn value_missing(code: str) -> bool { code == "input_unavailable" || code == "output_unavailable" || code == "pick_empty" || code == "workflow_argument_unavailable" }
+
+@derive(Copy, Eq)
+priv enum ControlStage { Attempting, Pausing { success: bool, act: u64 }, Recovering }
+/// Попытки узла и действия после них.
+pub struct ControlledRun { wf: u64, node: u64, frame: u64, depth: u64, stage: ControlStage = ControlStage.Attempting, retries: Map<str, u64> = Map.new() }
+
+@derive(Copy, Eq)
+priv enum AttemptStage { Start, Before, Performing, After }
+/// Одна попытка: пауза, исполнение, выходы, пауза.
+pub struct AttemptRun { wf: u64, node: u64, frame: u64, depth: u64, stage: AttemptStage = AttemptStage.Start, res: StepRes = StepRes {} }
+
+@derive(Copy, Eq)
+priv enum RepeatStage { Enter, Pausing, Running }
+/// Цикл узла: проходы по очереди, каждый в своём кадре `local`.
+pub struct RepeatRun {
+    wf: u64,
+    node: u64,
+    frame: u64,
+    depth: u64,
+    stage: RepeatStage = RepeatStage.Enter,
+    pass: u64 = 0,
+    total: u64 = 0,
+    begun: u64 = 0,
+    pass_begun: u64 = 0,
+    pace_missed: u64 = 0,
+    local: u64 = 0,
+    lists: Vec<Vec<Val>> = [],
+}
+
+/// Обход workflow с действиями: по одному узлу.
+pub struct LoopRun { wf: u64, frame: u64, depth: u64, offset: u64 = 0, complete: Vec<bool>, tail: bool = false }
+/// Обход без действий: все готовые узлы вместе.
+pub struct ForkRun { wf: u64, frame: u64, depth: u64, complete: Vec<bool>, batch: Vec<u64> = [], kids: Vec<u64> = [] }
+
+/// Узел, действия и попытка ещё не начинались: workflow, узел и кадр.
+fn NodeRun.at_door(n: NodeRun) -> Option<(u64, u64, u64)> { if n.stage == .Enter { .Some((n.wf, n.node, n.frame)) } else { .None } }
+fn ControlledRun.at_door(n: ControlledRun) -> Option<(u64, u64, u64)> { if n.stage == .Attempting { .Some((n.wf, n.node, n.frame)) } else { .None } }
+fn AttemptRun.at_door(n: AttemptRun) -> Option<(u64, u64, u64)> { if n.stage == .Start { .Some((n.wf, n.node, n.frame)) } else { .None } }
+
+/// Предел уже исчерпан или кончился срок.
+pub fn Flow.budget_fault_now(mut f: Flow, p: Program) -> Option<Fault> {
+    if !p.structured { return .None }
+    if f.budget.fatal.is_empty() && f.now >= f.budget.deadline { f.budget.fatal = "workflow_duration_exhausted" }
+    if f.budget.fatal.is_empty() { .None } else { .Some(budget_fault(f.budget.fatal)) }
+}
+
+/// Предел исчерпан: дальше вся итерация только заканчивается.
+pub fn Flow.exhaust(mut f: Flow, code: str) -> Fault {
+    f.budget.fatal = code.clone()
+    budget_fault(code)
+}
+
+priv fn Flow.spend_transition(mut f: Flow, p: Program) fails { Fault } {
+    if f.budget_fault_now(p) is .Some(x) { fail x.clone() }
+    f.budget.transitions += 1
+    f.budget.streak += 1
+    if f.budget.transitions > p.limits.max_transitions { fail f.exhaust("workflow_transitions_exhausted") }
+}
+
+priv fn Flow.charge(mut f: Flow, p: Program, outputs: Obj) fails { Fault } {
+    for v in outputs.vals {
+        let n = v.byte_len() ?? fail plain_fault("bytes_of_undefined")
+        f.budget.output_bytes += n
+        if n > std.num.max(p.limits.max_value_bytes, if p.sizes { p.output_max } else { 0 }) || f.budget.output_bytes > p.limits.max_data_bytes { fail f.exhaust("workflow_data_exhausted") }
+    }
+}
+
+/// Значение вне запроса: любой отказ, кроме бюджета, — «значение недоступно».
+priv fn Flow.read(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> Val fails { Fault } {
+    f.eval(e, p, frame, x) catch { Fault { kind, code } => {
+        if kind == .Budget { fail f.exhaust(code) }
+        if kind == .Step { fail Fault { kind, code } }
+        fail exec_fault("workflow_value_unavailable")
+    } }
+}
+
+/// Условия узла или действия: недоступное значение — условие не выполнено.
+pub fn Flow.criteria_hold(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<FlowCriterion>) -> bool fails { Fault } {
+    for c in list {
+        let ok = f.criterion_holds(e, p, frame, c, false) catch { Fault { kind, code } => {
+            if kind != .Exec { fail Fault { kind, code } }
+            false
+        } }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Условие цикла или шага: недоступное и неопределённое значение — отказ, а не ложь.
+fn Flow.condition_holds(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<FlowCriterion>) -> bool fails { Fault } {
+    for c in list { if !f.criterion_holds(e, p, frame, c, true)? { return false } }
+    true
+}
+
+pub fn Flow.criterion_holds(mut f: Flow, e: Engine, p: Program, frame: u64, c: FlowCriterion, strict: bool) -> bool fails { Fault } {
+    match c {
+        .Simple { left, op, right } => {
+            let v = f.read(e, p, frame, left)?
+            if op == "exists" { return !v.is_absent() }
+            if op == "not_exists" { return v.is_absent() }
+            if strict && v.is_undefined() { fail exec_fault("workflow_value_unavailable") }
+            compare_condition(v, op, right, true)?
+        }
+        .Path { ctx, query } => {
+            let v = f.read(e, p, frame, ctx)?
+            if strict && v.is_undefined() { fail exec_fault("workflow_value_unavailable") }
+            if query is .Some(q) { q.matches(v) } else { false }
+        }
+        .Jmes { ctx, query } => {
+            let v = f.read(e, p, frame, ctx)?
+            if v.is_undefined() {
+                if strict { fail exec_fault("workflow_value_unavailable") }
+                return false
+            }
+            jmes_true(query.found(v) ?? return false)
+        }
+        .PathTemplate { ctx, parts, tail } => {
+            let text = ""
+            for x in parts {
+                let v = f.read(e, p, frame, x.value)?
+                if v.is_undefined() {
+                    if strict { fail exec_fault("workflow_value_unavailable") }
+                    return false
+                }
+                text.push(x.before)
+                text.push(if v.is_container() { v.json() } else { v.js_string() })
+            }
+            text.push(tail)
+            let v = f.read(e, p, frame, ctx)?
+            let q = JsonPath.compile(text) ?? return false
+            q.matches(v)
+        }
+        .Tree { nodes, root } => {
+            let at = root ?? fail exec_fault("workflow_invalid_condition")
+            f.condition(e, p, frame, nodes, at)?.truthy()
+        }
+    }
+}
+
+priv fn Flow.condition(mut f: Flow, e: Engine, p: Program, frame: u64, nodes: Vec<CondNode>, at: u64) -> Val fails { Fault } {
+    match nodes[at] {
+        .Literal { value } => value.clone()
+        .Value { of } => {
+            let v = f.read(e, p, frame, of)?
+            if v.is_undefined() { fail exec_fault("workflow_value_unavailable") }
+            v
+        }
+        .Not { of } => Val.boolean(!f.condition(e, p, frame, nodes, of)?.truthy())
+        .Logic { and, left, right } => {
+            if f.condition(e, p, frame, nodes, left)?.truthy() != and { return Val.boolean(!and) }
+            Val.boolean(f.condition(e, p, frame, nodes, right)?.truthy())
+        }
+        .Compare { op, left, right } => {
+            let a = f.condition(e, p, frame, nodes, left)?
+            let b = f.condition(e, p, frame, nodes, right)?
+            Val.boolean(compare_condition(a, op, b, true)?)
+        }
+    }
+}
+
+priv fn Flow.select_outputs(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<(str, Expr)>) -> Obj fails { Fault } {
+    let out = Obj.new()
+    for x in list {
+        let v = f.read(e, p, frame, x.1)?
+        if v.is_undefined() { fail exec_fault("workflow_output_unavailable") }
+        out.set(x.0, move v)
+    }
+    out
+}
+
+priv fn Flow.bind(mut f: Flow, e: Engine, p: Program, frame: u64, args: Vec<(str, Expr)>) -> Obj fails { Fault } {
+    let out = Obj.new()
+    for a in args { out.set(a.0, f.read(e, p, frame, a.1)?) }
+    for v in out.vals { if v.is_undefined() { fail exec_fault("workflow_argument_unavailable") } }
+    f.charge(p, out)?
+    out
+}
+
+/// Вызов workflow из кадра: его выходы лягут в слоты вызвавшего.
+priv fn Flow.call(mut f: Flow, e: Engine, p: Program, task: u64, frame: u64, wf: u64, args: Vec<(str, Expr)>, depth: u64) -> Option<FlowSignal> {
+    let bound = f.bind(e, p, frame, args) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+    f.push(task, .Called { frame, wf })
+    f.invoke(e, p, task, wf, move bound, depth + 1, f.frames[frame].zone, f.frames[frame].group)
+}
+
+pub fn Flow.on_called(mut f: Flow, p: Program, frame: u64, wf: u64, move sig: FlowSignal) -> Option<FlowSignal> {
+    if sig is .Res { res } {
+        let base = f.frames[frame].over
+        for c in p.wfs[f.frames[frame].wf].called {
+            if c.0 == wf { f.frames[base].outs[c.2] = if res.outputs.get(c.1) is .Some(v) { v.to_owned() } else { Val.Undefined } }
+        }
+    }
+    .Some(move sig)
+}
+
+pub fn Flow.invoke(mut f: Flow, e: Engine, p: Program, task: u64, wf: u64, move supplied: Obj, depth: u64, zone: u64, group: Option<u64>) -> Option<FlowSignal> {
+    f.spend_transition(p) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+    if depth >= p.limits.max_depth { return .Some(.Err { fault: f.exhaust("workflow_depth_exhausted") }) }
+    let w = p.wfs[wf]
+    let frame = f.new_frame(p, wf, .None)
+    f.frames[frame].zone = zone
+    f.frames[frame].group = group
+    for i in 0..supplied.len() {
+        for s in 0..w.input_names.len() {
+            if w.input_names[s] == supplied.keys[i] { f.frames[frame].ins[s] = std.mem.replace<Val>(mut supplied.vals[i], Val.Undefined) }
+        }
+    }
+    f.validate_inputs(e, p, frame) catch { Fault { kind, code } => {
+        f.free_frame(frame)
+        return .Some(.Err { fault: Fault { kind, code } })
+    } }
+    f.walk_list(p, task, wf, frame, depth)
+}
+
+/// Обход списка шагов: с действиями — по одному, без них — всё готовое сразу.
+priv fn Flow.walk_list(mut f: Flow, p: Program, task: u64, wf: u64, frame: u64, depth: u64) -> Option<FlowSignal> {
+    let w = p.wfs[wf]
+    let complete = [false for _ in w.nodes]
+    if w.controlled { f.push(task, .Loop { at: LoopRun { wf, frame, depth, complete: move complete } }) }
+    else { f.push(task, .Fork { at: ForkRun { wf, frame, depth, complete: move complete } }) }
+    .Some(.Go)
+}
+
+/// Вход в блок узла: свой кадр ради ответа, входы и выходы — владельца.
+fn Flow.enter_block(mut f: Flow, p: Program, task: u64, wf: u64, node: (u64, u64), frame: u64, depth: u64) -> Option<FlowSignal> {
+    if depth + 1 >= p.limits.max_depth { return .Some(.Err { fault: f.exhaust("workflow_depth_exhausted") }) }
+    let own = f.new_frame(p, wf, .Some(frame))
+    if p.wfs[node.0].nodes[node.1].when_each { f.frames[own].guards.push(node) }
+    f.walk_list(p, task, wf, own, depth + 1)
+}
+
+/// Конец блока: последний ответ внутри него остаётся снаружи, `end` идёт дальше к владельцу.
+priv fn Flow.leave_block(mut f: Flow, frame: u64, move res: StepRes) -> Option<FlowSignal> {
+    f.close_frame(frame)
+    // Выходы шага, который увёл из блока, уже лежат в слотах.
+    res.outputs = Obj.new()
+    res.answer = .None
+    res.answer_kept = true
+    .Some(.Res { res: move res })
+}
+
+/// Освобождает кадр блока или прохода; его последний ответ остаётся у родителя.
+priv fn Flow.close_frame(mut f: Flow, frame: u64) {
+    if f.frames[frame].answered && f.frames[frame].parent is .Some(up) {
+        f.frames[up].answer = std.mem.replace<StepAnswer>(mut f.frames[frame].answer, StepAnswer {})
+        f.frames[up].answered = true
+    }
+    f.free_frame(frame)
+}
+
+/// Входы без отложенных генераторов создаются сразу, затем проверка схемы.
+priv fn Flow.validate_inputs(mut f: Flow, e: Engine, p: Program, frame: u64) fails { Fault } {
+    let w = p.wfs[f.frames[frame].wf]
+    for s in 0..w.inputs.len() {
+        if w.inputs[s] is .Some(_) && !w.deferred[s] && f.frames[frame].ins[s].is_undefined() { f.materialize(e, p, frame, s)? }
+    }
+    // Значения на время проверки переезжают из слотов в объект и обратно, без копий.
+    let values = Obj.new()
+    let slots: Vec<u64> = []
+    for s in 0..w.input_names.len() {
+        if f.frames[frame].ins[s].is_undefined() { continue }
+        values.set(w.input_names[s], std.mem.replace<Val>(mut f.frames[frame].ins[s], Val.Undefined))
+        slots.push(s)
+    }
+    let holder = Val.object(move values)
+    let ok = w.schema is .Obj { .. } && input_values_valid_with(w.patterns, w.schema, holder)
+    if move holder is .Obj { value } {
+        for i in 0..slots.len() { f.frames[frame].ins[slots[i]] = std.mem.replace<Val>(mut value.vals[i], Val.Undefined) }
+    }
+    if !ok { fail exec_fault("workflow_input_schema_failed") }
+}
+
+/// Конец обхода workflow: его выходы и освобождение кадра.
+priv fn Flow.leave(mut f: Flow, e: Engine, p: Program, wf: u64, frame: u64, depth: u64, move res: StepRes) -> Option<FlowSignal> {
+    if p.wfs[wf].block { return f.leave_block(frame, move res) }
+    if !res.ok {
+        res.outputs = Obj.new()
+    } else {
+        f.finish_outputs(e, p, frame, depth, mut res) catch { Fault { kind, code } => {
+            f.free_frame(frame)
+            return .Some(.Err { fault: Fault { kind, code } })
+        } }
+    }
+    res.move_to = .Next
+    // Не раньше выходов: они ещё читают `$response`.
+    f.take_answer(frame, mut res)
+    f.free_frame(frame)
+    .Some(.Res { res: move res })
+}
+
+priv fn Flow.finish_outputs(mut f: Flow, e: Engine, p: Program, frame: u64, depth: u64, mut res: StepRes) fails { Fault } {
+    let w = p.wfs[f.frames[frame].wf]
+    if depth == 0 && f.start.role == "setup" {
+        let total: u64 = 0
+        f.keep_outputs(e, p, w, frame, mut total)?
+    }
+    if !res.tail { res.outputs = f.select_outputs(e, p, frame, w.outputs)? }
+    f.charge(p, res.outputs)?
+}
+
+/// Выходы шагов корня setup, которые читает нагрузка. Пределы — как у списка шагов: сюда попадают и выходы вызовов и
+/// foreach, которых предел шага не видит.
+priv fn Flow.keep_outputs(mut f: Flow, e: Engine, p: Program, w: FlowWorkflow, frame: u64, mut total: u64) fails { Fault } {
+    let reads = e.setup_reads(true)
+    for n in w.nodes {
+        let from = setup_key(f.start.role_id, n.id)
+        let values = Obj.new()
+        for s in n.slots {
+            let v = f.frames[frame].outs[s.1]
+            let used = reads.any({ r => r.0 == from && r.1 == s.0 })
+            if v.is_undefined() || !used || (n.foreach is .Some(_) && s.0 != "items") { continue }
+            let size = v.byte_len() ?? 0
+            total += size
+            if size > p.output_max || total > p.outputs_max {
+                fail plain_fault("output ${s.0} of step ${n.id}: $size bytes, $total in all; at most ${p.output_max} and ${p.outputs_max}")
+            }
+            values.set(s.0, v.clone())
+        }
+        if n.repeat is .Some(r) {
+            for c in r.collect {
+                let v = f.frames[frame].outs[c.to]
+                if v.is_undefined() || values.get(c.name) is .Some(_) || !reads.any({ r => r.0 == from && r.1 == c.name }) { continue }
+                let size = v.byte_len() ?? 0
+                total += size
+                if size > p.output_max || total > p.outputs_max { fail plain_fault("output ${c.name} of step ${n.id}: $size bytes, $total in all; at most ${p.output_max} and ${p.outputs_max}") }
+                values.set(c.name, v.clone())
+            }
+        }
+        f.outputs.set(n.id, Val.object(move values))
+        for x in n.lists() { f.keep_outputs(e, p, p.wfs[x], frame, mut total)? }
+    }
+}
+
+priv fn ready_node(w: FlowWorkflow, complete: Vec<bool>, i: u64) -> bool {
+    for d in w.nodes[i].dependencies { if !complete[d] { return false } }
+    true
+}
+
+priv fn deadlock() -> FlowSignal { .Err { fault: exec_fault("workflow_dependency_deadlock") } }
+
+pub fn Flow.on_loop(mut f: Flow, e: Engine, p: Program, task: u64, move at: LoopRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let wf = at.wf
+    let w = p.wfs[wf]
+    let count = w.nodes.len()
+    match move sig {
+        .Err { fault } => {
+            f.free_frame(at.frame)
+            return .Some(.Err { fault: move fault })
+        }
+        .Res { res } => {
+            if at.tail {
+                res.tail = true
+                return f.leave(e, p, at.wf, at.frame, at.depth, move res)
+            }
+            let here = at.offset
+            at.complete[here] = true
+            match res.move_to {
+                .Workflow { node, success, act } => {
+                    let a = if success { w.nodes[node].on_success[act] } else { w.nodes[node].on_failure[act] }
+                    let .Workflow { wf: callee } = a.target else { return .Some(deadlock()) }
+                    let frame = at.frame
+                    let depth = at.depth
+                    at.tail = true
+                    f.push(task, .Loop { at: move at })
+                    return f.call(e, p, task, frame, callee, a.args, depth)
+                }
+                .Step { node: dest } => {
+                    for i in here + 1..std.num.max(dest, here + 1) { at.complete[i] = true }
+                    for i in dest..here + 1 { at.complete[i] = false }
+                    at.offset = dest
+                }
+                .Bad => {
+                    f.free_frame(at.frame)
+                    return .Some(.Err { fault: exec_fault("workflow_invalid_move") })
+                }
+                _ => {
+                    if !res.ok || res.move_to != .Next {
+                        if res.ok { res.breaking = "" } else if res.breaking.is_empty() { res.breaking = w.nodes[here].id.clone() }
+                        return f.leave(e, p, at.wf, at.frame, at.depth, move res)
+                    }
+                    at.offset += 1
+                    while at.offset < count && at.complete[at.offset] { at.offset += 1 }
+                }
+            }
+        }
+        _ => {}
+    }
+    if at.offset >= count { at.offset = at.complete.index_of(false) ?? count }
+    if at.offset == count { return f.leave(e, p, at.wf, at.frame, at.depth, StepRes { ok: true }) }
+    if !ready_node(w, at.complete, at.offset) {
+        let next: Option<u64> = .None
+        for i in 0..count { if next is .None && !at.complete[i] && ready_node(w, at.complete, i) { next = .Some(i) } }
+        at.offset = next ?? {
+            f.free_frame(at.frame)
+            return .Some(deadlock())
+        }
+    }
+    let node = NodeRun { wf, node: at.offset, frame: at.frame, depth: at.depth }
+    f.push(task, .Loop { at: move at })
+    f.push(task, .Node { at: move node })
+    .Some(.Go)
+}
+
+pub fn Flow.with_answer(mut f: Flow, frame: u64, move sig: FlowSignal) -> FlowSignal {
+    match move sig {
+        .Res { res } => {
+            f.take_answer(frame, mut res)
+            .Res { res: move res }
+        }
+        other => move other
+    }
+}
+
+/// Ответ итога, что лежит в кадре, уходит вместе с провалом или досрочным концом.
+priv fn Flow.take_answer(mut f: Flow, frame: u64, mut res: StepRes) {
+    if res.answer_kept {
+        res.answer_kept = false
+        res.answer = .Some(Box.new(std.mem.replace<StepAnswer>(mut f.frames[frame].answer, StepAnswer {})))
+    }
+}
+
+pub fn Flow.on_fork(mut f: Flow, e: Engine, p: Program, task: u64, move at: ForkRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let wf = at.wf
+    let w = p.wfs[wf]
+    let results: Vec<FlowSignal> = []
+    match move sig {
+        .Go => {}
+        .Joined => {
+            for k in at.kids {
+                let r = std.mem.replace<Option<FlowSignal>>(mut f.tasks[k].result, .None)
+                if move r is .Some(s) { results.push(move s) }
+                f.free_tasks.push(k)
+            }
+            at.kids = []
+        }
+        other => results.push(move other)
+    }
+    for r in results {
+        if r is .Err { fault } {
+            f.free_frame(at.frame)
+            return .Some(.Err { fault: fault.clone() })
+        }
+    }
+    let batch = std.mem.take(mut at.batch)
+    let ended: Option<StepRes> = .None
+    let k: u64 = 0
+    results.reverse()
+    while move results.try_pop() is .Some(r) {
+        let i = batch[k]
+        k += 1
+        at.complete[i] = true
+        if move r is .Res { res } {
+            // `end` внутри блока кончает и этот список, но провал соседа важнее.
+            if res.ok {
+                if res.move_to != .Next && ended is .None { ended = .Some(move res) }
+                continue
+            }
+            if res.breaking.is_empty() { res.breaking = w.nodes[i].id.clone() }
+            return f.leave(e, p, at.wf, at.frame, at.depth, move res)
+        }
+    }
+    if move ended is .Some(res) { return f.leave(e, p, at.wf, at.frame, at.depth, move res) }
+    if !at.complete.contains(false) { return f.leave(e, p, at.wf, at.frame, at.depth, StepRes { ok: true }) }
+    if f.budget_fault_now(p) is .Some(x) {
+        f.free_frame(at.frame)
+        return .Some(.Err { fault: x.clone() })
+    }
+    for i in 0..w.nodes.len() { if !at.complete[i] && ready_node(w, at.complete, i) { at.batch.push(i) } }
+    if w.shuffled && at.batch.len() > 1 { at.batch = [at.batch[(f.rng.float64() * at.batch.len().to_f64()).to_u64()]] }
+    if at.batch.len() == 0 {
+        f.free_frame(at.frame)
+        return .Some(deadlock())
+    }
+    if at.batch.len() == 1 {
+        let node = NodeRun { wf, node: at.batch[0], frame: at.frame, depth: at.depth }
+        f.push(task, .Fork { at: move at })
+        f.push(task, .Node { at: move node })
+        return .Some(.Go)
+    }
+    for i in at.batch {
+        at.kids.push(f.start_task(task, .Node { at: NodeRun { wf, node: i, frame: at.frame, depth: at.depth } }))
+    }
+    f.tasks[task].pending = at.batch.len()
+    f.push(task, .Fork { at: move at })
+    .None
+}
+
+pub fn Flow.on_node(mut f: Flow, e: Engine, p: Program, task: u64, move at: NodeRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    let (wf, node, depth) = (at.wf, at.node, at.depth)
+    let res = StepRes {}
+    match move sig {
+        .Res { res: got } if at.stage == .Running => { res = move got }
+        .Err { fault } if at.stage == .Running => {
+            // Провал самой программы берёт только узел, который это просит: остальным он кончает итерацию как раньше.
+            if fault.kind != .Exec || (n.on_error == .End && n.retry_times == 0) {
+                if n.own_frame() { f.free_frame(at.local) }
+                return .Some(.Err { fault: move fault })
+            }
+            f.set_fate(at.frame, n, .Failed)
+            res = StepRes { business: true, code: fault.code.clone(), breaking: n.id.clone(), answer_kept: true }
+        }
+        .Woke { fault: .Some(fault) } => return .Some(.Err { fault: move fault })
+        .Woke { .. } if at.stage == .Pacing => return .Some(.Res { res: move at.res })
+        .Claimed { go: false, values } => {
+            let k: u64 = 0
+            f.put_values(p, n, f.frames[at.frame].over, values, mut k)
+            f.set_fate(at.frame, n, .Skipped)
+            f.count_node(p, wf, n, .Skipped, 1)
+            return .Some(.Res { res: StepRes { ok: true, answer_kept: true } })
+        }
+        _ => {
+            if at.stage != .Claiming && move f.enter_node(e, p, wf, n, at.frame) is .Some(x) {
+                return match move x {
+                    .Res { res: got } => if got.ok { .Some(.Res { res: move got }) } else { f.end_node(e, p, task, n, move at, move got) }
+                    other => .Some(move other)
+                }
+            }
+            if at.stage == .Enter {
+                at.begun = f.now
+                if n.limit is .Some(limit) && !f.within_limit(p, wf, n, limit) {
+                    f.skip_node(p, wf, n, at.frame)
+                    return .Some(.Res { res: StepRes { ok: true, answer_kept: true, move_to: if limit.end { .End } else { .Next } } })
+                }
+                if n.every is .Some(every) {
+                    at.stage = .Claiming
+                    f.push(task, .Node { at: move at })
+                    let id = f.wait_for(task, .Claim)
+                    f.out.push(.ClaimBlock { id, key: f.block_key(p, wf, n), user: every.user })
+                    return .None
+                }
+            }
+            let frame = at.frame
+            if n.group != "" && at.group is .None { at.group = .Some(f.open_group(at.frame, n.group)) }
+            if n.own_frame() {
+                if at.tries == 0 && n.retry_times > 0 {
+                    f.zones.push(f.frames[at.frame].zone)
+                    at.zone = f.zones.len() - 1
+                    if n.retry_reset { at.jar = .Some(f.jar.clone()); at.banks = f.banks.clone() }
+                }
+                frame = f.new_frame(p, p.wfs[wf].root, .Some(at.frame))
+                if n.retry_times > 0 { f.frames[frame].zone = at.zone }
+                if at.group is .Some(_) { f.frames[frame].group = at.group }
+                at.local = frame
+            }
+            at.stage = .Running
+            f.push(task, .Node { at: move at })
+            if n.foreach is .Some(_) { f.push(task, .Each { at: EachRun { wf, node, frame, depth } }) }
+            else { f.push(task, .Controlled { at: ControlledRun { wf, node, frame, depth } }) }
+            return .Some(.Go)
+        }
+    }
+    if n.verdict.len() > 0 && !f.cancelled && !res.refused && !(at.tries < n.retry_times && !res.ok && res.move_to == .Next && n.retries(res.code)) { at.verdict = .Some(f.group_verdict(e, p, n, at.local)) }
+    if n.own_frame() { f.close_frame(at.local) }
+    f.end_node(e, p, task, n, move at, move res)
+}
+
+/// Повторяет ли блок после этой причины.
+priv fn FlowNode.retries(n: FlowNode, code: str) -> bool { n.retry_on.len() == 0 || n.retry_on.contains(code) }
+
+/// Итог узла: выход из своего блока, повтор блока и `onError`.
+priv fn Flow.end_node(mut f: Flow, e: Engine, p: Program, task: u64, n: FlowNode, move at: NodeRun, move res: StepRes) -> Option<FlowSignal> {
+    if res.move_to is .Leave { visit_at } && visit_at == n.visit_at {
+        res.move_to = .Next
+        res.ok = true
+        f.set_fate(at.frame, n, .Ok)
+    }
+    let failed = !res.ok && !res.refused && res.move_to == .Next
+    if failed && at.tries < n.retry_times && n.retries(res.code) {
+        at.tries += 1
+        f.drop_spoils(at.zone)
+        if n.retry_reset {
+            f.clear_node(p, n, f.frames[at.frame].over)
+            if at.jar is .Some(j) { f.jar = j.clone(); f.banks = at.banks.clone() }
+        }
+        at.stage = .Waiting
+        let d = f.within_cut(at.frame, n.retry_delay)
+        f.push(task, .Node { at: move at })
+        return f.pause(p, task, d)
+    }
+    if p.wire_specs.len() > 0 && (!res.ok || res.move_to != .Next) {
+        for wf in n.lists() { for x in p.wfs[wf].nodes { if x.request is .Some(q) && q.wire is .Some(w) && (p.wire_specs[w].what is .Sql { spec }) && spec.action == .Begin { f.out.push(.LeaveTransaction { name: p.wire_specs[w].connection.clone() }) } } }
+    }
+    if at.group is .Some(g) {
+        let bad = !res.ok && !(n.on_error != .End && !n.affects_outcome)
+        f.close_group(g, if at.verdict is .Some(end) { end } else if f.cancelled { .Cut } else if res.refused { .Refused } else if bad { .Failed } else { .Completed }, at.verdict is .Some(_))
+    }
+    if n.every is .Some(every) {
+        let shift = 1.0 + every.jitter * (2.0 * f.rng.float64() - 1.0)
+        let values: Vec<Val> = []
+        if res.ok { f.take_values(p, n, f.frames[at.frame].over, mut values) }
+        f.out.push(.BlockDone { key: f.block_key(p, at.wf, n), user: every.user, ok: res.ok, until: f.now + (every.ms.to_f64() * shift * 1e6).to_u64(), values: move values })
+    }
+    f.count_node(p, at.wf, n, .Retried, at.tries)
+    if at.tries > 0 && res.ok { f.count_node(p, at.wf, n, .Recovered, 1) }
+    if n.pace_max_ms > 0 && res.ok && res.move_to == .Next {
+        // Группа уже закрыта: в её время ожидание не входит.
+        let key = "pace ${p.wfs[at.wf].root}/${n.id}"
+        let visit = f.budget.paced.lookup_str(key) ?? 0
+        f.budget.paced.insert(key, visit + 1)
+        let next = at.begun + sample_ms(f.seed_parts(e, p, n.id, "pace", visit), n.pace_min_ms.to_i64(), n.pace_max_ms.to_i64()).to_u64() * 1_000_000
+        if next > f.now {
+            let d = f.within_cut(at.frame, next - f.now)
+            at.stage = .Pacing
+            at.res = move res
+            f.push(task, .Node { at: move at })
+            return f.pause(p, task, d)
+        }
+        if next < f.now { f.count_node(p, at.wf, n, .PaceMissed, 1) }
+    }
+    if !failed || n.on_error == .End { return .Some(.Res { res: move res }) }
+    if n.on_error == .EndUser {
+        f.user_leaves = true
+        res.move_to = .End
+        return .Some(.Res { res: move res })
+    }
+    if n.affects_outcome { f.spoils.push(Spoil { group: f.frames[at.frame].group, zone: f.frames[at.frame].zone, step: if res.breaking.is_empty() { n.id.clone() } else { res.breaking.clone() }, code: res.code.clone() }) }
+    let on = StepRes { ok: true, answer_kept: true }
+    if n.on_error is .Leave { visit_at } { on.move_to = .Leave { visit_at } }
+    .Some(.Res { res: move on })
+}
+
+/// Повтор блока забывает провалы, пережитые внутри прошлой попытки.
+priv fn Flow.drop_spoils(mut f: Flow, zone: u64) {
+    let i: u64 = 0
+    while i < f.spoils.len() {
+        let z = f.spoils[i].zone
+        while z > zone { z = f.zones[z] }
+        if z == zone { f.spoils.try_remove(i) } else { i += 1 }
+    }
+}
+
+priv fn Flow.set_fate(mut f: Flow, frame: u64, n: FlowNode, fate: StepFate) {
+    let base = f.frames[frame].over
+    f.frames[base].fates[n.visit_at] = fate
+}
+
+/// Условия до узла: блоков вокруг с `whenEach` и свои. `None` — узел выполняется.
+priv fn Flow.enter_node(mut f: Flow, e: Engine, p: Program, wf: u64, n: FlowNode, frame: u64) -> Option<FlowSignal> {
+    for i in 0..f.frames[frame].guards.len() {
+        let g = f.frames[frame].guards[i]
+        let block = p.wfs[g.0].nodes[g.1]
+        let holds = f.condition_holds(e, p, frame, block.when) catch { Fault { kind, code } => return .Some(f.condition_fault(block, frame, kind, code)) }
+        if !holds { return .Some(.Res { res: StepRes { ok: true, answer_kept: true, move_to: .Leave { visit_at: block.visit_at } } }) }
+    }
+    if n.when.len() == 0 { return .None }
+    let holds = f.condition_holds(e, p, frame, n.when) catch { Fault { kind, code } => return .Some(f.condition_fault(n, frame, kind, code)) }
+    if holds { return .None }
+    f.spend_transition(p) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+    f.skip_node(p, wf, n, frame)
+    .Some(.Res { res: StepRes { ok: true, answer_kept: true } })
+}
+
+priv fn Flow.skip_node(mut f: Flow, p: Program, wf: u64, n: FlowNode, frame: u64) {
+    f.clear_node(p, n, f.frames[frame].over)
+    f.set_fate(frame, n, .Skipped)
+    f.count_node(p, wf, n, .Skipped, 1)
+    for i in 0..p.wfs[wf].nodes.len() { if p.wfs[wf].nodes[i].visit_at == n.visit_at { f.trace_end(p, wf, i, frame, StepRes {}, .Skipped) } }
+}
+
+priv fn Flow.block_key(f: Flow, p: Program, wf: u64, n: FlowNode) -> str { "${p.id} ${p.wfs[p.wfs[wf].root].id}/${n.id}" }
+
+/// Номер в общей очереди прогона или в очереди своего пользователя.
+priv fn Flow.turn(f: Flow, user: bool) -> u64 { if user && f.start.user is .Some(u) { u.1 } else { f.start.iteration_in_instance } }
+
+/// Право — у первых `total` номеров, по проходу на итерацию: потокам и машинам договариваться не о чем.
+priv fn Flow.within_limit(mut f: Flow, p: Program, wf: u64, n: FlowNode, limit: NodeLimit) -> bool {
+    let key = "limit ${p.wfs[p.wfs[wf].root].id}/${n.id}"
+    let visit = f.budget.paced.lookup_str(key) ?? 0
+    f.budget.paced.insert(move key, visit + 1)
+    f.count_node(p, wf, n, .Allowed, limit.total)
+    if visit > 0 || f.turn(limit.user) >= limit.total { return false }
+    f.count_node(p, wf, n, .Executed, 1)
+    true
+}
+
+/// Выходы узла и шагов внутри него, всегда в одном порядке.
+priv fn Flow.take_values(f: Flow, p: Program, n: FlowNode, base: u64, mut out: Vec<Val>) {
+    for s in n.slots { out.push(f.frames[base].outs[s.1].clone()) }
+    if n.repeat is .Some(r) { for c in r.collect { out.push(f.frames[base].outs[c.to].clone()) } }
+    for list in n.lists() { for x in p.wfs[list].nodes { f.take_values(p, x, base, mut out) } }
+}
+priv fn Flow.put_values(mut f: Flow, p: Program, n: FlowNode, base: u64, values: Vec<Val>, mut k: u64) {
+    if values.len() == 0 { return }
+    for s in n.slots { f.frames[base].outs[s.1] = values[k].clone(); k += 1 }
+    if n.repeat is .Some(r) { for c in r.collect { f.frames[base].outs[c.to] = values[k].clone(); k += 1 } }
+    for list in n.lists() { for x in p.wfs[list].nodes { f.put_values(p, x, base, values, mut k) } }
+}
+
+priv fn Flow.condition_fault(mut f: Flow, n: FlowNode, frame: u64, kind: FaultKind, code: str) -> FlowSignal {
+    if kind == .Budget { return .Err { fault: f.exhaust(code) } }
+    f.set_fate(frame, n, .Failed)
+    f.program_failure(n, "condition_failed")
+}
+
+/// Выходы и исходы узла и шагов внутри него — как до выполнения.
+priv fn Flow.clear_node(mut f: Flow, p: Program, n: FlowNode, base: u64) {
+    f.frames[base].fates[n.visit_at] = .NotRun
+    for s in n.slots { f.frames[base].outs[s.1] = Val.Undefined }
+    if n.repeat is .Some(r) { for c in r.collect { f.frames[base].outs[c.to] = Val.Undefined } }
+    for list in n.lists() { for x in p.wfs[list].nodes { f.clear_node(p, x, base) } }
+}
+
+pub fn Flow.on_each(mut f: Flow, e: Engine, p: Program, task: u64, move at: EachRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    let .Some(each) = n.foreach else { return .Some(move sig) }
+    match move sig {
+        .Err { fault } => {
+            f.free_frame(at.local)
+            return .Some(.Err { fault: move fault })
+        }
+        .Res { res } => {
+            let broke = f.own_move(n, mut res)
+            if each.goes_on && item_failed(res) {
+                f.item_spoils(n, at.frame, res)
+                f.free_frame(at.local)
+                at.collected.push(.Null)
+            } else if !res.ok || res.move_to != .Next {
+                f.take_answer(at.local, mut res)
+                f.free_frame(at.local)
+                return .Some(.Res { res: move res })
+            } else {
+                at.collected.push(f.item_value(p, n, at.local, mut res))
+                f.free_frame(at.local)
+                if broke { at.left = [] }
+            }
+        }
+        _ => {
+            let v = f.read(e, p, at.frame, each.from) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+            if move v is .List { items } { at.left = move items } else { return .Some(.Err { fault: exec_fault("workflow_foreach_rejected") }) }
+            if each.end is .Some(end) { at.left.truncate(end) }
+            at.left.reverse()
+            at.left.truncate(std.u64.saturating_sub(at.left.len(), each.offset))
+            at.index = each.offset
+            if at.left.len() > each.max_items { return .Some(.Err { fault: exec_fault("workflow_foreach_rejected") }) }
+            if each.concurrency > 1 && at.left.len() > 1 {
+                return f.fill_pool(p, task, n, each, PoolRun { wf: at.wf, node: at.node, frame: at.frame, depth: at.depth, left: std.mem.take(mut at.left), index: at.index })
+            }
+        }
+    }
+    if at.left.try_pop() is .Some(item) {
+        at.local = f.new_frame(p, p.wfs[at.wf].root, .Some(at.frame))
+        f.frames[at.local].ins[each.input] = move item
+        if each.index is .Some(slot) { f.frames[at.local].ins[slot] = Val.num(at.index.to_f64()) }
+        at.index += 1
+        let run = ControlledRun { wf: at.wf, node: at.node, frame: at.local, depth: at.depth }
+        f.push(task, .Each { at: move at })
+        f.push(task, .Controlled { at: move run })
+        return .Some(.Go)
+    }
+    f.end_items(p, n, at.frame, move at.collected)
+}
+
+/// Все проходы кончились: `items` в порядке списка.
+priv fn Flow.end_items(mut f: Flow, p: Program, n: FlowNode, frame: u64, move items: Vec<Val>) -> Option<FlowSignal> {
+    let out = Obj.new()
+    out.set("items", Val.List { items: move items })
+    f.charge(p, out) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+    f.keep_slots(n, frame, mut out)
+    f.set_fate(frame, n, .Ok)
+    .Some(.Res { res: StepRes { ok: true } })
+}
+
+fn item_failed(res: StepRes) -> bool { !res.ok && !res.refused && res.move_to == .Next }
+
+/// Пережитый провал элемента всё равно проваливает итерацию, как `onError: continue` шага.
+priv fn Flow.item_spoils(mut f: Flow, n: FlowNode, frame: u64, res: StepRes) {
+    if n.affects_outcome { f.spoils.push(Spoil { group: f.frames[frame].group, zone: f.frames[frame].zone, step: if res.breaking.is_empty() { n.id.clone() } else { res.breaking.clone() }, code: res.code.clone() }) }
+}
+
+/// Элемент `items`: выходы самого узла, а у блока — выходы шагов внутри по их именам.
+priv fn Flow.item_value(f: Flow, p: Program, n: FlowNode, frame: u64, mut res: StepRes) -> Val {
+    if n.lists().len() == 0 { return Val.object(std.mem.replace<Obj>(mut res.outputs, Obj.new())) }
+    let out = Obj.new()
+    f.inner_values(p, n, f.frames[frame].over, mut out)
+    Val.object(move out)
+}
+
+priv fn Flow.inner_values(f: Flow, p: Program, n: FlowNode, over: u64, mut out: Obj) {
+    for list in n.lists() {
+        for x in p.wfs[list].nodes {
+            let values = Obj.new()
+            for s in x.slots { if !f.frames[over].outs[s.1].is_undefined() { values.set(s.0, f.frames[over].outs[s.1].clone()) } }
+            if values.len() > 0 { out.set(x.id, Val.object(move values)) }
+            f.inner_values(p, x, over, mut out)
+        }
+    }
+}
+
+pub fn Flow.on_pool(mut f: Flow, e: Engine, p: Program, task: u64, move at: PoolRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    let .Some(each) = n.foreach else { return .Some(move sig) }
+    for t in std.mem.take(mut f.tasks[task].ended) {
+        let got = std.mem.replace<Option<FlowSignal>>(mut f.tasks[t].result, .None) ?? continue
+        let k: u64 = 0
+        while k < at.kids.len() && at.kids[k].task != t { k += 1 }
+        let kid = at.kids.try_remove(k) ?? continue
+        f.free_tasks.push(t)
+        match move got {
+            .Res { res } => {
+                let broke = f.own_move(n, mut res)
+                if each.goes_on && item_failed(res) {
+                    f.item_spoils(n, at.frame, res)
+                    at.values[kid.pass] = .Some(.Null)
+                } else if res.ok && res.move_to == .Next {
+                    at.values[kid.pass] = .Some(f.item_value(p, n, kid.frame, mut res))
+                    if broke { at.halted = true }
+                } else {
+                    at.halted = true
+                    // Провал важнее выхода из цикла, а из провалов — первый по времени.
+                    let first = match at.last { .None => true, .Some(.Res { res: old }) => old.ok && !res.ok, _ => false }
+                    if first {
+                        f.take_answer(kid.frame, mut res)
+                        at.last = .Some(.Res { res: move res })
+                    }
+                }
+            }
+            other => {
+                at.halted = true
+                if !(at.last is .Some(.Err { .. })) { at.last = .Some(move other) }
+            }
+        }
+        f.free_frame(kid.frame)
+    }
+    f.fill_pool(p, task, n, each, move at)
+}
+
+/// Занимает свободные места следующими элементами; без идущих проходов цикл кончен.
+priv fn Flow.fill_pool(mut f: Flow, p: Program, task: u64, n: FlowNode, each: Foreach, move at: PoolRun) -> Option<FlowSignal> {
+    while !at.halted && at.kids.len() < each.concurrency && at.left.try_pop() is .Some(item) {
+        let frame = f.new_frame(p, p.wfs[at.wf].root, .Some(at.frame))
+        let base = f.frames[frame].base
+        f.frames[frame].outs = [Val.Undefined for _ in f.frames[base].outs]
+        f.frames[frame].fates = [StepFate.NotRun for _ in f.frames[base].fates]
+        f.frames[frame].over = frame
+        f.frames[frame].ins[each.input] = move item
+        if each.index is .Some(slot) { f.frames[frame].ins[slot] = Val.num(at.index.to_f64()) }
+        at.index += 1
+        let kid = f.start_task(task, .Controlled { at: ControlledRun { wf: at.wf, node: at.node, frame, depth: at.depth } })
+        at.kids.push(PoolKid { task: kid, pass: at.values.len(), frame })
+        at.values.push(.None)
+    }
+    if at.kids.len() > 0 {
+        f.push(task, .Pool { at: move at })
+        return .None
+    }
+    if move at.last is .Some(sig) {
+        if sig is .Res { res } { f.set_fate(at.frame, n, if res.refused { .Refused } else if res.ok { .Ok } else { .Failed }) }
+        return .Some(move sig)
+    }
+    let items: Vec<Val> = []
+    at.values.reverse()
+    while move at.values.try_pop() is .Some(v) { items.push(v ?? .Null) }
+    f.end_items(p, n, at.frame, move items)
+}
+
+/// Новая ветка под `task`.
+priv fn Flow.start_task(mut f: Flow, task: u64, move top: FlowCont) -> u64 {
+    let branch = FlowTask { stack: [move top], parent: .Some(task) }
+    let kid = f.free_tasks.try_pop() ?? f.tasks.len()
+    if kid == f.tasks.len() { f.tasks.push(move branch) } else { f.tasks[kid] = move branch }
+    f.ready.push_back((kid, .Go))
+    kid
+}
+
+/// `break` и `continue` этого узла кончают здесь проход; ответ — кончать ли весь цикл.
+priv fn Flow.own_move(f: Flow, n: FlowNode, mut res: StepRes) -> bool {
+    match res.move_to {
+        .Break { visit_at } => if visit_at == n.visit_at { res.move_to = .Next; return true }
+        .Continue { visit_at } => if visit_at == n.visit_at { res.move_to = .Next }
+        _ => {}
+    }
+    false
+}
+
+/// Срок охватывающего прохода с `cut` вышел: дальше него идти нечего.
+pub fn Flow.cut_now(f: Flow, frame: u64) -> Option<StepRes> {
+    if f.frames[frame].cut is .Some(c) && f.now >= c.0 { return .Some(StepRes { ok: true, answer_kept: true, move_to: .Break { visit_at: c.1 } }) }
+    .None
+}
+
+/// Пауза внутри прохода с `cut` не длиннее его остатка.
+pub fn Flow.within_cut(f: Flow, frame: u64, d: u64) -> u64 {
+    if f.frames[frame].cut is .Some(c) { std.num.min(d, if c.0 > f.now { c.0 - f.now } else { 0 }) } else { d }
+}
+
+pub fn Flow.count_node(mut f: Flow, p: Program, wf: u64, n: FlowNode, what: NodeStat, count: u64) {
+    if count > 0 { f.out.push(.NodeCount { workflow: p.wfs[p.wfs[wf].root].id.clone(), step: n.id.clone(), what, n: count }) }
+}
+
+/// Провал самой программы с названной причиной.
+fn Flow.program_failure(f: Flow, n: FlowNode, code: str) -> FlowSignal {
+    .Res { res: StepRes { business: true, code: code.clone(), breaking: n.id.clone(), answer_kept: true } }
+}
+
+/// Цикл кончился: счётчики и собранные списки.
+priv fn Flow.end_repeat(mut f: Flow, p: Program, n: FlowNode, move at: RepeatRun, limit: bool, move sig: FlowSignal) -> Option<FlowSignal> {
+    f.count_node(p, at.wf, n, .Passes, at.pass)
+    f.count_node(p, at.wf, n, .PaceMissed, at.pace_missed)
+    if limit { f.count_node(p, at.wf, n, .Limit, 1) }
+    if n.repeat is .Some(r) && at.pass > 0 {
+        let base = f.frames[at.frame].over
+        for i in 0..r.collect.len() { f.frames[base].outs[r.collect[i].to] = Val.List { items: std.mem.take(mut at.lists[i]) } }
+    }
+    .Some(move sig)
+}
+
+/// Число проходов при входе в цикл.
+priv fn Flow.pass_count(mut f: Flow, e: Engine, p: Program, frame: u64, r: Repeat) -> u64 fails { Fault } {
+    let .Times { times, from } = r.kind else { return r.max_items }
+    let .Some(x) = from else { return times }
+    let v = f.read(e, p, frame, x)?
+    // Число из строки данных приходит текстом.
+    let n = numeric(v) ?? fail exec_fault("loop_count_invalid")
+    if n < 0.0 || n != std.f64.floor(n) || n > r.max_items.to_f64() { fail exec_fault("loop_count_invalid") }
+    n.to_u64()
+}
+
+pub fn Flow.on_repeat(mut f: Flow, e: Engine, p: Program, task: u64, move at: RepeatRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    let .Some(r) = n.repeat else { return .Some(move sig) }
+    let got: Option<StepRes> = match move sig {
+        .Err { fault } => {
+            if at.stage == .Running { f.free_frame(at.local) }
+            return f.end_repeat(p, n, move at, false, .Err { fault: move fault })
+        }
+        .Woke { fault: .Some(fault) } => return f.end_repeat(p, n, move at, false, .Err { fault: move fault })
+        .Res { res } => .Some(res)
+        _ => .None
+    }
+    if move got is .Some(res) {
+        let done = f.own_move(n, mut res)
+        at.pass += 1
+        if !res.ok || res.move_to != .Next {
+            f.close_frame(at.local)
+            return f.end_repeat(p, n, move at, false, .Res { res: move res })
+        }
+        if n.has_effects() {
+            f.node_effects(e, p, n, at.local, mut res)
+            if !res.ok {
+                f.close_frame(at.local)
+                return f.end_repeat(p, n, move at, false, .Res { res: move res })
+            }
+        }
+        let base = f.frames[at.frame].over
+        for i in 0..r.collect.len() {
+            let v = f.frames[base].outs[r.collect[i].from]
+            let v = if v.is_undefined() { Val.Null } else { v.clone() }
+            f.budget.output_bytes += v.byte_len() ?? 0
+            at.lists[i].push(move v)
+        }
+        let failed = ""
+        if f.budget.output_bytes > p.limits.max_data_bytes { return f.end_repeat(p, n, move at, false, .Err { fault: f.exhaust("workflow_data_exhausted") }) }
+        if !done && r.kind is .While { condition, after: true, .. } {
+            done = f.condition_holds(e, p, at.local, condition) catch { Fault { kind, code } => {
+                if kind == .Budget { return f.end_repeat(p, n, move at, false, .Err { fault: f.exhaust(code) }) }
+                failed = "condition_failed"
+                false
+            } }
+        }
+        f.close_frame(at.local)
+        if !failed.is_empty() { return f.end_repeat(p, n, move at, false, f.program_failure(n, failed)) }
+        if done { return f.end_repeat(p, n, move at, false, .Res { res: StepRes { ok: true, answer_kept: true } }) }
+    }
+    let start = f.now
+    if at.stage == .Enter {
+        at.begun = f.now
+        at.lists = [[] for _ in r.collect]
+        at.total = f.pass_count(e, p, at.frame, r) catch { Fault { kind, code } => {
+            if kind == .Budget { return .Some(.Err { fault: Fault { kind, code } }) }
+            return .Some(f.program_failure(n, "loop_count_invalid"))
+        } }
+    } else if at.stage == .Running && r.pace_max_ms > 0 {
+        start = at.pass_begun + sample_ms(f.seed_parts(e, p, n.id, "pace", at.pass), r.pace_min_ms.to_i64(), r.pace_max_ms.to_i64()).to_u64() * 1_000_000
+        if start < f.now { at.pace_missed += 1; start = f.now }
+    }
+    // Проход, чьё начало за сроком, не начинается, и до него не досыпают.
+    let over = at.pass >= at.total || (r.lasts > 0 && start >= at.begun + r.lasts)
+    if over {
+        match r.kind {
+            .Times { .. } => return f.end_repeat(p, n, move at, false, .Res { res: StepRes { ok: true, answer_kept: true } })
+            .During { .. } => {
+                let capped = at.pass >= at.total
+                return f.end_repeat(p, n, move at, capped, .Res { res: StepRes { ok: true, answer_kept: true } })
+            }
+            .While { after: true, fail_on_limit, .. } => return f.loop_limit(p, n, move at, fail_on_limit)
+            _ => {}
+        }
+    } else if start > f.now {
+        at.stage = .Pausing
+        let d = f.within_cut(at.frame, start - f.now)
+        f.push(task, .Repeat { at: move at })
+        return f.pause(p, task, d)
+    }
+    if f.cut_now(at.frame) is .Some(res) { return f.end_repeat(p, n, move at, false, .Res { res: move res }) }
+    // Проходы, где всё пропущено, тоже отдают поток.
+    if at.stage == .Running && f.budget.streak >= TRANSITIONS_IN_A_ROW {
+        at.stage = .Pausing
+        f.push(task, .Repeat { at: move at })
+        return f.pause_before(p, task, 0)
+    }
+    at.local = f.new_frame(p, p.wfs[at.wf].root, .Some(at.frame))
+    if r.index is .Some(slot) { f.frames[at.local].ins[slot] = Val.num(at.pass.to_f64()) }
+    if r.kind is .While { condition, after: false, fail_on_limit } {
+        let holds = f.condition_holds(e, p, at.local, condition) catch { Fault { kind, code } => {
+            f.free_frame(at.local)
+            if kind == .Budget { return f.end_repeat(p, n, move at, false, .Err { fault: f.exhaust(code) }) }
+            return f.end_repeat(p, n, move at, false, f.program_failure(n, "condition_failed"))
+        } }
+        if !holds || over { f.free_frame(at.local) }
+        if !holds { return f.end_repeat(p, n, move at, false, .Res { res: StepRes { ok: true, answer_kept: true } }) }
+        if over { return f.loop_limit(p, n, move at, fail_on_limit) }
+    }
+    if r.kind is .During { cut: true } {
+        let end = at.begun + r.lasts
+        let outer = f.frames[at.local].cut
+        if !(outer is .Some(c) && c.0 <= end) { f.frames[at.local].cut = .Some((end, n.visit_at)) }
+    }
+    at.pass_begun = f.now
+    at.stage = .Running
+    f.fresh_rows(p, at.local)
+    let run = AttemptRun { wf: at.wf, node: at.node, frame: at.local, depth: at.depth }
+    f.push(task, .Repeat { at: move at })
+    f.push(task, .Attempt { at: move run })
+    .Some(.Go)
+}
+
+/// Условие конца не наступило за отведённые проходы или срок.
+priv fn Flow.loop_limit(mut f: Flow, p: Program, n: FlowNode, move at: RepeatRun, failed: bool) -> Option<FlowSignal> {
+    let sig = if failed { f.program_failure(n, "loop_limit") } else { FlowSignal.Res { res: StepRes { ok: true, answer_kept: true } } }
+    f.end_repeat(p, n, move at, true, move sig)
+}
+
+/// Выходы захода — в слоты узла; чего нет, сбрасывается.
+priv fn Flow.keep_slots(mut f: Flow, n: FlowNode, frame: u64, mut outputs: Obj) {
+    let base = f.frames[frame].over
+    for s in n.slots {
+        let v = if outputs.index(s.0) is .Some(i) {
+            // Внутри foreach выходы ещё понадобятся для items.
+            if n.foreach is .Some(_) && s.0 != "items" { outputs.vals[i].clone() } else { std.mem.replace<Val>(mut outputs.vals[i], Val.Undefined) }
+        } else { Val.Undefined }
+        f.frames[base].outs[s.1] = move v
+    }
+}
+
+/// Первое действие узла, чьи условия верны; исчерпанный `retry` не в счёт.
+priv fn Flow.next_act(mut f: Flow, e: Engine, p: Program, n: FlowNode, at: ControlledRun, success: bool) -> Option<u64> fails { Fault } {
+    let list = if success { n.on_success } else { n.on_failure }
+    for i in 0..list.len() {
+        let a = list[i]
+        if a.kind == .Retry && (at.retries.lookup_str(a.name) ?? 0) >= a.retry_limit { continue }
+        if f.criteria_hold(e, p, at.frame, a.criteria)? { return .Some(i) }
+    }
+    .None
+}
+
+fn FlowNode.has_effects(n: FlowNode) -> bool { n.effects.len() > 0 || (n.request is .Some(r) && (r.effects.len() > 0 || r.message is .Some(_))) }
+
+/// Действия узла над состоянием; не удались — узел провален.
+priv fn Flow.node_effects(mut f: Flow, e: Engine, p: Program, n: FlowNode, frame: u64, mut res: StepRes) {
+    let why = ""
+    if n.request is .Some(r) { f.apply_effects(e, p, frame, r.effects, res.ok, res.refused) catch { Fault { code, .. } => { why = move code } } }
+    if why.is_empty() { f.apply_effects(e, p, frame, n.effects, res.ok, res.refused) catch { Fault { code, .. } => { why = move code } } }
+    if n.request is .Some(r) { f.say_message(e, p, frame, r) }
+    if why.is_empty() || !res.ok { return }
+    res.ok = false
+    res.business = true
+    res.code = move why
+    res.breaking = n.id.clone()
+}
+
+pub fn Flow.on_controlled(mut f: Flow, e: Engine, p: Program, task: u64, move at: ControlledRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    match move sig {
+        .Err { fault } => return .Some(.Err { fault: move fault })
+        .Woke { fault } => {
+            if move fault is .Some(x) { return .Some(.Err { fault: move x }) }
+            if at.stage is .Pausing { success, act } {
+                let a = if success { n.on_success[act] } else { n.on_failure[act] }
+                let frame = at.frame
+                let depth = at.depth
+                match a.target {
+                    .Same => {}
+                    .Workflow { wf } => {
+                        at.stage = .Recovering
+                        f.push(task, .Controlled { at: move at })
+                        return f.call(e, p, task, frame, wf, a.args, depth)
+                    }
+                    .Step { node } => {
+                        if depth + 1 >= p.limits.max_depth { return .Some(.Err { fault: f.exhaust("workflow_depth_exhausted") }) }
+                        let run = NodeRun { wf: at.wf, node, frame, depth: depth + 1 }
+                        at.stage = .Recovering
+                        f.push(task, .Controlled { at: move at })
+                        f.push(task, .Node { at: move run })
+                        return .Some(.Go)
+                    }
+                    .Loop { .. } | .Unknown => return .Some(.Err { fault: exec_fault("workflow_invalid_destination") })
+                }
+            }
+        }
+        .Res { res } => {
+            // У цикла удачный проход свои действия уже выполнил.
+            if at.stage != .Recovering && n.has_effects() && res.move_to == .Next && !(n.repeat is .Some(_) && res.ok) {
+                // Попытка, после которой будет `retry`, — не последняя.
+                let again = false
+                if !res.refused {
+                    let k = f.next_act(e, p, n, at, res.ok) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+                    if k is .Some(i) { again = (if res.ok { n.on_success[i].kind } else { n.on_failure[i].kind }) == .Retry }
+                }
+                if !again { f.node_effects(e, p, n, at.frame, mut res) }
+            }
+            if at.stage != .Recovering { f.set_fate(at.frame, n, if res.refused { .Refused } else if res.not_run { .NotRun } else if res.ok { .Ok } else { .Failed }) }
+            if at.stage == .Recovering {
+                if !res.ok || res.move_to != .Next { return .Some(.Res { res: move res }) }
+            } else {
+                // Объявленный отказ завершает итерацию: onFailure не запускается. Ход из блока идёт мимо его действий.
+                let looped = n.repeat is .Some(_)
+                if res.refused || res.move_to != .Next {
+                    if !looped { f.trace_end(p, at.wf, at.node, at.frame, res, res.fate()) }
+                    return .Some(.Res { res: move res })
+                }
+                let success = res.ok
+                let list = if success { n.on_success } else { n.on_failure }
+                let chosen = f.next_act(e, p, n, at, success) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+                let .Some(act) = chosen else {
+                    if !looped { f.trace_end(p, at.wf, at.node, at.frame, res, res.fate()) }
+                    return .Some(.Res { res: move res })
+                }
+                let a = list[act]
+                if f.start.traced { f.trace_end(p, at.wf, at.node, at.frame, res, res.fate(), .Some(p.traced_action(at.wf, a))) }
+                match a.kind {
+                    .End => { res.move_to = .End }
+                    .Stop => {
+                        if a.stop is .Some(s) { f.ask_stop(e, p, at, n, a.name, s) }
+                        res.move_to = .End
+                    }
+                    .Goto => {
+                        res.move_to = match a.target {
+                            .Step { node } => .Step { node }
+                            .Workflow { .. } => .Workflow { node: at.node, success, act }
+                            _ => .Bad
+                        }
+                    }
+                    .Retry => {
+                        at.retries.insert(a.name.clone(), (at.retries.lookup_str(a.name) ?? 0) + 1)
+                        at.stage = .Pausing { success, act }
+                        let frame = at.frame
+                        f.push(task, .Controlled { at: move at })
+                        return f.pause(p, task, f.within_cut(frame, seconds_ns(a.retry_after_seconds)))
+                    }
+                    .Break | .Continue => {
+                        // Действие решило, что делать с провалом: цикл кончается или идёт дальше как обычно.
+                        let .Loop { visit_at } = a.target else { return .Some(.Err { fault: exec_fault("workflow_invalid_destination") }) }
+                        res.ok = true
+                        res.business = false
+                        res.breaking = ""
+                        res.code = ""
+                        res.move_to = if a.kind == .Break { .Break { visit_at } } else { .Continue { visit_at } }
+                    }
+                    .Unknown => return .Some(.Err { fault: exec_fault("workflow_invalid_action") })
+                }
+                return .Some(.Res { res: move res })
+            }
+        }
+        _ => {}
+    }
+    if at.stage == .Attempting && n.repeat is .None { f.fresh_rows(p, at.frame) }
+    at.stage = .Attempting
+    let (wf, node, frame, depth) = (at.wf, at.node, at.frame, at.depth)
+    f.push(task, .Controlled { at: move at })
+    if n.repeat is .Some(_) { f.push(task, .Repeat { at: RepeatRun { wf, node, frame, depth } }) }
+    else { f.push(task, .Attempt { at: AttemptRun { wf, node, frame, depth } }) }
+    .Some(.Go)
+}
+
+/// Причина, которую не удалось прочесть, — имя действия.
+priv fn Flow.ask_stop(mut f: Flow, e: Engine, p: Program, at: ControlledRun, n: FlowNode, action: str, s: FlowStop) {
+    if s.mode == .User { f.user_leaves = true; return }
+    let v = f.eval(e, p, at.frame, s.reason) catch { _ => Val.Undefined }
+    let text = if v.as_str() is .Some(t) { t.to_owned() } else if v.is_absent() { "" } else { v.json() }
+    let reason = stop_reason(e.redactor.text(text))
+    f.out.push(.StopRun { call: StopCall {
+        workflow: p.wfs[p.wfs[at.wf].root].id.clone(), step: n.id.clone(), action: action.clone(), mode: s.mode, after: s.after, inconclusive: s.inconclusive,
+        reason: if reason == "" { action.clone() } else { reason },
+    } })
+}
+
+const STOP_REASON_CHARS: u64 = 200
+/// Без управляющих знаков и не длиннее [[STOP_REASON_CHARS]].
+priv fn stop_reason(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c >= 0x20 && !(c >= 0x7f && c < 0xa0) { out.push(std.text.from_scalar(c)) } }
+    short_text(std.text.trim(out), STOP_REASON_CHARS)
+}
+
+pub fn Flow.on_attempt(mut f: Flow, e: Engine, p: Program, task: u64, move at: AttemptRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[at.wf].nodes[at.node]
+    match at.stage {
+        .Start => {
+            if f.cut_now(at.frame) is .Some(res) { return .Some(.Res { res: move res }) }
+            f.spend_transition(p) catch { Fault { kind, code } => return .Some(.Err { fault: Fault { kind, code } }) }
+            let base = f.frames[at.frame].base
+            f.frames[base].visits[n.visit_at] += 1
+            if f.frames[base].visits[n.visit_at] > n.max_visits { return .Some(.Err { fault: f.exhaust("workflow_visits_exhausted") }) }
+            at.stage = .Before
+            let d = f.within_cut(at.frame, seconds_ns(n.before_seconds))
+            f.push(task, .Attempt { at: move at })
+            f.pause_before(p, task, d)
+        }
+        .Before => {
+            if move sig is .Woke { fault: .Some(x) } { return .Some(.Err { fault: move x }) }
+            if n.before_seconds > 0.0 && f.cut_now(at.frame) is .Some(res) { return .Some(.Res { res: move res }) }
+            f.perform(e, p, task, n, move at)
+        }
+        .Performing => {
+            let res = StepRes {}
+            match move sig {
+                .Woke { fault } => {
+                    if move fault is .Some(x) { if x.is_budget() { return .Some(.Err { fault: move x }) } } else { res.ok = true }
+                    if res.ok && n.simulate is .Some(share) {
+                        f.count_node(p, at.wf, n, .Simulated, 1)
+                        if f.rng.float64() < share {
+                            res.ok = false
+                            f.count_node(p, at.wf, n, .SimulatedFailed, 1)
+                        } else {
+                            res.outputs = f.select_outputs(e, p, at.frame, n.outputs) catch { Fault { kind, code } => {
+                                if kind == .Budget { return .Some(.Err { fault: Fault { kind, code } }) }
+                                res.ok = false
+                                Obj.new()
+                            } }
+                        }
+                    }
+                }
+                .Err { fault } => if fault.is_budget() {
+                    if f.budget.fatal.is_empty() { f.budget.fatal = fault.code.clone() }
+                    return .Some(.Err { fault: move fault })
+                } else if p.guarded && value_missing(fault.code) {
+                    res.not_run = true
+                    res.code = "input_unavailable"
+                }
+                .Res { res: got } => {
+                    res = move got
+                    if n.lists().len() > 0 && res.ok && res.move_to == .Next {
+                        res.ok = f.criteria_hold(e, p, at.frame, n.criteria) catch { Fault { kind, code } => {
+                            if kind == .Budget { return .Some(.Err { fault: Fault { kind, code } }) }
+                            false
+                        } }
+                    }
+                    if n.kind == .Call {
+                        if f.finish_call(e, p, n, at.frame, mut res) is .Some(x) {
+                            if x.is_budget() { return .Some(.Err { fault: x.clone() }) }
+                            res = StepRes {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            f.settle(e, p, task, n, move at, move res)
+        }
+        .After => {
+            if move sig is .Woke { fault: .Some(x) } { return .Some(.Err { fault: move x }) }
+            // У цикла итог есть у каждого прохода; действия решает он весь.
+            if n.repeat is .Some(_) { f.trace_end(p, at.wf, at.node, at.frame, at.res, at.res.fate()) }
+            .Some(.Res { res: move at.res })
+        }
+    }
+}
+
+priv fn Flow.perform(mut f: Flow, e: Engine, p: Program, task: u64, n: FlowNode, move at: AttemptRun) -> Option<FlowSignal> {
+    let frame = at.frame
+    let depth = at.depth
+    let wf = at.wf
+    let node = at.node
+    at.stage = .Performing
+    f.push(task, .Attempt { at: move at })
+    match n.kind {
+        .Request => {
+            let .Some(r) = n.request else { return .Some(.Err { fault: exec_fault("workflow_invalid_node") }) }
+            let seed = r.name.clone()
+            if r.client is .Some(_) {
+                // Заход считается до паузы: у параллельных заходов засев тоже свой.
+                let visit = f.budget.paced.lookup_str(r.name) ?? 0
+                if visit > 0 { seed = "$seed#$visit" }
+                f.budget.paced.insert(r.name.clone(), visit + 1)
+            }
+            f.push(task, .Request { run: Box.new(RequestRun { wf, node, frame, seed: move seed }) })
+            .Some(.Go)
+        }
+        .Call => f.call(e, p, task, frame, n.callee, n.args, depth)
+        .Wait => {
+            let d = seconds_ns(n.seconds)
+            if n.pause is .Some(s) {
+                let step = "${p.wfs[p.wfs[wf].root].id}/${n.id}"
+                let visit = f.budget.paced.lookup_str(step) ?? 0
+                f.budget.paced.insert(step.clone(), visit + 1)
+                if visit > 0 { step = "$step#$visit" }
+                d = f.shaped_pause(e, p, wf, node, frame, step, "pause", s) ?? return .Some(pause_invalid(n.id))
+            }
+            f.pause(p, task, f.within_cut(frame, d))
+        }
+        .Gather { point } => f.gather(p, task, point)
+        .Set => .Some(.Res { res: StepRes { ok: true } })
+        .Block { wf: inner } => f.enter_block(p, task, inner, (wf, node), frame, depth)
+        .Choose => {
+            let step = "${p.wfs[p.wfs[wf].root].id}/${n.id}"
+            let visit = f.budget.paced.lookup_str(step) ?? 0
+            f.budget.paced.insert(step.clone(), visit + 1)
+            let sum: u64 = 0
+            for b in n.branches { sum += b.weight }
+            let at = if n.rotate || n.cycle { (f.turn(n.by_user) + visit) % sum }
+                else { std.num.min((sample_unit(f.seed_parts(e, p, step, "choose", visit)) * sum.to_f64()).to_u64(), sum - 1) }
+            let chosen = if f.forced_branch(e, p, wf, node) is .Some(b) { b } else if n.rotate { rotated(n.branches, sum, at) } else { weighted(n.branches, at) }
+            f.out.push(.NodeCount { workflow: p.wfs[p.wfs[wf].root].id.clone(), step: n.branches[chosen].name.clone(), what: .Passes, n: 1 })
+            f.enter_block(p, task, n.branches[chosen].wf, (wf, node), frame, depth)
+        }
+        .Background { .. } => .Some(f.start_side(task, wf, node, n, frame, depth))
+        .StopBackground { visit_at } => {
+            for k in 0..f.sides.len() { if f.sides[k].live && f.sides[k].visit_at == visit_at && f.sides[k].base == f.frames[frame].base { f.halt_side(k) } }
+            .Some(.Res { res: StepRes { ok: true } })
+        }
+        .Unknown => .Some(.Err { fault: exec_fault("workflow_invalid_node") })
+    }
+}
+
+/// Ветка, на чей отрезок весов попало `at`.
+fn weighted(branches: Vec<FlowBranch>, at: u64) -> u64 {
+    let left = at
+    for i in 0..branches.len() {
+        if left < branches[i].weight { return i }
+        left -= branches[i].weight
+    }
+    branches.len() - 1
+}
+
+/// Ветка места `at`: первая разложена по кругу ровно, остальные так же делят оставшиеся места. Любые `sum` мест подряд
+/// дают точные доли.
+fn rotated(branches: Vec<FlowBranch>, sum: u64, at: u64) -> u64 {
+    let place = at
+    let rest = sum
+    for i in 0..branches.len() {
+        let w = branches[i].weight
+        if w == 0 { continue }
+        let before = place * w / rest
+        if (place + 1) * w / rest > before { return i }
+        place -= before
+        rest -= w
+    }
+    branches.len() - 1
+}
+
+/// Критерии и выходы узла вызова читают выходы вызванного как `$outputs`.
+priv fn Flow.finish_call(mut f: Flow, e: Engine, p: Program, n: FlowNode, frame: u64, mut res: StepRes) -> Option<Fault> {
+    let got = std.mem.replace<Obj>(mut res.outputs, Obj.new())
+    if !res.ok { return .None }
+    f.frames[frame].current = move got
+    let out: Option<Fault> = .None
+    res.ok = f.criteria_hold(e, p, frame, n.criteria) catch { Fault { kind, code } => { out = .Some(Fault { kind, code }); false } }
+    if out is .None {
+        res.outputs = f.select_outputs(e, p, frame, n.outputs) catch { Fault { kind, code } => { out = .Some(Fault { kind, code }); Obj.new() } }
+    }
+    f.frames[frame].current = Obj.new()
+    out
+}
+
+/// Итог попытки: учёт выходов, слоты, ответ кадра и пауза.
+/// Свои значения шага: каждое видит выходы шага и прежние значения.
+priv fn Flow.set_values(mut f: Flow, e: Engine, p: Program, n: FlowNode, frame: u64, mut res: StepRes) fails { Fault } {
+    let base = f.frames[frame].over
+    for x in n.sets {
+        let v = f.eval(e, p, frame, x.2)?
+        if v.is_undefined() { fail plain_fault("output_unavailable") }
+        let one = Obj.new()
+        one.set(x.0, v.clone())
+        f.charge(p, one)?
+        if n.foreach is .Some(_) { res.outputs.set(x.0, v.clone()) }
+        f.frames[base].outs[x.1] = move v
+    }
+}
+
+priv fn Flow.settle(mut f: Flow, e: Engine, p: Program, task: u64, n: FlowNode, move at: AttemptRun, move res: StepRes) -> Option<FlowSignal> {
+    f.charge(p, res.outputs) catch { Fault { kind, code } => {
+        if kind == .Budget { return .Some(.Err { fault: Fault { kind, code } }) }
+        res = StepRes {}
+    } }
+    if !res.ok && n.request is .Some(r) { res.breaking = r.name.clone() }
+    else if !res.ok && res.breaking.is_empty() { res.business = true }
+    // Блок уже оставил в кадре последний ответ своих шагов, а спутник и пауза ответа не касаются.
+    if n.lists().len() == 0 && !(n.kind is .StopBackground { .. } | .Set) && n.pause is .None {
+        f.frames[at.frame].answer = res.take_answer()
+        f.frames[at.frame].answered = true
+    }
+    res.answer_kept = true
+    f.keep_slots(n, at.frame, mut res.outputs)
+    if n.sets.len() > 0 && res.ok && res.move_to == .Next {
+        f.set_values(e, p, n, at.frame, mut res) catch { Fault { kind, code } => {
+            if kind == .Budget { return .Some(.Err { fault: Fault { kind, code } }) }
+            res.ok = false
+            res.business = true
+            res.code = move code
+            res.breaking = n.id.clone()
+        } }
+    }
+    at.res = move res
+    at.stage = .After
+    let d = f.within_cut(at.frame, seconds_ns(n.after_seconds))
+    f.push(task, .Attempt { at: move at })
+    f.pause(p, task, d)
+}

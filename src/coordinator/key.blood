@@ -1,0 +1,124 @@
+/// Код прогона на своих машинах: отпечаток сертификата координатора и секрет входа. Ключ и сертификат живут один прогон.
+namespace loadgen
+
+const CODE_TLS: str = "clj1"
+const CODE_PLAIN: str = "clp1"
+const KEY_SCHEMA: str = "capacitylab.coordinator-key/1"
+const SECRET_BYTES: u64 = 16
+/// Случайных байт на ключ, номер сертификата и секрет.
+const KEY_RANDOM: u64 = 32 + 16 + SECRET_BYTES
+const CERT_DAYS: i64 = 30
+
+/// Код глазами части; печатать нельзя.
+pub struct RunCode {
+    /// Пусто — канал без TLS.
+    pub pin: Vec<u8> = [],
+    pub secret: str,
+}
+
+pub struct CoordinatorKey {
+    pub key: [u8; 32],
+    pub cert: Vec<u8>,
+    pub secret: str,
+}
+
+fn b64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+pub fn RunCode.parse(text: str) -> RunCode fails { UsageError } {
+    let bad = UsageError { detail: "code-file: not a code of `coordinate`" }
+    let part = text.trim().split(".")
+    if part.len() == 2 && part[0] == CODE_PLAIN && part[1] != "" { return RunCode { secret: part[1].clone() } }
+    if part.len() != 3 || part[0] != CODE_TLS || part[2] == "" { fail bad }
+    let pin = std.enc.base64_decode_vec(part[1], .UrlNoPad) catch { _ => fail bad }
+    if pin.len() != 32 { fail bad }
+    RunCode { pin, secret: part[2].clone() }
+}
+
+pub fn CoordinatorKey.code(k: CoordinatorKey, plain: bool) -> str {
+    if plain { return "$CODE_PLAIN.${k.secret}" }
+    "$CODE_TLS.${b64url(std.crypto.sha256(k.cert)[..])}.${k.secret}"
+}
+
+pub fn CoordinatorKey.generate(random: [u8], now_unix_s: i64) -> CoordinatorKey requires random.len() == KEY_RANDOM {
+    let key: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { key[i] = random[i] }
+    while !vtls.p256_scalar_valid(key) { key = std.crypto.sha256(key[..]) }
+    CoordinatorKey { key, cert: self_signed(key, random[32..48], now_unix_s), secret: b64url(random[48..KEY_RANDOM]) }
+}
+
+/// Файл `--identity`; права 0600 ставит пишущий.
+pub fn CoordinatorKey.file(k: CoordinatorKey) -> str {
+    "{\"schema\":\"$KEY_SCHEMA\",\"key\":\"${b64url(k.key[..])}\",\"cert\":\"${b64url(k.cert)}\",\"secret\":\"${k.secret}\"}\n"
+}
+
+pub fn CoordinatorKey.read(text: str) -> CoordinatorKey fails { UsageError } {
+    let bad = UsageError { detail: "identity: not a file of `coordinate-key`" }
+    let v = parse_val(text) catch { _ => fail bad }
+    let raw = std.enc.base64_decode_vec(row_text(v, "key"), .UrlNoPad) catch { _ => fail bad }
+    let cert = std.enc.base64_decode_vec(row_text(v, "cert"), .UrlNoPad) catch { _ => fail bad }
+    if row_text(v, "schema") != KEY_SCHEMA || raw.len() != 32 || cert.len() == 0 || row_text(v, "secret") == "" { fail bad }
+    let key: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { key[i] = raw[i] }
+    CoordinatorKey { key, cert, secret: row_text(v, "secret") }
+}
+
+/// Сравнение, чьё время не зависит от места расхождения.
+fn same_secret(a: str, b: str) -> bool {
+    let (x, y) = (std.crypto.sha256(std.bytes.of_str(a)), std.crypto.sha256(std.bytes.of_str(b)))
+    let diff: u8 = 0
+    for i: u64 in 0..32 { diff = diff | (x[i] ^ y[i]) }
+    diff == 0
+}
+
+// --- Самоподписанный сертификат P-256 без расширений: имя и срок никто не судит, их заменяет отпечаток.
+
+priv fn self_signed(key: [u8; 32], serial_random: [u8], now_unix_s: i64) -> Vec<u8> {
+    let algorithm = der_value(0x30, [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
+    let serial = serial_random.to_vec()
+    serial[0] = (serial[0] & 0x7f) | 0x40
+    let name = der_value(0x30, der_value(0x31, der_value(0x30, der_parts([der_value(0x06, [0x55, 0x04, 0x03]), der_value(0x0c, std.bytes.of_str("capacitylab coordinator"))]))))
+    let validity = der_value(0x30, der_parts([der_time(now_unix_s - 86_400), der_time(now_unix_s + CERT_DAYS * 86_400)]))
+    let bits: [u8; 66] = [0; 66]
+    vtls.p256_public_into(key, mut bits[1..66])
+    let kind = der_value(0x30, [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
+    let body = der_value(0x30, der_parts([
+        der_value(0xa0, [0x02, 0x01, 0x02]), der_value(0x02, serial), algorithm.clone(), name.clone(), validity, name,
+        der_value(0x30, der_parts([kind, der_value(0x03, bits[..])])),
+    ]))
+    let signature: Vec<u8> = [0]
+    signature.append_copy(vtls.ecdsa_p256_sign(key, std.crypto.sha256(body)))
+    der_value(0x30, der_parts([body.clone(), algorithm, der_value(0x03, signature)]))
+}
+
+/// Тег, длина, содержимое до 65 535 байт.
+priv fn der_value(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+    out.push_byte(tag)
+    if body.len() >= 0x100 {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len().to_u16())
+    } else {
+        if body.len() >= 0x80 { out.push_byte(0x81) }
+        out.push_byte(body.len().to_u8())
+    }
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn der_parts(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    out.into_vec()
+}
+
+/// UTCTime, до 2050 года.
+priv fn der_time(unix_s: i64) -> Vec<u8> {
+    let t = std.time.utc(std.time.Timestamp { ns: unix_s * 1_000_000_000 })
+    let text: Vec<u8> = []
+    for v in [t.date.year.to_u64() % 100, t.date.month.to_u64(), t.date.day.to_u64(), t.time.hour.to_u64(), t.time.minute.to_u64(), t.time.second.to_u64()] {
+        text.push('0' + (v / 10).to_u8())
+        text.push('0' + (v % 10).to_u8())
+    }
+    text.push('Z')
+    der_value(0x17, text)
+}

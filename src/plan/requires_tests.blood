@@ -1,0 +1,38 @@
+namespace loadgen
+
+priv fn requires_refusal(names: Vec<str>, known: Vec<str>) -> str {
+    if (try check_requires(names, known)) is .Err(e) { e.detail.clone() } else { "" }
+}
+
+priv fn plan_error(body: str) -> str {
+    if (try Plan.decode("{\"schema\":\"capacitylab.load-plan/1\"$body}")) is .Err(e) { e.detail.clone() } else { "" }
+}
+
+test "requires: a refusal names every missing capability and nothing else" {
+    let need: Vec<str> = ["http.redirects", "нет.такой"]
+    std.test.assert_eq("none", requires_refusal(need, []), "unsupported_capability: this engine ($ENGINE_VERSION) does not support: http.redirects, нет.такой")
+    std.test.assert_eq("one", requires_refusal(need, ["http.redirects"]), "unsupported_capability: this engine ($ENGINE_VERSION) does not support: нет.такой")
+    std.test.assert_eq("all", requires_refusal(need, need), "")
+}
+
+test "requires: sorted, no repeats, bounded" {
+    assert requires_refusal(["b", "a"], ["a", "b"]).contains("sorted")
+    assert requires_refusal(["a", "a"], ["a"]).contains("sorted")
+    let many: Vec<str> = []
+    for i in 1000..1129 { many.push("c$i") }
+    assert requires_refusal(many, many).contains("at most 128")
+}
+
+test "requires: judged before the unknown field that needs it; absent and empty change nothing" {
+    let p = plan_error(",\"requires\":[\"нет.такой\"],\"newField\":1")
+    assert p.starts_with("unsupported_capability: ") && p.contains("нет.такой")
+    std.test.assert_eq("empty", plan_error(",\"requires\":[]"), "")
+    std.test.assert_eq("absent", plan_error(""), "")
+    assert plan_error(",\"requires\":\"x\"").contains("must be a list")
+}
+
+test "capabilities: sorted and without repeats" {
+    let own = engine_capabilities()
+    for i in 1..own.len() { assert own[i - 1] < own[i] }
+    assert capabilities_report().starts_with("{\"version\":\"$ENGINE_VERSION\",\"capabilities\":[")
+}

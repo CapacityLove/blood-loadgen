@@ -1,0 +1,52 @@
+namespace loadgen
+
+priv fn hold_num_of(v: Val, key: str) -> f64 { if v.field(key) is .Some(x) && x.as_num() is .Some(n) { n } else { 0.0 } }
+priv fn hold_flag_of(v: Val, key: str) -> bool { v.field(key) is .Some(x) && x.as_bool() is .Some(b) && b }
+priv fn hold_text_of(v: Val, key: str) -> str { if v.field(key) is .Some(x) && x.as_str() is .Some(s) { s.to_owned() } else { "" } }
+priv fn hold_rows_of(v: Val, key: str) -> Vec<Val> { if v.field(key) is .Some(x) && x.as_list() is .Some(l) { l.to_vec() } else { [] } }
+
+priv fn hold_windows_of(v: Val) -> Vec<HoldWindow> {
+    hold_rows_of(v, "windows").map { w =>
+        HoldWindow { p95: hold_num_of(w, "p95Ms") * 1000.0, rps: hold_num_of(w, "rps"), in_flight_avg: hold_num_of(w, "inFlightAvg") }
+    }
+}
+
+test "hold: early-unstable.json" {
+    provide { std.sys.Host } {
+        let cases = hold_rows_of(parse_val(std.sys.Fs.read_text("testdata/golden/early-unstable.json")?)?, "cases")
+        assert cases.len() > 0
+        for c in cases {
+            let kind = hold_text_of(c, "kind")
+            assert kind == "queue_runaway" || kind == "live_thrashing"
+            let got = if kind == "queue_runaway" {
+                queue_runaway(hold_windows_of(c), hold_num_of(c, "floorMs"))
+            } else {
+                let seconds = hold_rows_of(c, "seconds").map { s =>
+                    HoldSecond { sent: hold_num_of(s, "sent"), answered: hold_num_of(s, "answered"), in_flight_avg: hold_num_of(s, "inFlightAvg"), invalid: hold_num_of(s, "invalid") != 0.0 }
+                }
+                let .Some(o) = c.field("options") else { continue }
+                let transition = hold_num_of(o, "holdTransitionS")
+                live_thrashing(seconds, ThrashOptions {
+                    hold_min_s: hold_num_of(o, "holdMinS"),
+                    transition_s: if transition == 0.0 { 5.0 } else { transition },
+                    max_pause_s: hold_num_of(o, "maxLoadWorkflowPauseS"),
+                    slo_latency_s: hold_num_of(o, "sloLatencyMaxS"),
+                    long_lived: hold_flag_of(o, "hasStream") || hold_flag_of(o, "hasWebsocket"),
+                    elapsed_s: hold_num_of(o, "elapsedS"),
+                    has_answer: hold_flag_of(o, "hasAnswer"),
+                })
+            }
+            std.test.assert_eq(hold_text_of(c, "name"), got, hold_flag_of(c, "expect"))
+        }
+    }
+}
+
+test "hold: queue-buildup.json" {
+    provide { std.sys.Host } {
+        let cases = hold_rows_of(parse_val(std.sys.Fs.read_text("testdata/golden/queue-buildup.json")?)?, "cases")
+        assert cases.len() > 0
+        for c in cases {
+            std.test.assert_eq(hold_text_of(c, "name"), queue_buildup("s1", hold_windows_of(c), hold_num_of(c, "floorMs") * 1000.0) is .Some(_), hold_flag_of(c, "expect"))
+        }
+    }
+}

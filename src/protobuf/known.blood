@@ -1,0 +1,324 @@
+/// Известные типы `google.protobuf.*`: их JSON — не объект полей, а своя запись (правила protojson). Описание в схеме им
+/// не нужно, движок узнаёт их по полному имени.
+namespace loadgen
+
+const KNOWN_PREFIX: str = "google.protobuf."
+const DURATION_MAX_SECONDS: i64 = 315_576_000_000
+/// 0001-01-01 и 9999-12-31T23:59:59 от 1970 года.
+const TIMESTAMP_MIN_SECONDS: i64 = -62_135_596_800
+const TIMESTAMP_MAX_SECONDS: i64 = 253_402_300_799
+/// Дней в 400 годах.
+const ERA_DAYS: i64 = 146_097
+
+@derive(Copy, Eq)
+pub enum KnownType { Timestamp, Duration, Struct, Value, ListValue, FieldMask, Any, Empty, Wrapper { kind: ProtobufKind } }
+
+pub fn known_type(name: str) -> Option<KnownType> {
+    if !name.starts_with(KNOWN_PREFIX) { return .None }
+    .Some(match name[KNOWN_PREFIX.len()..] {
+        "Timestamp" => .Timestamp
+        "Duration" => .Duration
+        "Struct" => .Struct
+        "Value" => .Value
+        "ListValue" => .ListValue
+        "FieldMask" => .FieldMask
+        "Any" => .Any
+        "Empty" => .Empty
+        "DoubleValue" => .Wrapper { kind: .Double }
+        "FloatValue" => .Wrapper { kind: .Float }
+        "Int64Value" => .Wrapper { kind: .Int64 }
+        "UInt64Value" => .Wrapper { kind: .Uint64 }
+        "Int32Value" => .Wrapper { kind: .Int32 }
+        "UInt32Value" => .Wrapper { kind: .Uint32 }
+        "BoolValue" => .Wrapper { kind: .Bool }
+        "StringValue" => .Wrapper { kind: .String }
+        "BytesValue" => .Wrapper { kind: .Bytes }
+        _ => return .None
+    })
+}
+
+priv fn plain_field(name: str, number: u64, kind: ProtobufKind) -> ProtobufField {
+    ProtobufField { name: name.clone(), number, kind, repeated: false, packed: false, optional: false, map: false, required: false, link: "", oneof: "", camel: name.clone() }
+}
+
+priv fn known_bad(name: str, v: Val) -> ProtobufError { ProtobufError { detail: "takes $name, not ${v.json()}", nested: true } }
+
+// ---- кодирование ----
+
+fn ProtobufSchema.encode_known(s: ProtobufSchema, mut out: std.bytes.Bytes, k: KnownType, v: Val, depth: u64) fails { ProtobufError } {
+    match k {
+        .Timestamp => {
+            let .Some(t) = timestamp_of(v.as_str() ?? "") else { fail known_bad("google.protobuf.Timestamp", v) }
+            put_moment(mut out, t.0, t.1)
+        }
+        .Duration => {
+            let .Some(t) = duration_of(v.as_str() ?? "") else { fail known_bad("google.protobuf.Duration", v) }
+            put_moment(mut out, t.0, t.1)
+        }
+        .Wrapper { kind } => {
+            let f = plain_field("value", 1, kind)
+            if s.is_zero(f, v) && !(v is .Str { value } && value.is_empty() && kind != .String && kind != .Bytes) { return }
+            let own = std.bytes.Bytes.new()
+            s.put_value(mut own, f, v, depth) catch { e => fail ProtobufError { detail: e.detail, nested: true } }
+            put_varint(mut out, 8 | kind.wire())
+            out.push_bytes(own)
+        }
+        .Empty => if !(v is .Obj { value: o } && o.len() == 0) { fail known_bad("google.protobuf.Empty", v) }
+        .Struct => {
+            let .Obj { value: o } = v else { fail known_bad("google.protobuf.Struct", v) }
+            for k in sorted_keys(o) {
+                let entry = std.bytes.Bytes.new()
+                put_varint(mut entry, 10)
+                put_sized(mut entry, o.keys[k])
+                let value = std.bytes.Bytes.new()
+                s.encode_known(mut value, .Value, o.vals[k], deeper(depth)?)?
+                put_varint(mut entry, 18)
+                put_sized(mut entry, value)
+                put_varint(mut out, 10)
+                put_sized(mut out, entry)
+            }
+        }
+        .ListValue => {
+            let .List { items } = v else { fail known_bad("google.protobuf.ListValue", v) }
+            for x in items {
+                let value = std.bytes.Bytes.new()
+                s.encode_known(mut value, .Value, x, deeper(depth)?)?
+                put_varint(mut out, 10)
+                put_sized(mut out, value)
+            }
+        }
+        .Value => match v {
+            .Null | .Undefined => { out.push_byte(8); out.push_byte(0) }
+            .Num { value } => {
+                if !std.f64.is_finite(value) { fail known_bad("google.protobuf.Value", v) }
+                out.push_byte(17)
+                out.push_u64_le(std.f64.to_bits(value))
+            }
+            .Str { value } => { out.push_byte(26); put_sized(mut out, value) }
+            .Bool { value } => { out.push_byte(32); out.push_byte(if value { 1 } else { 0 }) }
+            .Obj { .. } | .List { .. } => {
+                let inner = std.bytes.Bytes.new()
+                s.encode_known(mut inner, if v is .Obj { .. } { .Struct } else { .ListValue }, v, deeper(depth)?)?
+                out.push_byte(if v is .Obj { .. } { 42 } else { 50 })
+                put_sized(mut out, inner)
+            }
+        }
+        .FieldMask => {
+            let .Str { value } = v else { fail known_bad("google.protobuf.FieldMask", v) }
+            for path in value.split(",") {
+                if path.is_empty() { continue }
+                let snake = ""
+                for i in 0..path.len() {
+                    let c = path.byte(i)
+                    if c == '_' { fail known_bad("google.protobuf.FieldMask", v) }
+                    if c >= 'A' && c <= 'Z' { snake.push_byte('_'); snake.push_byte((c + 32) & 127) } else { snake.push(path[i..i + 1]) }
+                }
+                put_varint(mut out, 10)
+                put_sized(mut out, snake)
+            }
+        }
+        .Any => {
+            let .Obj { value: o } = v else { fail known_bad("google.protobuf.Any", v) }
+            if o.len() == 0 { return }
+            let url = text_field(v, "@type")
+            if url.is_empty() { fail known_bad("google.protobuf.Any with @type", v) }
+            let name = any_name(url)
+            let inner = std.bytes.Bytes.new()
+            if known_type(name) is .Some(own) { s.encode_known(mut inner, own, o.get("value") ?? Val.Null, deeper(depth)?)? } else {
+                if !s.messages.contains(name) { fail ProtobufError { detail: "takes google.protobuf.Any of a message of the schema, not $url", nested: true } }
+                let rest = Obj.new()
+                for i in 0..o.len() { if o.keys[i] != "@type" { rest.set(o.keys[i], o.vals[i].clone()) } }
+                s.encode_at(mut inner, name, Val.object(move rest), deeper(depth)?)?
+            }
+            put_varint(mut out, 10)
+            put_sized(mut out, url)
+            if inner.len() > 0 {
+                put_varint(mut out, 18)
+                put_sized(mut out, inner)
+            }
+        }
+    }
+}
+
+priv fn any_name(url: str) -> str { url[(url.rfind("/") ?? return url.clone()) + 1..].clone() }
+
+fn deeper(depth: u64) -> u64 fails { ProtobufError } {
+    if depth >= PROTOBUF_MAX_DEPTH { fail ProtobufError { detail: "is nested too deep", nested: true } }
+    depth + 1
+}
+
+/// Места ключей по возрастанию: одинаковый объект даёт одинаковые байты.
+priv fn sorted_keys(o: Obj) -> Vec<u64> {
+    let at: Vec<u64> = [ i for i in 0..o.len() ]
+    at.sort_by { (a: u64, b: u64) -> Ordering => o.keys[a].cmp(o.keys[b]) }
+    at
+}
+
+/// Секунды и наносекунды одного знака; нули не пишутся.
+priv fn put_moment(mut out: std.bytes.Bytes, seconds: i64, nanos: i64) {
+    if seconds != 0 { out.push_byte(8); put_varint(mut out, seconds.to_u64()) }
+    if nanos != 0 { out.push_byte(16); put_varint(mut out, nanos.to_u64()) }
+}
+
+/// RFC 3339 с годами 0001–9999. Разбор std держит время в наносекундах i64 (1677–2262), поэтому год сдвигается на целые 400 лет.
+priv fn timestamp_of(text: str) -> Option<(i64, i64)> {
+    if text.len() < 20 { return .None }
+    let year = std.num.parse_u64(text[0..4]) catch { _ => return .None }
+    if year == 0 { return .None }
+    let near = 1700 + (year + 300) % 400
+    let t = std.time.parse_rfc3339("$near${text[4..]}") catch { _ => return .None }
+    let nanos = floor_rest(t.ns, 1_000_000_000)
+    let eras = (year.to_i64() - near.to_i64()) / 400
+    let seconds = (t.ns - nanos) / 1_000_000_000 + eras * ERA_DAYS * 86_400
+    if seconds < TIMESTAMP_MIN_SECONDS || seconds > TIMESTAMP_MAX_SECONDS { return .None }
+    // Больше девяти знаков std обрезает молча, а protojson отвергает.
+    if find_at(text, ".", 0) is .Some(dot) {
+        let digits: u64 = 0
+        while dot + 1 + digits < text.len() && std.text.is_ascii_digit(text.byte(dot + 1 + digits)) { digits += 1 }
+        if digits > 9 { return .None }
+    }
+    .Some((seconds, nanos))
+}
+
+/// `-1.5s`: до девяти знаков дроби.
+priv fn duration_of(text: str) -> Option<(i64, i64)> {
+    if !text.ends_with("s") { return .None }
+    let negative = text.starts_with("-")
+    let body = text[(if negative { 1 } else { 0 })..text.len() - 1]
+    let dot = find_at(body, ".", 0)
+    let whole = body[0..dot ?? body.len()]
+    let part = if dot is .Some(at) { body[at + 1..].clone() } else { "0" }
+    if whole.is_empty() || part.is_empty() || part.len() > 9 { return .None }
+    for i in 0..whole.len() { if !std.text.is_ascii_digit(whole.byte(i)) { return .None } }
+    for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return .None } }
+    let seconds = (std.num.parse_u64(whole) catch { _ => return .None })
+    if seconds > DURATION_MAX_SECONDS.to_u64() { return .None }
+    let nanos = (std.num.parse_u64("$part${"0".repeat(9 - part.len())}") catch { _ => return .None }).to_i64()
+    if seconds == DURATION_MAX_SECONDS.to_u64() && nanos > 0 { return .None }
+    .Some(if negative { (0 - seconds.to_i64(), 0 - nanos) } else { (seconds.to_i64(), nanos) })
+}
+
+// ---- раскодирование ----
+
+fn ProtobufSchema.decode_known(s: ProtobufSchema, k: KnownType, b: [u8], depth: u64) -> Val fails { ProtobufError } {
+    match k {
+        .Timestamp | .Duration => {
+            let seconds: i64 = 0
+            let nanos: i64 = 0
+            each_known(b) { number, raw =>
+                if number == 1 { seconds = raw.bits.to_i64() }
+                if number == 2 { nanos = raw.bits.to_i32().to_i64() }
+            }?
+            let text = if k is .Timestamp { timestamp_text(seconds, nanos) } else { duration_text(seconds, nanos) }
+            Val.Str { value: text ?? fail protobuf_bad("a ${if k is .Timestamp { "Timestamp" } else { "Duration" }} is out of range") }
+        }
+        .Wrapper { kind } => {
+            let f = plain_field("value", 1, kind)
+            let last: Option<ProtobufRaw> = .None
+            each_known(b) { number, raw => if number == 1 { last = .Some(raw) } }?
+            if last is .Some(raw) { s.scalar(f, b, raw)? } else { s.zero(f) }
+        }
+        .Empty => Val.object(Obj.new())
+        .Struct => {
+            let entries: Vec<ProtobufRaw> = []
+            each_known(b) { number, raw => if number == 1 { entries.push(raw) } }?
+            let out = Obj.new()
+            for e in entries {
+                let pair = b[e.from..e.to]
+                let key = ProtobufRaw { bits: 0, from: 0, to: 0 }
+                let value = key
+                each_known(pair) { number, raw =>
+                    if number == 1 { key = raw }
+                    if number == 2 { value = raw }
+                }?
+                out.set(std.text.from_utf8_slice(pair[key.from..key.to]) catch { _ => fail protobuf_bad("a Struct key is not UTF-8") }, s.decode_known(.Value, pair[value.from..value.to], deeper(depth)?)?)
+            }
+            Val.object(move out)
+        }
+        .ListValue => {
+            let items: Vec<ProtobufRaw> = []
+            each_known(b) { number, raw => if number == 1 { items.push(raw) } }?
+            let out: Vec<Val> = []
+            for x in items { out.push(s.decode_known(.Value, b[x.from..x.to], deeper(depth)?)?) }
+            Val.List { items: move out }
+        }
+        .Value => {
+            let last: (u64, ProtobufRaw) = (0, ProtobufRaw { bits: 0, from: 0, to: 0 })
+            each_known(b) { number, raw => if number >= 1 && number <= 6 { last = (number, raw) } }?
+            let raw = last.1
+            match last.0 {
+                2 => protobuf_float(std.f64.from_bits(raw.bits))
+                3 => s.scalar(plain_field("string_value", 3, .String), b, raw)?
+                4 => Val.boolean(raw.bits != 0)
+                5 => s.decode_known(.Struct, b[raw.from..raw.to], deeper(depth)?)?
+                6 => s.decode_known(.ListValue, b[raw.from..raw.to], deeper(depth)?)?
+                _ => Val.Null
+            }
+        }
+        .FieldMask => {
+            let paths: Vec<ProtobufRaw> = []
+            each_known(b) { number, raw => if number == 1 { paths.push(raw) } }?
+            let out: Vec<str> = []
+            for x in paths { out.push(camel_case(std.text.from_utf8_lossy(b[x.from..x.to]))) }
+            Val.Str { value: std.text.join(out, ",") }
+        }
+        .Any => {
+            let url = ""
+            let value: ProtobufRaw = ProtobufRaw { bits: 0, from: 0, to: 0 }
+            each_known(b) { number, raw =>
+                if number == 1 { url = std.text.from_utf8_lossy(b[raw.from..raw.to]) }
+                if number == 2 { value = raw }
+            }?
+            let out = Obj.new()
+            if url.is_empty() { return Val.object(move out) }
+            out.set("@type", Val.str(url))
+            let name = any_name(url)
+            let bytes = b[value.from..value.to]
+            if known_type(name) is .Some(own) { out.set("value", s.decode_known(own, bytes, deeper(depth)?)?) }
+            else if s.messages.contains(name) && s.decode_at(name, bytes, deeper(depth)?)? is .Obj { value: inner } {
+                for i in 0..inner.len() { out.set(inner.keys[i], inner.vals[i].clone()) }
+            } else {
+                // Чужой тип не раскодировать; байты видны, кадр цел.
+                out.set("value", Val.Str { value: std.enc.base64_str(bytes, .Standard) })
+            }
+            Val.object(move out)
+        }
+    }
+}
+
+/// Поля сообщения по очереди; группы пропускаются.
+priv fn each_known(b: [u8], f: (u64, ProtobufRaw) -> ()) fails { ProtobufError } {
+    let at: u64 = 0
+    while at < b.len() {
+        let key = protobuf_varint(b, mut at, "bad tag")?
+        if key & 7 == 3 { protobuf_skip_group(b, mut at, key >> 3, 0)?; continue }
+        f(key >> 3, protobuf_take(b, mut at, key & 7)?)
+    }
+}
+
+/// Остаток от деления вниз: у времени до 1970 года он тоже не меньше нуля.
+priv fn floor_rest(a: i64, by: i64) -> i64 { ((a % by) + by) % by }
+
+/// Дробь по три знака, как у protojson.
+priv fn fraction_text(nanos: u64) -> str {
+    if nanos == 0 { return "" }
+    let digits = "${1_000_000_000 + nanos}"[1..].clone()
+    let end: u64 = 9
+    while digits[end - 3..end] == "000" { end -= 3 }
+    ".${digits[0..end]}"
+}
+
+priv fn two(n: u64) -> str { "${100 + n}"[1..].clone() }
+
+priv fn timestamp_text(seconds: i64, nanos: i64) -> Option<str> {
+    if seconds < TIMESTAMP_MIN_SECONDS || seconds > TIMESTAMP_MAX_SECONDS || nanos < 0 || nanos > 999_999_999 { return .None }
+    let clock = floor_rest(seconds, 86_400).to_u64()
+    let day = std.time.civil_from_days((seconds - clock.to_i64()) / 86_400)
+    .Some("${day}T${two(clock / 3600)}:${two(clock / 60 % 60)}:${two(clock % 60)}${fraction_text(nanos.to_u64())}Z")
+}
+
+priv fn duration_text(seconds: i64, nanos: i64) -> Option<str> {
+    if seconds > DURATION_MAX_SECONDS || seconds < 0 - DURATION_MAX_SECONDS || nanos > 999_999_999 || nanos < -999_999_999 { return .None }
+    if (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) { return .None }
+    .Some("${if seconds < 0 || nanos < 0 { "-" } else { "" }}${seconds.unsigned_abs()}${fraction_text(nanos.unsigned_abs())}s")
+}

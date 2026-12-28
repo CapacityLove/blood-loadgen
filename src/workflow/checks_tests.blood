@@ -1,0 +1,207 @@
+/// Проверки шага: имена, отрицание, «хватит одной», предупреждения и их счёт.
+namespace loadgen
+
+fn checked_step(checks: str, more: str) -> Plan fails { BadPlan } { simple_plan(simple_step("\"checks\":[$checks]$more"), "")? }
+
+/// `прошла|провал|нет|пропуск` по порядку строк, затем строка-виновник и причина.
+fn marks_of(checks: str, status: u64, body: str) -> str fails { BadPlan } {
+    let r = run_main(checked_step(checks, "")?) { _c, _n => json_answer(status, body) }
+    let out = ""
+    for m in r.records[0].checks { out.push(match m.end { .Passed => "+", .Failed => "-", .Skipped => "s", .NotRun => "0" }) }
+    "$out ${if r.records[0].blamed is .Some(k) { "$k" } else { "." }} ${r.records[0].reason}"
+}
+
+test "checks: all run, the first failure is blamed" {
+    let two = "{\"kind\":\"text_contains\",\"expected\":\"bad\",\"not\":true,\"name\":\"no bad\"},{\"kind\":\"json_pointer_equals\",\"pointer\":\"/ok\",\"expected\":true}"
+    assert marks_of(two, 200, "{\"ok\":true}")? == "++ . "
+    assert marks_of(two, 200, "{\"ok\":false,\"x\":\"bad\"}")? == "-- 0 check"
+    assert marks_of(two, 200, "{\"ok\":1}")? == "+- 1 check"
+    // Статус виноват сам, проверки всё равно посчитаны; у отказа их нет.
+    assert marks_of(two, 500, "{\"x\":\"bad\"}")? == "-- . 500"
+    assert marks_of(two, 409, "{}")? == "00 . "
+    assert marks_of(two, 0, "")? == "00 . no_response"
+}
+
+test "checks: not turns only equal into unequal" {
+    let absent = "{\"kind\":\"json_pointer_equals\",\"pointer\":\"/a\",\"expected\":1,\"not\":true}"
+    assert marks_of(absent, 200, "{}")? == "+ . "
+    assert marks_of(absent, 200, "{\"a\":2}")? == "+ . "
+    assert marks_of(absent, 200, "{\"a\":1}")? == "- 0 check"
+    assert marks_of(absent, 200, "<html>")? == "- 0 check"
+}
+
+test "checks: any needs one, a warning keeps the request" {
+    let any = "{\"any\":[{\"kind\":\"text_contains\",\"expected\":\"paid\"},{\"kind\":\"text_contains\",\"expected\":\"wait\"}],\"name\":\"accepted\"}"
+    assert marks_of(any, 200, "wait")? == "+ . "
+    assert marks_of(any, 200, "none")? == "- 0 check"
+    // Ожидаемого одной ветки нет — провал ветки, а не всей проверки.
+    let absent = "{\"any\":[{\"kind\":\"json_pointer_equals\",\"pointer\":\"/a\",\"expected\":\"~response.body#/b\"},{\"kind\":\"text_contains\",\"expected\":\"wait\"}]}"
+    assert marks_of(absent, 200, "{\"c\":\"wait\"}")? == "+ . "
+    assert marks_of(absent, 200, "{}")? == "- 0 check"
+    let warn = "{\"kind\":\"text_contains\",\"expected\":\"zz\",\"severity\":\"warn\"},$any"
+    assert marks_of(warn, 200, "paid")? == "-+ . "
+    let r = run_main(checked_step(warn, ",\"outputs\":{\"id\":\"~response.body#/id\"}")?) { _c, _n => json_answer(200, "{\"id\":\"paid\"}") }
+    assert r.outcome.outcome == "completed" && !r.records[0].failed
+}
+
+fn plain_check(kind: str, move expected: Val, pointer: str, negate: bool) -> Check { Check { kind: kind.clone(), expected: move expected, pointer: pointer.clone(), negate } }
+
+test "checks: names" {
+    let r = Redactor.new(["secret-value"], [])
+    let list: Vec<Check> = [
+        plain_check("text_contains", Val.str("Техработы"), "", false), plain_check("text_contains", Val.str("Техработы"), "", true),
+        plain_check("json_pointer_equals", Val.str("x"), "/items/0/price", false), plain_check("json_pointer_equals", Val.str("y"), "/items/0/price", false),
+        plain_check("text_contains", Val.str("secret-value"), "", false),
+    ]
+    std.test.assert_eq("names", check_names(list, r), ["text_contains \"Техработы\"", "not text_contains \"Техработы\"", "/items/0/price", "/items/0/price (2)", "text_contains \"[redacted:12]\""])
+}
+
+test "checks: refused plans" {
+    assert (try checked_step("{\"kind\":\"text_contains\",\"expected\":\"a\",\"severity\":\"info\"}", "")) is .Err(_)
+    assert (try checked_step("{\"any\":[{\"kind\":\"text_contains\",\"expected\":\"a\",\"name\":\"n\"}]}", "")) is .Err(_)
+    let one = checked_step("{\"any\":[{\"kind\":\"text_contains\",\"expected\":\"a\"}]}", "")?
+    assert load_error(one).contains("any takes 2 to 10 checks")
+}
+
+/// Подробности провала: `имя|условие|ждали|получили|тип|почему|рядом`.
+fn detail_of(step: str, body: str) -> str fails { BadPlan } {
+    let whole = if step.contains("successCriteria") { "{\"stepId\":\"s\",\"operationId\":\"a\",$step}" } else { simple_step(step) }
+    let r = run_main(simple_plan(whole, "")?) { _c, _n => { let a = json_answer(200, body); a.explain = true; a } }
+    let d = r.records[0].detail.clone() ?? return "none"
+    "${d.name}|${d.condition}|${d.expected ?? "-"}|${d.actual ?? "-"}|${d.actual_type}|${d.why}|${d.near ?? "-"}"
+}
+
+test "checks: a failure tells what came instead" {
+    let price = "\"checks\":[{\"kind\":\"json_pointer_equals\",\"pointer\":\"/price\",\"expected\":990,\"name\":\"price\"}]"
+    std.test.assert_eq("type", detail_of(price, "{\"price\":\"990\"}")?, "price|==|990|\"990\"|string|not_equal|-")
+    std.test.assert_eq("null", detail_of(price, "{\"price\":null}")?, "price|==|990|null|null|not_equal|-")
+    std.test.assert_eq("empty", detail_of(price, "{\"price\":\"\"}")?, "price|==|990|\"\"|string|not_equal|-")
+    std.test.assert_eq("absent", detail_of(price, "{}")?, "price|==|990|-||not_found|-")
+    std.test.assert_eq("html", detail_of(price, "<html>")?, "price|==|990|-||unparsable|<html>")
+    std.test.assert_eq("fine", detail_of(price, "{\"price\":990}")?, "none")
+    std.test.assert_eq("secret", detail_of("\"checks\":[{\"kind\":\"json_pointer_equals\",\"pointer\":\"/token\",\"expected\":\"CANARY-7f3a91\"}]", "{\"token\":\"CANARY-000000\"}")?,
+        "/token|==|[redacted:13]|[redacted:13]|string|not_equal|-")
+}
+
+test "checks: the text around the difference" {
+    let body = "${"п".repeat(1500)}all is paid for${"x".repeat(500)}"
+    let got = detail_of("\"checks\":[{\"kind\":\"text_contains\",\"expected\":\"all is paid now\"}]", body)?
+    assert got.contains("all is paid for") && got.len() < 400
+    let down = detail_of("\"checks\":[{\"kind\":\"text_contains\",\"expected\":\"Down\",\"not\":true}]", "It is Down now")?
+    std.test.assert_eq("found", down, "not text_contains \"Down\"|not contains|\"Down\"|-||not_equal|It is Down now")
+    let leak = detail_of("\"checks\":[{\"kind\":\"text_contains\",\"expected\":\"zzz\"}]", "{\"password\":\"CANARY-7f3a91\",\"z\":1}")?
+    assert !leak.contains("CANARY") && leak.contains("[redacted:13]")
+}
+
+test "checks: criteria and outputs explain themselves" {
+    let criterion = "\"successCriteria\":[{\"left\":\"~response.body#/state\",\"op\":\"==\",\"right\":\"open\"}]"
+    std.test.assert_eq("criterion", detail_of(criterion, "{\"state\":\"shut\"}")?, "$$response.body#/state == \"open\"|==|\"open\"|\"shut\"|string|not_equal|-")
+    std.test.assert_eq("output", detail_of("\"outputs\":{\"id\":\"~response.body#/id\"}", "{}")?, "output:id|exists|-|-||not_found|-")
+    std.test.assert_eq("not json", detail_of("\"outputs\":{\"id\":\"~response.body#/id\"}", "<p>")?, "output:id|exists|-|-||unparsable|<p>")
+}
+
+test "checks: a regex, a condition and an expected value" {
+    let number = "{\"kind\":\"text_matches\",\"pattern\":\"Заказ №[0-9]{6}\"}"
+    assert marks_of(number, 200, "Ваш Заказ №123456")? == "+ . "
+    assert marks_of(number, 200, "Ваш Заказ №12345")? == "- 0 check"
+    let full = "{\"kind\":\"text_matches\",\"pattern\":\"^[0-9]+~\",\"mode\":\"full\"}".replace("~", "$$")
+    assert marks_of(full, 200, "12a")? == "- 0 check"
+    assert marks_of(full, 200, "12")? == "+ . "
+    assert marks_of("{\"kind\":\"text_matches\",\"pattern\":\"A|AB\",\"mode\":\"full\"}", 200, "AB")? == "+ . "
+    let kind = "{\"kind\":\"text_matches\",\"on\":\"~response.header.content-type\",\"pattern\":\"JSON\",\"flags\":\"i\",\"mode\":\"search\"}"
+    assert marks_of(kind, 200, "x")? == "+ . "
+    assert marks_of("{\"kind\":\"text_matches\",\"on\":\"~response.header.location\",\"pattern\":\"a\"},{\"kind\":\"text_matches\",\"on\":\"~response.header.location\",\"pattern\":\"a\",\"not\":true}", 200, "x")? == "-+ 0 check"
+    let when = "{\"kind\":\"json_pointer_equals\",\"pointer\":\"/promo\",\"expected\":\"~response.body#/want\",\"when\":{\"kind\":\"expression\",\"tokens\":[{\"kind\":\"reference\",\"expression\":\"~response.body#/want\"},{\"kind\":\"literal\",\"value\":null},{\"kind\":\"operator\",\"op\":\"!=\"}]}}"
+    assert marks_of(when, 200, "{\"want\":\"a\",\"promo\":\"a\"}")? == "+ . "
+    assert marks_of(when, 200, "{\"want\":null}")? == "s . "
+    assert marks_of(when, 200, "{\"want\":\"1\",\"promo\":1}")? == "- 0 check"
+    // Нет ожидаемого — провал, а не «отсутствует = отсутствует».
+    let r = run_main(checked_step("{\"kind\":\"json_pointer_equals\",\"pointer\":\"/a\",\"expected\":\"~response.body#/b\",\"name\":\"n\"}", "")?) { _c, _n => json_answer(200, "{}") }
+    assert r.records[0].failed && r.outcome.fn_failures == [FnFailure { step: "s", place: "check:n", func: "expected", kind: "absent" }]
+    assert load_error(checked_step("{\"kind\":\"text_matches\",\"pattern\":\"(?=a)\"}", "")?).contains("check")
+}
+
+/// Исход проверок ответа с заданными заголовками и временем.
+fn marks_for(checks: str, answer: HttpAnswer) -> str fails { BadPlan } {
+    let r = run_main(checked_step(checks, "")?) { _c, _n => HttpAnswer { status: 200, header: answer.header.clone(), body: answer.body.clone(), bytes_in: answer.bytes_in, duration: answer.duration, first_byte: answer.first_byte, sums: if answer.bytes_in == answer.body.len() { sums_of(SUM_ALL, answer.body[..]) } else { [] } } }
+    let out = ""
+    for m in r.records[0].checks { out.push(if m.end == .Passed { "+" } else { "-" }) }
+    "$out ${r.records[0].reason}"
+}
+
+test "checks: time, size, type and cache" {
+    let slow = HttpAnswer { duration: 900_000_000, first_byte: 100_000_000, bytes_in: 1000, body: bytes_of("{\"a\":1}") }
+    assert marks_for("{\"kind\":\"duration\",\"maxMs\":800}", slow)? == "- too_slow"
+    assert marks_for("{\"kind\":\"duration\",\"maxMs\":800,\"phase\":\"first_byte\"}", slow)? == "+ "
+    assert marks_for("{\"kind\":\"duration\",\"maxMs\":900}", slow)? == "+ "
+    assert marks_for("{\"kind\":\"body_size\",\"min\":1000,\"max\":1000}", slow)? == "+ "
+    assert marks_for("{\"kind\":\"body_size\",\"min\":1001}", slow)? == "- check"
+    assert marks_for("{\"kind\":\"body_size\",\"equals\":999,\"size\":\"received\",\"not\":true}", slow)? == "+ "
+    let types: Vec<(str, str, str)> = [("application/problem+json; charset=utf-8", "json", "+ "), ("text/html", "json", "- check"), ("Text/HTML; charset=x", "text/html", "+ "), ("", "json", "- check")]
+    for t in types {
+        let a = HttpAnswer { header: if t.0.is_empty() { [] } else { [("Content-Type", t.0.clone())] }, body: bytes_of("{\"a\":1}") }
+        std.test.assert_eq(t.0, marks_for("{\"kind\":\"content_type\",\"expected\":\"${t.1}\"}", a)?, t.2)
+    }
+    assert marks_for("{\"kind\":\"content_type\",\"expected\":\"json\"}", HttpAnswer { header: [("Content-Type", "application/json")], body: bytes_of("<p>") })? == "- check"
+    let caches: Vec<(str, str)> = [("HIT", "+- check"), ("MISS", "-+ check"), ("EXPIRED", "-+ check"), ("REVALIDATED", "+- check"), ("", "-- check")]
+    for c in caches {
+        let a = HttpAnswer { header: if c.0.is_empty() { [] } else { [("CF-Cache-Status", c.0.clone())] }, body: bytes_of("x") }
+        std.test.assert_eq("cache ${c.0}", marks_for("{\"kind\":\"cache\",\"expected\":\"hit\"},{\"kind\":\"cache\",\"expected\":\"miss\"}", a)?, c.1)
+    }
+}
+
+const ORDER_SCHEMAS: str = "{\"order\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"},\"token\":{\"type\":\"number\"}}},\"loop\":{\"$$ref\":\"#\"}}"
+
+/// Как [[marks_of]], с местом и правилом первого нарушения.
+fn shape_marks(checks: str, status: u64, body: str) -> str fails { BadPlan, BadJson } {
+    let p = checked_step(checks, "")?
+    p.schemas = parse_val(ORDER_SCHEMAS)?
+    let r = run_main(p) { _c, _n => { let a = json_answer(status, body); a.explain = true; a } }
+    let out = ""
+    for m in r.records[0].checks { out.push(match m.end { .Passed => "+", .Failed => "-", .Skipped => "s", .NotRun => "0" }) }
+    if r.records[0].detail is .Some(d) { "$out ${d.selector}|${d.condition}|${d.expected ?? "-"}|${d.actual ?? "-"}|${d.actual_type}|${d.why}" } else { out }
+}
+
+test "checks: an answer against its JSON Schema" {
+    let order = "{\"kind\":\"json_schema\",\"schema\":\"order\"}"
+    assert shape_marks(order, 200, "{\"id\":1}")? == "+"
+    std.test.assert_eq("type", shape_marks(order, 200, "{\"id\":\"1\"}")?, "- /id|type|\"integer\"|\"1\"|string|not_equal")
+    std.test.assert_eq("secret", shape_marks(order, 200, "{\"id\":1,\"token\":\"CANARY-7f3a91\"}")?, "- /token|type|\"number\"|[redacted:13]|string|not_equal")
+    std.test.assert_eq("text", shape_marks(order, 200, "<html>")?, "- body|matches the schema|-|-||unparsable")
+    assert shape_marks("{\"kind\":\"json_schema\",\"schema\":\"order\",\"not\":true}", 200, "{}")? == "+"
+    assert shape_marks("{\"kind\":\"json_schema\",\"schema\":\"loop\"}", 200, "{}")? == "s"
+    assert shape_marks("{\"kind\":\"json_schema\",\"schema\":\"order\",\"sample\":0}", 200, "{}")? == "s"
+    let by = "{\"kind\":\"json_schema\",\"responses\":[{\"status\":\"200\",\"contentType\":\"application/json\",\"schema\":\"order\"}]}"
+    assert shape_marks(by, 200, "{\"id\":2}")? == "+" && shape_marks(by, 200, "{}")?.starts_with("- body|required|\"id\"") && shape_marks(by, 500, "{}")? == "s"
+    // Нарушение предупреждения не попадает в подробности виновной.
+    let two = "{\"kind\":\"json_schema\",\"schema\":\"order\",\"severity\":\"warn\"},{\"kind\":\"json_pointer_equals\",\"pointer\":\"/id\",\"expected\":2}"
+    assert shape_marks(two, 200, "{\"id\":\"2\"}")?.starts_with("-- /id|==|2|")
+    let lost = checked_step("{\"kind\":\"json_schema\",\"schema\":\"none\"}", "")?
+    assert load_error(lost).contains("no schema \"none\" in the plan")
+    assert (try checked_step("{\"kind\":\"json_schema\",\"schema\":\"order\",\"sample\":2}", "")) is .Err(_)
+}
+
+test "checks: hash of the body, whatever wraps the expected one" {
+    let abc = HttpAnswer { body: bytes_of("abc"), bytes_in: 3, header: [("ETag", "W/\"900150983CD24FB0D6963F7D28E17F72\""), ("X-Part", "\"900150983cd24fb0d6963f7d28e17f72-12\"")] }
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"900150983cd24fb0d6963f7d28e17f72\"}", abc)? == "+ "
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"sha1\",\"expected\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}", abc)? == "+ "
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"sha256\",\"expected\":\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}", abc)? == "+ "
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"$$response.header.ETag\"}", abc)? == "+ "
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"$$response.header.X-Part\"}", abc)? == "- check"
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"900150983cd24fb0d6963f7d28e17f73\",\"not\":true}", abc)? == "+ "
+    // Посчитанное сетью важнее хранимого; обрезанное не с чем сравнивать.
+    let cut = HttpAnswer { body: bytes_of("abc"), bytes_in: 9 }
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"900150983cd24fb0d6963f7d28e17f72\"}", cut)? == "- check"
+    assert marks_for("{\"kind\":\"hash\",\"algorithm\":\"md5\",\"expected\":\"900150983cd24fb0d6963f7d28e17f72\",\"not\":true}", cut)? == "- check"
+}
+
+test "checks: bytes and xml" {
+    let png = HttpAnswer { body: [0x89, 0x50, 0x4e, 0x47, 0, 1, 2], bytes_in: 7 }
+    assert marks_for("{\"kind\":\"bytes\",\"hex\":\"89504e47\",\"offset\":0},{\"kind\":\"bytes\",\"hex\":\"0001\"},{\"kind\":\"bytes\",\"hex\":\"0001\",\"offset\":4},{\"kind\":\"bytes\",\"hex\":\"0203\",\"offset\":6},{\"kind\":\"bytes\",\"hex\":\"50\",\"offset\":0}", png)? == "+++-- check"
+    let whole = "{\"kind\":\"xml\",\"wellFormed\":true}"
+    assert marks_for(whole, HttpAnswer { body: bytes_of("<a><b/></a>") })? == "+ "
+    for text in ["", "<a><b/>", "<!DOCTYPE a SYSTEM \"http://x/\"><a/>", "{}"] { std.test.assert_eq(text, marks_for(whole, HttpAnswer { body: bytes_of(text) })?, "- check") }
+    let order = HttpAnswer { body: bytes_of("<z:Order xmlns:z=\"urn:o\"><z:Id>7</z:Id></z:Order>") }
+    assert marks_for("{\"kind\":\"xml\",\"xpath\":\"/o:Order/o:Id\",\"namespaces\":{\"o\":\"urn:o\"},\"expected\":7},{\"kind\":\"xml\",\"xpath\":\"/o:Order/o:Id\",\"namespaces\":{\"o\":\"urn:o\"},\"expected\":\"7\"},{\"kind\":\"xml\",\"xpath\":\"/o:Order/o:Id\",\"namespaces\":{\"o\":\"urn:o\"}},{\"kind\":\"xml\",\"xpath\":\"/o:Order/o:Id\",\"namespaces\":{\"o\":\"urn:o\"},\"expected\":8},{\"kind\":\"xml\",\"xpath\":\"/o:Order/o:No\",\"namespaces\":{\"o\":\"urn:o\"}}", order)? == "+++-- check"
+    assert xml_stopped("<a>\n<b>\n</a>").0 == 3
+}

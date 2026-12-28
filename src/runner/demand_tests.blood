@@ -1,0 +1,20 @@
+namespace loadgen
+
+test "demand: files are refused, ports and memory are only warned about" {
+    let d = Demand { connections: 20_000, dials_s: 1_000 }
+    assert d.files_refusal(20_064, false) is .None
+    assert d.files_refusal(1024, false) == .Some("files_limit: the run needs 20064 open files, the limit is 1024. Raise it: `ulimit -n 20064` for a shell, LimitNOFILE=20064 for a systemd service (limits.conf does not apply to services)")
+    assert (d.files_refusal(1024, true) ?? "").contains("on the node")
+    // Сокеты звонков — тоже файлы.
+    assert (Demand { connections: 200, call_sockets: 1_000 }.files_refusal(1024, false) ?? "").contains("needs 1264 open files")
+    // 20 000 соединений по 64 КиБ — 1250 МБ.
+    let m = MachineLimits { cpus: 1.0, memory_mb: 1400.0, source: "cgroup2" }
+    let w = d.warnings(m, 28_232)
+    assert w.len() == 2 && w[0].contains("60000 ports") && w[0].contains("on the node") && w[1].contains("about 1250 MB, and the memory limit is 1400 MB")
+    assert d.warnings(MachineLimits { cpus: 1.0, memory_mb: 1500.0 }, 60_000) == []
+    // Окно 1 МиБ на 400 соединениях — 400 МиБ, больше четверти памяти.
+    let wide = Demand { connections: 400, window: 1_048_576 }.warnings(MachineLimits { cpus: 1.0, memory_mb: 1500.0 }, 0)
+    assert wide.len() == 1 && wide[0].contains("fill 400 MB")
+    // Предел портов или памяти неизвестен.
+    assert d.warnings(MachineLimits { cpus: 1.0 }, 0) == []
+}

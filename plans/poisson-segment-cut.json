@@ -1,0 +1,49 @@
+{
+  "maxInFlight": 12,
+  "timeoutMs": 2000,
+  "phases": [
+    {
+      "id": "warm",
+      "startsAfterSeconds": 0,
+      "durationSeconds": 10,
+      "startRateMilli": 20000,
+      "rateMilli": 200000
+    },
+    {
+      "id": "hold",
+      "startsAfterSeconds": 10,
+      "durationSeconds": 60,
+      "startRateMilli": 200000,
+      "rateMilli": 200000
+    },
+    {
+      "id": "rare",
+      "startsAfterSeconds": 70,
+      "durationSeconds": 20,
+      "startRateMilli": 100,
+      "rateMilli": 100
+    },
+    {
+      "id": "down",
+      "startsAfterSeconds": 90,
+      "durationSeconds": 10,
+      "startRateMilli": 200000,
+      "rateMilli": 50000
+    }
+  ],
+  "target": {
+    "workers": 30,
+    "serviceMs": 120,
+    "jitterPercent": 30,
+    "seed": 5
+  },
+  "poisson": true,
+  "seed": 9,
+  "segment": "0/3:1/3",
+  "cuts": [
+    {
+      "id": "warm",
+      "atUs": 7123457
+    }
+  ]
+}

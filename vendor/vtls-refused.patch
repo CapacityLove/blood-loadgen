@@ -1,0 +1,103 @@
+--- a/vendor/vtls/handshake/wire.blood
++++ b/vendor/vtls/handshake/wire.blood
+@@ -591,6 +591,12 @@
+     key ?? fail CertRejected { fault: CertError.UnsupportedKey, depth: 0 }
+ }
+ 
++/// fork: the certificate a refusal is about; the peer sends them leaf first.
++priv fn hs_refused(msg: [u8], certs: Vec<std.bytes.Span>, why: CertRejected) -> RefusedCert {
++    let at: u64 = if why.depth.to_u64() < certs.len() { why.depth.to_u64() } else { 0 }
++    RefusedCert { der: std.slice.to_vec(span_bytes(msg, certs[at])), sent: certs.len() }
++}
++
+ /// fork: the path check both versions share.
+ priv fn hs_judge(cfg: ClientHandshakeConfig, now: std.time.Timestamp, msg: [u8], certs: Vec<std.bytes.Span>) -> Verified fails { CertRejected } {
+     let judged: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
+@@ -638,7 +644,7 @@
+     }
+     let verified: Verified = match verified_res {
+         .Ok(value) => value
+-        .Err(error) => fail error
++        .Err(error) => { fl.cfg.refused = hs_refused(msg, certs, error); fail error }
+     }
+     if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+     fl.peer_cert = .Some(std.slice.to_vec(span_bytes(msg, leaf_span)))
+@@ -845,7 +851,7 @@
+         }
+     } catch {
+         RuleBroken { rule } => HsFlightTook.Stop { error: Error.Protocol { rule, at: hs_phase(wait) } }
+-        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth } }
++        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth, seen: fl.cfg.refused.clone() } }
+     }
+ }
+ 
+--- a/vendor/vtls/tls12.blood
++++ b/vendor/vtls/tls12.blood
+@@ -283,7 +283,7 @@
+         .Ok(old_flight(mut st, rx, mut at, mut tx)?)
+     } catch {
+         RuleBroken { rule } => .Err(Error.Protocol { rule, at: Phase.Certificate })
+-        CertRejected { fault, depth } => .Err(Error.Cert { fault, depth })
++        CertRejected { fault, depth } => .Err(Error.Cert { fault, depth, seen: st.plan.cfg.refused.clone() })
+         OldAlert { code } => .Err(Error.Alert { code, at: Phase.Certificate })
+     }
+     match move made {
+@@ -375,7 +375,7 @@
+     hs_done(r)?
+ 
+     let chain: [u8] = old_next(flight, mut at, HS_CERTIFICATE)? ?? fail unexpected
+-    let (leaf, key, not_after, chain_len) = old_certificate(st.plan, chain)?
++    let (leaf, key, not_after, chain_len) = old_certificate(mut st.plan, chain)?
+     // We did not ask for CertificateStatus (22), but a server that sends it does no harm.
+     let _ = old_next(flight, mut at, 22)?
+     let exchange: [u8] = old_next(flight, mut at, 12)? ?? fail unexpected
+@@ -471,7 +471,7 @@
+ }
+ 
+ /// Certificate: the leaf, its key, its expiry and the length of the verified chain.
+-priv fn old_certificate(plan: HelloPlan, msg: [u8]) -> ([u8], PublicKey, i64, u8) from { msg } fails { RuleBroken, CertRejected } {
++priv fn old_certificate(mut plan: HelloPlan, msg: [u8]) -> ([u8], PublicKey, i64, u8) from { msg } fails { RuleBroken, CertRejected } {
+     let r = hs_body(msg)
+     let list = hs_vec(mut r, msg, 3)?
+     hs_done(r)?
+@@ -485,7 +485,7 @@
+     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
+     let leaf: [u8] = span_bytes(msg, certs[0])
+     if plan.cfg.accept_any_certificate { return (leaf, hs_unjudged_key(leaf)?, 0, 1) }
+-    let v = hs_judge(plan.cfg, plan.now, msg, certs)?
++    let v = hs_judge(plan.cfg, plan.now, msg, certs) catch { why => { plan.cfg.refused = hs_refused(msg, certs, why); fail why } }
+     if !x509_key_in_bounds(v.leaf.key, leaf.len) { fail RuleBroken { rule: Rule.InternalError } }
+     (leaf, v.leaf.key, v.leaf.not_after, v.chain_len)
+ }
+--- a/vendor/vtls/types.blood
++++ b/vendor/vtls/types.blood
+@@ -473,7 +473,8 @@
+ @derive(Eq, Show)
+ pub enum Error {
+     /// The peer's certificate path was refused at `depth` certificates above the leaf.
+-    Cert { fault: CertError, depth: u8 }
++    /// fork: `seen` is what the peer showed, for a report.
++    Cert { fault: CertError, depth: u8, seen: RefusedCert = RefusedCert {} }
+     /// The peer sent a fatal alert.
+     Alert { code: u8, at: Phase }
+     /// The peer broke a rule of the protocol.
+@@ -496,6 +497,10 @@
+     }
+ }
+ 
++/// fork: the DER of the certificate the refusal is about and how many the peer sent.
++@derive(Eq, Show)
++pub struct RefusedCert { pub der: Vec<u8> = [], pub sent: u64 = 0 }
++
+ /// The failures the layers under the handshake raise. Each is the payload of one `Error`
+ /// case without the `Phase`, which only the handshake knows and adds.
+ /// An AEAD refused a ciphertext: the tag did not match, and nothing was written.
+@@ -1122,6 +1127,8 @@
+     priv accept_any_certificate: bool = false
+     priv hide_name: bool = false
+     priv offer: Offer = Offer {}
++    /// fork: filled when the peer's path is refused.
++    priv refused: RefusedCert = RefusedCert {}
+ }
+ 
+ /// A reusable client configuration. Each handshake shares its trust store instead of copying

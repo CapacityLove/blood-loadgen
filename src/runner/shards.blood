@@ -1,0 +1,384 @@
+/// Нагрузка на нескольких ядрах: у каждого потока свой цикл событий, клиент HTTP и доля тиков, как у частей прогона из
+/// нескольких машин. Главный поток раз в секунду вливает их сборщики в свой и один судит SLO, снимки и сводку.
+namespace loadgen
+
+/// Столько запросов в секунду ведёт один поток, прежде чем понадобится следующий: примерно треть ядра.
+const SHARD_RATE: f64 = 3000.0
+/// Новое соединение TLS стоит процессору как столько запросов по готовому.
+const SHARD_DIAL: u64 = 7
+/// Потоков ОС у пула не больше 64, а на поток нагрузки приходится ещё поток DNS.
+const SHARD_MAX: u64 = 24
+/// Меньше стольких мест в полёте на поток предел делить нельзя: занятость потоков расходится.
+const SHARD_SLOTS: u64 = 16
+/// Место в комнате или звонок стоит потоку как столько запросов в секунду.
+const SHARD_SEAT: u64 = 10
+/// Команда ступени действует через столько: за это время её прочтёт и спящий поток (`POLL_MAX`).
+const SHARD_LEAD: u64 = 200_000_000
+
+/// `wall` — часы ведущего потока: `$run.started_at` у всех одно.
+/// `names` — ответы DNS, `receivers` — проверка приёмников OTLP: всё до старта.
+pub struct ShardStart { pub go: bool, pub start: u64, pub outputs: Obj, pub wall: u64 = 0, pub names: Vec<DnsAnswer> = [], pub receivers: Vec<OtlpVerdict> = [] }
+
+pub enum ShardNote {
+    /// Закрытая секунда потока.
+    Second { view: ShardView, shard: u64, part: Collector, passes: Histogram, seen: Option<Evidence> },
+    /// Новости комнат поиска: их судит главный.
+    Rooms { news: Vec<(RoomNews, u64)> }
+    /// В потоке сработало действие `stop`: считает и решает главный.
+    Asked { call: StopCall }
+    /// Выбыл человек сценария `sc`.
+    Lost { sc: u64 }
+    /// У потока кончились строки сценария `sc`.
+    Dry { sc: u64 }
+    /// Сценарий `sc` в этом потоке кончился: ни стартов, ни итераций в полёте.
+    Over { sc: u64 }
+    /// Приходы в точки сбора и продолжения партий.
+    Gather { news: Vec<GatherNews> }
+    /// Ответы и молчание адресов: серию считает главный.
+    Heard { seen: Vec<StopSeen> }
+    /// Детектор потока остановил прогон.
+    Halt { reason: str },
+    Done { shard: u64, part: Collector, iterations: u64, stats: Vec<Stage>, samples: Vec<FailureSamples>, ends: StopEnds },
+    /// Экспорт OTLP потока кончился.
+    Exported { otlp: Vec<Otlp> },
+    /// Строки файлов: номер файла и текст.
+    Saved { rows: Vec<(u64, str)> }
+    /// Просьбы итераций потока к хранилищам.
+    Stores { asks: Vec<StoreLetter> }
+    /// Шаг потока ждёт записи Kafka: читает её главный.
+    Kafka { want: KafkaWant }
+}
+
+/// Приказ главного потока остальным.
+pub enum ShardOrder {
+    Command { command: CoordCommand }
+    /// Комната этого потока или ступень поиска комнат для сборщика.
+    Room { effect: HoldEffect }
+    /// Очередь сценария или решение, что он не начнётся.
+    Chain { act: ChainAct }
+    Control { command: ControlCommand }
+    /// Эти итерации и их ожидания точка сбора отпускает в момент `at`.
+    Gathered { point: u64, batch: u64, at: u64, seats: Vec<GatherSeat> }
+    /// Новых комнат не будет.
+    RoomsOver
+    /// Ответы хранилищ итерациям этого потока.
+    Stores { replies: Vec<StoreReply> }
+    /// Дождался шаг этого потока записи Kafka или нет.
+    Kafka { news: KafkaNews }
+}
+
+/// Что случилось с комнатой поиска `room`.
+@derive(Copy)
+pub enum RoomNews {
+    Opened { room: u64 }
+    Barrier { room: u64 }
+    Reply { room: u64, sent: u64, took: u64 }
+    Unanswered { room: u64, sent: u64 }
+    Record { failed: bool }
+    Ended { room: u64, failed: bool }
+}
+
+/// Связь потоков нагрузки; у прогона в одном потоке пустая.
+pub struct Crew {
+    pub begin: std.sync.Channel<ShardStart>,
+    pub notes: std.sync.Channel<ShardNote>,
+    /// У каждого потока, кроме главного, своя очередь.
+    pub orders: Vec<std.sync.Channel<ShardOrder>>,
+    /// 0 — нагрузка идёт; иначе [[CREW_STOP]], [[CREW_COMMAND]], [[CREW_EXPIRED]] или [[CREW_NOW]].
+    pub stop: std.sync.Atomic<u64>,
+    /// Срок доработки при [[CREW_COMMAND]], нс.
+    pub grace: std.sync.Atomic<u64>,
+    /// Строки журнала движка от всех потоков.
+    pub log: std.sync.Channel<str>,
+    /// Одинаковые вопросы DNS разных потоков сливаются в один.
+    pub flights: std.sync.SingleFlight<str, DnsAnswer, str>,
+    /// `--profile-self`.
+    pub profile: str = "",
+    pub bulk: Bulk,
+}
+
+const CREW_STOP: u64 = 1
+const CREW_COMMAND: u64 = 2
+const CREW_EXPIRED: u64 = 3
+const CREW_NOW: u64 = 4
+
+pub fn Crew.new(threads: u64, profile: str = "") -> Crew {
+    let orders: Vec<std.sync.Channel<ShardOrder>> = Vec.with_capacity(threads)
+    for _ in 1..threads { orders.push(std.sync.Channel.unbounded<ShardOrder>()) }
+    Crew { begin: std.sync.Channel.unbounded<ShardStart>(), notes: std.sync.Channel.unbounded<ShardNote>(), orders: move orders, stop: std.sync.Atomic.new<u64>(0), grace: std.sync.Atomic.new<u64>(0), log: std.sync.Channel.unbounded<str>(), flights: std.sync.SingleFlight.new<str, DnsAnswer, str>(), profile: profile.clone(), bulk: Bulk.new() }
+}
+
+pub fn Crew.release(move c: Crew) {
+    let Crew { begin, notes, orders, log, flights, bulk, .. } = move c
+    Bulk.release(move bulk)
+    std.sync.Channel.release(move log)
+    std.sync.SingleFlight.release(move flights)
+    std.sync.Channel.release(move begin)
+    std.sync.Channel.release(move notes)
+    for o in move orders { std.sync.Channel.release(move o) }
+}
+
+/// Что главный поток знает об остальных.
+@derive(Copy)
+pub struct ShardView {
+    /// Последняя присланная секунда; `NO_STAGE` — поток закончил.
+    pub last: u64 = 0,
+    pub seen: bool = false,
+    pub iterations: u64 = 0,
+    pub in_flight: u64 = 0,
+    pub peak: u64 = 0,
+    pub average: f64 = 0.0,
+    pub rooms: u64 = 0,
+    pub members: u64 = 0,
+}
+
+/// Сколько потоков нужно плану.
+pub fn RunInfo.shards(info: RunInfo, forced: u64, cores: u64) -> u64 {
+    let peak = 0.0
+    for sc in info.scenarios {
+        let top: u64 = 0
+        for p in sc.phases { top = std.num.max(top, std.num.max(p.rate_milli, p.start_rate_milli)) }
+        if sc.closed is .Some(c) { top = 1_000_000_000_000 / std.num.max(c.interval, 1) }
+        // Поиск разгоняется до своего потолка.
+        if !sc.background && info.search is .Some(c) { top = std.num.max(top, c.to) }
+        // Уровень поиска комнат — сами комнаты, а не их темп.
+        if !sc.background && info.search is .Some(c) && c.rooms { top *= SHARD_SEAT }
+        let work: u64 = if sc.connections == "per-iteration" { SHARD_DIAL } else if sc.connections == "per-request" { SHARD_DIAL * std.num.max(sc.steps, 1) } else { 0 }
+        if info.engine.scenario(sc.id) is .Some(p) { for w in p.wfs { work += w.nodes.len() } }
+        peak += top.to_f64() / 1000.0 * info.segment.share() * (std.num.max(work, 1) * std.num.max(sc.room_size, 1)).to_f64()
+    }
+    let n = if forced > 0 { forced } else { std.num.min(std.f64.ceil(peak / SHARD_RATE).to_u64(), cores) }
+    n = std.num.clamp<u64>(n, 1, SHARD_MAX)
+    // Поток без единого соединения пула ждал бы его вечно.
+    for ep in info.engine.endpoints { if ep.pool > 0 { n = std.num.min(n, ep.pool) } }
+    // Доля потока — хотя бы запрос в секунду: реже его ведро ровно не раздаст.
+    for c in info.plan.request_caps { n = std.num.min(n, std.num.max(std.f64.floor(c.lowest() * info.segment.share()).to_u64(), 1)) }
+    for x in [info.plan.pool.max, info.plan.pool.channels] { if x > 0 { n = std.num.min(n, x) } }
+    for t in info.engine.pools { for x in [t.rules.max, t.rules.channels] { if x > 0 { n = std.num.min(n, x) } } }
+    for sc in info.scenarios { if sc.in_flight > 0 && !sc.skip { n = std.num.min(n, std.num.max(1, sc.in_flight / std.num.max(sc.room_size, 1) / SHARD_SLOTS)) } }
+    n
+}
+
+fn Runner.shards_ready(r: Runner, sec: u64) -> bool { r.views.all { v => v.last == NO_STAGE || (v.seen && v.last >= sec) } }
+fn Runner.shards_done(r: Runner) -> bool { r.views.all { v => v.last == NO_STAGE } }
+
+/// Письма остальных потоков — главному.
+fn Runner.take_notes(mut r: Runner, crew: Crew, now: u64) needs { std.sys.Stdio } {
+    while crew.notes.try_recv() is .Ok(n) {
+        match move n {
+            .Second { view, shard, part, passes, seen } => {
+                r.col.merge(move part)
+                r.sampler.passes.merge(passes)
+                r.views[shard - 1] = view
+                if move seen is .Some(e) { r.seen.push(e) }
+            }
+            .Rooms { news } => { for n in news { r.hear_room(n.0, n.1, now) } }
+            .Asked { call } => r.scenario_stop(move call, now)
+            .Dry { sc } => r.rows_dry(sc, now)
+            .Over { sc } => if r.chain.len() > 0 { for x in r.chain[0].over(sc, now) { r.chain_todo.push(x) } }
+            .Lost { sc } => r.user_lost(sc, now)
+            .Gather { news } => for n in move news { r.gather_news.push(n) }
+            .Heard { seen } => { for x in seen { r.observe(x.addr, x.result, x.sent, x.ended) } }
+            .Halt { reason } => r.halt(reason, now)
+            .Done { shard, part, iterations, stats, samples, ends } => {
+                r.quit.ends = StopEnds { finished: r.quit.ends.finished + ends.finished, cut: r.quit.ends.cut + ends.cut }
+                for x in move samples { r.samples[0].merge(move x) }
+                r.col.merge(move part)
+                for s in move stats { r.shard_stats.push(s) }
+                r.views[shard - 1] = ShardView { last: NO_STAGE, seen: true, iterations }
+            }
+            .Exported { otlp } => r.exported.push(otlp)
+            .Saved { rows } => { for x in rows { r.saved[0].add(x.0, x.1) } }
+            .Stores { asks } => { for l in move asks { r.post_store(move l, now) } }
+            .Kafka { want } => r.kafka_asks.push(move want)
+        }
+    }
+}
+
+/// Новость комнаты поиска: главный отдаёт её автомату, остальные копят для главного.
+pub fn Runner.room_news(mut r: Runner, n: RoomNews, now: u64) needs { std.sys.Stdio } {
+    if r.rooms.len() > 0 { r.hear_room(n, now, now) } else { r.news.push((n, now)) }
+}
+
+priv fn Runner.hear_room(mut r: Runner, n: RoomNews, at: u64, now: u64) needs { std.sys.Stdio } {
+    let fx: Vec<HoldEffect> = match n {
+        .Opened { room } => r.rooms[0].opened(room, at)
+        .Barrier { room } => r.rooms[0].barrier_open(room, at)
+        .Ended { room, failed } => r.rooms[0].room_ended(room, failed, at)
+        .Reply { room, sent, took } => { r.rooms[0].reply(room, sent, took); [] }
+        .Unanswered { room, sent } => { r.rooms[0].unanswered(room, sent); [] }
+        .Record { failed } => { r.rooms[0].record(failed, at); [] }
+    }
+    r.apply(fx, now)
+}
+
+/// Очередь сценариев: каждый поток говорит, что его часть кончилась, главный назначает начало следующим.
+fn Runner.chain_step(mut r: Runner, info: RunInfo, crew: Crew, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for sc in 0..info.scenarios.len() {
+        if r.ended[sc] || r.arrive[sc] is .Waits || !info.scenarios.any({ s => s.after is .Some(a) && a.0 == sc }) || !r.scenario_over(sc) { continue }
+        r.ended[sc] = true
+        if r.shard > 0 { let _ = crew.notes.send(.Over { sc }) } else if r.chain.len() > 0 { for x in r.chain[0].over(sc, now) { r.chain_todo.push(x) } }
+    }
+    if r.chain.len() > 0 { for x in r.chain[0].expire(now) { r.chain_todo.push(x) } }
+    if r.chain_todo.len() == 0 { return }
+    for act in move std.mem.take(mut r.chain_todo) {
+        if r.shard == 0 { for ch in crew.orders { let _ = ch.send(.Chain { act }) } }
+        r.chain_act(info, act)
+    }
+    // Диспетчер знает свой первый срок только после шага.
+    r.arrivals(info, now)
+}
+
+priv fn Runner.chain_act(mut r: Runner, info: RunInfo, act: ChainAct) needs { std.sys.Stdio } {
+    match act {
+        .Begin { sc, at } => {
+            if r.stopped_at is .Some(_) || !(r.arrive[sc] is .Waits) { return }
+            r.open_scenario(info, sc, at, info.scenarios[sc].pool_over)
+            r.col.begin_stages(info.scenarios[sc].id, at - r.start)
+            if r.shard == 0 { r.log("engine: workflow ${info.scenarios[sc].id} starts at ${js_number(r3((at - r.start).to_f64() / 1e9))} s") }
+        }
+        .Drop { sc } => {
+            r.arrive[sc] = .None
+            if r.shard == 0 { r.say(.Warn, .Workflow, "engine: workflow ${info.scenarios[sc].id} does not start: ${r.chain[0].gone[sc]}") }
+        }
+    }
+}
+
+/// Точки сбора: каждый поток говорит, кто пришёл, главный назначает момент партии.
+fn Runner.gather_step(mut r: Runner, info: RunInfo, crew: Crew, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for g in info.gathers {
+        if g.users > 0 { continue }
+        let users = if r.arrive[g.scenario] is .Closed { at } { r.closed[at].alive() } else { 0 }
+        if r.gather_alive[g.scenario] == .Some(users) { continue }
+        r.gather_alive[g.scenario] = .Some(users)
+        r.gather_news.push(.Alive { scenario: g.scenario, shard: r.shard, users })
+    }
+    let news = std.mem.take(mut r.gather_news)
+    if r.shard > 0 {
+        if news.len() > 0 { let _ = crew.notes.send(.Gather { news }) }
+        return
+    }
+    for n in move news { r.gather[0].hear(n) }
+    for i in 0..info.gathers.len() { if r.gather_over(info.gathers[i].scenario, now) { r.gather[0].open_up(i) } }
+    for b in move r.gather[0].release(now) {
+        for shard in 0..r.shard_count {
+            let seats = b.seats.filter { s => s.shard == shard }
+            if seats.len() == 0 { continue }
+            if shard == 0 { r.set_off(b.point, b.batch, b.at, seats) } else { let _ = crew.orders[shard - 1].send(.Gathered { point: b.point, batch: b.batch, at: b.at, seats }) }
+        }
+    }
+}
+
+/// Новых итераций у сценария не будет: ждать партию не с кем.
+priv fn Runner.gather_over(r: Runner, sc: u64, now: u64) -> bool {
+    if r.stopped_at is .Some(_) { return true }
+    match r.arrive[sc] { .Open { at } => r.open[at].drained(), .Closed { at } => r.closed[at].ended(now), .Waits => false, _ => true }
+}
+
+fn Runner.set_off(mut r: Runner, point: u64, batch: u64, at: u64, seats: Vec<GatherSeat>) {
+    for s in seats { r.alarm(at, .Gather { iter: s.iter, id: s.id, point, batch }) }
+}
+
+/// Участник партии продолжил; один поток шлёт о партии одну строку за проход цикла.
+pub fn Runner.gather_went(mut r: Runner, point: u64, batch: u64, at: u64) {
+    if r.gather_news.len() > 0 {
+        let k = r.gather_news.len() - 1
+        if r.gather_news[k] is .Went { point: p, batch: b, first, .. } && p == point && b == batch {
+            r.gather_news[k] = .Went { point, batch, first, last: at }
+            return
+        }
+    }
+    r.gather_news.push(.Went { point, batch, first: at, last: at })
+}
+
+pub fn Runner.leave_gather(mut r: Runner, i: u64) {
+    if r.iters[i].gathering == 0 { return }
+    r.iters[i].gathering = 0
+    r.gather_news.push(.Left { shard: r.shard, iter: iter_ref(r.iters[i].gen, i) })
+}
+
+/// Поиск комнат на нескольких потоках: главный рассылает приказы, остальные — новости.
+fn Runner.share_rooms(mut r: Runner, crew: Crew) {
+    if !r.roomed || r.shard_count == 1 { return }
+    if r.shard > 0 {
+        if r.news.len() > 0 { let _ = crew.notes.send(.Rooms { news: std.mem.take(mut r.news) }) }
+        return
+    }
+    for x in move std.mem.take(mut r.room_orders) {
+        for i in 0..crew.orders.len() {
+            let mine = match x { .StartRoom { room, .. } | .CancelRoom { room, .. } => room % r.shard_count == i + 1, _ => true }
+            if mine { let _ = crew.orders[i].send(.Room { effect: x.clone() }) }
+        }
+    }
+    if r.rooms[0].over() && !r.rooms_over {
+        r.rooms_over = true
+        for ch in crew.orders { let _ = ch.send(.RoomsOver) }
+    }
+}
+
+/// Секунда потока: сборщик и замеры полок уходят главному, дальше пишется новый.
+fn Runner.shard_second(mut r: Runner, crew: Crew, sec: u64, now: u64) needs { std.sys.Fs } {
+    let passes = std.mem.replace<Histogram>(mut r.sampler.passes, Histogram {})
+    let average = r.load_average(now)
+    let thread_pct = r.sampler.thread(now)
+    let seen: Option<Evidence> = if r.hold.on { .Some(r.collect_holds(sec, now, SelfSample { sched_p99_ms: passes.quantile_ms(0.99), thread_pct }, average)) } else { .None }
+    r.wire_second(sec)
+    r.telemetry_second(sec, SelfSample {})
+    r.col.record_thread(sec, thread_pct)
+    r.col.add_net(.Some(sec), r.net.take_counts())
+    let fresh = r.col.part()
+    let part = std.mem.replace<Collector>(mut r.col, move fresh)
+    r.col.keep_links(mut part)
+    let view = ShardView {
+        last: sec, seen: true, iterations: r.iterations, in_flight: r.in_flight, peak: std.num.max(r.peak, r.in_flight), average,
+        rooms: r.rooms_live, members: r.room_members,
+    }
+    r.peak = r.in_flight
+    let _ = crew.notes.send(.Second { view, shard: r.shard, part, passes, seen })
+}
+
+/// Замеры полок этого потока за секунду `sec`.
+fn Runner.collect_holds(mut r: Runner, sec: u64, now: u64, own: SelfSample, average: f64) -> Evidence {
+    let me = HoldSelf { sched_p99_ms: own.sched_p99_ms, own: own.second(), dispatch_p99_ms: r.col.dispatch_p99(sec), in_flight: r.in_flight, in_flight_avg: average, busy: r.requests }
+    let e = r.hold.collect(sec, now, me)
+    if r.search.len() > 0 && r.det.reason() is .Some(.NoResponse) { e.silent = search_stage_id(r.search[0].run.current()) }
+    e
+}
+
+/// Остальной поток нагрузки: ждёт старт, ведёт свою долю, отдаёт итог.
+pub fn shard_job(job: JobPayload, data: DataTables, salt: str, coordinated: bool, i: u64, n: u64, policy: AddressPolicy, roots: vtls.TrustStore, identity: Option<vtls.ClientIdentity>, guard: TargetGuard, files: std.sync.Shared<Vec<Vec<u8>>>, crew: Crew, at: Place, sources: Vec<std.sys.IpAddr>, keylog: str, response_memory: u64, log: LogRules, system: vtls.TrustStore)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Dns, std.tasks.Tasks }
+{
+    let sent = try {
+        let info = RunInfo.prepare(job, salt, data, coordinated, false, i, n)?
+        let keys = receiver_tls(info, job.secrets, system, std.sys.Clock.wall().ns / 1_000_000_000)?
+        let r = Runner.new(info, RunOptions { policy, roots: roots.clone(), identity: identity.clone(), guard: guard.clone(), snapshots: false, sources: sources.clone(), keylog: keylog.clone(), response_memory, log: log.clone() }, std.sys.Clock.now())?
+        r.net.prof = LoopProfile.new(crew.profile, i, std.sys.Clock.now())
+        r.net.lend_files(files)
+        let part = r.col.part()
+        r.col = move part
+        r.open_receivers(info, job.secrets, at, keys, std.sys.Clock.now())
+        let begin = (try crew.begin.recv())
+        let over = true
+        if begin is .Ok(b) {
+            if b.go {
+                r.start_at = b.start
+                r.wall_base = b.wall
+                r.receivers = b.receivers.clone()
+                for a in b.names { r.net.dns.seed(a.host, a.ips(), std.sys.Clock.now(), a.ttl) }
+                let desk = RunDesk.new()
+                over = false
+                if (try std.sys.Signals.open([])) is .Ok(signals) {
+                    let end = (try r.guarded(mut info, .Body, .Some(b.outputs.clone()), "", log, desk, crew, signals))
+                    let _ = (try std.sys.Signals.close(move signals))
+                    over = end is .Ok(_)
+                }
+                desk.release()
+            }
+        }
+        let Runner { net, .. } = move r
+        Net.close(move net)
+        over
+    } catch { _ => false }
+    if !sent { let _ = crew.notes.send(.Halt { reason: "a load thread could not run" }) }
+}

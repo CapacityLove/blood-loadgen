@@ -1,0 +1,237 @@
+/// Правдоподобные данные: имена, адреса, номера с верными контрольными суммами. Настоящему человеку ничего не уходит:
+/// почта — в example.*, адреса сети — из диапазонов документации, карты — опубликованные тестовые. Словари свои
+/// (частые имена и слова, составлены для этого движка), чужих таблиц здесь нет.
+namespace loadgen
+
+const FAKE_TYPES: str = "person first_name last_name full_name email phone username city street postcode address country company job word sentence paragraph url ipv4 ipv6 user_agent card iban birthdate inn inn_org kpp ogrn snils"
+const FAKE_RU_TYPES: str = "inn inn_org kpp ogrn snils"
+const FAKE_UNIQUE_TYPES: str = "email username phone"
+
+const EN_MEN: str = "James Robert John Michael David William Richard Joseph Thomas Charles Daniel Matthew Anthony Mark Steven Paul Andrew Joshua Kevin Brian George Edward Ronald Timothy Jason Jeffrey Ryan Jacob Gary Nicholas Eric Jonathan Stephen Larry Justin Scott Brandon Benjamin Samuel Gregory Frank Alexander Raymond Patrick Jack Dennis Jerry Tyler Aaron Henry"
+const EN_WOMEN: str = "Mary Patricia Jennifer Linda Elizabeth Barbara Susan Jessica Sarah Karen Lisa Nancy Betty Margaret Sandra Ashley Kimberly Emily Donna Michelle Carol Amanda Dorothy Melissa Deborah Stephanie Rebecca Sharon Laura Cynthia Kathleen Amy Angela Shirley Anna Brenda Pamela Emma Nicole Helen Samantha Katherine Christine Rachel Carolyn Janet Catherine Maria Heather Diane"
+const EN_LAST: str = "Smith Johnson Williams Brown Jones Garcia Miller Davis Wilson Anderson Thomas Taylor Moore Jackson Martin Lee Thompson White Harris Clark Lewis Robinson Walker Young Allen King Wright Scott Hill Green Adams Nelson Baker Hall Campbell Mitchell Carter Roberts Turner Phillips Evans Parker Edwards Collins Stewart Morris Murphy Cook Rogers Morgan Cooper Reed Bailey Bell Kelly Howard Ward Cox Richardson Wood Watson Brooks Bennett Gray Hughes Price Myers Long Foster Sanders Ross Powell Sullivan Russell"
+const EN_CITIES: str = "Springfield Riverside Franklin Greenville Bristol Clinton Fairview Salem Madison Georgetown Arlington Ashland Dover Oxford Jackson Burlington Manchester Milton Newport Auburn Dayton Lexington Milford Winchester Cleveland Hudson Kingston Riverton Lakewood Centerville"
+const EN_STREETS: str = "Main_Street Oak_Avenue Maple_Street Park_Avenue Cedar_Lane Pine_Street Elm_Street Washington_Avenue Lake_Drive Hill_Road Walnut_Street Spring_Street North_Street Church_Street River_Road Mill_Road Chestnut_Street Highland_Avenue Forest_Drive Sunset_Boulevard"
+const EN_JOBS: str = "accountant architect baker carpenter chemist cook dentist designer driver editor electrician engineer farmer gardener journalist lawyer librarian manager mechanic nurse painter pharmacist photographer pilot plumber programmer salesperson secretary teacher translator"
+const EN_WORDS: str = "about after again air almost along always animal answer around ask before began being below between book both build busy carry change city clear close cold color common country course cover cross early earth enough every example family far farm field figure final fire follow food form found game garden glass great green ground group grow half hand hard head hear help high hold home horse hour house idea island keep kind land large last late lead learn leave letter light line list little live long low machine main mark mean measure money month morning mountain move music name near never night north note number ocean often open order paper part people picture piece place plain plan plant point power question quick quiet rain reach ready river road rock room round run school sea season second seem sentence serve several shape ship short show side simple size sleep slow small snow sound south space stand star start state stay still stone story street strong study summer sun table talk teach thing think time town travel tree turn under until usual valley voice walk warm watch water weather week west white whole wind winter wood word work world write year young"
+const EN_COMPANY_TAILS: str = "Ltd Inc LLC Group Partners"
+
+/// Имя и его запись латиницей: для почты и логина.
+const RU_MEN: str = "Александр:aleksandr Алексей:aleksey Андрей:andrey Антон:anton Артём:artem Борис:boris Вадим:vadim Валерий:valeriy Василий:vasiliy Виктор:viktor Виталий:vitaliy Владимир:vladimir Геннадий:gennadiy Георгий:georgiy Григорий:grigoriy Даниил:daniil Денис:denis Дмитрий:dmitriy Евгений:evgeniy Егор:egor Иван:ivan Игорь:igor Кирилл:kirill Константин:konstantin Максим:maksim Михаил:mihail Никита:nikita Николай:nikolay Олег:oleg Павел:pavel Пётр:petr Роман:roman Сергей:sergey Степан:stepan Тимофей:timofey Юрий:yuriy"
+const RU_WOMEN: str = "Алина:alina Алла:alla Анастасия:anastasiya Ангелина:angelina Анна:anna Валентина:valentina Валерия:valeriya Вера:vera Вероника:veronika Виктория:viktoriya Галина:galina Дарья:darya Евгения:evgeniya Екатерина:ekaterina Елена:elena Жанна:zhanna Инна:inna Ирина:irina Кристина:kristina Ксения:kseniya Лариса:larisa Людмила:lyudmila Маргарита:margarita Марина:marina Мария:mariya Надежда:nadezhda Наталья:natalya Оксана:oksana Ольга:olga Полина:polina Светлана:svetlana София:sofiya Тамара:tamara Татьяна:tatyana Юлия:yuliya Яна:yana"
+/// Мужская форма; женская — с «а».
+const RU_LAST: str = "Иванов:ivanov Петров:petrov Сидоров:sidorov Смирнов:smirnov Кузнецов:kuznetsov Попов:popov Васильев:vasilev Соколов:sokolov Михайлов:mihaylov Новиков:novikov Фёдоров:fedorov Морозов:morozov Волков:volkov Алексеев:alekseev Лебедев:lebedev Семёнов:semenov Егоров:egorov Павлов:pavlov Козлов:kozlov Степанов:stepanov Николаев:nikolaev Орлов:orlov Андреев:andreev Макаров:makarov Никитин:nikitin Захаров:zaharov Зайцев:zaytsev Соловьёв:solovev Борисов:borisov Яковлев:yakovlev Григорьев:grigorev Романов:romanov Воробьёв:vorobev Сергеев:sergeev Кузьмин:kuzmin Фролов:frolov Александров:aleksandrov Дмитриев:dmitriev Королёв:korolev Гусев:gusev Киселёв:kiselev Ильин:ilin Максимов:maksimov Поляков:polyakov Сорокин:sorokin Виноградов:vinogradov Ковалёв:kovalev Белов:belov Медведев:medvedev Антонов:antonov Тарасов:tarasov Жуков:zhukov Баранов:baranov Филиппов:filippov Комаров:komarov Давыдов:davydov Беляев:belyaev Герасимов:gerasimov Богданов:bogdanov Осипов:osipov"
+/// Основа отчества: «ич» или «на».
+const RU_FATHERS: str = "Александров Алексеев Андреев Антонов Артёмов Борисов Вадимов Викторов Владимиров Денисов Егоров Иванов Игорев Кириллов Константинов Максимов Михайлов Николаев Олегов Павлов Петров Романов Сергеев Степанов Тимофеев"
+const RU_CITIES: str = "Москва Санкт-Петербург Новосибирск Екатеринбург Казань Омск Самара Челябинск Уфа Красноярск Пермь Воронеж Волгоград Саратов Тюмень Тольятти Барнаул Ижевск Хабаровск Иркутск Ярославль Томск Оренбург Кемерово Рязань Пенза Липецк Киров Тула Калининград"
+const RU_STREETS: str = "ул._Ленина ул._Мира ул._Советская ул._Молодёжная ул._Центральная ул._Школьная ул._Новая ул._Садовая ул._Лесная ул._Набережная ул._Гагарина ул._Пушкина ул._Кирова ул._Зелёная ул._Полевая пр._Победы пр._Мира пер._Речной ул._Заводская ул._Чехова"
+const RU_JOBS: str = "агроном архитектор библиотекарь бухгалтер водитель воспитатель врач дизайнер инженер каменщик логист маляр маркетолог механик официант парикмахер переводчик повар программист продавец психолог редактор сантехник сварщик слесарь учитель фармацевт фотограф экономист электрик юрист"
+const RU_WORDS: str = "берег больше быстро важный ветер вечер вместе вода возле вопрос время всегда выбор город гость готовый день дерево добрый долго дом дорога друг дума жизнь завод зелёный земля зима знак идти игра иногда история камень карта книга когда конец корабль короткий край круг лес лето линия лист лодка место месяц минута много море мост музыка начало небо неделя новый ночь облако обычно огонь озеро окно опыт осень остров ответ открыть память первый песня письмо план поле помощь порядок после почти поэтому правда простой птица путь работа рано река решение рисунок рядом сад сахар свет север сегодня сильный слово случай снег сначала солнце спокойно сразу степь стол страна строить сцена тепло тихий точный трава третий улица урок утро хлеб холод хороший хотеть цвет цель час часто человек школа шаг широкий этаж яблоко ясный"
+const RU_COMPANIES: str = "Вектор Горизонт Восход Меридиан Каскад Родник Маяк Импульс Орион Сфера Рассвет Парус Гранит Север Прогресс Алмаз Феникс Радуга Комета Искра"
+
+const FAKE_AGENTS: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15|Mozilla/5.0 (X11; Linux x86_64; rv:143.0) Gecko/20100101 Firefox/143.0|Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:143.0) Gecko/20100101 Firefox/143.0|Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1|Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36"
+const FAKE_CARDS: str = "4242424242424242 4000056655665556 5555555555554444 2223003122003222 5200828282828210 378282246310005 371449635398431 6011111111111117 3056930009020004 3566002020360505"
+
+pub struct FakePlan {
+    pub what: str,
+    pub ru: bool,
+    /// Пусто — example.com и example.org.
+    pub domain: str,
+    pub unique: bool,
+    /// Прогон и вход: два входа и два прогона не дают одной почты.
+    pub tag: str,
+    pub men: Vec<str>, pub women: Vec<str>, pub last: Vec<str>, pub fathers: Vec<str>, pub cities: Vec<str>,
+    pub streets: Vec<str>, pub jobs: Vec<str>, pub words: Vec<str>, pub agents: Vec<str>, pub cards: Vec<str>, pub firms: Vec<str>,
+}
+
+priv struct FakeName { first: str, last: str, middle: str, woman: bool, latin_first: str, latin_last: str }
+
+priv fn words_of(s: str) -> Vec<str> { [x.replace("_", " ") for x in s.split(" ")] }
+
+priv fn some_words(ru: bool, yes: bool, r: str, x: str) -> Vec<str> { if yes { words_of(if ru { r } else { x }) } else { [] } }
+
+fn FakePlan.of(at_where: str, name: str, run_id: str, def: Val) -> FakePlan fails { BadPlan } {
+    let what = field_str(def, "type")
+    let ru = field_str(def, "locale") == "ru"
+    if !FAKE_TYPES.split(" ").any(|x| x == what) { fail bad_rows(at_where, "fake type ${quoted(what)}") }
+    if !ru && FAKE_RU_TYPES.split(" ").any(|x| x == what) { fail bad_rows(at_where, "$what needs locale ru") }
+    let unique = def.field("unique") is .Some(.Bool { value: true })
+    if unique && !FAKE_UNIQUE_TYPES.split(" ").any(|x| x == what) { fail bad_rows(at_where, "unique goes with email, username and phone") }
+    let person = ["person", "first_name", "last_name", "full_name", "email", "username", "company"].to_vec().contains(what)
+    let place = what == "address"
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str("$run_id/$at_where/$name") { hash = fnv_step(hash, b) }
+    FakePlan {
+        ru, unique, domain: field_str(def, "domain").clone(), tag: base36(hash % 60_466_176, 5),
+        men: some_words(ru, person, RU_MEN, EN_MEN), women: some_words(ru, person, RU_WOMEN, EN_WOMEN), last: some_words(ru, person, RU_LAST, EN_LAST),
+        fathers: if person && ru { words_of(RU_FATHERS) } else { [] },
+        cities: some_words(ru, place || what == "city", RU_CITIES, EN_CITIES), streets: some_words(ru, place || what == "street", RU_STREETS, EN_STREETS),
+        jobs: some_words(ru, what == "job", RU_JOBS, EN_JOBS),
+        // Адрес страницы — латиницей всегда.
+        words: if what == "url" { words_of(EN_WORDS) } else { some_words(ru, ["word", "sentence", "paragraph"].to_vec().contains(what), RU_WORDS, EN_WORDS) },
+        agents: if what == "user_agent" { FAKE_AGENTS.split("|") } else { [] },
+        cards: if what == "card" { words_of(FAKE_CARDS) } else { [] },
+        firms: some_words(ru, what == "company", RU_COMPANIES, EN_COMPANY_TAILS), what: what.clone(),
+    }
+}
+
+/// Число в записи по основанию 36, не короче `width`.
+fn base36(number: u64, width: u64) -> str {
+    let n = number
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    while n > 0 { let d = n % 36; out = "${digits[d..d + 1]}$out"; n /= 36 }
+    if out.len() < width { "${"0".repeat(width - out.len())}$out" } else { out }
+}
+
+priv fn Flow.under(mut f: Flow, n: u64) -> u64 { f.draw(n.to_f64()).to_u64() }
+priv fn Flow.one_of(mut f: Flow, list: Vec<str>) -> str { list[f.under(list.len())].clone() }
+/// Ровно `n` случайных цифр.
+priv fn Flow.fake_digits(mut f: Flow, n: u64) -> str { let out = ""; for _ in 0..n { out.push(std.text.show(f.under(10))) }; out }
+
+priv fn Flow.fake_name(mut f: Flow, k: FakePlan) -> FakeName {
+    let woman = f.under(2) == 1
+    let first = f.one_of(if woman { k.women.clone() } else { k.men.clone() })
+    let last = f.one_of(k.last)
+    if !k.ru { return FakeName { latin_first: first.lower(), latin_last: last.lower(), first: move first, last: move last, middle: "", woman } }
+    let (a, b) = (first.find_from(":", 0) ?? 0, last.find_from(":", 0) ?? 0)
+    let tail = if woman { "а" } else { "" }
+    let latin = if woman { "a" } else { "" }
+    let father = f.one_of(k.fathers)
+    FakeName {
+        latin_first: first[a + 1..first.len()].clone(), latin_last: "${last[b + 1..last.len()]}$latin",
+        first: first[0..a].clone(), last: "${last[0..b]}$tail", middle: "$father${if woman { "на" } else { "ич" }}", woman,
+    }
+}
+
+/// Номер итерации общий на все машины и потоки: логин и почта не повторяются.
+priv fn Flow.fake_login(mut f: Flow, k: FakePlan, n: FakeName) -> str {
+    "${n.latin_first}.${n.latin_last}.${k.tag}${base36(f.start.iteration, 1)}${if f.start.role.is_empty() { "" } else { f.start.role[0..1].clone() }}"
+}
+priv fn Flow.fake_email(mut f: Flow, k: FakePlan, login: str) -> str {
+    "$login@${if !k.domain.is_empty() { k.domain.clone() } else if f.under(2) == 0 { "example.com" } else { "example.org" }}"
+}
+
+/// США: 555-01xx отведены для примеров в каждом коде. Россия: коды на 5 не выданы никому.
+priv fn Flow.fake_phone(mut f: Flow, k: FakePlan) -> str fails { Fault } {
+    if k.ru {
+        let n = if k.unique { f.start.iteration } else { f.under(100_000_000) }
+        if n >= 100_000_000 { fail plain_fault("fake_exhausted") }
+        // Взаимно простой множитель перемешивает номера без повторов.
+        return "+75${zeros(n * 61_803_399 % 100_000_000, 8)}0"
+    }
+    let n = if k.unique { f.start.iteration } else { f.under(79_200) }
+    if n >= 79_200 { fail plain_fault("fake_exhausted") }
+    let m = n * 30_011 % 79_200
+    // Коды 2xx–9xx без x11: девяносто девять из каждой сотни.
+    let code = m / 100
+    let last = code % 99
+    "+1${code / 99 + 2}${zeros(if last >= 11 { last + 1 } else { last }, 2)}55501${zeros(m % 100, 2)}"
+}
+priv fn zeros(n: u64, width: u64) -> str { let s = std.text.show(n); if s.len() < width { "${"0".repeat(width - s.len())}$s" } else { s } }
+
+/// Сумма цифр с весами.
+priv fn weighed(s: str, w: [u64]) -> u64 { let n: u64 = 0; for i in 0..w.len() { n += (s.byte(i) - '0').to_u64() * w[i] }; n }
+fn inn_tail(s: str) -> str {
+    if s.len() == 9 { return std.text.show(weighed(s, [2, 4, 10, 3, 5, 9, 4, 6, 8]) % 11 % 10) }
+    let a = std.text.show(weighed(s, [7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) % 11 % 10)
+    "$a${weighed("$s$a", [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) % 11 % 10}"
+}
+fn ogrn_tail(s: str) -> str { std.text.show((std.num.parse_u64(s) ?? 0) % 11 % 10) }
+fn snils_tail(s: str) -> str { zeros(weighed(s, [9, 8, 7, 6, 5, 4, 3, 2, 1]) % 101 % 100, 2) }
+/// Две цифры IBAN: остаток от 97 по записи, где буквы — числа от 10.
+fn iban_tail(country: str, bban: str) -> str {
+    let n: u64 = 0
+    let all = "$bban${country}00"
+    for i in 0..all.len() {
+        let c = all.byte(i)
+        n = if c >= 'A' { (n * 100 + (c - 'A').to_u64() + 10) % 97 } else { (n * 10 + (c - '0').to_u64()) % 97 }
+    }
+    zeros(98 - n, 2)
+}
+
+/// День рождения: взрослый, до 2006 года.
+priv fn Flow.fake_birthdate(mut f: Flow) -> str {
+    let days = f.under(20_454).to_i64() - 7_305
+    std.time.format_rfc3339(std.time.Timestamp { ns: days * 86_400_000_000_000 })[0..10].clone()
+}
+priv fn Flow.fake_sentence(mut f: Flow, k: FakePlan) -> str {
+    let out = f.one_of(k.words)
+    let first: u64 = if k.ru { 2 } else { 1 }
+    out = "${out[0..first].upper()}${out[first..out.len()]}"
+    for _ in 0..5 + f.under(8) { out.push(" ${f.one_of(k.words)}") }
+    "$out."
+}
+/// Регион ИНН, КПП и ОГРН: 01–79, кроме нуля.
+priv fn Flow.fake_region(mut f: Flow) -> str { zeros(1 + f.under(79), 2) }
+
+fn Flow.fake(mut f: Flow, k: FakePlan) -> Val fails { Fault } {
+    let text = match k.what {
+        "person" => {
+            let n = f.fake_name(k)
+            let login = f.fake_login(k, n)
+            let o = Obj.new()
+            o.set("first_name", Val.str(n.first))
+            if k.ru { o.set("middle_name", Val.str(n.middle)) }
+            o.set("last_name", Val.str(n.last))
+            o.set("full_name", Val.str(full_name(k, n)))
+            o.set("gender", Val.str(if n.woman { "female" } else { "male" }))
+            o.set("email", Val.str(f.fake_email(k, login)))
+            o.set("phone", Val.str(f.fake_phone(k)?))
+            o.set("birthdate", Val.str(f.fake_birthdate()))
+            o.set("username", Val.str(login))
+            return Val.object(move o)
+        }
+        "address" => {
+            let o = Obj.new()
+            o.set("country", Val.str(if k.ru { "Россия" } else { "United States" }))
+            o.set("city", Val.str(f.one_of(k.cities)))
+            o.set("street", Val.str(f.one_of(k.streets)))
+            o.set("house", Val.str(std.text.show(1 + f.under(180))))
+            o.set("postcode", Val.str(f.fake_postcode(k)))
+            return Val.object(move o)
+        }
+        "first_name" => f.fake_name(k).first.clone()
+        "last_name" => f.fake_name(k).last.clone()
+        "full_name" => { let n = f.fake_name(k); full_name(k, n) }
+        "email" => { let n = f.fake_name(k); let login = f.fake_login(k, n); f.fake_email(k, login) }
+        "username" => { let n = f.fake_name(k); f.fake_login(k, n) }
+        "phone" => f.fake_phone(k)?
+        "city" => f.one_of(k.cities)
+        "street" => f.one_of(k.streets)
+        "postcode" => f.fake_postcode(k)
+        "country" => if k.ru { "Россия" } else { "United States" }
+        "company" => if k.ru { "ООО «${f.one_of(k.firms)}»" } else { "${f.one_of(k.last)} ${f.one_of(k.firms)}" }
+        "job" => f.one_of(k.jobs)
+        "word" => f.one_of(k.words)
+        "sentence" => f.fake_sentence(k)
+        "paragraph" => { let out = f.fake_sentence(k); for _ in 0..2 + f.under(3) { out.push(" ${f.fake_sentence(k)}") }; out }
+        "url" => "https://example.com/${f.one_of(k.words)}/${f.one_of(k.words)}-${f.under(100_000)}"
+        "ipv4" => { let nets: Vec<str> = ["192.0.2.", "198.51.100.", "203.0.113."]; "${f.one_of(nets)}${1 + f.under(254)}" }
+        "ipv6" => "2001:db8:${std.text.fmt_hex_u64(f.under(65_536), 1)}:${std.text.fmt_hex_u64(f.under(65_536), 1)}::${std.text.fmt_hex_u64(1 + f.under(65_535), 1)}"
+        "user_agent" => f.one_of(k.agents)
+        "card" => f.one_of(k.cards)
+        // Банк WEST из примеров описания IBAN, счёт случайный.
+        "iban" => { let bban = "WEST123456${f.fake_digits(8)}"; "GB${iban_tail("GB", bban)}$bban" }
+        "birthdate" => f.fake_birthdate()
+        "inn" => { let s = "${f.fake_region()}${f.fake_digits(8)}"; "$s${inn_tail(s)}" }
+        "inn_org" => { let s = "${f.fake_region()}${f.fake_digits(7)}"; "$s${inn_tail(s)}" }
+        "kpp" => "${f.fake_region()}${zeros(1 + f.under(50), 2)}01001"
+        "ogrn" => { let s = "1${zeros(2 + f.under(24), 2)}${f.fake_region()}${f.fake_digits(7)}"; "$s${ogrn_tail(s)}" }
+        "snils" => { let s = zeros(1_001_999 + f.under(998_000_000), 9); "${s[0..3]}-${s[3..6]}-${s[6..9]} ${snils_tail(s)}" }
+        _ => fail plain_fault("input_unavailable")
+    }
+    Val.Str { value: move text }
+}
+
+priv fn full_name(k: FakePlan, n: FakeName) -> str { if k.ru { "${n.last} ${n.first} ${n.middle}" } else { "${n.first} ${n.last}" } }
+priv fn Flow.fake_postcode(mut f: Flow, k: FakePlan) -> str { if k.ru { std.text.show(101_000 + f.under(589_000)) } else { zeros(1_001 + f.under(98_000), 5) } }
+
+test "fake: control digits of published examples" {
+    assert inn_tail("770708389") == "3"
+    assert inn_tail("5001007322") == "59"
+    assert ogrn_tail("102770013219") == "5"
+    assert snils_tail("112233445") == "95"
+    assert iban_tail("GB", "WEST12345698765432") == "82"
+    assert base36(46_655, 5) == "00zzz"
+}

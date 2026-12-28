@@ -1,0 +1,126 @@
+/// Участник LiveKit: вход, публикация, ответы на offer подписчика и треки соседей. Перенос lkConn из livekit.go.
+namespace loadgen
+
+const CAMERA_WIDTH: u64 = 640
+const CAMERA_HEIGHT: u64 = 360
+
+/// `url` уже проверен [[media_url_allowed]].
+pub fn RtcClient.livekit(slot: u64, lease: u32, move plan: RtcPlan, mut net: Net, mut io: RtcIo, url: str, token: str, now: u64) -> RtcClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let auto = plan.auto
+    let c = RtcClient.new(.LiveKit, slot, lease, move plan, now)
+    if c.plan.microphone { c.wanted.push(.Microphone) }
+    if c.plan.camera { c.wanted.push(.Camera) }
+    c.dial(mut net, mut io, lk_signal_url(url, auto), [("Authorization", "Bearer $token")], now)
+    c
+}
+
+fn RtcClient.lk_message(mut c: RtcClient, mut net: Net, mut io: RtcIo, data: [u8], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let m = LkMessage.decode(data) catch { ProtobufError { .. } => return }
+    match move m {
+        .Join { join } => if c.phase == .Joining { c.lk_joined(mut net, mut io, move join, now) }
+        .TrackPublished { .. } => if c.phase == .Publishing {
+            if c.asked < c.wanted.len() { c.lk_ask() } else { c.lk_publish() }
+        }
+        .Answer { sdp } => if c.peers.len() > 1 && c.peers[1].peer.accept(sdp, now) { c.remote_ready(1, now) }
+        .Offer { sdp } => c.lk_answer_offer(sdp, now)
+        .Trickle { init, target } => {
+            let v = parse_val_bytes(init) catch { BadJson { .. } => return }
+            c.candidate(if target == .Subscriber { 0 } else { 1 }, field_str(v, "candidate"), now)
+        }
+        .Update { participants } => c.lk_update(participants)
+        // Отказ до входа — права токена, после — конец сигналинга.
+        .Leave => c.lose(if c.phase == .Joining { FAIL_TOKEN } else { FAIL_CONNECT })
+        .Other => {}
+    }
+}
+
+priv fn RtcClient.lk_joined(mut c: RtcClient, mut net: Net, mut io: RtcIo, move join: LkJoin, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    c.self_sid = join.self_sid.clone()
+    c.subscriber_primary = join.subscriber_primary
+    c.servers = std.mem.take(mut join.ice_servers)
+    if join.ping_interval > 0 {
+        c.ping_every = join.ping_interval * SECOND
+        c.ping_at = now + c.ping_every
+    }
+    c.add_peer(mut net, mut io, .Subscriber, false, now)
+    c.lk_update(join.others)
+    if c.wanted.len() == 0 {
+        c.phase = .Connecting
+        return
+    }
+    c.add_peer(mut net, mut io, .Publisher, true, now)
+    c.phase = .Publishing
+    c.lk_ask()
+}
+
+/// Просит опубликовать очередной трек; ответ — `TrackPublished`.
+priv fn RtcClient.lk_ask(mut c: RtcClient) needs { std.sys.Random } {
+    let kind = c.wanted[c.asked]
+    c.asked += 1
+    let nonce: Vec<u8> = []
+    nonce.push_u64_be(c.rng.next())
+    let cid = "TR_cl${std.enc.hex_str(nonce)}"
+    c.peers[1].peer.add_track(kind, cid)
+    let camera = kind == .Camera
+    c.socket[0].binary(lk_add_track(cid, camera, if camera { CAMERA_WIDTH } else { 0 }, if camera { CAMERA_HEIGHT } else { 0 }))
+}
+
+/// Все треки приняты: один offer публикатора.
+priv fn RtcClient.lk_publish(mut c: RtcClient) {
+    c.socket[0].binary(lk_offer(c.peers[1].peer.offer()))
+    c.peers[1].local = true
+    c.phase = .Connecting
+}
+
+/// Отвечает на offer подписчика: треки, которые он шлёт, — подписки; пропавшие из него — сняты.
+priv fn RtcClient.lk_answer_offer(mut c: RtcClient, sdp: str, now: u64) {
+    if c.peers.len() == 0 { return }
+    let got = c.peers[0].peer.answer(sdp, now)
+    let .Some(a) = got else { return }
+    let now_ids: Vec<str> = []
+    for t in a.tracks { now_ids.push(t.0.clone()) }
+    for id in c.offered { if !now_ids.contains(id) { c.events.push_back(.Unsubscribed { id: id.clone() }) } }
+    for t in a.tracks {
+        if c.offered.contains(t.0) { continue }
+        if t.1 { c.events.push_back(.Video { id: t.0.clone() }) }
+        c.events.push_back(.Subscribed { id: t.0.clone() })
+    }
+    c.offered = now_ids
+    c.socket[0].binary(lk_answer(a.sdp))
+    c.peers[0].local = true
+    c.remote_ready(0, now)
+}
+
+/// Треки соседей: новые — `Published`, снятые и треки ушедшего — `Unpublished`.
+priv fn RtcClient.lk_update(mut c: RtcClient, list: Vec<LkParticipant>) {
+    for p in list {
+        if p.sid.is_empty() || p.sid == c.self_sid { continue }
+        let at = c.known.len()
+        for i in 0..c.known.len() { if c.known[i].sid == p.sid { at = i } }
+        let was: Vec<str> = if at < c.known.len() { std.mem.take(mut c.known[at].tracks) } else { [] }
+        let ids: Vec<str> = []
+        if !p.gone {
+            for t in p.tracks {
+                if !t.audio && !(t.video && c.plan.camera) { continue }
+                if t.video && !was.contains(t.sid) { c.events.push_back(.Video { id: t.sid.clone() }) }
+                ids.push(t.sid.clone())
+                if c.muted.contains(t.sid) == t.muted { continue }
+                if t.muted { c.muted.push(t.sid.clone()) } else { c.lk_forget_mute(t.sid) }
+                c.events.push_back(.Muted { id: t.sid.clone(), muted: t.muted })
+            }
+        }
+        for id in was {
+            if ids.contains(id) { continue }
+            c.lk_forget_mute(id)
+            c.events.push_back(.Unpublished { id: id.clone() })
+        }
+        for id in ids { if !was.contains(id) { c.events.push_back(.Published { id: id.clone() }) } }
+        if at < c.known.len() { c.known[at].tracks = ids } else { c.known.push(LkKnown { sid: p.sid.clone(), tracks: ids }) }
+    }
+}
+
+priv fn RtcClient.lk_forget_mute(mut c: RtcClient, sid: str) { c.muted.retain({ x => x != sid }) }

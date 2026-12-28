@@ -1,0 +1,74 @@
+/// `onError`, `affectsOutcome` и повтор блока.
+namespace loadgen
+
+fn code_at(bad: Vec<u64>, n: u64) -> (u64, HttpAnswer) { (1, json_answer(if bad.contains(n) { 500 } else { 200 }, OK_BODY)) }
+fn drive_bad(steps: Vec<str>, bad: Vec<u64>) -> TimedRun fails { BadPlan } { drive_timed(shop_plan(steps)?) { _c, n => code_at(bad, n) }? }
+const GO_ON: str = "\"onError\":\"continue\""
+const ASIDE: str = "\"onError\":\"continue\",\"affectsOutcome\":false"
+
+fn failing_first(c: str) -> Vec<str> { [node("x", "a", "null", "", c), node("y", "b", "null", x_header("{~steps.x.outcome}/{~iteration.failed}"), "")] }
+
+test "flow error: continue goes on and the outcome follows affectsOutcome" {
+    let aside = drive_bad(failing_first(ASIDE), [0])?
+    assert aside.outcome.outcome == "completed" && aside.heads == ["", "failed/false"]
+    let own = drive_bad(failing_first(GO_ON), [0])?
+    assert own.outcome.outcome == "failed" && own.outcome.breaking_step == leaf_id("main", "x") && own.heads == ["", "failed/true"]
+    assert drive_bad(failing_first(""), [0])?.calls.len() == 1
+    // Сначала действия: `retry` исчерпан — тогда onError.
+    let again = "$GO_ON,\"maxVisits\":3,\"onFailure\":[{\"kind\":\"retry\",\"name\":\"again\",\"target\":{\"kind\":\"self\"},\"criteria\":[],\"retryLimit\":1,\"retryAfterSeconds\":0}]"
+    assert drive_bad(failing_first(again), [0])?.outcome.outcome == "completed" && drive_bad(failing_first(again), [0, 1])?.outcome.outcome == "failed"
+}
+
+test "flow error: a step without its value is not sent" {
+    let steps: Vec<str> = [node("x", "a", "null", out_of("token"), ASIDE), node("y", "b", "null", header_from("Authorization", "Bearer {~steps.x.outputs.token}"), ASIDE), node("z", "c", "null", x_header("{~steps.y.outcome}"), "")]
+    let r = drive_bad(steps, [0])?
+    assert r.outcome.outcome == "completed" && ops_timed(r) == ["a", "c"] && r.heads == ["", "not_run"]
+    let ends = drive_bad([node("x", "a", "null", out_of("token"), ASIDE), node("y", "b", "null", header_from("Authorization", "Bearer {~steps.x.outputs.token}"), "")], [0])?
+    assert ends.outcome.outcome == "failed" && ends.outcome.code == "input_unavailable" && ends.outcome.breaking_step == leaf_id("main", "y")
+}
+
+test "flow error: leave ends the nearest block, end-user the user" {
+    let inner: Vec<str> = [node("x", "a", "null", "", "\"onError\":\"leave\",\"affectsOutcome\":false"), node("y", "b", "null", "", "")]
+    let r = drive_bad([block_node("one", inner, "null", ""), node("receipt", "g", "null", x_header("{~steps.one.outcome}"), "")], [0])?
+    assert r.outcome.outcome == "completed" && ops_timed(r) == ["a", "g"] && r.heads[1] == "ok"
+    let bye = drive_bad([block_node("one", [node("x", "a", "null", "", "\"onError\":\"end-user\"")], "null", GO_ON), node("receipt", "g", "null", "", "")], [0])?
+    assert bye.outcome.outcome == "failed" && bye.outcome.user_leaves && bye.calls.len() == 1
+    assert load_error(shop_plan([node("x", "a", "null", "", "\"onError\":\"leave\"")])?).contains("needs a block around")
+}
+
+fn again_of(more: str) -> str { "\"maxVisits\":1,\"blockRetry\":{\"times\":2,\"delayMs\":1000$more}" }
+
+test "flow error: a block is repeated whole" {
+    let inner: Vec<str> = [node("x", "a", "null", "", "\"maxVisits\":1"), node("y", "b", "null", "", "\"maxVisits\":1")]
+    let r = drive_bad([block_node("one", inner, "null", again_of("")), node("receipt", "g", "null", "", "")], [1])?
+    assert r.outcome.outcome == "completed" && ops_timed(r) == ["a", "b", "a", "b", "g"] && r.counted == ["one retried 1", "one recovered 1"]
+    assert times_of(r)[2] == 1002
+    let bad = drive_bad([block_node("one", inner, "null", again_of("")), node("receipt", "g", "null", "", "")], [0, 1, 2])?
+    assert bad.outcome.outcome == "failed" && bad.calls.len() == 3 && bad.counted == ["one retried 2"]
+    // Пережитый внутри провал удавшийся повтор забывает, а провал снаружи — нет.
+    let soft: Vec<str> = [node("x", "a", "null", "", "\"maxVisits\":1,$GO_ON"), node("y", "b", "null", "", "\"maxVisits\":1")]
+    assert drive_bad([block_node("one", soft, "null", again_of(""))], [0, 1])?.outcome.outcome == "completed"
+    assert drive_bad([block_node("one", soft, "null", again_of(""))], [0])?.outcome.outcome == "failed"
+    assert drive_bad([node("z", "c", "null", "", GO_ON), block_node("one", soft, "null", again_of(""))], [0, 1, 2])?.outcome.breaking_step == leaf_id("main", "z")
+    assert load_error(shop_plan([node("x", "a", "null", "", again_of(""))])?).contains("blockRetry belongs to a block")
+}
+
+test "flow error: reset forgets the cookies and outputs of the last attempt" {
+    for (more, second) in [("", "c=1"), (",\"reset\":true", "")] {
+        let inner: Vec<str> = [node("x", "a", "null", x_header("{~steps.y.outcome}"), "\"maxVisits\":1"), node("y", "b", "null", "", "\"maxVisits\":1")]
+        let cookies: Vec<str> = []
+        let r = drive_timed(shop_plan([block_node("one", inner, "null", again_of(more))])?) { c, n =>
+            cookies.push(if c.cookies.len() > 0 { "${c.cookies[0].0}=${c.cookies[0].1}" } else { "" })
+            let a = json_answer(if n == 1 { 500 } else { 200 }, "{}")
+            if n == 0 { a.header.push(("Set-Cookie", "c=1; Path=/")) }
+            (1u64, move a)
+        }?
+        assert r.outcome.outcome == "completed" && cookies.len() == 4 && cookies[1] == "c=1" && cookies[2] == second
+        assert r.heads[2] == if second == "" { "not_run" } else { "failed" }
+    }
+}
+
+test "flow error: a neighbour goes on when a parallel step fails" {
+    let r = drive_bad([node("x", "a", "[]", "", ASIDE), node("y", "b", "[]", "", ""), node("z", "c", "[\"x\",\"y\"]", "", "")], [0])?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 3
+}

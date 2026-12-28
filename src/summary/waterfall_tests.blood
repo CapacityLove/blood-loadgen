@@ -1,0 +1,39 @@
+/// Выборка итераций: потоки и части складываются в одно, предел сводки режет её первой.
+namespace loadgen
+
+fn iteration_shard(from: u64) -> Collector {
+    let stages: Vec<SummaryStage> = [SummaryStage { id: "warm", measure: false, duration: SECOND_NS }, SummaryStage { id: "peak", start: SECOND_NS, duration: 59 * SECOND_NS }]
+    let c = Collector.new(SummaryConfig { stages, workflows: ["buy", "look"] })
+    for i in from..from + 10 {
+        for flow in ["buy", "look"] {
+            for stage in 0u64..2 {
+                let failed = i % 5 == 0
+                let took = (if stage == 0 { 900 } else { 100 }) + i
+                if !c.wants_iteration(flow, stage, failed, took * SUMMARY_MS) { continue }
+                let spans = Vec.from_fn(64) { k => IterationBar { start: k.to_u32() * 100, took: 100, node: 0, kind: .Request, phases: [1, 2, 3, 4, 5, 6, 79] }.row("a rather long name of a step", "") }
+                c.keep_iteration(flow, stage, failed, IterationRow { workflow: flow.clone(), stage: "", at_ms: i.to_f64() * 10.0 + stage.to_f64(), duration_ms: took.to_f64(), outcome: if failed { "failed" } else { "completed" }, trace_id: "$flow$i$stage", sampled: true, spans })
+            }
+        }
+    }
+    c
+}
+
+test "итерации на оси: долгие без разогрева, первые неудачные, важные выше; сводка теряет их первыми" {
+    let a = iteration_shard(1)
+    a.merge(iteration_shard(11))
+    let s = a.build([], 60 * SECOND_NS)?.summary
+    // Двадцатая неудачная, но среди неудачных она не первая: взята за длину.
+    assert s.iterations.map({ x => "${x.workflow}:${x.stage}:${x.outcome}:${x.duration_ms.to_u64()}" }) == [
+        "buy:peak:failed:120", "buy:warm:failed:905", "look:peak:failed:120", "look:warm:failed:905",
+        "buy:peak:completed:119", "buy:peak:failed:105", "look:peak:completed:119", "look:peak:failed:105",
+        "buy:peak:completed:118", "buy:warm:failed:910", "look:peak:completed:118", "look:warm:failed:910",
+    ]
+    assert s.iterations[0].spans.len() == 64 && s.iterations[0].spans[1] == IterationSpan { step: "a rather long name of a step", kind: "request", start_ms: 1.0, duration_ms: 1.0,
+        phases: .Some(ExemplarTiming { blocked: .Some(0.01), dns: .Some(0.02), connect: .Some(0.03), tls: .Some(0.04), send: .Some(0.05), wait: .Some(0.06), receive: .Some(0.79) }) }
+    let whole = a.build([], 60 * SECOND_NS)?.json.len()
+    let few = a.build_within([], 60 * SECOND_NS, whole - 1)?.summary
+    assert few.iterations.len() == 6 && few.iterations[5] == s.iterations[5] && few.reduced == [Reduced { what: "iterations", level: 6, was: .Some(12) }]
+    assert a.build_within([], 60 * SECOND_NS, whole / 4)?.summary.iterations.len() == 0
+}
+
+test "отрезок итерации — 48 байт" { assert std.mem.size_of<IterationBar>() <= 48 }

@@ -1,0 +1,20 @@
+namespace loadgen
+
+test "scram: the exchange of RFC 7677" {
+    let known: Map<str, Vec<u8>> = Map.new()
+    let s = Scram.new("user", "pencil", "rOprNGfwEbeRWgbNEkqO", false)
+    std.test.assert_eq("first", s.first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+    let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0"
+    let last = s.answer("r=$nonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", mut known) ?? ""
+    std.test.assert_eq("last", last, "c=biws,r=$nonce,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    assert s.proven("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    assert !s.proven("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=")
+}
+
+test "scram: a server may not give a foreign nonce or endless work" {
+    let known: Map<str, Vec<u8>> = Map.new()
+    let s = Scram.new("u", "p", "abc", true)
+    assert s.answer("r=xyz123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", mut known) is .None
+    assert s.answer("r=abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", mut known) is .None
+    assert s.answer("r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=100001", mut known) is .None
+}

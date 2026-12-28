@@ -1,0 +1,60 @@
+/// Условия, исходы шагов и выбор ветки.
+namespace loadgen
+
+fn when_of(left: str, op: str, right: str) -> str { "\"when\":[{\"kind\":\"simple\",\"left\":\"$left\",\"op\":\"$op\",\"right\":$right}]" }
+fn drive_ok(steps: Vec<str>) -> TimedRun fails { BadPlan } { drive_timed(shop_plan(steps)?) { _c, _n => same_ms(1, OK_BODY) }? }
+fn ops_timed(r: TimedRun) -> Vec<str> { [c.op.clone() for c in r.calls] }
+
+test "flow when: a false condition skips the step and its pauses" {
+    let steps: Vec<str> = [node("x", "a", "null", out_of("id"), "\"beforeSeconds\":5,${when_of("~inputs.role", "==", "\"vip\"")}"), node("y", "b", "null", x_header("{~steps.x.outcome}/{~steps.x.ok}/{~steps.z.outcome}"), ""), node("z", "c", "null", x_header("{~steps.y.outcome}/{~steps.y.ok}/{~iteration.failed}"), "")]
+    let r = drive_timed(role_plan(steps, "guest")?) { _c, _n => same_ms(1, OK_BODY) }?
+    assert r.outcome.outcome == "completed" && ops_timed(r) == ["b", "c"] && r.took == 2 && r.counted == ["x skipped 1"]
+    assert r.heads == ["skipped/false/not_run", "ok/true/false"]
+    let vip = drive_timed(role_plan(steps, "vip")?) { _c, _n => same_ms(1, OK_BODY) }?
+    assert ops_timed(vip) == ["a", "b", "c"] && vip.counted == []
+}
+
+fn role_plan(steps: Vec<str>, role: str) -> Plan fails { BadPlan } {
+    let leaves: Vec<str> = [leaf_id("main", l) for l in ["x", "y", "z"]]
+    Plan.decode(plan_text(structured_text(in_order("{\"main\":${wf_text(steps, "\"inputs\":{\"role\":{\"kind\":\"template\",\"parts\":[\"$role\"]}}")}}"), leaves, ""), "", ""))?
+}
+
+test "flow when: an output of a skipped step is an error, not false" {
+    let r = drive_ok([node("x", "a", "null", out_of("id"), when_of("~statusCode", "exists", "null").replace(",\"right\":null", "")), node("y", "b", "null", "", when_of("~steps.x.outputs.id", "==", "1"))])?
+    assert r.calls.len() == 0 && r.outcome.outcome == "failed" && r.outcome.code == "condition_failed" && r.outcome.breaking_step == "y"
+}
+
+test "flow when: whenEach leaves the block as soon as the condition turns false" {
+    let each = "${when_of("~steps.y.outcome", "!=", "\"ok\"")},\"whenEach\":true"
+    let body: Vec<str> = [node("x", "a", "null", "", ""), node("y", "b", "null", "", ""), node("z", "c", "null", "", "")]
+    let r = drive_ok([block_node("one", body, "null", each), node("receipt", "g", "null", x_header("{~steps.one.outcome}-{~steps.z.outcome}"), "")])?
+    assert r.outcome.outcome == "completed" && ops_timed(r) == ["a", "b", "g"] && r.heads[2] == "ok-not_run"
+    // В цикле кончается весь цикл; условие внутреннего блока выходит из своего.
+    let looped = drive_ok([block_node("one", body, "null", "$each,${repeat_of("\"kind\":\"times\",\"maxItems\":3,\"times\":3")}"), node("receipt", "g", "null", "", "")])?
+    assert ops_timed(looped) == ["a", "b", "g"]
+    assert load_error(shop_plan([node("y", "a", "null", "", each)])?).contains("whenEach belongs to a block")
+}
+
+test "flow when: outcomes after a retry, a failure and a loop" {
+    let again = "\"maxVisits\":3,\"onFailure\":[{\"kind\":\"retry\",\"name\":\"again\",\"target\":{\"kind\":\"self\"},\"criteria\":[],\"retryLimit\":1,\"retryAfterSeconds\":0},{\"kind\":\"goto\",\"name\":\"on\",\"target\":{\"kind\":\"step\",\"stepId\":\"y\"},\"criteria\":[]}]"
+    let steps: Vec<str> = [node("x", "a", "null", "", again), node("y", "b", "null", x_header("{~steps.x.outcome}"), "")]
+    let one = drive_timed(shop_plan(steps)?) { _c, n => (1u64, json_answer(if n == 0 { 500 } else { 200 }, "{}")) }?
+    assert one.heads == ["", "", "ok"]
+    let two = drive_timed(shop_plan(steps)?) { _c, n => (1u64, json_answer(if n < 2 { 500 } else { 200 }, "{}")) }?
+    assert two.heads == ["", "", "failed"] && two.outcome.outcome == "completed"
+}
+
+test "flow when: a pass where everything is skipped yields the thread" {
+    let never = when_of("~steps.y.outcome", "==", "\"ok\"")
+    let r = run_steps(block_node("wait", [node("x", "a", "null", "", never), node("z", "c", "null", "", never)], "null", repeat_of("\"kind\":\"times\",\"maxItems\":600,\"times\":400")))?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 1 && r.counted.len() == 801
+}
+
+/// Блок и шаг y после него, с большими пределами.
+fn run_steps(block: str) -> TimedRun fails { BadPlan } {
+    drive_timed(roomy(shop_plan([block.clone(), node("y", "b", "null", "", "")])?)) { _c, _n => same_ms(1, "{}") }?
+}
+
+test "flow when: names nobody declared" {
+    assert load_error(shop_plan([node("x", "a", "null", x_header("{~steps.nope.outcome}"), "")])?).contains("no step")
+}

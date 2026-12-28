@@ -1,0 +1,49 @@
+/// Отказы облака при статусе 200.
+namespace loadgen
+
+fn cloud_run(service: str, method: str, body: str) -> CallRecord fails { BadPlan } {
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[],\"outputs\":{}}]}", "", "").replace("\"path\":\"/a\",", "\"path\":\"/a\",\"cloud\":\"$service\",")
+    let r = run_main(Plan.decode(if method == "" { text } else { text.replace("\"method\":\"POST\"", "\"method\":\"$method\"").replace("\"body\":{\"kind\":\"json\",\"value\":{\"q\":1}},", "") })?) { _c, _n => json_answer(200, body) }
+    r.records[0].clone()
+}
+
+test "cloud: a refused part of a batch fails the step" {
+    let sns = "<PublishBatchResponse xmlns='http://sns.amazonaws.com/doc/2010-03-31/'><PublishBatchResult><Failed>FAILED</Failed><Successful/></PublishBatchResult></PublishBatchResponse>"
+    for (service, method, body, reason) in [
+        ("sqs", "", "{\"Successful\":[{\"Id\":\"0\"}]}", ""),
+        ("sqs", "", "{\"Failed\":[]}", ""),
+        ("sqs", "", "{\"Failed\":[{\"Id\":\"0\"},{\"Id\":\"1\"}]}", "partial_failure:2"),
+        ("sqs", "", "<html>", "cloud_answer"),
+        ("kinesis", "", "{\"FailedRecordCount\":0,\"Records\":[]}", ""),
+        ("kinesis", "", "{\"FailedRecordCount\":3,\"Records\":[]}", "partial_failure:3"),
+        ("kinesis", "", "{}", "cloud_answer"),
+        ("eventbridge", "", "{\"FailedEntryCount\":1}", "partial_failure:1"),
+        ("sns", "", sns.replace("FAILED", ""), ""),
+        ("sns", "", sns.replace("FAILED", "<member><Id>0</Id></member><member><Id>1</Id></member>"), "partial_failure:2"),
+        ("sns", "", "<a/>", "cloud_answer"),
+        ("s3", "PUT", "<CopyObjectResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><ETag>x</ETag></CopyObjectResult>", ""),
+        ("s3", "PUT", "<Error><Code>SlowDown</Code><Message>user 7</Message></Error>", "s3_error:SlowDown"),
+        ("s3", "PUT", "<Error><Code>a b</Code></Error>", "s3_error"),
+        ("s3", "PUT", "", ""),
+        ("s3", "", "<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", ""),
+        ("s3", "", "  \n <?xml version='1.0'?>\n  <Error><Code>InternalError</Code></Error>", "s3_error:InternalError"),
+        ("s3", "DELETE", "<Error><Code>SlowDown</Code></Error>", ""),
+        ("pubsub", "", "x", ""),
+    ] { std.test.assert_eq("$service $body", cloud_run(service, method, body)?.reason.clone(), reason.clone()) }
+}
+
+test "cloud: more than eight different counts are many" {
+    let c = Cell {}
+    for n in 1..12u64 { c.add_reason("partial_failure:$n", n, 1) }
+    std.test.assert_eq("names", [r.name.clone() for r in c.reasons], ["partial_failure:1", "partial_failure:2", "partial_failure:3", "partial_failure:4", "partial_failure:5", "partial_failure:6", "partial_failure:7", "partial_failure:8", "partial_failure:many"])
+    std.test.assert_eq("many", c.reasons[8].n, 3)
+}
+
+test "cloud: a generated body holds references to one block" {
+    let b = NetBody {}
+    b.push_made(0, MADE_BLOCK * 2 + 5)
+    let block = made_block()
+    let flat = b.flat([block.clone()])
+    std.test.assert_eq("size", (b.len, flat.len()), (MADE_BLOCK * 2 + 5, MADE_BLOCK * 2 + 5))
+    std.test.assert_eq("tail", std.slice.to_vec(flat[MADE_BLOCK * 2..]), std.slice.to_vec(block[0..5]))
+}

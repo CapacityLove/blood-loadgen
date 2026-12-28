@@ -1,0 +1,59 @@
+namespace loadgen
+
+fn one_percent(check: str, operations: Option<Vec<str>>) -> StopCondition {
+    StopCondition { label: "c", limits: [Limit { metric: "checks", stat: "share", op: .Lt, value: 0.01, check: check.clone() }], operations: operations.clone() }
+}
+
+fn judged_stage(rows: Vec<JudgedChecks>, n: u64) -> StageSummary {
+    StageSummary { duration_s: 10.0, start_rps: n.to_f64() / 10.0, target_rps: n.to_f64() / 10.0, requests: n, business_operations: n, judged_checks: rows.clone() }
+}
+
+fn judged_alone(row: JudgedChecks, c: StopCondition) -> StageVerdict { stage_verdict(judged_stage([row.clone()], 2000), VerdictOptions { conditions: [c.clone()] }) }
+
+fn limit_plan(limit: str) -> str { "{\"windowSeconds\":5,\"conditions\":[{\"label\":\"c\",\"limits\":[$limit]}]}" }
+
+test "check limits: the share of failed checks judges a stage and the errors do not notice" {
+    assert judged_alone(JudgedChecks { passed: 1960, failed: 40 }, one_percent("", .None)).outcome == .Fail
+    assert judged_alone(JudgedChecks { passed: 2000, failed: 0 }, one_percent("", .None)).outcome == .Pass
+    assert judged_alone(JudgedChecks { passed: 100, failed: 0 }, one_percent("", .None)).outcome == .TooFew
+    // Проверка с другим именем и невыполнявшаяся — не измерено.
+    assert judged_alone(JudgedChecks { name: "price", passed: 2000, failed: 0 }, one_percent("stock", .None)).outcome == .Unmeasured
+    assert judged_alone(JudgedChecks { name: "price", passed: 0, failed: 0 }, one_percent("price", .None)).outcome == .Unmeasured
+    let errors = StopCondition { label: "e", error_ratio: 0.05 }
+    assert judged_alone(JudgedChecks { passed: 1960, failed: 40 }, errors).outcome == .Pass
+    assert min_answers([one_percent("", .None)]) == 381
+}
+
+test "check limits: a condition with operations judges each of them" {
+    let rows: Vec<JudgedChecks> = [JudgedChecks { passed: 3000, failed: 100 }, JudgedChecks { operation: "a", passed: 2000, failed: 0 }, JudgedChecks { operation: "b", passed: 1000, failed: 100 }]
+    let v = stage_verdict(judged_stage(rows, 3100), VerdictOptions { conditions: [one_percent("", .Some(["a", "b"]))] })
+    assert v.conditions.map({ c => "${c.label} ${verdict_text(c.outcome)}" }) == ["c (a) pass", "c (b) fail"]
+}
+
+test "check limits: marks are counted once per key, skipped ones never" {
+    let steps: Vec<Vec<CheckName>> = [[CheckName { name: "price" }, CheckName { name: "stock", warn: true }], [CheckName { name: "price" }]]
+    let conditions: Vec<StopCondition> = [one_percent("", .None), one_percent("price", .None)]
+    let keys = CheckKeys.new(conditions, steps)
+    let t: Vec<CheckTally> = []
+    keys.count(mut t, 0, [CheckMark { slot: 0, end: .Passed }, CheckMark { slot: 1, end: .Failed }])
+    keys.count(mut t, 1, [CheckMark { slot: 0, end: .Failed }])
+    keys.count(mut t, 0, [CheckMark { slot: 0, end: .Skipped }, CheckMark { slot: 1, end: .NotRun }])
+    assert t == [CheckTally { ran: 3, failed: 2 }, CheckTally { ran: 2, failed: 1 }]
+    assert CheckKeys.new([StopCondition { label: "e", error_ratio: 0.05 }], steps).names.is_empty()
+}
+
+test "check limits: the plan names a goal the engine can judge" {
+    assert parse_stop_conditions(limit_plan("{\"metric\":\"checks\",\"stat\":\"share\",\"op\":\"lt\",\"value\":0.01,\"check\":\"price\"}"))? is .Some(s) && s.conditions[0].limits[0].check == "price"
+    for bad in ["{\"metric\":\"checks\",\"stat\":\"share\",\"op\":\"lt\",\"value\":0}", "{\"metric\":\"checks\",\"stat\":\"share\",\"op\":\"gt\",\"value\":0.01}", "{\"metric\":\"other\",\"stat\":\"share\",\"op\":\"lt\",\"value\":0.01}"] {
+        let refused = try { parse_stop_conditions(limit_plan(bad))?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "check limits: evidence of a part keeps the counts" {
+    let e = Evidence { k: 1, stages: [StageEvidence { id: "s", steps: [HoldStep { requests: 5, checks: [CheckTally { ran: 5, failed: 2 }] }], rest: HoldStep { requests: 1, checks: [CheckTally { ran: 1, failed: 0 }] } }] }
+    let back = Evidence.of_val(e.to_val(), 1)
+    back.add(Evidence.of_val(e.to_val(), 1))
+    assert back.stages[0].steps[0].checks == [CheckTally { ran: 10, failed: 4 }]
+    assert back.stages[0].rest.checks == [CheckTally { ran: 2, failed: 0 }]
+}

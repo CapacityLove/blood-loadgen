@@ -1,0 +1,173 @@
+/// Журнал движка: уровни по частям, строки текстом или JSON, в stderr или в свой файл. Без флагов — прежние строки в
+/// stderr. В stdout не пишет никогда: там снимки и итог.
+namespace loadgen
+
+/// Больше стольких байт файл журнала не растёт.
+const LOG_FILE_BYTES: u64 = 104_857_600
+/// Строк `debug` в секунду на поток; остальные — счётчиком.
+const LOG_DEBUG_RATE: u64 = 1000
+
+@derive(Copy, Eq)
+pub enum LogLevel { Error, Warn, Info, Debug }
+
+@derive(Copy, Eq)
+pub enum LogPart { Net, Tls, Dns, Workflow, Hold, Telemetry, Run }
+
+const LOG_PARTS: [str; 7] = ["net", "tls", "dns", "workflow", "hold", "telemetry", "run"]
+const LOG_LEVELS: [str; 4] = ["error", "warn", "info", "debug"]
+
+priv fn LogLevel.rank(l: LogLevel) -> u64 { match l { .Error => 0, .Warn => 1, .Info => 2, .Debug => 3 } }
+priv fn LogPart.rank(p: LogPart) -> u64 { match p { .Net => 0, .Tls => 1, .Dns => 2, .Workflow => 3, .Hold => 4, .Telemetry => 5, .Run => 6 } }
+
+/// Что писать и куда. `plain` — флагов нет.
+pub struct LogRules {
+    levels: Vec<u64> = [2, 2, 2, 2, 2, 2, 2],
+    pub json: bool = false,
+    pub file: str = "",
+    pub plain: bool = true,
+}
+
+/// Сеть собирает заметки сама: пишет их раннер.
+pub struct LogNote { pub part: LogPart, pub text: str, pub fields: Vec<(str, str)> }
+
+pub fn LogRules.on(r: LogRules, part: LogPart, level: LogLevel) -> bool { level.rank() <= r.levels[part.rank()] }
+
+priv fn place_in(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+/// `warn,tls=debug`: уровень всех частей и уровни отдельных; ошибка — готовая строка.
+pub fn LogRules.set_levels(mut r: LogRules, text: str) -> Option<str> {
+    let base: Option<u64> = .None
+    let own: Vec<(u64, u64)> = []
+    for piece in text.split(",") {
+        let word = piece.trim().clone()
+        let eq = word.find("=") ?? word.len
+        let level = if eq < word.len { word[eq + 1..].clone() } else { word.clone() }
+        let .Some(l) = place_in(LOG_LEVELS, level) else { return .Some("unknown level ${quoted(level)}: use error, warn, info or debug") }
+        if eq == word.len {
+            if base is .Some(_) { return .Some("two levels for all parts: name the part, for example tls=debug") }
+            base = .Some(l)
+            continue
+        }
+        let part = word[..eq].clone()
+        let .Some(p) = place_in(LOG_PARTS, part) else { return .Some("unknown part ${quoted(part)}: use net, tls, dns, workflow, hold, telemetry or run") }
+        own.push((p, l))
+    }
+    r.levels = [base ?? 2 for _ in 0..LOG_PARTS.len()]
+    for (p, l) in own { r.levels[p] = l }
+    r.plain = false
+    .None
+}
+
+/// Готовая строка с переводом. `wall` — время, нс. Текст уже без секретов.
+pub fn LogRules.line(r: LogRules, level: LogLevel, part: LogPart, thread: u64, wall: u64, text: str, fields: Vec<(str, str)>) -> str {
+    if !r.json {
+        // Прежние строки остаются прежними; новые — все отладочные.
+        if level != .Debug { return "$text\n" }
+        let out = "engine: debug ${LOG_PARTS[part.rank()]}: $text"
+        for (k, v) in fields { out.push(" $k=${if v == "" || v.contains(" ") || v.contains("\"") { quoted(v) } else { v.clone() }}") }
+        return "$out\n"
+    }
+    let o = Obj.new()
+    o.set("t", Val.str(std.time.format_rfc3339(std.time.Timestamp { ns: (wall / 1_000_000 * 1_000_000).to_i64() })))
+    o.set("level", Val.str(LOG_LEVELS[level.rank()]))
+    o.set("part", Val.str(LOG_PARTS[part.rank()]))
+    put_count(mut o, "thread", thread)
+    o.set("msg", Val.str(if text.starts_with("engine: ") { text["engine: ".len..].clone() } else { text.clone() }))
+    for (k, v) in fields { o.set(k, Val.str(v)) }
+    "${Val.object(move o).json()}\n"
+}
+
+/// Строка вне цикла событий: до нагрузки, после неё и у разговора с сервисом. Текст уже без секретов.
+pub fn LogRules.tell(r: LogRules, level: LogLevel, part: LogPart, text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if r.plain { std.sys.Stdio.eprintln(text); return }
+    if !r.on(part, level) { return }
+    let line = r.line(level, part, 0, std.sys.Clock.wall().ns.to_u64(), text, [])
+    if r.file == "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) ?? () } else { let _ = append_text(r.file, line) }
+}
+
+/// Дописывает файл; `false` — не вышло.
+fn append_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let wrote = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text)))
+        std.sys.Fs.close(move fd)?
+        wrote?
+        true
+    } catch { _ => false }
+}
+
+/// Заводит файл журнала с правами 0600; прежний дописывается. Ошибка — готовая строка.
+pub fn LogRules.create(r: LogRules) -> Option<str> needs { std.sys.Fs } {
+    if r.file == "" { return .None }
+    try {
+        if (try std.sys.Fs.stat(r.file)) is .Ok(_) {
+            let fd = std.sys.Fs.open(r.file, .Append)?
+            std.sys.Fs.close(move fd)?
+        } else {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(r.file), .CreateNew, 0o600)?
+            std.sys.Fs.close(move fd)?
+        }
+        .None
+    } catch { e => .Some("run: log-file: ${file_error("create", e)}") }
+}
+
+/// Задача журнала: одна на процесс, строки приходят от всех потоков. Пустая строка — конец. Сбой диска прогон не
+/// трогает: журнал замолкает.
+fn write_log(lines: std.sync.Channel<str>, rules: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let bytes: u64 = 0
+    let closed = false
+    while true {
+        let text = lines.recv() catch { _ => return }
+        if text == "" { return }
+        if rules.file == "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) ?? (); continue }
+        if closed { continue }
+        bytes += text.len
+        if bytes > LOG_FILE_BYTES {
+            closed = true
+            text = rules.line(.Warn, .Run, 0, std.sys.Clock.wall().ns.to_u64(), "engine: log truncated", [])
+        }
+        if !append_text(rules.file, text) { closed = true }
+    }
+}
+
+/// Журнал одного потока: копит строки прохода и отдаёт их задаче.
+pub struct EngineLog {
+    pub rules: LogRules = LogRules {},
+    pub thread: u64 = 0,
+    /// Настенное время прохода, нс.
+    pub wall: u64 = 0,
+    priv out: str = "",
+    priv sec: u64 = 0,
+    priv lines: u64 = 0,
+    priv dropped: u64 = 0,
+}
+
+pub fn EngineLog.on(l: EngineLog, part: LogPart) -> bool { l.rules.on(part, .Debug) }
+
+/// Время прохода; с новой секундой говорит, сколько отладочных строк прошлой не напечатано.
+pub fn EngineLog.tick(mut l: EngineLog, wall: u64) {
+    l.wall = wall
+    if l.rules.plain || wall / SECOND_NS == l.sec { return }
+    if l.dropped > 0 { l.out.push(l.rules.line(.Warn, .Run, l.thread, wall, "engine: ${l.dropped} debug lines left out", [])) }
+    l.sec = wall / SECOND_NS
+    l.lines = 0
+    l.dropped = 0
+}
+
+/// Текст и поля уже без секретов.
+pub fn EngineLog.put(mut l: EngineLog, level: LogLevel, part: LogPart, text: str, fields: Vec<(str, str)>) {
+    if !l.rules.on(part, level) { return }
+    if level == .Debug {
+        if l.lines >= LOG_DEBUG_RATE { l.dropped += 1; return }
+        l.lines += 1
+    }
+    l.out.push(l.rules.line(level, part, l.thread, l.wall, text, fields))
+}
+
+pub fn EngineLog.flush(mut l: EngineLog, lines: std.sync.Channel<str>) {
+    if l.out == "" { return }
+    let _ = lines.send(std.mem.replace<str>(mut l.out, ""))
+}

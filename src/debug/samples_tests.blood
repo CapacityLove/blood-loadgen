@@ -1,0 +1,35 @@
+namespace loadgen
+
+priv fn sample_cause(reason: str) -> FailureCause { FailureCause { workflow: "w", step: "s", reason: reason.clone() } }
+
+priv fn note_sample(mut s: FailureSamples, reason: str, at: u64) {
+    let k = s.failed(sample_cause(reason), 2) ?? return
+    let o = Obj.new()
+    o.set("reason", Val.str(reason))
+    s.keep(k, at, "trace-$at", "op", o, [])
+}
+
+test "образцы: слияние потоков оставляет самые ранние, как один поток" {
+    let one = FailureSamples.new(1)
+    let left = FailureSamples.new(2)
+    let right = FailureSamples.new(2)
+    for at in 1..20u64 {
+        let reason = if at % 3 == 0 { "503" } else { "check" }
+        note_sample(mut one, reason, at)
+        if at % 2 == 0 { note_sample(mut left, reason, at) } else { note_sample(mut right, reason, at) }
+    }
+    left.merge(move right)
+    assert left.render("r", "", "t", 0, "completed", 30).split("\n").filter { x => x.contains("\"request\"") } == one.render("r", "", "t", 0, "completed", 30).split("\n").filter { x => x.contains("\"request\"") }
+    assert left.totals() == one.totals()
+    assert one.totals().requests == 4 && one.totals().dropped == 0
+    assert left.has("trace-3", "op") && !left.has("trace-9", "op") && !left.has("trace-3", "other")
+}
+
+test "образцы: нет памяти на начало тела — запрос идёт в счёт, но не в файл" {
+    let s = FailureSamples.new(1)
+    assert s.reserve(SAMPLES_HEADS_BYTES) && !s.reserve(1)
+    assert s.failed(sample_cause("503"), 2) is .Some(_)
+    assert s.totals() == CapturedTotals { requests: 0, dropped: 1, bytes: 0 }
+    s.free(SAMPLES_HEADS_BYTES)
+    assert s.reserve(1)
+}

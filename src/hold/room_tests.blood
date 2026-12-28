@@ -1,0 +1,198 @@
+/// Комната и поиск комнат: сценарии rooms_synctest_test.go и roomsearch*_test.go на уровне автоматов.
+namespace loadgen
+
+fn room_lobby(v: f64) -> Obj {
+    let o = Obj.new()
+    o.set("lobby", .Num { value: v })
+    o
+}
+
+test "room: outputs, barriers and the first failure" {
+    let r = RoomState.new("id", 3, { let m: Map<str, u64> = Map.new(); m.insert("seated", 3); m })
+    assert r.output(1, "create", "lobby", 0)[0] is .WakeRoom { at } && at == 60 * SECOND_NS
+    let got = r.publish("create", room_lobby(200.0))
+    assert got.len() == 1 && got[0] is .Output { waiter, value } && waiter == 1 && value is .Some(v) && v.as_num() is .Some(n) && n == 200.0
+    assert r.publish("create", room_lobby(1.0)).len() == 0
+    assert r.output(2, "create", "lobby", 5)[0] is .Output { value: again, .. } && again is .Some(w) && w.as_num() is .Some(m) && m == 200.0
+    assert r.barrier(1, "seated").len() == 0 && r.barrier(2, "seated").len() == 0
+    let open = r.barrier(3, "seated")
+    assert open.len() == 4 && open[3] is .BarrierOpen && r.barrier(4, "seated").len() == 1
+    let _ = r.output(5, "other", "x", 0)
+    let gone = r.wake(60 * SECOND_NS)
+    assert gone.len() == 1 && gone[0] is .Output { value: none, .. } && none is .None && r.waited_out == 1
+    assert r.seat_done(false)[0] is .CancelSeats && r.failed && r.stop == .Some(.Member) && !r.interrupted
+    assert r.seat_done(false).len() == 0 && r.cancel(.Slot).len() == 0 && r.interrupted && r.seat_done(true).len() == 0 && r.seats_left == 0
+}
+
+test "room: id" {
+    std.test.assert_eq("id", room_id("salt", "game", 7), "d2b493eb-28b9-4733-9d58-589df956f688")
+}
+
+test "rooms: slot backoff and stable windows" {
+    let want: Vec<u64> = [1, 2, 4, 8, 16, 30, 30, 30]
+    for i in 0..want.len() { assert room_backoff(i) == want[i] * SECOND_NS }
+    assert room_windows_stable([40.0, 46.0, 38.0], 800.0) && !room_windows_stable([400.0, 460.0, 380.0], 800.0)
+    assert room_windows_stable([900.0, 500.0, 505.0, 498.0], 800.0) && !room_windows_stable([40.0, 46.0], 800.0)
+}
+
+struct RoomSim {
+    from: u64,
+    to: u64,
+    hold_min: u64,
+    hold_max: u64,
+    every_ms: u64 = 0,
+    /// С этого числа комнат ответы идут 2 с, а не 100 мс.
+    breaks_at: u64 = 1000,
+    /// Посадка комнат после первых `quick`, с.
+    seat_s: u64 = 0,
+    quick: u64 = 0,
+    refuse: bool = false,
+    /// Комната падает через столько секунд после старта.
+    falls_s: u64 = 0,
+    /// Каждый второй ход без ответа.
+    drop: bool = false,
+    /// Без цели errors.
+    reply_only: bool = false,
+}
+
+struct RoomSimEnd { search: SummarySearch, log: Vec<str> = [], cancels: u64 = 0, live: Vec<LiveStage> = [], starts: Vec<u64> = [] }
+
+/// Комната: барьер через `seat_s`, потом раз в секунду ходы двух мест.
+fn room_sim(s: RoomSim) -> RoomSimEnd fails { BadPlan } {
+    let c = SearchConfig { from: s.from * 1000, to: s.to * 1000, precision: 0.1, hold_max_s: s.hold_max, shares: Map.new(), stages: 40, rooms: true, workflow: "game" }
+    let conds: Vec<StopCondition> = [StopCondition { label: "reply", bounds: [Bound { metric: .Reply, percentile: 95, max_ms: 800.0 }] }]
+    if !s.reply_only { conds.push(StopCondition { label: "errors", bounds: [], error_ratio: 0.05 }) }
+    let names = SummaryUnitNames { one: "game", many: "games" }
+    let rs = RoomSearch.new(c, conds, RoomSearchOptions { hold_min_s: s.hold_min, barrier: true, start_every_ms: s.every_ms, names: .Some(names) })?
+    let rooms: Map<u64, u64> = Map.new()
+    let out = RoomSimEnd { search: SummarySearch {} }
+    let effects = rs.begin(0)
+    let now: u64 = 0
+    loop {
+        while effects.len() > 0 {
+            let batch = std.mem.replace(mut effects, [])
+            for x in move batch {
+                match move x {
+                    .Log { line } => out.log.push(line)
+                    .StartRoom { room, .. } => {
+                        rooms.insert(room, now)
+                        out.starts.push(now / SECOND_NS)
+                        if s.refuse {
+                            rs.record(true, now)
+                            rooms.remove(room)
+                            for y in move rs.room_ended(room, true, now) { effects.push(move y) }
+                        }
+                    }
+                    .CancelRoom { room, .. } => {
+                        out.cancels += 1
+                        rooms.remove(room)
+                        let _ = rs.room_ended(room, false, now)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if rs.over() || now > 4 * 3600 * SECOND_NS { break }
+        now += SECOND_NS
+        for x in move rs.wake(now) { effects.push(move x) }
+        let slow = rooms.len() >= s.breaks_at
+        for id in rooms.keys() {
+            let age = now - (rooms.lookup(id) ?? now)
+            let seat = if id < s.quick { 0 } else { s.seat_s * SECOND_NS }
+            if age == seat + SECOND_NS { for x in move rs.barrier_open(id, now) { effects.push(move x) } }
+            if age <= seat { continue }
+            rs.reply(id, now, if slow { 2 * SECOND_NS } else { SECOND_NS / 10 })
+            if s.drop { rs.unanswered(id, now) } else { rs.reply(id, now, if slow { 2 * SECOND_NS } else { SECOND_NS / 10 }) }
+            if s.falls_s > 0 && age >= s.falls_s * SECOND_NS {
+                rooms.remove(id)
+                rs.record(true, now)
+                for x in move rs.room_ended(id, true, now) { effects.push(move x) }
+            }
+        }
+        for x in move rs.second(now) { effects.push(move x) }
+    }
+    let sum = Summary { stages: Vec.from_fn(40) { _i => StageSummary {} } }
+    rs.apply(mut sum, now)
+    out.search = sum.search.clone() ?? SummarySearch {}
+    assert sum.stages.len() == out.search.decisions.len()
+    out.live = rs.live_stages()
+    out
+}
+
+fn room_trail(s: SummarySearch) -> str {
+    let out = ""
+    for d in s.decisions { out = "$out${d.level ?? 0}:${d.outcome} " }
+    "$out${s.end}"
+}
+
+test "rooms: a server breaks at 7 games" {
+    let r = room_sim(RoomSim { from: 2, to: 16, hold_min: 60, hold_max: 180, breaks_at: 7 })?
+    std.test.assert_eq("trail", room_trail(r.search), "2:pass 4:pass 8:fail 6:pass 7:fail precision")
+    assert r.search.last_pass == .Some(6.0) && r.search.first_fail == .Some(7.0) && r.search.unit == "rooms"
+    assert r.search.unit_names is .Some(u) && u.many == "games" && r.cancels >= 4
+    assert r.search.decisions[2].pause_s == .Some(10.0) && r.search.decisions[3].judged is .Some(j) && j.rooms_failed == 0
+    std.test.assert_eq("log", r.log[0], "engine: room search stage s1 at 2 rooms: pass, next 4")
+    std.test.assert_eq("last", r.log[4], "engine: room search stage s5 at 7 rooms: fail, search ends: precision")
+    assert r.live.len() == 5 && r.live[1].rps == 4.0 && r.live[1].units is .Some(_) && r.live[1].decision is .Some(d) && d.judged is .None
+}
+
+test "rooms: a stage is judged only once it is full" {
+    let r = room_sim(RoomSim { from: 4, to: 8, hold_min: 30, hold_max: 120, seat_s: 120, quick: 4 })?
+    std.test.assert_eq("trail", room_trail(r.search), "4:pass 8:pass holds_to")
+    assert r.search.decisions[1].judged is .Some(j) && j.seated_s is .Some(at) && at >= 120.0
+    assert r.starts[7] - r.starts[4] >= 3
+}
+
+test "rooms: refused seating, falling games, unanswered moves" {
+    let refused = room_sim(RoomSim { from: 4, to: 8, hold_min: 30, hold_max: 120, refuse: true })?
+    std.test.assert_eq("refused", room_trail(refused.search), "4:fail below_from")
+    assert refused.search.decisions[0].judged is .Some(j) && j.seated_s is .None && j.requests == 3 && j.failed == 3
+    let falls = room_sim(RoomSim { from: 4, to: 8, hold_min: 90, hold_max: 120, falls_s: 60, reply_only: true })?
+    assert falls.search.decisions[0].outcome == "fail" && falls.search.decisions[0].judged is .Some(f) && f.rooms_failed >= 2
+    let drops = room_sim(RoomSim { from: 8, to: 8, hold_min: 60, hold_max: 120, drop: true })?
+    assert drops.search.decisions[0].outcome == "fail" && drops.search.decisions[0].judged is .Some(u) && u.unanswered > 0
+}
+
+test "rooms: rooms start at the pace of the scenario" {
+    let r = room_sim(RoomSim { from: 8, to: 8, hold_min: 30, hold_max: 120, every_ms: 10_000 })?
+    std.test.assert_eq("trail", room_trail(r.search), "8:pass holds_to")
+    assert r.starts[7] == 70
+}
+
+test "rooms: failures in the pause after a failed stage do not count" {
+    let c = SearchConfig { from: 2000, to: 8000, precision: 0.1, hold_max_s: 30, shares: Map.new(), stages: 10, rooms: true, workflow: "game" }
+    let conds = [StopCondition { label: "errors", bounds: [], error_ratio: 0.05 }]
+    let rs = RoomSearch.new(c, conds, RoomSearchOptions { hold_min_s: 10 })?
+    let _ = rs.begin(0)
+    let _ = rs.wake(SECOND_NS)
+    for id in 0u64..2 { let _ = rs.opened(id, SECOND_NS) }
+    let _ = rs.wake(6 * SECOND_NS)
+    for _ in 0..400 { rs.record(false, 7 * SECOND_NS) }
+    for s in 6u64..17 { let _ = rs.second(s * SECOND_NS) }
+    assert rs.live_stages().len() == 1 && rs.live_stages()[0].end == "pass"
+    // Ступень 4: две новые комнаты падают трижды до прогрева — провал, дальше ступень 3 после паузы 10 с.
+    let _ = rs.wake(17 * SECOND_NS)
+    for id in [2u64, 3] { let _ = rs.room_ended(id, true, 17 * SECOND_NS) }
+    let _ = rs.wake(18 * SECOND_NS)
+    let failed = rs.room_ended(4, true, 18 * SECOND_NS)
+    assert failed.any { x => x is .SetStage { index, start, rps } && index == 2 && start == 28 * SECOND_NS && rps == 3.0 }
+    let _ = rs.wake(20 * SECOND_NS)
+    let _ = rs.room_ended(5, true, 20 * SECOND_NS)
+    let _ = rs.wake(25 * SECOND_NS)
+    for id in 6u64..9 { let _ = rs.room_ended(id, true, 25 * SECOND_NS) }
+    assert !rs.over() && rs.live_stages().len() == 2
+}
+
+test "rooms: seating limit runs from the last start" {
+    let slow = room_sim(RoomSim { from: 2, to: 4, hold_min: 30, hold_max: 120, seat_s: 1000 })?
+    std.test.assert_eq("slow", room_trail(slow.search), "2:fail below_from")
+    assert slow.live[0].duration_s == 181.0
+}
+
+test "rooms: objectives of the search" {
+    let c = SearchConfig { from: 1000, to: 2000, precision: 0.1, hold_max_s: 60, shares: Map.new(), stages: 4, rooms: true, workflow: "game" }
+    let seating = try RoomSearch.new(c, hold_sim_slo_of(.Latency, 100.0).conditions, RoomSearchOptions { hold_min_s: 30 })
+    assert seating is .Err(e) && e.detail == "engine_feature: a search of rooms judges reply_pXX and errors, not p95 (seating latency is not judged)"
+    let none = try RoomSearch.new(c, hold_sim_slo_of(.FirstEvent, 100.0).conditions, RoomSearchOptions { hold_min_s: 30 })
+    assert none is .Err(e2) && e2.detail == "engine_feature: a search of rooms needs a reply_pXX or errors objective"
+}

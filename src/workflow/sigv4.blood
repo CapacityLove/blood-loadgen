@@ -1,0 +1,138 @@
+/// AWS Signature Version 4: чистая функция над готовым запросом. Её берут `auth: aws-sigv4` и всё, что само ходит в AWS.
+namespace loadgen
+
+const SIGV4_ALGORITHM: str = "AWS4-HMAC-SHA256"
+const SIGV4_UNSIGNED: str = "UNSIGNED-PAYLOAD"
+/// Дольше семи дней ссылка S3 не живёт.
+const SIGV4_PRESIGN_MAX_S: u64 = 604_800
+/// Ключей подписи в памяти потока: учётка, дата, регион и сервис.
+const SIGV4_KEYS_MAX: u64 = 64
+
+pub struct SigV4Login { pub id: str, pub secret: str, pub token: str = "" }
+
+/// Правила подписи шага.
+pub struct SigV4Spec {
+    pub service: str,
+    pub zone: str,
+    pub unsigned: bool = false,
+    /// Срок ссылки в секундах; 0 — подпись в заголовке.
+    pub presign: u64 = 0,
+}
+
+/// Ключ подписи живёт сутки UTC: пять HMAC на запрос не нужны.
+pub struct SigV4Keys { priv known: Vec<(str, Vec<u8>)> = [] }
+
+pub fn SigV4Keys.get(mut k: SigV4Keys, login: SigV4Login, date: str, s: SigV4Spec) -> Vec<u8> {
+    let name = "${login.id}/$date/${s.zone}/${s.service}/${std.enc.hex_str(std.crypto.sha256(login.secret))}"
+    for x in k.known { if x.0 == name { return x.1.clone() } }
+    let key: Vec<u8> = std.slice.to_vec(std.bytes.of_str("AWS4${login.secret}"))
+    for text in [date.clone(), s.zone.clone(), s.service.clone(), "aws4_request"] { key = std.slice.to_vec(std.crypto.hmac_sha256(key, std.bytes.of_str(text))) }
+    if k.known.len() >= SIGV4_KEYS_MAX { k.known = [] }
+    k.known.push((move name, key.clone()))
+    key
+}
+
+/// Хранилища: путь подписывается одним кодированием и не нормализуется.
+pub fn SigV4Spec.stores(s: SigV4Spec) -> bool { s.service == "s3" || s.service == "s3-outposts" || s.service == "s3-object-lambda" || s.service == "s3express" }
+
+fn sigv4_encode(s: str, slash: bool) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || one_of(c, "-_.~") || (slash && c == '/') { out.push_byte(c & 127) } else { push_percent(mut out, c) }
+    }
+    out
+}
+
+/// Путь, каким его подпишет сервис; `path` — как на проводе.
+fn SigV4Spec.canonical_path(s: SigV4Spec, path: str) -> str {
+    if s.stores() { return sigv4_encode(decode_uri_component(path) ?? path.clone(), true) }
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { if kept.len() > 0 { kept.truncate(kept.len() - 1) }; continue }
+        kept.push(part.clone())
+    }
+    let whole = "/${std.text.join(kept, "/")}"
+    let last = path.split("/")
+    let end = last[last.len() - 1]
+    if kept.len() > 0 && (end == "" || end == "." || end == "..") { whole.push("/") }
+    sigv4_encode(whole, true)
+}
+
+priv fn sigv4_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = find_at(pair, "=", 0) ?? pair.len()
+        out.push((sigv4_encode(decode_query_part(pair[0..eq].clone()), false), sigv4_encode(decode_query_part(if eq < pair.len() { pair[eq + 1..pair.len()].clone() } else { "" }), false)))
+    }
+    out
+}
+
+/// Пробелы вокруг и подряд внутри значения заголовка подпись не различает.
+priv fn sigv4_trim(s: str) -> str { std.text.join([x.clone() for x in s.trim().split(" ") if !x.is_empty()], " ") }
+
+pub struct SigV4Signed {
+    /// Путь с запросом: параметры отсортированы и закодированы так, как подписаны.
+    pub target: str,
+    pub headers: Vec<(str, str)>,
+    pub signature: str,
+    pub canonical: str,
+}
+
+/// `v.headers` — все заголовки запроса; подписываются host, content-type и `x-amz-*`.
+pub fn SigV4Spec.sign(s: SigV4Spec, mut keys: SigV4Keys, login: SigV4Login, v: SignView, unix_ms: i64) -> SigV4Signed {
+    let day = std.time.format_rfc3339(std.time.Timestamp { ns: std.i64.div_floor(unix_ms, 1000) * 1_000_000_000 })
+    let stamp = day.replace("-", "").replace(":", "")
+    let date = stamp[0..8].clone()
+    let scope = "$date/${s.zone}/${s.service}/aws4_request"
+    let payload = if s.unsigned || (s.presign > 0 && s.stores()) { SIGV4_UNSIGNED } else { std.enc.hex_str(std.crypto.sha256(v.body)) }
+    let added: Vec<(str, str)> = []
+    let query = sigv4_query(if find_at(v.target, "?", 0) is .Some(q) { v.target[q + 1..v.target.len()].clone() } else { "" })
+    if s.presign == 0 {
+        added.push(("X-Amz-Date", stamp.clone()))
+        if s.stores() || s.unsigned { added.push(("X-Amz-Content-Sha256", payload.clone())) }
+        if !login.token.is_empty() { added.push(("X-Amz-Security-Token", login.token.clone())) }
+    }
+    let shown: Vec<(str, str)> = [("host", v.authority.clone())]
+    for h in v.headers {
+        let name = h.0.lower()
+        if (name == "content-type" || name.starts_with("x-amz-")) && !added.any(|x| x.0.lower() == name) {
+            let at: Option<u64> = .None
+            for k in 0..shown.len() { if shown[k].0 == name { at = .Some(k) } }
+            if at is .Some(k) { shown[k].1 = "${shown[k].1},${sigv4_trim(h.1)}" } else { shown.push((move name, sigv4_trim(h.1))) }
+        }
+    }
+    for h in added { shown.push((h.0.lower(), sigv4_trim(h.1))) }
+    shown.sort_by(|a, b| a.0.cmp(b.0))
+    let names = std.text.join([h.0.clone() for h in shown], ";")
+    if s.presign > 0 {
+        for x in [("X-Amz-Algorithm", SIGV4_ALGORITHM.clone()), ("X-Amz-Credential", "${login.id}/$scope"), ("X-Amz-Date", stamp.clone()), ("X-Amz-Expires", "${s.presign}"), ("X-Amz-SignedHeaders", names.clone())] { query.push((x.0.clone(), sigv4_encode(x.1, false))) }
+        if !login.token.is_empty() { query.push(("X-Amz-Security-Token", sigv4_encode(login.token, false))) }
+    }
+    query.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
+    let line = std.text.join(["${x.0}=${x.1}" for x in query], "&")
+    let wire = v.target[0..find_at(v.target, "?", 0) ?? v.target.len()].clone()
+    let path = s.canonical_path(wire)
+    let canonical = "${v.method}\n$path\n$line\n${std.text.join(["${h.0}:${h.1}\n" for h in shown], "")}\n$names\n$payload"
+    let text = "$SIGV4_ALGORITHM\n$stamp\n$scope\n${std.enc.hex_str(std.crypto.sha256(canonical))}"
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(keys.get(login, date, s), std.bytes.of_str(text)))
+    if s.presign > 0 { line = "$line&X-Amz-Signature=$signature" } else { added.push(("Authorization", "$SIGV4_ALGORITHM Credential=${login.id}/$scope, SignedHeaders=$names, Signature=$signature")) }
+    // Хранилище сверяет путь после своего раскодирования: на провод он идёт таким, каким подписан.
+    SigV4Signed { target: "${if s.stores() { path } else { wire }}${if line.is_empty() { "" } else { "?$line" }}", headers: move added, signature, canonical }
+}
+
+pub fn SigV4Spec.of(v: Val, site: ExprSite) -> SigV4Spec fails { BadPlan } {
+    let service = field_str(v, "service")
+    let zone = field_str(v, "region")
+    for x in [service.clone(), zone.clone()] {
+        if x.is_empty() || x.len() > 64 { fail site.bad("auth: aws-sigv4 needs service and region") }
+        for i in 0..x.len() { if !std.text.is_ascii_alnum(x.byte(i)) && x.byte(i) != '-' && x.byte(i) != '_' { fail site.bad("auth: a service or a region has letters, digits and hyphens") } }
+    }
+    let payload = field_str(v, "payload")
+    if !(payload.is_empty() || payload == "signed" || payload == "unsigned") { fail site.bad("auth.payload is signed or unsigned") }
+    let presign: u64 = if v.field("presignSeconds") is .Some(_) { plan_count(v, "presignSeconds")? } else { 0 }
+    if v.field("presignSeconds") is .Some(_) && (presign < 1 || presign > SIGV4_PRESIGN_MAX_S) { fail site.bad("auth.presignSeconds is 1 to $SIGV4_PRESIGN_MAX_S") }
+    SigV4Spec { service, zone, unsigned: payload == "unsigned", presign }
+}

@@ -1,0 +1,289 @@
+/// Поиск ёмкости: разгон от `from` до `to`, затем деление пополам между последней прошедшей и первой проваленной
+/// ступенью, пока зона не станет уже `precision`. Здесь — чистые решения по исходу ступени и разворот плана в
+/// ступени; паузы и назначение ступеней — `SearchRun`. Перенос internal/search. Частоты — тысячные итерации/с.
+namespace loadgen
+
+pub const SEARCH_MIN_PRECISION: f64 = 0.01
+pub const SEARCH_MAX_PRECISION: f64 = 0.5
+/// Самая короткая полка поиска: переход 5 s и три окна по 5 s.
+pub const SEARCH_MIN_HOLD_S: u64 = 20
+
+/// Метрики прошедшей ступени для разгона с учётом колена.
+@derive(Copy, std.Json, std.Eq, std.Show) @std.Json(rename_all: "camelCase")
+pub struct StepMetrics {
+    pub slo_percentile: u64 = 0,
+    pub slo_latency_ms: f64 = 0.0,
+    pub stage_slo_q_ms: f64 = 0.0,
+    pub first_stage_slo_q_ms: f64 = 0.0,
+    pub stage_err_rate: f64 = 0.0,
+    pub remaining_stages: i64 = 0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SearchOutcome {
+    Pass
+    Fail
+    /// К hold.max не определено (или pass без стабильности): для деления — провал.
+    Inconclusive
+    /// Мало данных к hold.max: цель почти не отвечала, поиск кончается.
+    TooFew
+    /// Генератор не довёз: выше он ничего честно не скажет, поиск кончается.
+    NotDelivered
+    /// Цель не отвечала: сначала провал ступени и повтор ниже, второй подряд — конец.
+    TargetStop
+    /// Прогон остановлен посреди ступени.
+    Stopped
+}
+
+/// Как `search.decisions[].outcome` сводки.
+pub fn SearchOutcome.text(o: SearchOutcome) -> str {
+    match o {
+        .Pass => "pass"
+        .Fail => "fail"
+        .Inconclusive => "inconclusive"
+        .TooFew => "too_few"
+        .NotDelivered => "not_delivered"
+        .TargetStop => "target_stop"
+        .Stopped => "stopped"
+    }
+}
+
+/// Почему поиск кончился.
+@derive(Copy, std.Eq, std.Show)
+pub enum SearchEnd {
+    /// Зона между pass и fail не шире precision.
+    Precision
+    /// Две «не определено» подряд в одной зоне precision.
+    InconclusiveZone
+    /// Держит не меньше `to`.
+    HoldsTo
+    /// Не держит даже `from`.
+    BelowFrom
+    NotDelivered
+    TooFew
+    TargetStop
+    Stopped
+}
+
+/// Как `search.end` сводки.
+pub fn SearchEnd.text(e: SearchEnd) -> str {
+    match e {
+        .Precision => "precision"
+        .InconclusiveZone => "inconclusive_zone"
+        .HoldsTo => "holds_to"
+        .BelowFrom => "below_from"
+        .NotDelivered => "not_delivered"
+        .TooFew => "too_few"
+        .TargetStop => "target_stop"
+        .Stopped => "stopped"
+    }
+}
+
+pub struct SearchConfig {
+    pub from: u64,
+    pub to: u64,
+    pub precision: f64,
+    pub hold_max_s: u64 = 0,
+    /// Доля частоты нагрузочных workflow.
+    pub shares: Map<str, f64> = Map.new(),
+    /// Наибольшее число ступеней.
+    pub stages: u64 = 0,
+    /// Поиск комнат: уровень — комнат в игре, `from` и `to` — комнаты × 1000.
+    pub rooms: bool = false,
+    /// Единственный нагрузочный workflow с комнатой.
+    pub workflow: str = "",
+}
+
+/// Id ступени поиска `i` (с нуля).
+pub fn search_stage_id(i: u64) -> str { "s${i + 1}" }
+
+/// Комнат на уровне в тысячных.
+pub fn search_level(milli: u64) -> u64 { milli / 1000 }
+
+priv fn ceil_log2(x: f64, slack: f64) -> u64 { std.f64.ceil(std.f64.log2(x) - slack).to_u64() }
+
+/// Проверяет поиск плана и разворачивает единственную полку каждого нагрузочного workflow в ступени s1…sN длиной
+/// hold.max; частоты в них — заглушка, частоту ступени поиск назначает на лету. `hold_min_s` — `adaptiveHold.minSeconds`.
+pub fn SearchConfig.expand(s: Search, hold_min_s: Option<u64>, mut workflows: Vec<Workflow>) -> SearchConfig fails { BadPlan } {
+    let .Some(hold_min) = hold_min_s else { fail search_error("needs adaptiveHold (hold.min)") }
+    if s.from_milli == 0 || s.to_milli < s.from_milli {
+        fail search_error("needs 0 < from <= to, got ${s.from_milli}..${s.to_milli} milli")
+    }
+    if !(s.precision >= SEARCH_MIN_PRECISION && s.precision <= SEARCH_MAX_PRECISION) {
+        fail search_error("precision must be in [0.01, 0.5], got ${js_number(s.precision)}")
+    }
+    let c = SearchConfig { from: s.from_milli, to: s.to_milli, precision: s.precision }
+    if s.unit == "rooms" { return expand_rooms(move c, hold_min, mut workflows)? }
+    if s.unit != "" { fail search_error("unit ${quoted(s.unit)} is not supported") }
+    c.stages = ceil_log2(c.to.to_f64() / c.from.to_f64(), 1e-9) + ceil_log2(1.0 / c.precision, 0.0) + 2
+    let sum = 0.0
+    for w in workflows {
+        if w.role == "background" { continue }
+        if w.phases.len() != 1 || w.phases[0].start_rate_milli != w.phases[0].rate_milli || w.phases[0].rate_milli == 0 {
+            fail BadPlan { detail: "plan: search: workflow ${w.id} needs exactly one constant phase" }
+        }
+        let d = w.phases[0].duration_s
+        if c.hold_max_s != 0 && d != c.hold_max_s {
+            fail BadPlan { detail: "plan: search: workflow ${w.id} holds ${go_seconds(d)}, others ${go_seconds(c.hold_max_s)}" }
+        }
+        if d < SEARCH_MIN_HOLD_S || d < hold_min {
+            fail BadPlan { detail: "plan: search: hold.max ${go_seconds(d)} must be at least 20s and hold.min" }
+        }
+        c.hold_max_s = d
+        c.shares.insert(w.id.clone(), w.phases[0].rate_milli.to_f64())
+        sum += w.phases[0].rate_milli.to_f64()
+    }
+    if sum == 0.0 { fail search_error("needs a load workflow") }
+    for w in mut workflows {
+        let .Some(share) = c.shares.lookup(w.id) else { continue }
+        c.shares.insert(w.id.clone(), share / sum)
+        // На самой низкой ступени у каждого workflow должна быть хотя бы одна итерация.
+        if c.milli(w.id, c.from) * c.hold_max_s < 1000 {
+            fail BadPlan { detail: "plan: search: workflow ${w.id} plans less than one iteration per stage at from" }
+        }
+        w.phases = stage_phases(w.phases[0], c.stages)
+    }
+    c
+}
+
+/// Поиск комнат: один нагрузочный workflow с комнатой, целые 1 <= from <= to.
+priv fn expand_rooms(move c: SearchConfig, hold_min: u64, mut workflows: Vec<Workflow>) -> SearchConfig fails { BadPlan } {
+    if c.from % 1000 != 0 || c.to % 1000 != 0 {
+        fail search_error("of rooms needs integers 1 <= from <= to, got ${c.from}..${c.to} milli")
+    }
+    let to = (c.to / 1000).to_f64()
+    c.rooms = true
+    c.stages = 1 + ceil_log2(to / (c.from / 1000).to_f64(), 1e-9) + ceil_log2(to, 1e-9)
+    for w in mut workflows {
+        if w.role == "background" { continue }
+        if c.workflow != "" || w.room is .None || w.phases.len() != 1 {
+            fail search_error("of rooms needs exactly one load workflow, with a room and one phase")
+        }
+        c.workflow = w.id.clone()
+        c.shares.insert(w.id.clone(), 1.0)
+        c.hold_max_s = w.phases[0].duration_s
+        if c.hold_max_s < hold_min { fail BadPlan { detail: "plan: search: hold.max ${go_seconds(c.hold_max_s)} must be at least hold.min" } }
+        w.phases = stage_phases(w.phases[0], c.stages)
+    }
+    if c.workflow == "" { fail search_error("needs a load workflow") }
+    c
+}
+
+priv fn search_error(what: str) -> BadPlan { BadPlan { detail: "plan: search $what" } }
+
+/// Полка `hold`, повторённая `n` ступенями подряд.
+priv fn stage_phases(hold: Phase, n: u64) -> Vec<Phase> {
+    let out: Vec<Phase> = []
+    for i in 0..n { out.push(Phase { id: search_stage_id(i), starts_after_s: i * hold.duration_s, ..hold.clone() }) }
+    out
+}
+
+/// Целые секунды, как `time.Duration.String`.
+priv fn go_seconds(s: u64) -> str {
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m${s % 60}s" }
+    "${s / 3600}h${s / 60 % 60}m${s % 60}s"
+}
+
+priv fn SearchConfig.milli(c: SearchConfig, workflow: str, rate: u64) -> u64 {
+    std.f64.round(rate.to_f64() * (c.shares.lookup(workflow) ?? 0.0)).to_u64()
+}
+
+/// Полка ступени `i` для workflow при частоте поиска `rate`; начало задаёт [[SearchRun]].
+pub fn SearchConfig.phase(c: SearchConfig, i: u64, workflow: str, rate: u64) -> Phase {
+    let m = c.milli(workflow, rate)
+    Phase { id: search_stage_id(i), duration_s: c.hold_max_s, start_rate_milli: m, rate_milli: m }
+}
+
+/// Частота ступени в итерациях/с: сумма частот workflow после округления.
+pub fn SearchConfig.rps(c: SearchConfig, rate: u64) -> f64 {
+    let sum: u64 = 0
+    for id in c.shares.keys_view() { sum += c.milli(id, rate) }
+    sum.to_f64() / 1000.0
+}
+
+/// Следующая ступень; `pause` — перед ней цели дают остыть.
+@derive(Copy, std.Eq, std.Show)
+pub struct SearchNext {
+    pub rate: u64,
+    pub pause: bool = false,
+}
+
+/// Решения поиска. `last_pass` и `first_fail` — 0, пока таких ступеней нет; `end` — `None`, пока поиск идёт.
+pub struct SearchAlg {
+    priv from: u64,
+    priv to: u64,
+    priv precision: f64,
+    priv stages: u64,
+    priv rooms: bool,
+    priv n: u64 = 0,
+    priv prev: Option<(u64, SearchOutcome)> = .None,
+    pub last_pass: u64 = 0,
+    pub first_fail: u64 = 0,
+    pub end: Option<SearchEnd> = .None,
+}
+
+pub fn SearchAlg.new(c: SearchConfig) -> SearchAlg {
+    SearchAlg { from: c.from, to: c.to, precision: c.precision, stages: c.stages, rooms: c.rooms }
+}
+
+priv fn SearchAlg.finish(mut s: SearchAlg, why: SearchEnd) -> Option<SearchNext> {
+    s.end = .Some(why)
+    .None
+}
+
+/// Решение после ступени с частотой `rate` и исходом `o`; `None` — поиск кончился, причина в `end`.
+pub fn SearchAlg.next(mut s: SearchAlg, rate: u64, o: SearchOutcome, m: StepMetrics) -> Option<SearchNext> {
+    s.n += 1
+    let prev = s.prev
+    s.prev = .Some((rate, o))
+    match o {
+        .NotDelivered => return s.finish(.NotDelivered)
+        .TooFew => return s.finish(.TooFew)
+        .Stopped => return s.finish(.Stopped)
+        .Pass => { s.last_pass = std.num.max(s.last_pass, rate) }
+        .Fail | .Inconclusive | .TargetStop => {
+            // Цель не отвечала и на ступени ниже (или ниже некуда): она лежит, а не перегружена.
+            if o == .TargetStop && ((prev is .Some(p) && p.1 == .TargetStop) || s.last_pass == 0) { return s.finish(.TargetStop) }
+            if s.first_fail == 0 || rate < s.first_fail { s.first_fail = rate }
+            if o == .Inconclusive && prev is .Some(q) && q.1 == .Inconclusive {
+                let low = std.num.min(rate, q.0)
+                if s.zone(std.num.max(rate, q.0) - low, low) { return s.finish(.InconclusiveZone) }
+            }
+        }
+    }
+    if s.first_fail == 0 {
+        if rate >= s.to { return s.finish(.HoldsTo) }
+        return .Some(SearchNext { rate: ramp_rate(rate, s.to, if s.rooms { 2.0 } else { s.ramp(rate, m) }) })
+    }
+    if s.last_pass == 0 { return s.finish(.BelowFrom) }
+    let mid = (s.last_pass + s.first_fail) / 2
+    if s.rooms { mid = mid / 1000 * 1000 }
+    // Провал не выше прошедшей ступени: зоны нет, делить нечего.
+    if s.first_fail <= s.last_pass || s.zone(s.first_fail - s.last_pass, s.last_pass) || mid <= s.last_pass || s.n >= s.stages {
+        return s.finish(.Precision)
+    }
+    .Some(SearchNext { rate: mid, pause: o != .Pass })
+}
+
+priv fn ramp_rate(rate: u64, to: u64, by: f64) -> u64 {
+    std.num.min(std.num.max(rate + 1, std.f64.round(rate.to_f64() * by).to_u64()), to)
+}
+
+/// Множитель разгона: у колена задержки — осторожнее, вдали от него — смелее, если хватает ступеней.
+priv fn SearchAlg.ramp(s: SearchAlg, rate: u64, m: StepMetrics) -> f64 {
+    let (slo, q, first) = (m.slo_latency_ms, m.stage_slo_q_ms, m.first_stage_slo_q_ms)
+    if slo <= 0.0 || q <= 0.0 { return 2.0 }
+    let careful = ramp_rate(rate, s.to, 1.4)
+    let after = if careful < s.to { std.f64.ceil(std.f64.log2(s.to.to_f64() / careful.to_f64()) - 1e-9).to_i64() } else { 0 }
+    let reserve = std.f64.ceil(std.f64.log2(1.5 / s.precision)).to_i64() + 1
+    let knee = q >= 0.65 * slo || (q >= 0.30 * slo && first > 0.0 && q >= 2.0 * first && q - first >= 30.0)
+    if knee && m.remaining_stages - 1 >= after + reserve { return 1.4 }
+    if q < 0.15 * slo && m.stage_err_rate == 0.0 && s.to >= rate * 8 && m.remaining_stages - 1 >= reserve { return 2.5 }
+    2.0
+}
+
+/// Разница `d` уровней около `base` не шире точности; у комнат — одна комната.
+priv fn SearchAlg.zone(s: SearchAlg, d: u64, base: u64) -> bool {
+    if s.rooms { d <= 1000 } else { d.to_f64() <= s.precision * base.to_f64() }
+}

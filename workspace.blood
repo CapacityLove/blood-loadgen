@@ -1,0 +1,8 @@
+/// Рабочая область нужна только ради `vendor/vtls`: зависимость по пути обязана быть её участником.
+Workspace {
+    members: [".", "vendor/vtls", "vendor/vtls/io", "vendor/ice", "vendor/dtls", "vendor/rtp", "vendor/opus"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

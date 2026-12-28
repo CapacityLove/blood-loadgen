@@ -1,0 +1,128 @@
+/// Свёртка меток: общие примеры с эталоном (oracle/summary/slices.py) и приёмка 3.5.
+namespace loadgen
+
+@derive(std.Json)
+struct SliceRecord { v: Vec<str>, ms: u64, failed: bool }
+@derive(std.Json)
+struct SlicePart { limit: u64, records: Vec<SliceRecord>, labels: LabelSet }
+@derive(std.Json)
+struct SliceCase { name: str, of: str, names: Vec<str>, values: Vec<Vec<str>>, parts: Vec<SlicePart>, merged: LabelSet }
+
+fn other_requests(s: LabelSet) -> u64 { if s.other is .Some(o) { o.requests } else { 0 } }
+fn folded_values(s: LabelSet) -> u64 { if s.folded is .Some(f) { f.values } else { 0 } }
+
+/// Перцентилей у эталона нет: их сверяют прочие тесты гистограмм.
+fn slice_plain(move s: LabelSet) -> LabelSet {
+    for r in mut s.rows { r.p50_ms = 0.0; r.p95_ms = 0.0; r.p99_ms = 0.0; r.max_ms = 0.0 }
+    if s.other is .Some(o) { s.other = .Some(LabelRow { requests: o.requests, failed: o.failed, hist: o.hist.clone() }) }
+    s
+}
+
+fn slice_json(s: SliceSet) -> str { go_json(slice_plain(s.build(3))) }
+
+test "slices: parts and their sum agree with the reference" {
+    provide { std.sys.Host } {
+        for c in std.json.decode<Vec<SliceCase>>(std.sys.Fs.read_text("oracle/summary/slices.json")?)? {
+            let spec = SliceSpec { of: c.of.clone(), names: c.names.clone(), values: c.values.clone() }
+            let parts: Vec<SliceSet> = []
+            for p in c.parts {
+                let s = SliceSet.new(spec.clone(), p.limit)
+                for r in p.records { s.record(r.v, HistValue.of_ns(r.ms * SUMMARY_MS), r.failed) }
+                std.test.assert_eq("${c.name}: part", slice_json(s), go_json(p.labels))
+                parts.push(move s)
+            }
+            // Склейка готовых сводок даёт то же, что и склейка счётчиков.
+            std.test.assert_eq("${c.name}: summaries", go_json(slice_plain(merge_label_sets(c.parts.map { p => p.labels.clone() }))), go_json(c.merged))
+            // Порядок склейки не важен.
+            for from in 0..parts.len() {
+                let all = SliceSet.new(spec.clone(), SLICE_ROWS)
+                for i in 0..parts.len() { all.merge(parts[(from + i) % parts.len()]) }
+                std.test.assert_eq("${c.name}: sum from $from", slice_json(all), go_json(c.merged))
+            }
+        }
+    }
+}
+
+fn slice_steps(n: u64, names: Vec<str>) -> SummaryConfig {
+    SummaryConfig {
+        stages: [SummaryStage { id: "a", duration: 60 * SECOND_NS }],
+        steps: Vec.from_fn(n) { i => SummaryStep { name: "s$i", slice: .Some(i) } },
+        slices: Vec.from_fn(n) { i => SliceSpec { of: "s$i", names: names.clone() } },
+    }
+}
+
+fn slice_request(i: u64, step: u64, move labels: Vec<str>) -> SummaryRequest {
+    SummaryRequest { step, at: i % 60 * SECOND_NS, actual: (1 + i % 50) * SUMMARY_MS, status: 200, failed: i % 7 == 0, order: i + 1, labels: move labels }
+}
+
+test "slices: ten thousand values give the same rows on one and four threads" {
+    let cfg = slice_steps(10, ["id"])
+    let one = Collector.new(cfg.clone())
+    let main = Collector.new(cfg.clone())
+    let parts = Vec.from_fn(4) { _i => main.part() }
+    for i in 0u64..100_000 {
+        let r = slice_request(i, i % 10, ["user-${i * 7919 % 100_000 / 10}"])
+        one.record(r)
+        parts[i * 31 % 101 % 4].record(r)
+        // Части живут секунду и меняются на новые.
+        if i % 9973 == 0 { for p in mut parts { main.merge(std.mem.replace<Collector>(mut p, Collector.new(cfg.clone()))) } }
+    }
+    for p in move parts { main.merge(move p) }
+    let a = one.label_sets(Scales {})
+    std.test.assert_eq("labels", go_json(main.label_sets(Scales {})), go_json(a))
+    assert a.len() == 10
+    for s in a {
+        assert s.rows.len() == 51 && s.rows.fold(0) { n, r => n + r.requests } + other_requests(s) == 10_000
+        let values = folded_values(s)
+        if values < 6000 || values > 14_000 { std.test.assert_eq("values of ${s.of}", "$values", "6000..14000") }
+    }
+    assert one.warnings().any { w => w.code == "labels_folded" && w.step == "s0" }
+}
+
+test "slices: rows and _other always add up" {
+    for n in [1u64, 64, 65, 10_000] {
+        let c = Collector.new(slice_steps(1, ["id"]))
+        for i in 0u64..10_000 { c.record(slice_request(i, 0, ["v${i % n}"])) }
+        let s = c.label_sets(Scales {})[0].clone()
+        assert s.rows.fold(0) { k, r => k + r.requests } + other_requests(s) == 10_000
+        assert s.rows.len() == std.num.min(n, 64) && (s.other is .None) == (n <= 64)
+        // Ужатый набор — тот же, что с меньшим пределом с самого начала.
+        let small = SliceSet.new(SliceSpec { of: "s0", names: ["id"] }, 8)
+        for i in 0u64..10_000 { let r = slice_request(i, 0, ["v${i % n}"]); small.record(r.labels, HistValue.of_ns(r.actual), r.failed) }
+        std.test.assert_eq("n = $n", go_json(c.label_sets(Scales { label_rows: 8 })[0]), go_json(small.build(3)))
+    }
+}
+
+test "slices: declared values keep a full count" {
+    let known = Vec.from_fn(10) { i => "plan$i" }
+    let s = SliceSet.new(SliceSpec { of: "a", names: ["plan"], values: [known.clone()] }, 64)
+    for i in 0u64..11_000 { s.record([if i % 11 < 10 { "plan${i % 11}" } else { "x$i" }], HistValue.of_ns(SUMMARY_MS), false) }
+    let out = s.build(3)
+    assert out.rows.len() == 10 && out.rows.all { r => r.requests == 1000 && r.pinned == .Some(true) }
+    assert other_requests(out) == 1000 && out.folded is .Some(f) && f.cut == ""
+}
+
+test "slices: values are cut on a character and cleaned" {
+    std.test.assert_eq("clean", slice_value("a<b>&\"\\\u{1}\u{7f}ж").0, "a_b______ж")
+    let long = "ж".repeat(40)
+    let (v, cut) = slice_value(long)
+    assert cut && v.len() == 64 && !slice_value("ok").1
+    assert slice_value("a${"ж".repeat(40)}").0.len() == 63
+}
+
+test "slices: the largest plan fits" {
+    let long = "значение-значение-значение-значение"
+    let cfg = slice_steps(256, ["a", "b", "c", "d"])
+    cfg.stages = Vec.from_fn(30) { i => SummaryStage { id: "stage-$i", start: i * 60 * SECOND_NS, duration: 60 * SECOND_NS } }
+    cfg.slices.truncate(128)
+    for i in 128..256 { cfg.steps[i].slice = .None }
+    let c = Collector.new(move cfg)
+    for i in 0u64..150_000 {
+        let v = slice_value("${i / 256 % 9}$long").0
+        c.record(SummaryRequest { stage: i % 30, step: i % 256, at: i % 1800 * SECOND_NS, actual: (1 + i * 7919 % 60_000) * SUMMARY_MS, status: 200, labels: if i % 256 < 128 { [v.clone(), v.clone(), v.clone(), v.clone()] } else { [] } })
+    }
+    let out = c.build([], 1800 * SECOND_NS)?
+    assert out.json.len() <= SUMMARY_MAX_BYTES && !out.minimal && out.summary.requests == 150_000
+    assert out.summary.reduced.any { r => r.what == "labels" && r.was == .Some(512) }
+    assert out.summary.labels.len() == 128
+}

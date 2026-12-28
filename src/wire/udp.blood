@@ -1,0 +1,63 @@
+/// Датаграммы: чем ответ находит свой запрос и что с запросом стало. Сокеты открывает [[UdpHub]].
+namespace loadgen
+
+const UDP_WAIT_NS: u64 = 1_000_000_000
+const UDP_MAX_RETRIES: u64 = 5
+const UDP_MAX_BYTES: u64 = 8192
+const UDP_MAX_ID: u64 = 16
+
+pub struct UdpSpec {
+    /// Где в запросе и ответе номер; `len` 0 — порт на каждый запрос.
+    pub offset: u64 = 0,
+    pub len: u64 = 0,
+    /// Срок каждой попытки.
+    pub wait: u64,
+    pub retries: u64 = 0,
+    pub max: u64,
+}
+
+pub fn UdpSpec.parse(v: Val) -> UdpSpec fails { BadPlan } {
+    let s = UdpSpec { wait: wire_ms(v, "timeoutMs", UDP_WAIT_NS), retries: plan_count(v, "retries")?, max: plan_count(v, "maxBytes")? }
+    if v.field("match") is .Some(m) {
+        s.offset = plan_count(m, "offset")?
+        s.len = plan_count(m, "length")?
+        if s.len < 1 || s.len > UDP_MAX_ID || s.offset + s.len > UDP_MAX_BYTES { fail wire_bad("udp: match.length must be 1..$UDP_MAX_ID") }
+    }
+    if s.retries > UDP_MAX_RETRIES { fail wire_bad("udp: retries must be 0..$UDP_MAX_RETRIES") }
+    if s.max < 1 || s.max > UDP_MAX_BYTES { fail wire_bad("udp: maxBytes must be 1..$UDP_MAX_BYTES") }
+    s
+}
+
+/// Номер запроса в датаграмме; `None` — она короче.
+pub fn UdpSpec.id_of(s: UdpSpec, b: [u8]) -> Option<str> {
+    if s.len == 0 { return .Some("") }
+    if b.len() < s.offset + s.len { return .None }
+    .Some(std.text.to_hex(b[s.offset..s.offset + s.len].to_vec()))
+}
+
+/// Запрос, который ждёт ответа — или уже не ждёт, но ответ ещё может прийти.
+pub struct UdpAsk {
+    pub job: WireJob,
+    pub seq: u64,
+    pub bytes: Vec<u8>,
+    pub expect: Val,
+    pub wait: u64,
+    pub left: u64,
+    pub due: u64,
+    /// Ступень и шаг: туда идёт опоздавший ответ.
+    pub stage: u64,
+    pub step: u64,
+    pub lost: bool = false,
+    pub result: WireResult = WireResult {},
+}
+
+pub struct UdpPort {
+    pub gen: u32 = 0,
+    pub endpoint: u64 = 0,
+    pub sock: Option<u64> = .None,
+    pub offset: u64 = 0,
+    pub len: u64 = 0,
+    pub asks: Map<str, UdpAsk> = Map.new(),
+    /// Запрос → его номер в датаграмме: будильник помнит только запрос.
+    pub ids: Map<u64, str> = Map.new(),
+}

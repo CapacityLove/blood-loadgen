@@ -1,0 +1,100 @@
+/// Группы шагов в сводке: проходы, исходы и два времени.
+namespace loadgen
+
+/// Строк групп на все ступени.
+const MAX_GROUP_STAGE_ROWS: u64 = 1024
+
+pub struct GroupStat {
+    runs: u64 = 0,
+    failed: u64 = 0,
+    refused: u64 = 0,
+    cut: u64 = 0,
+    duration: Histogram = Histogram {},
+    response: Histogram = Histogram {},
+    failed_duration: Histogram = Histogram {},
+}
+
+pub struct GroupCell { workflow: str, path: str, total: GroupStat = GroupStat {}, stages: Vec<(u64, GroupStat)> = [] }
+
+fn GroupCell.stage_at(mut g: GroupCell, stage: u64) -> u64 {
+    for i in 0..g.stages.len() { if g.stages[i].0 == stage { return i } }
+    g.stages.push((stage, GroupStat {}))
+    g.stages.len() - 1
+}
+
+fn GroupStat.put(mut s: GroupStat, end: GroupEnd, took: u64, response: Option<u64>) {
+    s.runs += 1
+    match end {
+        .Completed => {
+            s.duration.record_ns(took)
+            if response is .Some(n) { s.response.record_ns(n) }
+        }
+        .Failed => { s.failed += 1; s.failed_duration.record_ns(took) }
+        .Refused => s.refused += 1
+        .Cut => s.cut += 1
+    }
+}
+
+fn GroupStat.merge(mut s: GroupStat, o: GroupStat) {
+    s.runs += o.runs
+    s.failed += o.failed
+    s.refused += o.refused
+    s.cut += o.cut
+    s.duration.merge(o.duration)
+    s.response.merge(o.response)
+    s.failed_duration.merge(o.failed_duration)
+}
+
+/// Время только успешных проходов; проваленные — отдельно и только в корне.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GroupRow {
+    pub workflow: str = "",
+    pub path: str = "",
+    pub runs: u64 = 0,
+    @std.Json(omit_empty: true) pub failed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub refused: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub cut: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub duration_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub response_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub failed_duration_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub duration_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub response_hist: Option<Hist> = .None,
+}
+
+priv fn triple_of(h: Histogram) -> Option<Triple> { if h.count == 0 { .None } else { .Some(h.triple()) } }
+
+fn GroupCell.row(g: GroupCell, s: GroupStat, scale: i64, root: bool) -> GroupRow {
+    GroupRow {
+        workflow: g.workflow.clone(), path: g.path.clone(), runs: s.runs, failed: nonzero(s.failed), refused: nonzero(s.refused), cut: nonzero(s.cut),
+        duration_ms: triple_of(s.duration), response_ms: triple_of(s.response), failed_duration_ms: if root { triple_of(s.failed_duration) } else { .None },
+        duration_hist: s.duration.encode(scale), response_hist: s.response.encode(scale),
+    }
+}
+
+/// Порядок строк от порядка событий не зависит.
+priv fn Collector.sorted_groups(c: Collector) -> Vec<u64> {
+    let at: Vec<u64> = [i for i in 0..c.groups.len()]
+    at.sort_by { (a: u64, b: u64) -> Ordering => if c.groups[a].workflow == c.groups[b].workflow { c.groups[a].path.cmp(c.groups[b].path) } else { c.groups[a].workflow.cmp(c.groups[b].workflow) } }
+    at
+}
+
+fn Collector.group_rows(c: Collector, scale: i64) -> Vec<GroupRow> { [c.groups[i].row(c.groups[i].total, scale, true) for i in c.sorted_groups()] }
+
+/// Строки по ступеням; ступени, на которых набрался предел, остаются без строк.
+fn Collector.group_stage_rows(c: Collector, sc: Scales) -> Vec<Vec<GroupRow>> {
+    let out: Vec<Vec<GroupRow>> = [[] for _ in c.cfg.stages]
+    if !sc.groups_stage_rows { return out }
+    let n: u64 = 0
+    let order = c.sorted_groups()
+    for k in 0..out.len() {
+        let rows: Vec<GroupRow> = []
+        for i in order { for x in c.groups[i].stages { if x.0 == k { rows.push(c.groups[i].row(x.1, sc.groups_stage_hist, false)) } } }
+        n += rows.len()
+        if n > MAX_GROUP_STAGE_ROWS { break }
+        out[k] = move rows
+    }
+    out
+}
+
+fn Collector.group_stage_total(c: Collector) -> u64 { c.groups.fold(0) { n, g => n + g.stages.len() } }
+fn group_stage_rows_of(s: Summary) -> u64 { s.stages.fold(0) { n, x => n + x.groups.len() } }

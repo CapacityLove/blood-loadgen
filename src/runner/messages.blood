@@ -1,0 +1,38 @@
+/// Сообщения шагов (`log`) у раннера: первые печатаются, остальные только считаются.
+namespace loadgen
+
+/// Доля потока; `hushed` — сообщения, которые сценариям больше не вычислять.
+pub struct MessageQuota { priv left: Vec<u64> = [], pub hushed: u64 = 0 }
+
+fn MessageQuota.new(count: u64, shard: u64, shards: u64) -> MessageQuota {
+    let mine = MESSAGES_SHOWN / shards + (if shard < MESSAGES_SHOWN % shards { 1 } else { 0 })
+    let q = MessageQuota { left: [mine for _ in 0..count] }
+    if mine == 0 { for i in 0..count { q.hushed = q.hushed | message_bit(i) } }
+    q
+}
+
+/// Печатать ли это сообщение.
+fn MessageQuota.take(mut q: MessageQuota, no: u64) -> bool {
+    if q.left[no] == 0 { return false }
+    q.left[no] -= 1
+    let bit = message_bit(no)
+    let done = true
+    for i in 0..q.left.len() { done = done && (message_bit(i) != bit || q.left[i] == 0) }
+    if done { q.hushed = q.hushed | bit }
+    true
+}
+
+fn Runner.step_said(mut r: Runner, info: RunInfo, i: u64, no: u64, move text: Option<str>, now: u64) needs { std.sys.Stdio } {
+    let step = info.engine.messages[no]
+    r.col.count_message(step)
+    let .Some(raw) = text else { return }
+    let shown = r.messages.take(no)
+    if !shown && r.journal.len() == 0 { return }
+    let clean = terminal_line(r.redactor.text(raw))
+    let line = if clean.len() > MESSAGE_SHOWN_BYTES { "${r.redactor.window(clean, 0, MESSAGE_SHOWN_BYTES)}…" } else { move clean }
+    if r.journal.len() > 0 { r.journal[0].message(r.iters[i].traced, step, line, now) }
+    if !shown { return }
+    let sc = r.iters[i].scenario
+    let who = if sc != NO_STAGE { info.scenarios[sc].id.clone() } else { r.iters[i].role.clone() }
+    r.say(.Info, .Workflow, "log: $who #${r.iters[i].number} $step: $line")
+}

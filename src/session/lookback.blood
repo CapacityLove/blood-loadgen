@@ -1,0 +1,115 @@
+/// Просмотр назад: сообщения именованной сессии, которых никто не ждал, пока идут другие шаги.
+namespace loadgen
+
+pub const MAX_LOOKBACK_MESSAGES: u64 = 1000
+pub const MAX_LOOKBACK_AGE_MS: u64 = 600_000
+/// Байт сообщений на сессию.
+const LOOKBACK_BYTES: u64 = 1_048_576
+/// Меньше стольких пустых мест впереди список не ужимают.
+const LOOKBACK_SLACK: u64 = 64
+
+/// `taken` — сообщение забрали или вытеснили, место ждёт ужатия.
+priv struct KeptFrame { frame: Frame, bytes: u64, at: u64, taken: bool = false }
+
+/// `most` 0 — без просмотра назад.
+pub struct Lookback {
+    pub most: u64 = 0,
+    pub age: u64 = 0,
+    priv kept: Vec<KeptFrame> = [],
+    /// Всё до этого места пусто.
+    priv first: u64 = 0,
+    priv live: u64 = 0,
+    priv bytes: u64 = 0,
+    pub hits: u64 = 0,
+    pub evicted: u64 = 0,
+}
+
+pub fn Lookback.keep(mut b: Lookback, move frame: Frame, bytes: u64, now: u64) {
+    if b.most == 0 { return }
+    b.trim(now)
+    b.kept.push(KeptFrame { frame, bytes, at: now })
+    b.live += 1
+    b.bytes += bytes
+    while b.live > b.most || b.bytes > LOOKBACK_BYTES { b.evict() }
+}
+
+/// Забирает самое старое сообщение, которое подходит условию.
+pub fn Lookback.take(mut b: Lookback, st: SessionState, want: Vec<Condition>, now: u64) -> bool {
+    b.trim(now)
+    for i in b.first..b.kept.len() {
+        if b.kept[i].taken || !st.matches(want, b.kept[i].frame) { continue }
+        b.drop(i)
+        b.hits += 1
+        return true
+    }
+    false
+}
+
+/// То же, но с самим сообщением и временем его прихода; пустому условию не подходит ничего.
+pub fn Lookback.pull(mut b: Lookback, st: SessionState, want: Vec<Condition>, now: u64) -> Option<(Frame, u64)> {
+    if want.is_empty() { return .None }
+    b.trim(now)
+    for i in b.first..b.kept.len() {
+        if b.kept[i].taken || !st.matches(want, b.kept[i].frame) { continue }
+        let at = b.kept[i].at
+        let frame = std.mem.replace<Frame>(mut b.kept[i].frame, Frame {})
+        b.drop(i)
+        b.hits += 1
+        return .Some((move frame, at))
+    }
+    .None
+}
+
+/// Забирает подходящее и всё, что старше него; не нашлось — забывает всё.
+pub fn Lookback.pass(mut b: Lookback, st: SessionState, want: Vec<Condition>) -> bool {
+    for i in b.first..b.kept.len() {
+        if b.kept[i].taken || !st.matches(want, b.kept[i].frame) { continue }
+        b.kept.drop_front(i + 1)
+        b.first = 0
+        b.live = 0
+        b.bytes = 0
+        for k in b.kept { if !k.taken { b.live += 1; b.bytes += k.bytes } }
+        return true
+    }
+    b.forget()
+    false
+}
+
+pub fn Lookback.forget(mut b: Lookback) {
+    b.kept = []
+    b.first = 0
+    b.live = 0
+    b.bytes = 0
+}
+
+/// Вытесняет то, что старше `age`.
+pub fn Lookback.trim(mut b: Lookback, now: u64) {
+    while b.live > 0 {
+        b.skip()
+        if now - b.kept[b.first].at <= b.age { return }
+        b.evict()
+    }
+}
+
+/// Подходит к самому старому живому: зовут, только если он есть.
+priv fn Lookback.skip(mut b: Lookback) { while b.kept[b.first].taken { b.first += 1 } }
+
+priv fn Lookback.evict(mut b: Lookback) {
+    b.skip()
+    b.drop(b.first)
+    b.evicted += 1
+}
+
+priv fn Lookback.drop(mut b: Lookback, i: u64) {
+    b.live -= 1
+    b.bytes -= b.kept[i].bytes
+    b.kept[i].taken = true
+    b.kept[i].frame = Frame {}
+    if b.live == 0 {
+        b.kept = []
+        b.first = 0
+    } else if b.first > LOOKBACK_SLACK && b.first * 2 > b.kept.len() {
+        b.kept.drop_front(b.first)
+        b.first = 0
+    }
+}

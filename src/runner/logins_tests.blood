@@ -1,0 +1,90 @@
+/// Держатель токенов OAuth: срок, обновление заранее, отозванный токен, повторы и уход итерации.
+namespace loadgen
+
+fn login_spec(extra: str) -> Vec<OauthSpec> fails { BadPlan } {
+    let e = Engine.load(simple_plan(simple_step("\"http\":{\"auth\":{\"type\":\"oauth2\",\"tokenUrl\":\"https://t.example/token\",\"clientId\":\"a:b\",\"clientSecret\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}$extra}}"), "")?, one_password("s e&cret"))?
+    e.logins.clone()
+}
+const LOGIN_VALUES: [str; 5] = ["a:b", "s e&cret", "", "", "old-refresh"]
+fn login_line(acts: Vec<LoginAct>) -> str {
+    std.text.join([ match a { .Send { body, .. } => "send $body", .Tell { iter, text, why, .. } => "$iter ${text ?? "-$why"}" } for a in acts ], "; ")
+}
+fn token_body(token: str, more: str) -> str { "{\"access_token\":\"$token\",\"token_type\":\"Bearer\"$more}" }
+
+test "oauth2: the request of each client kind (RFC 6749 2.3.1)" {
+    let s = login_spec(",\"grant\":\"client_credentials\",\"scope\":\"read write\"")?
+    let .Some(x) = s[0].request(std.slice.to_vec(LOGIN_VALUES), "", 0, "j") else { assert false; return }
+    assert x.1 == "grant_type=client_credentials&scope=read+write"
+    assert header_value(x.0, "authorization") == .Some("Basic ${std.enc.base64_str(std.bytes.of_str("a%3Ab:s+e%26cret"), .Standard)}")
+    let b = login_spec(",\"grant\":\"client_credentials\",\"clientAuth\":\"body\"")?
+    let .Some(y) = b[0].request(std.slice.to_vec(LOGIN_VALUES), "", 0, "j") else { assert false; return }
+    assert y.1 == "grant_type=client_credentials&client_id=a%3Ab&client_secret=s+e%26cret"
+}
+
+test "oauth2: a token is shared, renewed early and asked again after a refusal" {
+    let s = login_spec(",\"grant\":\"client_credentials\"")?
+    let v = std.slice.to_vec(LOGIN_VALUES)
+    let d = LoginDesk.new(1)
+    assert login_line(d.ask(s, 0, v, "", 1, 1, 0, 0)).starts_with("send ")
+    assert login_line(d.ask(s, 0, v, "", 2, 1, 0, 0)) == ""
+    assert login_line(d.answered(s, 0, 200, token_body("t1", ",\"expires_in\":40"), "", 0, 0)) == "1 t1; 2 t1"
+    assert login_line(d.ask(s, 0, v, "", 3, 1, 19 * SECOND_NS, 0)) == "3 t1"
+    // С половины срока старый токен ещё раздаётся, а новый уже в пути; сервер не ответил — повтор через секунду.
+    assert login_line(d.ask(s, 0, v, "", 3, 1, 23 * SECOND_NS, 0)).starts_with("3 t1; send ")
+    assert login_line(d.answered(s, 0, 0, "", "connect_refused", 23 * SECOND_NS, 0)) == ""
+    assert login_line(d.ask(s, 0, v, "", 3, 1, 23 * SECOND_NS, 0)) == "3 t1"
+    assert login_line(d.ask(s, 0, v, "", 3, 1, 24 * SECOND_NS, 0)).starts_with("3 t1; send ")
+    assert login_line(d.answered(s, 0, 200, token_body("t2", ""), "", 24 * SECOND_NS, 0)) == ""
+    // Без срока токен живёт до отказа цели; опоздавшие с прежним отказом берут новый сразу.
+    assert login_line(d.ask(s, 0, v, "t2", 4, 1, 9000 * SECOND_NS, 0)).starts_with("send ")
+    assert login_line(d.ask(s, 0, v, "t2", 5, 1, 9000 * SECOND_NS, 0)) == ""
+    assert login_line(d.answered(s, 0, 200, token_body("t3", ""), "", 9000 * SECOND_NS, 0)) == "4 t3; 5 t3"
+    assert login_line(d.ask(s, 0, v, "t2", 6, 1, 9000 * SECOND_NS, 0)) == "6 t3"
+}
+
+test "oauth2: a refused sign-in names the status and the error only" {
+    let s = login_spec(",\"grant\":\"client_credentials\"")?
+    let d = LoginDesk.new(1)
+    let _ = d.ask(s, 0, std.slice.to_vec(LOGIN_VALUES), "", 7, 1, 0, 0)
+    assert login_line(d.answered(s, 0, 401, "{\"error\":\"invalid_client\",\"error_description\":\"s e&cret\"}", "", 0, 0)) == "7 -401 invalid_client"
+    assert login_line(d.ask(s, 0, std.slice.to_vec(LOGIN_VALUES), "", 8, 1, 1, 0)) == "8 -401 invalid_client"
+    assert OauthAnswer.read(400, "{\"error\":\"my secret\"}").why == "400"
+    assert OauthAnswer.read(200, "<html>").why == "200 without a token"
+}
+
+test "oauth2: a user's token, its refresh and the end of the iteration" {
+    let s = login_spec(",\"grant\":\"password\",\"username\":\"u\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}")?
+    let v: Vec<str> = ["a:b", "", "u", "p", ""]
+    let d = LoginDesk.new(1)
+    assert login_line(d.ask(s, 0, v, "", 1, 1, 0, 0)) == "send grant_type=password&username=u&password=p&client_id=a%3Ab"
+    let _ = d.answered(s, 0, 200, token_body("t1", ",\"expires_in\":100,\"refresh_token\":\"r1\""), "", 0, 0)
+    assert login_line(d.ask(s, 0, v, "t1", 1, 2, 1, 0)) == "send grant_type=refresh_token&refresh_token=r1&client_id=a%3Ab"
+    // Отвергнутый refresh_token — вход заново.
+    assert login_line(d.answered(s, 0, 400, "{\"error\":\"invalid_grant\"}", "", 2, 0)).starts_with("send grant_type=password")
+    assert login_line(d.answered(s, 0, 200, token_body("t2", ""), "", 3, 0)) == "1 t2"
+    assert login_line(d.ask(s, 0, v, "", 2, 1, 4, 0)).starts_with("send ")
+    d.leave(1)
+    d.leave(2)
+    assert d.free.len() == 1
+    assert login_line(d.answered(s, 1, 200, token_body("t3", ""), "", 5, 0)) == ""
+    assert d.free.len() == 2 && d.by_key.len() == 0
+}
+
+test "oauth2: a 401 of the target is repeated once with a new token" {
+    let auth = "{\"type\":\"oauth2\",\"tokenUrl\":\"https://t.example/token\",\"grant\":\"client_credentials\",\"clientId\":\"c\",\"clientSecret\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}}"
+    let ok = run_secret(simple_plan(auth_step(auth), "")?, "secret-0") { c, _n => json_answer(if header_of(c, "Authorization") == "Bearer tok-2" { 200 } else { 401 }, "{}") }
+    assert ok.outcome.outcome == "completed"
+    assert [header_of(c, "Authorization") for c in ok.calls] == ["Bearer tok-1", "Bearer tok-2"]
+    assert ok.calls[1].aside == Purpose.Auth && ok.calls[1].after is .Some(_) && ok.records.len() == 1
+    let no = run_secret(simple_plan(auth_step(auth), "")?, "secret-0") { _c, _n => json_answer(401, "{}") }
+    assert no.calls.len() == 2 && no.records.len() == 1 && no.records[0].reason == "401"
+}
+
+fn login_error(extra: str) -> str { auth_error("{\"type\":\"oauth2\",\"clientId\":\"c\",\"clientSecret\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}$extra}", "secret-0") }
+
+test "oauth2: a wrong block refuses the plan" {
+    assert login_error(",\"grant\":\"client_credentials\",\"tokenUrl\":\"http://elsewhere.example/token\"").contains("allowHosts")
+    assert login_error(",\"tokenUrl\":\"https://t.example/token\"").contains("grant is missing")
+    assert login_error(",\"grant\":\"password\",\"tokenUrl\":\"https://t.example/token\"").contains("username is missing")
+    assert login_error(",\"grant\":\"client_credentials\",\"clientAuth\":\"jwt\",\"tokenUrl\":\"https://t.example/token\"").contains("assertion")
+}

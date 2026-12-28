@@ -1,0 +1,96 @@
+/// Звонки итераций: голосовые шаги и медиа сессий поверх `RtcHub`. Перенос voiceHook и mediaHook.
+namespace loadgen
+
+/// Начинает звонок шага; ответ придёт событием `Voice`.
+fn Runner.start_voice(mut r: Runner, info: RunInfo, i: u64, id: u64, move call: VoiceCall, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let me = iter_ref(r.iters[i].gen, i)
+    let .Some(prog) = r.program(info, i) else { return }
+    if r.iters[i].cancelled {
+        r.todo.push_back(.Flow { iter: me, ev: .Voice { id, result: VoiceResult { fail_reason: FAIL_DISCONNECTED.clone() } } })
+        return
+    }
+    let slot = r.rtc.talk(mut r.net, prog.voice_spec(call.spec), call, me, id, r.iters[i].lease, now)
+    r.calls_step(info, slot, now)
+}
+
+/// Открывает медиа сессии `id`.
+fn Runner.start_media(mut r: Runner, info: RunInfo, i: u64, id: u64, c: u64, move path: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(prog) = r.program(info, i) else { return }
+    let .Some(spec) = r.iters[i].calls[c].session[0].spec().media(prog) else { return }
+    let seat = RtcSeat { step: r.iters[i].calls[c].name.clone(), origin: r.iters[i].calls[c].origin.clone(), path, headers: r.iters[i].calls[c].asked.clone() }
+    let slot = r.rtc.join(mut r.net, spec, move seat, iter_ref(r.iters[i].gen, i), id, r.iters[i].lease, now)
+    r.calls_step(info, slot, now)
+}
+
+/// Сессия кончилась — её медиа тоже.
+fn Runner.end_media(mut r: Runner, info: RunInfo, i: u64, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.rtc.leave(mut r.net, iter_ref(r.iters[i].gen, i), id, now) is .Some(media) { r.count_media(info, i, media) }
+}
+
+priv fn Runner.count_media(mut r: Runner, info: RunInfo, i: u64, media: MediaResult) {
+    if own_shortage_named(media.fail_reason) is .Some(_) { return }
+    if r.iters[i].role == "" && !info.scenarios[r.iters[i].scenario].background { r.col.record_media(r.iters[i].stage, media) }
+}
+
+/// Голосовые звонки остановленной итерации.
+fn Runner.abort_voice(mut r: Runner, info: RunInfo, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    r.rtc.hang_up(mut r.net, iter_ref(r.iters[i].gen, i), now)
+    r.calls_over(info, now)
+}
+
+/// Событие сети; `None` — звонка у него нет, событие возвращается в `rest`.
+fn Runner.call_event(mut r: Runner, info: RunInfo, move e: NetEvent, now: u64) -> Option<NetEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let key = match e { .Done { call, .. } => call, .Head { call, .. } => call, .Data { call, .. } => call, .End { call, .. } => call, .Datagram { sock, .. } => sock }
+    let udp = e is .Datagram { .. }
+    let found = if udp { r.rtc.io.socks.lookup(key) } else { r.rtc.io.nets.lookup(key) }
+    let .Some(slot) = found else { return if udp { .None } else { .Some(move e) } }
+    let .Some(i) = r.iter_of(r.rtc.iter_at(slot)) else { return .None }
+    let .Some(prog) = r.program(info, i) else { return .None }
+    match move e {
+        .Datagram { sock, from, bytes, at } => { let _ = r.rtc.datagram(mut r.net, prog, sock, from, bytes.view_of(), at) }
+        other => { let _ = r.rtc.net_event(mut r.net, prog, key, move other, now) }
+    }
+    r.calls_step(info, slot, now)
+    .None
+}
+
+/// Имя сервера ICE разрешилось.
+fn Runner.call_names(mut r: Runner, info: RunInfo, answer: DnsAnswer, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for slot in r.rtc.resolved(mut r.net, answer, now) { r.calls_step(info, slot, now) }
+}
+
+fn Runner.wake_rtc(mut r: Runner, info: RunInfo, slot: u64, gen: u32, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !r.rtc.disarm(slot, gen, at) { return }
+    let .Some(i) = r.iter_of(r.rtc.iter_at(slot)) else { return }
+    let .Some(prog) = r.program(info, i) else { return }
+    r.rtc.wake(mut r.net, prog, slot, now)
+    r.calls_step(info, slot, now)
+}
+
+/// Раздаёт исходы звонков и заводит будильник слота.
+priv fn Runner.calls_step(mut r: Runner, info: RunInfo, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.rtc.arm(slot, now) is .Some(t) { r.alarm(t.0, .Rtc { slot, gen: t.1 }) }
+    r.calls_over(info, now)
+}
+
+priv fn Runner.calls_over(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for d in move std.mem.take(mut r.rtc.done) {
+        match move d {
+            .Voice { iter, id, result, media } => {
+                if r.iter_of(iter) is .Some(i) { r.count_media(info, i, media) }
+                r.todo.push_back(.Flow { iter, ev: .Voice { id, result } })
+            }
+            .Member { iter, id, media } => {
+                let .Some(i) = r.iter_of(iter) else { continue }
+                r.count_media(info, i, media)
+                r.media_failed(info, i, id, media.fail_reason, now)
+            }
+        }
+    }
+}

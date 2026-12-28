@@ -1,0 +1,237 @@
+/// Пределы условия поверх прежних `bounds`: любая метрика, любая статистика, предел с любой стороны.
+namespace loadgen
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum LimitOp { Lt, Le, Gt, Ge, Between }
+
+/// Каким должно быть значение, чтобы цель держалась: мс, штуки, в секунду, байты, доля 0…1.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct Limit {
+    pub metric: str,
+    pub stat: str,
+    pub op: LimitOp,
+    pub value: f64,
+    pub high: Option<f64> = .None,
+    /// У `iteration`: `full` — от начала до конца, `active` — только запросы.
+    pub time: str = "",
+    /// У `checks`: имя проверки, пусто — все.
+    @std.Json(omit_empty: true) pub check: str = "",
+    /// У `group_duration` и `group_response`: пути групп, `checkout/pay`; их проходы судятся вместе.
+    @std.Json(omit_empty: true) pub groups: Vec<str> = [],
+}
+
+/// Откуда берутся значения.
+@derive(std.Eq, std.Show)
+enum LimitSource {
+    Time { metric: Metric }
+    Dns, Connect, Tls, Blocked, Send, Wait, Receive, SlotWait
+    FirstMessage, GrpcMessage, WsPing
+    Iteration { active: bool }
+    /// Проход группы шагов: по часам или только время, когда шёл хоть один запрос.
+    Group { response: bool }
+    BodyIn, BodyOut
+    Requests, Iterations, Errors, UnsentSlot
+    /// Сквозная доставка: время от отправки до получателя; `share` — доля потерянных.
+    Delivery { name: str }
+    Tally { name: str }
+    Custom { name: str }
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum LimitStat { Percentile { share: f64 }, Avg, Min, Max, Count, Sum, Rate, Share, Last }
+
+@derive(std.Eq, std.Show)
+struct ScopeLimit { source: LimitSource, stat: LimitStat, op: LimitOp, value: f64, high: f64, metric: str, stat_name: str, groups: Vec<str> = [] }
+
+priv fn bad_limit(text: str) -> BadStopConditions { BadStopConditions { detail: "stopConditions: $text" } }
+
+/// `p99.9` → 0,999; перцентиль — от 1 до 99.99, не больше двух знаков.
+priv fn percentile_share(stat: str) -> Option<f64> {
+    if !stat.starts_with("p") { return .None }
+    let digits = stat[1..].clone()
+    let point = digits.find(".") ?? digits.len()
+    if digits.len() > point + 3 || digits.len() == point + 1 { return .None }
+    let .Ok(p) = (try std.num.parse_f64(digits)) else { return .None }
+    // 99.9 / 100 даёт 0.9990000000000001: доля берётся ближайшей к записи.
+    if p >= 1.0 && p <= 99.99 { .Some(std.f64.round(p * 100.0) / 10000.0) } else { .None }
+}
+
+fn Limit.compile(l: Limit) -> ScopeLimit fails { BadStopConditions } {
+    let source: LimitSource = match l.metric {
+        "latency" => .Time { metric: .Latency }
+        "first_event" => .Time { metric: .FirstEvent }
+        "first_text" => .Time { metric: .FirstText }
+        "first_tool" => .Time { metric: .FirstTool }
+        "tpot" => .Time { metric: .Tpot }
+        "turn" => .Time { metric: .Turn }
+        "reply" => .Time { metric: .Reply }
+        "dns" => .Dns
+        "connect" => .Connect
+        "tls" => .Tls
+        "blocked" => .Blocked
+        "send" => .Send
+        "wait" => .Wait
+        "receive" => .Receive
+        "slot_wait" => .SlotWait
+        "first_message" => .FirstMessage
+        "grpc_message" => .GrpcMessage
+        "ws_ping" => .WsPing
+        "iteration" => {
+            if l.time != "full" && l.time != "active" { fail bad_limit("iteration needs time full or active") }
+            .Iteration { active: l.time == "active" }
+        }
+        "group_duration" => .Group { response: false }
+        "group_response" => .Group { response: true }
+        "body_in" => .BodyIn
+        "body_out" => .BodyOut
+        "requests" => .Requests
+        "iterations" => .Iterations
+        "errors" => .Errors
+        "unsent_slot" => .UnsentSlot
+        _ => {
+            if l.metric.starts_with("tally:") { .Tally { name: l.metric["tally:".len..].clone() } }
+            else if l.metric.starts_with("delivery:") { .Delivery { name: l.metric["delivery:".len..].clone() } }
+            else if l.metric.starts_with("custom:") { .Custom { name: l.metric["custom:".len..].clone() } }
+            else { fail bad_limit("no such metric ${quoted(l.metric)}") }
+        }
+    }
+    let stat: LimitStat = match l.stat {
+        "avg" => .Avg
+        "min" => .Min
+        "max" => .Max
+        "count" => .Count
+        "sum" => .Sum
+        "rate" => .Rate
+        "share" => .Share
+        "last" => .Last
+        _ => {
+            let .Some(share) = percentile_share(l.stat) else { fail bad_limit("no such statistic ${quoted(l.stat)}") }
+            .Percentile { share }
+        }
+    }
+    let fits = match source {
+        .BodyIn | .BodyOut => stat is .Avg | .Max | .Sum | .Rate
+        .Requests | .Iterations | .Tally { .. } => stat is .Count | .Rate
+        .Errors | .UnsentSlot => stat is .Count | .Rate | .Share
+        .Custom { .. } => true
+        .Delivery { .. } => stat is .Percentile { .. } | .Avg | .Max | .Share
+        _ => stat is .Percentile { .. } | .Avg | .Max
+    }
+    if !fits { fail bad_limit("${l.metric} has no ${l.stat}") }
+    if l.time != "" && !(source is .Iteration { .. }) { fail bad_limit("time goes only with iteration") }
+    if source is .Group { .. } {
+        if l.groups.len() == 0 || l.groups.len() > MAX_GROUPS_OF_LIMIT { fail bad_limit("${l.metric} names 1 to $MAX_GROUPS_OF_LIMIT groups") }
+    } else if l.groups.len() > 0 { fail bad_limit("groups goes only with group_duration and group_response") }
+    if !std.f64.is_finite(l.value) || l.value < 0.0 && !(source is .Custom { .. }) { fail bad_limit("the limit of ${l.metric} ${l.stat} is not a number of zero or more") }
+    if (l.op == .Between) != (l.high is .Some(_)) { fail bad_limit("high goes with between, and only with it") }
+    let high = l.high ?? 0.0
+    if l.high is .Some(h) && !(h >= l.value) { fail bad_limit("between of ${l.metric} ${l.stat} is empty") }
+    if stat == .Share && std.f64.max(l.value, high) > 1.0 { fail bad_limit("the share of ${l.metric} is within 0 and 1") }
+    ScopeLimit { source, stat, op: l.op, value: l.value, high, metric: if l.time == "active" { "iteration_active" } else { l.metric.clone() }, stat_name: l.stat.clone(), groups: l.groups.clone() }
+}
+
+/// Прежняя граница тем же видом: ею судят строки условия на сценарии, группу или метку.
+fn Bound.limit_of(b: Bound) -> ScopeLimit {
+    ScopeLimit { source: .Time { metric: b.metric }, stat: .Percentile { share: b.target() }, op: .Le, value: b.max_ms, high: 0.0, metric: b.metric.name(), stat_name: "p${b.percentile}" }
+}
+
+/// Штуки и частоты условия складываются по его строкам, остальное у каждой строки своё.
+fn ScopeLimit.adds(l: ScopeLimit) -> bool { l.stat is .Count | .Sum | .Rate }
+/// Считается с начала прогона, а не по окну.
+fn ScopeLimit.total(l: ScopeLimit) -> bool { l.stat is .Count | .Sum }
+fn ScopeLimit.caps(l: ScopeLimit) -> bool { l.op is .Lt | .Le | .Between }
+fn ScopeLimit.floors(l: ScopeLimit) -> bool { l.op is .Gt | .Ge | .Between }
+/// Время, которое мог удлинить опоздавший генератор.
+fn ScopeLimit.lateness(l: ScopeLimit) -> bool {
+    match l.source { .Time { metric } => metric != .Reply, .Wait | .Receive | .Blocked | .Connect | .Tls | .Dns | .Send | .FirstMessage | .GrpcMessage | .WsPing | .Iteration { .. } | .Group { .. } => true, _ => false }
+}
+priv fn ScopeLimit.is_time(l: ScopeLimit) -> bool { l.source is .Time { .. } | .Dns | .Connect | .Tls | .Blocked | .Send | .Wait | .Receive | .SlotWait | .FirstMessage | .GrpcMessage | .WsPing | .Iteration { .. } | .Group { .. } | .Delivery { .. } }
+/// Считает ли предел тики без слота нарушениями.
+fn ScopeLimit.slots(l: ScopeLimit) -> bool { l.source == .Time { metric: .Latency } || l.source == .Time { metric: .FirstEvent } }
+
+/// Метрика и статистика словами: «p99.9», «tls p95», «errors count», «group duration p95 (checkout)».
+pub fn ScopeLimit.title(l: ScopeLimit) -> str {
+    if l.metric == "latency" { return l.stat_name.clone() }
+    let name = if l.source is .Tally { .. } | .Custom { .. } | .Delivery { .. } { l.metric.clone() } else { l.metric.replace("_", " ") }
+    let of = if l.groups.len() == 0 { "" } else { " (${std.text.join(l.groups, ", ")})" }
+    "$name ${l.stat_name}$of"
+}
+
+fn ScopeLimit.text(l: ScopeLimit, v: f64) -> str {
+    if l.stat == .Share { return "${js_number(r3(v * 100.0))}%" }
+    let unit = if l.is_time() { " ms" } else if l.stat == .Rate { if l.source is .BodyIn | .BodyOut { " B/s" } else { "/s" } } else if l.source is .BodyIn | .BodyOut { " B" } else { "" }
+    "${js_number(r3(v))}$unit"
+}
+
+/// Чем измеренное не подходит: «avg 412 ms, not below 300 ms».
+fn ScopeLimit.broken(l: ScopeLimit, v: f64) -> str {
+    let want = match l.op {
+        .Lt => "not below ${l.text(l.value)}"
+        .Le => "above ${l.text(l.value)}"
+        .Gt => "not above ${l.text(l.value)}"
+        .Ge => "below ${l.text(l.value)}"
+        .Between => "outside ${l.text(l.value)}…${l.text(l.high)}"
+    }
+    "${l.title()} ${l.text(v)}, $want"
+}
+
+/// Держит ли само значение предел; `raise` — на сколько поднят верхний.
+fn ScopeLimit.holds(l: ScopeLimit, v: f64, raise: f64 = 0.0) -> bool {
+    match l.op { .Lt => v < l.value + raise, .Le => v <= l.value + raise, .Gt => v > l.value, .Ge => v >= l.value, .Between => v >= l.value && v <= l.high + raise }
+}
+
+/// Условие судится по своим строкам, а не по ступени и операциям.
+pub fn StopCondition.narrow(c: StopCondition) -> bool { c.workflows is .Some(_) || c.group != "" || c.labels.len() > 0 }
+
+/// Пределы, у которых есть свои строки: порядок — порядок замеров строки.
+fn StopCondition.scope_limits(c: StopCondition) -> Vec<ScopeLimit> {
+    let out: Vec<ScopeLimit> = if c.narrow() { c.bounds.map { b => b.limit_of() } } else { [] }
+    for l in c.limits { if !l.on_checks() && (try l.compile()) is .Ok(x) { out.push(move x) } }
+    out
+}
+fn StopCondition.scoped(c: StopCondition) -> bool { c.narrow() || c.limits.any({ l => !l.on_checks() }) }
+
+/// Условие прежнего вида, только со сценариями: не нашлось ему строк — оно, как раньше, лишь останавливает прогон.
+fn StopCondition.only_workflows(c: StopCondition) -> bool { c.workflows is .Some(_) && c.limits.all({ l => l.on_checks() }) && c.group == "" && c.labels.len() == 0 }
+
+/// Имена строк условия: сценарий и операция, пусто — любые.
+fn StopCondition.scope_names(c: StopCondition) -> Vec<(str, str)> {
+    let any: Vec<str> = [""]
+    let workflows = if c.workflows is .Some(w) && w.len() > 0 { w.clone() } else { any.clone() }
+    let operations = if c.operations is .Some(o) && o.len() > 0 { o.clone() } else { any }
+    let out: Vec<(str, str)> = []
+    for w in workflows { for o in operations { out.push((w.clone(), o.clone())) } }
+    out
+}
+
+pub const SCOPE_ROWS_MAX: u64 = 64
+const LIMITS_MAX: u64 = 8
+const MAX_GROUPS_OF_LIMIT: u64 = 64
+const LABELS_OF_CONDITION: u64 = 4
+
+/// Проверки новых полей условия; `rows` — сколько строк уже занято.
+fn StopCondition.check_scope(c: StopCondition, all: Vec<StopCondition>, mut rows: u64) fails { BadStopConditions } {
+    if c.limits.len() > LIMITS_MAX { fail bad_limit("${quoted(c.label)} has ${c.limits.len()} limits, at most $LIMITS_MAX") }
+    for l in c.limits {
+        if l.on_checks() { continue }
+        if l.check != "" { fail bad_limit("check goes only with metric checks") }
+        let x = l.compile()?
+        if x.source is .Delivery { .. } && (c.workflows is .Some(_) || c.operations is .Some(_) || c.group != "" || c.labels.len() > 0) {
+            fail bad_limit("${quoted(c.label)}: ${l.metric} belongs to the whole run: no workflows, operations, group or labels")
+        }
+        // У прохода группы нет ни операции, ни метки.
+        if x.source is .Group { .. } && (c.operations is .Some(_) || c.group != "" || c.labels.len() > 0) {
+            fail bad_limit("${quoted(c.label)}: ${l.metric} takes workflows, not operations, group or labels")
+        }
+    }
+    if !c.scoped() || c.only_workflows() { return }
+    let same: u64 = 0
+    for x in all { if x.label == c.label { same += 1 } }
+    if same > 1 { fail bad_limit("two conditions are named ${quoted(c.label)}") }
+    if c.workflows is .Some(_) && c.group != "" { fail bad_limit("${quoted(c.label)} takes workflows or group, not both") }
+    if c.labels.len() > LABELS_OF_CONDITION { fail bad_limit("${quoted(c.label)} names ${c.labels.len()} labels, at most $LABELS_OF_CONDITION") }
+    rows += c.scope_names().len()
+    if rows > SCOPE_ROWS_MAX { fail bad_limit("the conditions name more than $SCOPE_ROWS_MAX pairs of workflow and operation") }
+}

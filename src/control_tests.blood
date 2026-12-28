@@ -1,0 +1,47 @@
+namespace loadgen
+
+priv fn steer_phase(id: str, from: u64, dur: u64, a: u64, b: u64) -> Phase { Phase { id: id.clone(), starts_after_s: from, duration_s: dur, start_rate_milli: a, rate_milli: b } }
+priv fn steer_text(s: Steering) -> str { std.text.join(["${p.id} ${p.starts_after_s}+${p.duration_s} ${p.start_rate_milli}>${p.rate_milli}" for p in s.live], ", ") }
+priv fn steer_plan() -> Steering { Steering.new([steer_phase("up", 0, 10, 0, 20_000), steer_phase("peak", 10, 50, 20_000, 20_000), steer_phase("top", 60, 40, 50_000, 50_000)], SteerShare { before: 0, own: 50_000, all: 50_000 }, false) }
+
+test "control: rate leaves the plan, resume returns to it, the end stays" {
+    let s = steer_plan()
+    assert s.steer(ControlCommand { what: .Rate, amount: 50_000, over_s: 30, at_s: 20 }, 1)
+    assert steer_text(s) == "up 0+10 0>20000, peak 10+10 20000>20000, manual-1-ramp 20+30 20000>50000, manual-1 50+50 50000>50000"
+    assert s.steer(ControlCommand { what: .Pause, at_s: 35 }, 2)
+    assert steer_text(s) == "up 0+10 0>20000, peak 10+10 20000>20000, manual-1-ramp 20+15 20000>35000, manual-2 35+65 0>0"
+    // Пауза на паузе ничего не меняет.
+    assert !s.steer(ControlCommand { what: .Pause, at_s: 40 }, 3)
+    assert s.steer(ControlCommand { what: .Resume, at_s: 45 }, 4)
+    assert steer_text(s) == "up 0+10 0>20000, peak 10+10 20000>20000, manual-1-ramp 20+15 20000>35000, manual-2 35+10 0>0, manual-4 45+15 35000>50000, manual-1 60+40 50000>50000"
+    assert s.steer(ControlCommand { what: .Resume, at_s: 50 }, 5)
+    assert steer_text(s).ends_with("manual-4 45+5 35000>40000, manual-5 50+40 20000>20000, top 90+10 50000>50000")
+    assert !s.steer(ControlCommand { what: .Resume, at_s: 51 }, 6)
+}
+
+test "control: hold freezes a ramp, next takes the next stage of the plan and ends the load earlier" {
+    let s = steer_plan()
+    assert s.steer(ControlCommand { what: .Hold, at_s: 5 }, 1)
+    assert steer_text(s) == "up 0+5 0>10000, manual-1 5+95 10000>10000"
+    assert s.steer(ControlCommand { what: .Next, at_s: 8 }, 2)
+    assert steer_text(s) == "up 0+5 0>10000, manual-1 5+3 10000>10000, peak 8+50 20000>20000, top 58+40 50000>50000"
+    assert s.steer(ControlCommand { what: .Next, at_s: 60 }, 3)
+    assert steer_text(s).ends_with("top 58+2 50000>50000")
+}
+
+test "control: shares of a rate add up, the background only pauses" {
+    let sum: u64 = 0
+    let before: u64 = 0
+    for own in [10_000u64, 10_000, 10_000] {
+        let s = Steering.new([steer_phase("p", 0, 100, own, own)], SteerShare { before, own, all: 30_000 }, false)
+        assert s.steer(ControlCommand { what: .Rate, amount: 20_000, at_s: 10 }, 1)
+        sum += s.live[1].rate_milli
+        before += own
+    }
+    assert sum == 20_000
+    let b = Steering.new([steer_phase("", 0, 100, 1000, 1000)], SteerShare {}, true)
+    assert !b.steer(ControlCommand { what: .Rate, amount: 1, at_s: 10 }, 1)
+    assert b.steer(ControlCommand { what: .Pause, at_s: 20 }, 2)
+    assert b.steer(ControlCommand { what: .Rate, amount: 1, at_s: 30 }, 3)
+    assert steer_text(b) == " 0+20 1000>1000, manual-2 20+10 0>0, manual-3 30+70 1000>1000"
+}

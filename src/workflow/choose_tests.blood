@@ -1,0 +1,117 @@
+/// Случайная ветка и ветка по очереди.
+namespace loadgen
+
+fn choose_node(pick: str, branches: Vec<str>, controls: str) -> str {
+    "{\"kind\":\"choose\",\"stepId\":\"next\",\"pick\":\"$pick\",\"branches\":[${std.text.join(branches, ",")}],\"controls\":${node_controls("null", controls)}}"
+}
+fn branch_of(name: str, weight: u64, steps: Vec<str>) -> str { "{\"name\":\"$name\",\"weight\":$weight,\"steps\":[${std.text.join(steps, ",")}]}" }
+fn three(pick: str, controls: str) -> Plan fails { BadPlan } {
+    shop_plan([choose_node(pick, [
+        branch_of("filter", 30, [node("x", "a", "null", out_of("id"), "")]), branch_of("search", 20, [node("y", "b", "null", "", "")]), branch_of("nothing", 50, []),
+    ], controls), node("receipt", "g", "null", "", "")])?
+}
+
+/// Операции итераций 0..n: какая ветка взята в каждой.
+fn picks(p: Plan, n: u64) -> Vec<str> fails { BadPlan } {
+    let e = load_test(p)?
+    let program = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let out: Vec<str> = []
+    for i in 0..n {
+        let start = plain_start()
+        start.iteration_in_instance = i
+        start.iteration_key = "k$i"
+        let ops = ""
+        let r = drive_flow(e, program, start, 0, false) { c, _n => ops = "$ops${c.operation}"; json_answer(200, "{\"id\":1}") }
+        if r.outcome.outcome != "completed" { fail BadPlan { detail: r.outcome.outcome.clone() } }
+        out.push(ops)
+    }
+    out
+}
+fn share(all: Vec<str>, ops: str) -> u64 { all.count({ x => x == ops }) }
+
+test "flow choose: rotate is exact in any hundred iterations in a row" {
+    let all = picks(three("rotate", "")?, 1037)?
+    for from in [0u64, 1, 37, 900] {
+        let part = [all[i].clone() for i in from..from + 100]
+        assert share(part, "ag") == 30 && share(part, "bg") == 20 && share(part, "g") == 50
+    }
+    let thousand = [all[i].clone() for i in 37..1037]
+    assert share(thousand, "ag") == 300 && share(thousand, "bg") == 200 && share(thousand, "g") == 500
+}
+
+test "flow choose: random keeps the shares and repeats itself" {
+    let sum: u64 = 100
+    let hits: Vec<u64> = [0, 0, 0]
+    let bs: Vec<FlowBranch> = [FlowBranch { name: "a", weight: 30, wf: 0 }, FlowBranch { name: "b", weight: 20, wf: 0 }, FlowBranch { name: "c", weight: 50, wf: 0 }]
+    for i in 0..100_000 { hits[weighted(bs, (sample_unit(["run", "$i"]) * sum.to_f64()).to_u64())] += 1 }
+    assert hits[0] > 29_500 && hits[0] < 30_500 && hits[1] > 19_500 && hits[1] < 20_500
+    let once = picks(three("random", "")?, 2000)?
+    assert once == picks(three("random", "")?, 2000)?
+    assert share(once, "ag") > 520 && share(once, "ag") < 680 && share(once, "bg") > 320 && share(once, "bg") < 480
+}
+
+test "flow choose: a loop picks anew, the summary counts branches" {
+    let loops = repeat_of("\"kind\":\"times\",\"times\":10,\"maxItems\":10")
+    let r = drive_timed(three("rotate", loops)?) { _c, _n => same_ms(1, "{\"id\":1}") }?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 6
+    assert r.counted.count({ x => x == "next/filter passes 1" }) == 3 && r.counted.count({ x => x == "next/nothing passes 1" }) == 5
+    let random = picks(three("random", loops)?, 20)?
+    assert random.any({ x => x.contains("a") && x.contains("b") })
+}
+
+test "flow choose: a zero weight is never taken, a failed branch fails the step" {
+    let p = shop_plan([choose_node("random", [branch_of("never", 0, [node("x", "a", "null", "", "")]), branch_of("only", 7, [node("y", "b", "null", "", "")])], ""), node("receipt", "g", "null", "", "")])?
+    for x in picks(p, 50)? { assert x == "bg" }
+    let r = drive_timed(p) { _c, n => code_at([0], n) }?
+    assert r.outcome.outcome == "failed" && r.calls.len() == 1
+    let empty = shop_plan([choose_node("random", [branch_of("x", 0, [])], "")])?
+    assert load_error(empty).contains("add up")
+}
+
+test "flow choose: cycle goes branch after branch, by the iteration or by the pass of the user" {
+    let all = picks(shop_plan([two_by_one("run")])?, 3000)?
+    assert all[0] == "a" && all[1] == "a" && all[2] == "b" && all[3] == "a" && share(all, "a") == 2000 && share(all, "b") == 1000
+    let e = load_test(shop_plan([two_by_one("user")])?)?
+    let program = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let start = plain_start()
+    start.iteration_in_instance = 0
+    start.user = .Some((7, 2))
+    let ops = ""
+    let _r = drive_flow(e, program, start, 0, false) { c, _n => ops = "$ops${c.operation}"; json_answer(200, "{\"id\":1}") }
+    assert ops == "b" && load_error(shop_plan([two_by_one("crowd")])?).contains("unknown scope")
+}
+
+test "flow choose: a shuffled block runs every order equally often" {
+    let steps: Vec<str> = [node("x", "a", "null", "", ""), node("y", "b", "null", "", ""), node("z", "g", "null", "", "")]
+    let all = picks(shop_plan([block_node("any", steps, "null", "\"shuffle\":true"), node("receipt", "a", "null", "", "")])?, 1)?
+    assert all[0].len == 4
+    let e = load_test(shop_plan([block_node("any", steps, "null", "\"shuffle\":true")])?)?
+    let program = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..6000u64 {
+        let start = plain_start()
+        start.seed = trace_word(std.crypto.sha256("$i")[..8])
+        let ops = ""
+        let _r = drive_flow(e, program, start, 0, false) { c, _n => ops = "$ops${c.operation}"; json_answer(200, "{}") }
+        bump(mut seen, ops, 1)
+    }
+    assert seen.len() == 6 && seen.values_view().all({ n => n > 880 && n < 1120 })
+    let tied = block_node("any", [steps[0].clone(), node("y", "b", "[\"x\"]", "", "")], "null", "\"shuffle\":true")
+    assert load_error(shop_plan([tied])?).contains("no dependsOn")
+}
+
+test "flow choose: a limited block runs in the first iterations only" {
+    let all = picks(first_three("")?, 5)?
+    assert all == ["ag", "ag", "ag", "g", "g"]
+    let ends = picks(first_three(",\"onLimit\":\"end\"")?, 5)?
+    assert ends == ["ag", "ag", "ag", "", ""]
+    let r = drive_timed(first_three("")?) { _c, _n => same_ms(1, "{}") }?
+    assert r.counted.contains("order executed 1") && r.counted.contains("order allowed 3")
+    assert refused_plan("\"limit\":{\"total\":0}") && refused_plan("\"every\":{\"ms\":10}")
+}
+fn refused_plan(controls: str) -> bool {
+    let _p = shop_plan([block_node("order", [node("x", "a", "null", "", "")], "null", controls)]) catch { BadPlan { .. } => return true }
+    false
+}
+fn two_by_one(scope: str) -> str { choose_node("cycle\",\"scope\":\"$scope", [branch_of("a", 2, [node("x", "a", "null", "", "")]), branch_of("b", 1, [node("y", "b", "null", "", "")])], "") }
+fn first_three(more: str) -> Plan fails { BadPlan } { shop_plan([block_node("order", [node("x", "a", "null", "", "")], "null", "\"limit\":{\"total\":3$more}"), node("receipt", "g", "null", "", "")])? }

@@ -1,0 +1,297 @@
+/// Что принесло одно событие LLM-потока. Провайдеров различает только этот файл.
+namespace loadgen
+
+/// Text — есть вывод, Meta — служебное.
+@derive(Copy, Eq, std.Show)
+pub enum StreamKind { Text, Meta, Error }
+
+/// Кусок вызова инструмента.
+pub struct ToolPart {
+    pub key: str,
+    pub id: str = "",
+    pub name: str = "",
+    pub args: str = "",
+    /// Своего ключа у вызова нет: к `key` дописывается номер.
+    pub numbered: bool = false,
+    /// `args` — целиком, а не продолжение.
+    pub replace: bool = false,
+}
+
+pub struct StreamEvent {
+    pub kind: StreamKind = StreamKind.Meta,
+    /// Формат провайдера узнан.
+    pub provider: bool = false,
+    /// Формат не узнан: выводом считается само событие.
+    pub generic: bool = false,
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub tools: Vec<ToolPart> = [],
+    /// Токены, если событие их называет.
+    pub input: Option<u64> = .None,
+    pub output: Option<u64> = .None,
+    pub detail: TokenDetail = TokenDetail {},
+    pub finish: str = "",
+}
+
+/// Кеш промпта и рассуждения по словам провайдера; `None` — он о них не сказал.
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenDetail {
+    pub cache_read: Option<u64> = .None,
+    pub cache_write: Option<u64> = .None,
+    pub reasoning: Option<u64> = .None,
+    /// Кеш назван отдельно от входа (Anthropic), рассуждения — отдельно от выхода (Gemini).
+    pub cache_apart: bool = false,
+    pub reasoning_apart: bool = false,
+}
+
+/// Типы событий Anthropic Messages, OpenAI Responses и Vercel AI SDK без вывода (только SSE).
+priv fn known_meta_type(t: str) -> bool {
+    match t {
+        "message_start" | "message_delta" | "message_stop" | "content_block_start" | "content_block_stop" | "ping" | "start" | "finish"
+            | "start-step" | "finish-step" | "text-start" | "text-end" | "reasoning-start" | "reasoning-end" | "tool-input-start"
+            | "tool-input-end" | "tool-input-available" | "tool-output-available" | "tool-output-error" | "source-url"
+            | "source-document" | "file" | "abort" | "message-metadata" => true
+        _ => (t.starts_with("response.") && t.len() > 9) || (t.starts_with("data-") && t.len() > 5)
+    }
+}
+
+/// `v[path...]`; нет — `None`.
+priv fn dig(v: Val, path: [str]) -> Option<view Val> {
+    if path.len() == 0 { return .Some(v) }
+    if v is .Obj { value } && value.index(path[0]) is .Some(i) { return dig(value.vals[i], path[1..path.len()]) }
+    .None
+}
+
+/// Непустая строка по пути, иначе "".
+priv fn dig_str(v: Val, path: [str]) -> str { if dig(v, path) is .Some(x) && x.as_str() is .Some(s) { s.to_owned() } else { "" } }
+
+priv fn first_of(move a: str, move b: str) -> str { if a.is_empty() { b } else { a } }
+
+/// Больше этого число токенов — выдумка цели; суммы за прогон при таком пределе не переполняются.
+priv const MAX_TOKENS: f64 = 1000000000000.0
+
+priv fn dig_count(v: Val, path: [str]) -> Option<u64> {
+    if dig(v, path) is .Some(x) && x.as_num() is .Some(n) && n >= 0.0 && n <= MAX_TOKENS { return .Some(n.to_u64()) }
+    .None
+}
+
+priv const NO_VALUES: [Val; 0] = []
+
+priv fn dig_list(v: Val, path: [str]) -> Option<[Val]> { (dig(v, path) ?? return .None).as_list() }
+
+priv const INPUT_TOKENS: [[str; 3]; 5] = [["usage", "prompt_tokens", ""], ["usage", "input_tokens", ""],
+    ["usageMetadata", "promptTokenCount", ""], ["response", "usage", "input_tokens"], ["message", "usage", "input_tokens"]]
+priv const OUTPUT_TOKENS: [[str; 3]; 5] = [["usage", "completion_tokens", ""], ["usage", "output_tokens", ""],
+    ["usageMetadata", "candidatesTokenCount", ""], ["response", "usage", "output_tokens"], ["message", "usage", "output_tokens"]]
+
+/// Первый из путей, где лежит число токенов.
+priv fn tokens_of(v: Val, paths: [[str; 3]; 5]) -> Option<u64> {
+    for p in paths {
+        let n = dig_count(v, p[0..if p[2].is_empty() { 2 } else { 3 }])
+        if n is .Some(_) { return n }
+    }
+    .None
+}
+
+/// Первое число из `from[путь]`.
+priv fn first_count(from: Val, paths: [[str; 2]; 3]) -> Option<u64> {
+    for p in paths { let n = dig_count(from, p); if n is .Some(_) { return n } }
+    .None
+}
+
+priv fn token_detail(doc: Val) -> TokenDetail {
+    if doc.field("usageMetadata") is .Some(u) {
+        return TokenDetail { cache_read: dig_count(u, ["cachedContentTokenCount"]), reasoning: dig_count(u, ["thoughtsTokenCount"]), reasoning_apart: true }
+    }
+    let u = if doc.field("usage") is .Some(x) { x } else if dig(doc, ["response", "usage"]) is .Some(x) { x } else { dig(doc, ["message", "usage"]) ?? return TokenDetail {} }
+    let reasoning = first_count(u, [["completion_tokens_details", "reasoning_tokens"], ["output_tokens_details", "reasoning_tokens"], ["output_tokens_details", "thinking_tokens"]])
+    let read = dig_count(u, ["cache_read_input_tokens"])
+    let write = dig_count(u, ["cache_creation_input_tokens"])
+    // Рядом с `prompt_tokens` эти поля ставят прокси, и кеш во вход уже вошёл.
+    if read is .Some(_) || write is .Some(_) { return TokenDetail { cache_read: read, cache_write: write, reasoning, cache_apart: dig_count(u, ["prompt_tokens"]) is .None } }
+    let inside = first_count(u, [["prompt_tokens_details", "cached_tokens"], ["input_tokens_details", "cached_tokens"], ["input_token_details", "cached_tokens"]])
+    TokenDetail { cache_read: inside, reasoning }
+}
+
+priv fn is_stream_error(v: Val, kind: str) -> bool {
+    if kind == "error" || kind == "response.failed" { return true }
+    if v.field("choices") is .Some(_) { return false }
+    match v.field("error") ?? return false {
+        .Obj { .. } | .List { .. } => true
+        .Str { value } => !value.is_empty()
+        _ => false
+    }
+}
+
+/// Разбирает событие; `data` — его данные без пробелов по краям, `doc` — они же разобранные (`Undefined` — не JSON).
+pub fn parse_stream_event(format: str, event: str, data: str, doc: Val) -> StreamEvent {
+    let ev = StreamEvent {}
+    let is_object = doc is .Obj { .. }
+    let sse = format == "sse"
+    if sse {
+        if event == "error" { ev.kind = .Error; return ev }
+        if data.is_empty() || event == "ping" || data == "[DONE]" { return ev }
+        if !is_object { ev.kind = .Text; ev.generic = true; return ev }
+    }
+    let kind = dig_str(doc, ["type"])
+    if !is_object || is_stream_error(doc, kind) { ev.kind = .Error; return ev }
+    ev.input = tokens_of(doc, INPUT_TOKENS)
+    ev.output = tokens_of(doc, OUTPUT_TOKENS)
+    ev.detail = token_detail(doc)
+    ev.finish = first_of(dig_str(doc, ["done_reason"]), first_of(dig_str(doc, ["stop_reason"]), dig_str(doc, ["delta", "stop_reason"])))
+
+    ev.provider = true
+    if dig(doc, ["choices"]) is .Some(x) && x is .List { items } { ev.openai_chat(items); return ev }
+    if dig(doc, ["candidates"]) is .Some(x) && x is .List { items } { ev.gemini(items); return ev }
+    if !sse && ev.ollama(doc) { return ev }
+    if kind.starts_with("content_block_") || (kind.starts_with("message_") && known_meta_type(kind)) { ev.anthropic(kind, doc) }
+    else if kind.starts_with("response.") { ev.openai_responses(kind, doc) }
+    else if !ev.vercel(kind, doc) {
+        ev.provider = false
+        if !known_meta_type(kind) { ev.generic = true; ev.kind = .Text }
+    }
+    // Служебные типы — соглашение SSE: в NDJSON каждая строка — вывод.
+    if !sse { ev.kind = .Text }
+    ev
+}
+
+/// Вывод события; пустая строка выводом не считается.
+priv fn StreamEvent.add_text(mut ev: StreamEvent, s: str) {
+    if s.is_empty() { return }
+    ev.text.push(s)
+    ev.kind = .Text
+}
+
+priv fn StreamEvent.add_reasoning(mut ev: StreamEvent, s: str) {
+    if s.is_empty() { return }
+    ev.reasoning.push(s)
+    ev.kind = .Text
+}
+
+/// OpenAI Chat Completions: choices[].delta, у старых completions — choices[].text.
+priv fn StreamEvent.openai_chat(mut ev: StreamEvent, choices: [Val]) {
+    for c in choices {
+        ev.add_text(dig_str(c, ["delta", "content"]))
+        ev.add_text(dig_str(c, ["text"]))
+        ev.add_reasoning(dig_str(c, ["delta", "reasoning_content"]))
+        ev.add_reasoning(dig_str(c, ["delta", "reasoning"]))
+        for call in dig_list(c, ["delta", "tool_calls"]) ?? NO_VALUES {
+            ev.kind = .Text
+            let part = ToolPart { key: "oa:${scalar_key(call, "index")}", id: dig_str(call, ["id"]),
+                name: dig_str(call, ["function", "name"]), args: dig_str(call, ["function", "arguments"]) }
+            if !(part.id.is_empty() && part.name.is_empty() && part.args.is_empty()) { ev.tools.push(move part) }
+        }
+        ev.finish = first_of(dig_str(c, ["finish_reason"]), std.mem.take(mut ev.finish))
+    }
+}
+
+/// candidates[].content.parts[].
+priv fn StreamEvent.gemini(mut ev: StreamEvent, candidates: [Val]) {
+    for c in candidates {
+        for part in dig_list(c, ["content", "parts"]) ?? NO_VALUES {
+            if part.field("thought") is .Some(t) && (t.as_bool() ?? false) {
+                ev.add_reasoning(dig_str(part, ["text"]))
+            } else {
+                ev.add_text(dig_str(part, ["text"]))
+            }
+            if part.field("functionCall") is .Some(call) && call is .Obj { .. } {
+                ev.kind = .Text
+                ev.tools.push(ToolPart { key: "gem:", numbered: true, name: field_str(call, "name"), args: json_args(call.field("args")), replace: true })
+            }
+        }
+        ev.finish = first_of(dig_str(c, ["finishReason"]), std.mem.take(mut ev.finish))
+    }
+}
+
+/// Нативный NDJSON Ollama (/api/chat, /api/generate): message или response, в каждой строке булево done.
+priv fn StreamEvent.ollama(mut ev: StreamEvent, doc: Val) -> bool {
+    let has_output = doc.field("message") is .Some(_) || doc.field("response") is .Some(_)
+    if !has_output && doc.field("done") is .None { return false }
+    ev.add_text(dig_str(doc, ["message", "content"]))
+    ev.add_text(dig_str(doc, ["response"]))
+    ev.add_reasoning(dig_str(doc, ["message", "thinking"]))
+    for call in dig_list(doc, ["message", "tool_calls"]) ?? NO_VALUES {
+        ev.kind = .Text
+        let raw = dig(call, ["function", "arguments"])
+        let args = if raw is .Some(x) && x is .Str { value } { value.clone() } else { json_args(raw) }
+        ev.tools.push(ToolPart { key: "oll:", numbered: true, name: dig_str(call, ["function", "name"]), args, replace: true })
+    }
+    if dig_count(doc, ["prompt_eval_count"]) is .Some(n) { ev.input = .Some(n) }
+    if dig_count(doc, ["eval_count"]) is .Some(n) { ev.output = .Some(n) }
+    // Похожий, но свой формат: служебных строк в нём не различить.
+    if !has_output || !(doc.field("done") is .Some(d) && d is .Bool { .. }) { ev.kind = .Text }
+    true
+}
+
+priv fn StreamEvent.anthropic(mut ev: StreamEvent, kind: str, doc: Val) {
+    let key = "anth:${scalar_key(doc, "index")}"
+    if kind == "content_block_start" && dig_str(doc, ["content_block", "type"]) == "tool_use" {
+        ev.tools.push(ToolPart { key, id: dig_str(doc, ["content_block", "id"]), name: dig_str(doc, ["content_block", "name"]) })
+    } else if kind == "content_block_delta" {
+        ev.add_text(dig_str(doc, ["delta", "text"]))
+        ev.add_reasoning(dig_str(doc, ["delta", "thinking"]))
+        let args = dig_str(doc, ["delta", "partial_json"])
+        if !args.is_empty() {
+            ev.kind = .Text
+            ev.tools.push(ToolPart { key, args })
+        }
+    }
+}
+
+/// Вызов Responses по его id, а без id — по output_index.
+priv fn responses_part(doc: Val, move id: str) -> ToolPart {
+    ToolPart { key: "resp:${if id.is_empty() { scalar_key(doc, "output_index") } else { id.clone() }}", id }
+}
+
+priv fn StreamEvent.openai_responses(mut ev: StreamEvent, kind: str, doc: Val) {
+    let delta = dig_str(doc, ["delta"])
+    let is_delta = kind.ends_with(".delta") && !delta.is_empty()
+    // И у вывода, которого нет в итоге: refusal, audio.
+    if is_delta { ev.kind = .Text }
+    let id = first_of(dig_str(doc, ["item_id"]), dig_str(doc, ["call_id"]))
+    match kind {
+        "response.output_text.delta" => ev.add_text(delta)
+        "response.output_item.added" => if dig_str(doc, ["item", "type"]) == "function_call" {
+            ev.tools.push(ToolPart { name: dig_str(doc, ["item", "name"]),
+                ..responses_part(doc, first_of(dig_str(doc, ["item", "id"]), dig_str(doc, ["item", "call_id"]))) })
+        }
+        "response.function_call_arguments.delta" => if is_delta { ev.tools.push(ToolPart { args: delta, ..responses_part(doc, id) }) }
+        "response.function_call_arguments.done" => {
+            let args = dig_str(doc, ["arguments"])
+            if !args.is_empty() { ev.tools.push(ToolPart { args, replace: true, ..responses_part(doc, id) }) }
+        }
+        "response.completed" | "response.incomplete" => ev.finish = first_of(dig_str(doc, ["response", "status"]), std.mem.take(mut ev.finish))
+        _ => if is_delta && kind.contains("reasoning") { ev.add_reasoning(delta) }
+    }
+}
+
+/// Vercel AI SDK: UI stream и прежний data stream с textDelta; false — тип не его или без вывода.
+priv fn StreamEvent.vercel(mut ev: StreamEvent, kind: str, doc: Val) -> bool {
+    let id = first_of(dig_str(doc, ["toolCallId"]), dig_str(doc, ["id"]))
+    let name = first_of(dig_str(doc, ["toolName"]), dig_str(doc, ["name"]))
+    let key = "ver:$id"
+    match kind {
+        "text-delta" => ev.add_text(first_of(dig_str(doc, ["delta"]), dig_str(doc, ["textDelta"])))
+        "reasoning-delta" => ev.add_reasoning(first_of(dig_str(doc, ["delta"]), dig_str(doc, ["textDelta"])))
+        "tool-input-start" => ev.tools.push(ToolPart { key, id, name })
+        "tool-input-delta" => {
+            let args = first_of(dig_str(doc, ["inputTextDelta"]), dig_str(doc, ["delta"]))
+            if !args.is_empty() {
+                ev.kind = .Text
+                ev.tools.push(ToolPart { key, id, args })
+            }
+        }
+        "tool-input-available" => ev.tools.push(ToolPart { key, id, name, args: json_args(doc.field("input")), replace: true })
+        _ => return false
+    }
+    true
+}
+
+priv fn json_args(v: Option<view Val>) -> str { if v is .Some(x) && !x.is_absent() { x.json() } else { "" } }
+
+/// Ключ вызова из поля: число или строка текстом, нет поля — "null".
+priv fn scalar_key(v: Val, key: str) -> str {
+    if v.field(key) is .Some(x) && x is .Str { value } { value.clone() }
+    else if v.field(key) is .Some(x) && !x.is_undefined() { x.json() }
+    else { "null" }
+}

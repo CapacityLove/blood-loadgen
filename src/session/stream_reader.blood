@@ -1,0 +1,264 @@
+/// Чтение потока SSE и NDJSON из байтов: строки -> события -> правила (capture, tally, expect, error) и метрики.
+namespace loadgen
+
+/// Пределы потока: строка, данные одного события, id события и `retry:`.
+pub const MAX_LINE_BYTES: u64 = 1 << 20
+pub const MAX_EVENT_BYTES: u64 = 1 << 20
+pub const MAX_EVENT_ID_BYTES: u64 = 1024
+pub const MIN_RETRY_DELAY: u64 = 100 * MS
+pub const MAX_RETRY_DELAY: u64 = 60 * SECOND
+
+pub enum StreamStep {
+    /// Нужны ещё байты.
+    More
+    Event { frame: Frame }
+    /// Чтение кончилось, `result.end` задан.
+    Ended
+}
+
+pub struct StreamReader {
+    pub result: StreamResult,
+    pub state: SessionState,
+    pub started: u64,
+    /// `id` последнего отданного события и `retry:` сервера.
+    pub last_event_id: str = "",
+    pub server_retry: Option<u64> = .None,
+    /// Пределы строки и данных события; у MCP — предел тела ответа.
+    pub line_limit: u64 = MAX_LINE_BYTES,
+    pub event_limit: u64 = MAX_EVENT_BYTES,
+    /// Нарушен формат: переподключаться незачем.
+    pub framing_err: bool = false,
+    priv rx: Vec<u8> = [],
+    priv at: u64 = 0,
+    priv scanned: u64 = 0,
+    priv eof: bool = false,
+    priv name: str = "",
+    priv id: Option<str> = .None,
+    priv data: str = "",
+    priv has_data: bool = false,
+    priv seen_expect: Vec<bool>,
+    priv collected: StreamFinal = StreamFinal {},
+    priv first_output: u64 = 0,
+    priv last_output: Option<u64> = .None,
+    priv output_events: u64 = 0,
+}
+
+pub fn StreamReader.new(spec: StreamSpec, move values: Map<str, Val>, hold: u64, started: u64) -> StreamReader {
+    let result = StreamResult { hold_ms: hold / MS, skip_timing: !spec.commands.is_empty() || !spec.named.is_empty(),
+        requested_transport: if spec.transport == "auto" { "" } else { spec.transport.clone() } }
+    StreamReader { result: move result, state: SessionState { values }, started, seen_expect: Vec.filled(spec.expects.len(), false) }
+}
+
+/// Новое соединение того же потока: недочитанное событие пропало, пауза в ITL не входит.
+pub fn StreamReader.reopen(mut r: StreamReader) {
+    r.rx.clear()
+    r.at = 0
+    r.scanned = 0
+    r.eof = false
+    r.drop_event()
+    r.last_output = .None
+    r.result.end = ""
+}
+
+pub fn StreamReader.feed(mut r: StreamReader, bytes: [u8]) {
+    if r.at > 0 {
+        r.rx.consume(r.at)
+        r.scanned -= r.at
+        r.at = 0
+    }
+    r.rx.push_bytes(bytes)
+}
+
+/// Сервер закончил тело.
+pub fn StreamReader.feed_eof(mut r: StreamReader) { r.eof = true }
+
+priv fn StreamReader.bad_framing(mut r: StreamReader) -> StreamStep {
+    r.result.end = END_BROKEN
+    r.framing_err = true
+    .Ended
+}
+
+/// Читает до следующего события.
+pub fn StreamReader.next(mut r: StreamReader, spec: StreamSpec, now: u64, mut out: Vec<SessionAct>) -> StreamStep {
+    while r.result.end.is_empty() {
+        let len = r.rx.len()
+        let nl = std.bytes.find_byte(r.rx, r.scanned, len, '\n')
+        if std.num.min<u64>(nl + 1, len) - r.at > r.line_limit { return r.bad_framing() }
+        r.scanned = nl
+        if nl == len && !r.eof { return .More }
+        // Конец тела: недописанная строка — тоже строка, а недосланное событие — тоже событие.
+        if r.at == len {
+            let last = r.dispatch(spec, now, mut out)
+            if r.result.end.is_empty() { r.result.end = END_DONE }
+            return if last is .Event { .. } { last } else { .Ended }
+        }
+        let from = r.at
+        let to = if nl > from && r.rx[nl - 1] == '\r' { nl - 1 } else { nl }
+        r.at = std.num.min<u64>(nl + 1, len)
+        r.scanned = r.at
+        let step = if spec.format == "ndjson" { r.ndjson_line(spec, from, to, now, mut out) } else { r.sse_line(spec, from, to, now, mut out) }
+        if !(step is .More) { return step }
+    }
+    .Ended
+}
+
+priv fn StreamReader.ndjson_line(mut r: StreamReader, spec: StreamSpec, from: u64, to: u64, now: u64, mut out: Vec<SessionAct>) -> StreamStep {
+    let line = std.text.from_utf8_lossy(r.rx.view_range(from, to))
+    if line.trim_view().is_empty() { .More } else { r.event(spec, "", move line, now, mut out) }
+}
+
+priv fn StreamReader.sse_line(mut r: StreamReader, spec: StreamSpec, from: u64, to: u64, now: u64, mut out: Vec<SessionAct>) -> StreamStep {
+    if from == to { return r.dispatch(spec, now, mut out) }
+    let colon = std.bytes.find_byte(r.rx, from, to, ':')
+    if colon == from { return .More }
+    let start = if colon == to { to } else if colon + 1 < to && r.rx[colon + 1] == ' ' { colon + 2 } else { colon + 1 }
+    let value = r.rx.view_range(start, to)
+    match std.text.from_utf8_lossy(r.rx.view_range(from, colon)) {
+        "event" => r.name = std.text.from_utf8_lossy(value)
+        "id" => if value.len() <= MAX_EVENT_ID_BYTES && std.bytes.count_byte(value, 0) == 0 { r.id = .Some(std.text.from_utf8_lossy(value)) }
+        "retry" => if parse_retry(value) is .Some(d) { r.server_retry = .Some(d) }
+        "data" => {
+            // Событие больше предела рвёт поток, а не память генератора.
+            if r.data.len() + value.len() + 1 > r.event_limit { return r.bad_framing() }
+            if r.has_data { r.data.push("\n") }
+            r.data.push(std.text.from_utf8_lossy(value))
+            r.has_data = true
+        }
+        _ => {}
+    }
+    .More
+}
+
+/// `retry:` в наносекундах: только цифры, результат зажат в [100 мс, 60 с].
+pub fn parse_retry(value: [u8]) -> Option<u64> {
+    if value.len() == 0 { return .None }
+    let ms: u64 = 0
+    for c in value {
+        if c < '0' || c > '9' { return .None }
+        ms = std.num.min<u64>(ms * 10 + (c - '0').to_u64(), MAX_RETRY_DELAY / MS)
+    }
+    .Some(std.num.max<u64>(ms * MS, MIN_RETRY_DELAY))
+}
+
+priv fn StreamReader.drop_event(mut r: StreamReader) {
+    r.name = ""
+    r.id = .None
+    r.data = ""
+    r.has_data = false
+}
+
+priv fn StreamReader.dispatch(mut r: StreamReader, spec: StreamSpec, now: u64, mut out: Vec<SessionAct>) -> StreamStep {
+    let has_data = r.has_data
+    let name = std.mem.take(mut r.name)
+    let data = std.mem.take(mut r.data)
+    let id = std.mem.replace<Option<str>>(mut r.id, .None)
+    r.drop_event()
+    if !has_data { return .More }
+    // По WHATWG EventSource last event id обновляется только с событием.
+    if move id is .Some(value) { r.last_event_id = value }
+    r.event(spec, name, move data, now, mut out)
+}
+
+priv fn StreamReader.event(mut r: StreamReader, spec: StreamSpec, name: str, move raw: str, now: u64, mut out: Vec<SessionAct>) -> StreamStep {
+    let sse = spec.format == "sse"
+    // Сообщения MCP разбирает сам шаг ([[McpSession]]): вывода модели в них нет.
+    if spec.format == "jsonrpc" { return .Event { frame: Frame { event: name.clone(), text: raw.clone(), docs: [parse_val(raw) catch { _ => Val.Undefined }] } } }
+    let data = raw.trim()
+    if sse && data == "[DONE]" { return .More }
+    let doc = parse_val(data) catch { BadJson { .. } => Val.Undefined }
+    if !sse && !(doc is .Obj { .. }) { return r.bad_framing() }
+    let trimmed = name.trim()
+    let event = if sse && trimmed.is_empty() { "message" } else { trimmed }
+    let ev = parse_stream_event(spec.format, event, data, doc)
+    let took = now - r.started
+    if ev.output is .Some(n) { r.result.tokens = n }
+    if ev.kind == .Text {
+        if !r.result.has_first {
+            r.result.first_event = took
+            r.result.has_first = true
+            out.push(.FirstEvent { took })
+        }
+        r.result.events += 1
+    }
+    let docs: Vec<Val> = []
+    if !doc.is_absent() { docs.push(move doc) }
+    if r.state.tape.len() > 0 { r.state.tape_in(true, raw, Val.Undefined, if sse { event } else { "" }, "event") }
+    let frame = Frame { event, text: move raw, docs }
+    // Поток между шагами живёт долго: его текст не копят.
+    if ev.kind != .Error && spec.named.is_empty() { r.absorb(spec, ev, frame, took, mut out) }
+    for c in spec.captures { r.state.capture(c, frame) }
+    for t in spec.tallies { if r.state.matches(t.when, frame) { count_tally(mut r.result.tally, t.name) } }
+    for i in 0..spec.expects.len() { r.seen_expect[i] = r.seen_expect[i] || r.state.matches(spec.expects[i], frame) }
+    let failed = ev.kind == .Error
+    for m in spec.errors { failed = failed || r.state.matches(m, frame) }
+    if failed {
+        r.state.tape_mark("error", .None)
+        r.result.end = END_ERROR
+        return .Ended
+    }
+    .Event { frame }
+}
+
+priv fn StreamReader.absorb(mut r: StreamReader, spec: StreamSpec, ev: StreamEvent, frame: Frame, took: u64, mut out: Vec<SessionAct>) {
+    let got = r.collected.absorb(spec, r.state, ev, frame)
+    if got.output && !r.result.skip_timing {
+        if r.output_events == 0 { r.first_output = took }
+        if r.last_output is .Some(last) {
+            r.result.itl.record_ns(took - last)
+            r.result.itl_gaps += 1
+        }
+        r.last_output = .Some(took)
+        r.output_events += 1
+    }
+    if got.text && !r.result.has_first_text {
+        r.result.first_text = took
+        r.result.has_first_text = true
+        out.push(.FirstText { took })
+    }
+    if got.tool && !r.result.has_first_tool {
+        r.result.first_tool = took
+        r.result.has_first_tool = true
+        out.push(.FirstTool { took })
+    }
+}
+
+/// Досчитывает итог; `result.end` уже задан.
+pub fn StreamReader.finalize(mut r: StreamReader, spec: StreamSpec, now: u64) {
+    let took = now - r.started
+    let doc = r.collected.normalized()
+    let f: view StreamFinal = r.collected
+    if f.input is .Some(n) {
+        r.result.input_tokens = n
+        r.result.has_input_tokens = true
+    }
+    r.result.has_output_tokens = f.output is .Some(_)
+    let (input, output) = f.totals()
+    r.result.total_input = input
+    r.result.total_output = output
+    r.result.detail = f.detail
+    r.result.tool_calls = f.tool_calls()
+    for a in spec.asserts { if !a.holds(doc) { r.result.assert_failed = true } }
+    r.result.limit_exceeded = doc.json().len() > FINAL_STREAM_LIMIT
+    r.result.finish = normalize_finish(f.finish)
+    if spec.pricing is .Some(p) {
+        r.result.has_pricing = true
+        if p.cost_micros(f) is .Some(n) {
+            r.result.has_cost = true
+            r.result.cost_micros = n
+        } else { r.result.no_cost = true }
+    }
+    let good = r.result.end == END_DONE || r.result.end == END_HELD
+    if r.output_events >= 2 {
+        let tokens = f.output ?? 0
+        if good && r.result.reconnects == 0 && tokens >= 2 && r.last_output is .Some(last) {
+            r.result.tpot = ((last - r.first_output).to_f64() / (tokens - 1).to_f64()).to_u64()
+            r.result.has_tpot = true
+        } else { r.result.no_tpot = true }
+    }
+    r.result.final = move doc
+    r.result.captured = std.mem.take(mut r.state.vars)
+    for seen in r.seen_expect { if good && !seen { r.result.expect_failed = true } }
+    let first = r.result.first_event
+    r.result.buffered = r.result.end == END_DONE && r.result.events >= 5 && took >= SECOND && r.result.has_first
+        && took - first <= 250 * MS && first.to_f64() >= 0.9 * took.to_f64()
+}

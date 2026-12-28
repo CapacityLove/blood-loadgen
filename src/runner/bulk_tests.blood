@@ -1,0 +1,35 @@
+namespace loadgen
+
+test "bulk: a disk that does not keep up costs lines, never the load" {
+    let bulk = Bulk.new()
+    // Никто не читает: в очереди осталось место на два байта, третий отвергнут сразу.
+    let _ = bulk.waiting.fetch_add(BULK_QUEUE_BYTES - 2, .AcqRel)
+    assert bulk.offer(.Text { file: 0, text: "xy" })
+    assert !bulk.offer(.Text { file: 0, text: "z" })
+    assert bulk.waiting.load(.Acquire) == BULK_QUEUE_BYTES
+    // Конец проходит всегда.
+    assert bulk.offer(.End { file: 0, text: "end" })
+    Bulk.release(move bulk)
+}
+
+test "raw: the name of the file gives the format, the next part keeps the ending" {
+    assert raw_kind("a/out.jsonl.zst") is .Some((false, .Zstd))
+    assert raw_kind("out.csv.gz") is .Some((true, .Gzip))
+    assert raw_kind("out.csv") is .Some((true, .Plain))
+    assert raw_kind("out.json") is .None
+    assert raw_kind("out.zst") is .None
+    assert raw_part("/d.x/out.jsonl.zst", 2) == "/d.x/out.0002.jsonl.zst"
+    assert raw_part("out.csv", 12) == "out.0012.csv"
+}
+
+test "detail: a line counts when it is on the disk, not when it is accepted" {
+    let pen = BulkPen { path: "/nonexistent/detail.gz", file: BulkFile { path: "/nonexistent/detail.gz", pack: .Gzip, limit: 1_000_000 } }
+    let packer = BodyPacker.new()
+    provide { std.sys.Host } {
+        for _i in 0..3 { pen.add_line(mut packer, "{}\n", 0, LogRules {}) }
+        assert pen.rows == 0 && pen.held == 3
+        pen.end_lines(mut packer, "", 0, LogRules {})
+    }
+    let done = pen.done(0)
+    assert done.rows == 0 && !done.whole && done.bytes == 0
+}

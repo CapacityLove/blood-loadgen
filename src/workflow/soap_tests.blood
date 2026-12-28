@@ -1,0 +1,30 @@
+/// Исходы ответа SOAP.
+namespace loadgen
+
+fn soap_run(mode: str, status: u64, body: str) -> CallRecord fails { BadPlan } {
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[],\"outputs\":{}}]}", "", "").replace("\"path\":\"/a\",", "\"path\":\"/a\",\"soap\":{\"fault\":\"$mode\"},")
+    let r = run_main(Plan.decode(text)?) { _c, _n => json_answer(status, body) }
+    r.records[0].clone()
+}
+
+test "soap: a fault is told by the namespace, at any status" {
+    let old = "http://schemas.xmlsoap.org/soap/envelope/"
+    let new = "http://www.w3.org/2003/05/soap-envelope"
+    let fault = "<env:Envelope xmlns:env='$old'><env:Body><env:Fault><faultcode>env:Client</faultcode><faultstring>user 7</faultstring></env:Fault></env:Body></env:Envelope>"
+    let long = "x".repeat(65)
+    for (body, status, fails, expects) in [
+        ("<S:Envelope xmlns:S='$old'><S:Body><r xmlns='urn:r'>1</r></S:Body></S:Envelope>", 200u64, "", "soap_no_fault"),
+        (fault.clone(), 200u64, "soap_fault:Client", ""),
+        (fault.clone(), 500u64, "soap_fault:Client", "500"),
+        ("<q:Envelope xmlns:q='$new'><q:Body><q:Fault><q:Code><q:Value>q:Sender</q:Value></q:Code></q:Fault></q:Body></q:Envelope>", 200u64, "soap_fault:Sender", ""),
+        (fault.replace("env:Client", "a b"), 200u64, "soap_fault", ""),
+        (fault.replace("env:Client", long), 200u64, "soap_fault", ""),
+        // Не тот Fault: своё слово сервиса.
+        ("<S:Envelope xmlns:S='$old'><S:Body><Fault xmlns='urn:r'/></S:Body></S:Envelope>", 200u64, "", "soap_no_fault"),
+        ("<html><body>", 200u64, "soap_not_xml", "soap_not_xml"),
+        ("<a/>", 200u64, "soap_not_xml", "soap_not_xml"),
+    ] {
+        std.test.assert_eq("$status $body", soap_run("fail", status, body)?.reason.clone(), fails.clone())
+        std.test.assert_eq("expect $status $body", soap_run("expect", status, body)?.reason.clone(), expects.clone())
+    }
+}

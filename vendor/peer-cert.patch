@@ -1,0 +1,26 @@
+diff --git a/vendor/vtls/handshake/wire.blood b/vendor/vtls/handshake/wire.blood
+index f0ade5b..1721eec 100644
+--- a/vendor/vtls/handshake/wire.blood
++++ b/vendor/vtls/handshake/wire.blood
+@@ -609,6 +609,7 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
+     let leaf_span: std.bytes.Span = certs[0]
+     if fl.cfg.accept_any_certificate {
+         let key: PublicKey = hs_unjudged_key(span_bytes(msg, leaf_span))?
++        fl.peer_cert = .Some(std.slice.to_vec(span_bytes(msg, leaf_span)))
+         fl.transcript.update(msg)
+         return (leaf_span, key, 0, 1)
+     }
+diff --git a/vendor/vtls/io/stream.blood b/vendor/vtls/io/stream.blood
+index 290ea3d..c911735 100644
+--- a/vendor/vtls/io/stream.blood
++++ b/vendor/vtls/io/stream.blood
+@@ -124,6 +124,9 @@ pub fn Stream.from_session(move wire: Wire, move session: vtls.Session, alpn: Op
+ /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
+ pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
+ 
++/// The peer's leaf certificate in DER, when the handshake carried one.
++pub fn Stream.peer_cert_der(s: Stream) -> Option<[u8]> from { s } { s.session.peer_cert_der() }
++
+ /// True while the underlying TLS session has not failed closed.
+ pub fn Stream.is_alive(s: Stream) -> bool { s.session.is_alive() }
+ 

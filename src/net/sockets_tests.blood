@@ -1,0 +1,17 @@
+/// Свой адрес, сброс и заголовок PROXY.
+namespace loadgen
+
+priv fn ip(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(text)? }
+
+test "sockets: the PROXY header of both versions and families" {
+    let v4 = ProxyLine { version: 1, source: ip("203.0.113.7")? }
+    assert std.text.from_utf8_lossy(v4.bytes(4000, ip("10.0.0.1")?, 443).view_of()) == "PROXY TCP4 203.0.113.7 10.0.0.1 4000 443\r\n"
+    let v6 = ProxyLine { version: 1, source: ip("2001:db8::7")? }
+    assert std.text.from_utf8_lossy(v6.bytes(4000, ip("10.0.0.1")?, 443).view_of()) == "PROXY TCP6 2001:0db8:0000:0000:0000:0000:0000:0007 0000:0000:0000:0000:0000:ffff:0a00:0001 4000 443\r\n"
+    let b4 = ProxyLine { version: 2, source: ip("203.0.113.7")? }.bytes(4000, ip("10.0.0.1")?, 443)
+    assert std.enc.hex_str(b4.view_of()) == "0d0a0d0a000d0a515549540a2111000ccb0071070a0000010fa001bb"
+    let b6 = ProxyLine { version: 2, source: ip("2001:db8::7")? }.bytes(1, ip("2001:db8::8")?, 2)
+    assert std.enc.hex_str(b6.view_of()) == "0d0a0d0a000d0a515549540a2121002420010db800000000000000000000000720010db800000000000000000000000800010002"
+    for good in ["192.0.2.1", "198.51.100.9", "203.0.113.255", "10.1.2.3", "172.31.0.1", "192.168.1.1", "2001:db8::1", "fd00::1"] { assert may_pose_as(ip(good)?) }
+    for bad in ["8.8.8.8", "172.32.0.1", "127.0.0.1", "2606:4700::1"] { assert !may_pose_as(ip(bad)?) }
+}

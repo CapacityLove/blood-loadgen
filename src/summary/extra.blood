@@ -1,0 +1,191 @@
+/// Строки, которые есть не у каждого прогона: Server-Timing и переходы по отдельности. Пределы держит устойчивый хеш или
+/// порядок перехода, поэтому потоки и части складываются в те же строки.
+namespace loadgen
+
+const SERVER_NAMES: u64 = 8
+const EXTRA_ROWS: u64 = 64
+const HOP_AUTH: str = "auth"
+
+struct ServerStat { step: u64, name: str, place: u64, took: Histogram = Histogram {} }
+
+struct HopStat { step: u64, hop: u64, auth: bool, took: Histogram = Histogram {}, statuses: Map<u64, u64> = Map.new() }
+
+fn server_place(name: str) -> u64 { slice_hash(["name"], [name.clone()]) }
+
+/// Остаются восемь имён шага с наименьшим местом: вытесненное имя вернуться уже не может, поэтому счёт оставшихся полный.
+fn Collector.server_at(mut c: Collector, step: u64, name: str) -> Option<u64> {
+    let place: Option<u64> = .None
+    let own: u64 = 0
+    let last: Option<u64> = .None
+    for k in 0..c.server.len() {
+        if c.server[k].step != step { continue }
+        if c.server[k].name == name { return .Some(k) }
+        own += 1
+        if last is .None || (last is .Some(l) && c.server[k].place > c.server[l].place) { last = .Some(k) }
+    }
+    let at = server_place(name)
+    if own < SERVER_NAMES {
+        c.server.push(ServerStat { step, name: name.clone(), place: at })
+        return .Some(c.server.len() - 1)
+    }
+    let worst = last ?? return .None
+    if at > c.server[worst].place { return .None }
+    c.server[worst] = ServerStat { step, name: name.clone(), place: at }
+    .Some(worst)
+}
+
+/// Метрики Server-Timing ответа шага.
+pub fn Collector.record_server_timing(mut c: Collector, step: u64, t: ServerTiming) {
+    c.server_invalid += t.invalid
+    for (name, ms) in t.took { if c.server_at(step, name) is .Some(k) { c.server[k].took.record_us(ms * 1000.0) } }
+}
+
+/// Ответ номер `hop` цепочки: переход, вызов входа (`auth`) или то, чем она кончилась.
+pub fn Collector.record_hop(mut c: Collector, step: u64, hop: u64, auth: bool, status: u64, took: u64) {
+    let k = c.hop_at(step, hop, auth)
+    c.hops[k].took.record_ns(took)
+    let i = c.hops[k].statuses.ensure(status, 0)
+    let counts = c.hops[k].statuses.values_view_mut()
+    counts[i] += 1
+}
+
+fn Collector.hop_at(mut c: Collector, step: u64, hop: u64, auth: bool) -> u64 {
+    for k in 0..c.hops.len() { if c.hops[k].step == step && c.hops[k].hop == hop && c.hops[k].auth == auth { return k } }
+    c.hops.push(HopStat { step, hop, auth })
+    c.hops.len() - 1
+}
+
+fn Collector.merge_extra(mut c: Collector, server: Vec<ServerStat>, hops: Vec<HopStat>, invalid: u64) {
+    c.server_invalid += invalid
+    for s in server { if c.server_at(s.step, s.name) is .Some(k) { c.server[k].took.merge(s.took) } }
+    for h in hops {
+        let k = c.hop_at(h.step, h.hop, h.auth)
+        c.hops[k].took.merge(h.took)
+        let codes = h.statuses.keys_view()
+        for i in 0..codes.len() {
+            let at = c.hops[k].statuses.ensure(codes[i], 0)
+            let counts = c.hops[k].statuses.values_view_mut()
+            counts[at] += h.statuses.values_view()[i]
+        }
+    }
+}
+
+fn Collector.server_rows(c: Collector, scale: i64) -> Vec<ServerTimingRow> {
+    let out: Vec<ServerTimingRow> = []
+    for step in 0..c.cfg.steps.len() {
+        for s in c.server {
+            if s.step != step { continue }
+            out.push(ServerTimingRow {
+                step: c.cfg.steps[step].name.clone(), name: s.name.clone(), n: s.took.count,
+                med_ms: s.took.quantile_ms(0.5), p95_ms: s.took.quantile_ms(0.95), p99_ms: s.took.quantile_ms(0.99), hist: s.took.encode(scale),
+            })
+        }
+    }
+    few_server_rows(out)
+}
+
+fn Collector.hop_rows(c: Collector, scale: i64) -> Vec<HopRow> {
+    let out: Vec<HopRow> = []
+    for step in 0..c.cfg.steps.len() {
+        for h in c.hops {
+            if h.step != step { continue }
+            let statuses: Map<str, u64> = Map.new()
+            let codes = h.statuses.keys_view()
+            for i in 0..codes.len() { statuses.insert(std.text.show(codes[i]), h.statuses.values_view()[i]) }
+            out.push(HopRow {
+                step: c.cfg.steps[step].name.clone(), hop: h.hop, kind: if h.auth { HOP_AUTH } else { "" }, requests: h.took.count, statuses,
+                med_ms: h.took.quantile_ms(0.5), p95_ms: h.took.quantile_ms(0.95), p99_ms: h.took.quantile_ms(0.99), hist: h.took.encode(scale),
+            })
+        }
+    }
+    few_hop_rows(out)
+}
+
+/// Строк на шаг, чтобы все шаги поместились в общий предел.
+priv fn rows_per_step(steps: Vec<str>, most: u64) -> u64 {
+    let names: Map<str, u64> = Map.new()
+    for s in steps { bump(mut names, s, 1) }
+    if steps.len() <= EXTRA_ROWS { most } else { std.num.clamp(EXTRA_ROWS / std.num.max(names.len(), 1), 1, most) }
+}
+
+/// Строки шага — подряд, имена по алфавиту.
+fn few_server_rows(rows: Vec<ServerTimingRow>) -> Vec<ServerTimingRow> {
+    let kept: Vec<ServerTimingRow> = []
+    for g in move rows_by_step(rows, { r => r.step.clone() }) {
+        g.sort_by { (a: ServerTimingRow, b: ServerTimingRow) -> Ordering => server_place(a.name).cmp(server_place(b.name)) }
+        g.truncate(SERVER_NAMES)
+        for r in move g { kept.push(r) }
+    }
+    let each = rows_per_step(kept.map { r => r.step.clone() }, SERVER_NAMES)
+    let out: Vec<ServerTimingRow> = []
+    for g in move rows_by_step(kept, { r => r.step.clone() }) {
+        g.truncate(each)
+        g.sort_by { (a: ServerTimingRow, b: ServerTimingRow) -> Ordering => a.name.cmp(b.name) }
+        for r in move g { out.push(r) }
+    }
+    out.truncate(EXTRA_ROWS)
+    out
+}
+
+/// Не поместились — вливаются в последнюю оставшуюся строку своего шага.
+fn few_hop_rows(rows: Vec<HopRow>) -> Vec<HopRow> {
+    let each = rows_per_step(rows.map { r => r.step.clone() }, EXTRA_ROWS)
+    let out: Vec<HopRow> = []
+    for g in move rows_by_step(rows, { r => r.step.clone() }) {
+        g.sort_by { (a: HopRow, b: HopRow) -> Ordering => if a.hop == b.hop { a.kind.cmp(b.kind) } else { a.hop.cmp(b.hop) } }
+        if g.len() > each {
+            let rest: Vec<HopRow> = []
+            for i in (each - 1)..g.len() { rest.push(g[i].clone()) }
+            let last = HopRow { step: rest[0].step.clone(), hop: rest[0].hop, kind: rest[0].kind.clone(), ..hop_sum(rest) }
+            g.truncate(each - 1)
+            g.push(last)
+        }
+        for r in move g { out.push(r) }
+    }
+    out.truncate(EXTRA_ROWS)
+    out
+}
+
+priv fn rows_by_step<T: std.Clone>(rows: Vec<T>, step: fn(T) -> str) -> Vec<Vec<T>> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Vec<T>> = []
+    for r in rows {
+        let name = step(r)
+        let k = at.lookup(name) ?? out.len()
+        if k == out.len() { at.insert(name, k); out.push([]) }
+        out[k].push(r.clone())
+    }
+    out
+}
+
+/// Перцентили суммы — из сложенных гистограмм; нет хоть одной — худшие из известных.
+priv fn time_sum(rows: Vec<LabelRow>) -> LabelRow { label_sum(rows) }
+
+priv fn hop_time(r: HopRow) -> LabelRow { LabelRow { requests: r.requests, p50_ms: r.med_ms, p95_ms: r.p95_ms, p99_ms: r.p99_ms, max_ms: SERVER_TIMING_MAX_MS, hist: r.hist.clone() } }
+priv fn server_time(r: ServerTimingRow) -> LabelRow { LabelRow { requests: r.n, p50_ms: r.med_ms, p95_ms: r.p95_ms, p99_ms: r.p99_ms, max_ms: SERVER_TIMING_MAX_MS, hist: r.hist.clone() } }
+
+priv fn hop_sum(rows: Vec<HopRow>) -> HopRow {
+    let statuses: Map<str, u64> = Map.new()
+    for r in rows { bump_all(mut statuses, r.statuses) }
+    let t = time_sum(rows.map { r => hop_time(r) })
+    HopRow { step: "", hop: 0, requests: t.requests, statuses, med_ms: t.p50_ms, p95_ms: t.p95_ms, p99_ms: t.p99_ms, hist: t.hist.clone() }
+}
+
+/// Строки частей (`server_timing`: step, name, n, med_ms, p95_ms, p99_ms, hist).
+fn merge_server_rows(rows: Vec<ServerTimingRow>) -> Vec<ServerTimingRow> {
+    let out: Vec<ServerTimingRow> = []
+    for g in rows_by_step(rows, { r => "${r.step}\n${r.name}" }) {
+        let t = time_sum(g.map { r => server_time(r) })
+        out.push(ServerTimingRow { step: g[0].step.clone(), name: g[0].name.clone(), n: t.requests, med_ms: t.p50_ms, p95_ms: t.p95_ms, p99_ms: t.p99_ms, hist: t.hist.clone() })
+    }
+    few_server_rows(out)
+}
+
+/// Строки частей (`hops`: step, hop, kind, requests, statuses и время).
+fn merge_hop_rows(rows: Vec<HopRow>) -> Vec<HopRow> {
+    let out: Vec<HopRow> = []
+    for g in rows_by_step(rows, { r => "${r.step}\n${r.hop}\n${r.kind}" }) {
+        out.push(HopRow { step: g[0].step.clone(), hop: g[0].hop, kind: g[0].kind.clone(), ..hop_sum(g) })
+    }
+    few_hop_rows(out)
+}

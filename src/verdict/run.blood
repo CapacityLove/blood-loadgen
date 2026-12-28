@@ -1,0 +1,150 @@
+/// Итог прогона для `run --fail-on-slo`: одно слово и код возврата из одной сводки, теми же вердиктами, что у ступеней.
+namespace loadgen
+
+/// Коды возврата (таблица `cli.exit-codes`): только при `--fail-on-slo`.
+pub const EXIT_NO_RESULT: u8 = 1
+pub const EXIT_GATE_FAILED: u8 = 3
+pub const EXIT_SETUP_FAILED: u8 = 5
+pub const EXIT_TARGET_DOWN: u8 = 6
+pub const EXIT_GENERATOR_FAILED: u8 = 7
+pub const EXIT_NOT_MEASURED: u8 = 10
+pub const EXIT_INTERRUPTED: u8 = 130
+
+pub struct RunVerdict { pub word: str, pub code: u8 }
+
+fn run_verdict_of(o: VerdictOutcome) -> RunVerdict {
+    match o {
+        .Pass => RunVerdict { word: "pass", code: 0 }
+        .Fail => RunVerdict { word: "fail", code: EXIT_GATE_FAILED }
+        .Inconclusive => RunVerdict { word: "inconclusive", code: EXIT_NOT_MEASURED }
+        .TooFew => RunVerdict { word: "too_few", code: EXIT_NOT_MEASURED }
+        .Unmeasured => RunVerdict { word: "not_measured", code: EXIT_NOT_MEASURED }
+        .NotDelivered => RunVerdict { word: "not_delivered", code: EXIT_GENERATOR_FAILED }
+    }
+}
+
+/// Причин несколько — первая из: setup, цель, «не измерено», условия. Обрыв генератора и сигнал знает вызывающий.
+pub fn run_verdict(s: Summary, conditions: Vec<StopCondition>) -> RunVerdict {
+    if (s.setup is .Some(r) && !r.ok) || s.setups_failed() { return RunVerdict { word: "not_measured", code: EXIT_SETUP_FAILED } }
+    if s.target_stop is .Some(_) { return RunVerdict { word: "fail", code: EXIT_TARGET_DOWN } }
+    if s.generator_stop is .Some(_) { return run_verdict_of(.NotDelivered) }
+    if s.scenario_stop is .Some(x) { return run_verdict_of(if x.verdict == "fail" { .Fail } else { .Inconclusive }) }
+    // Мерить стало некому: все пользователи выбыли на подготовке.
+    if s.workflows.any({ w => w.user_setup is .Some(x) && x.all_lost }) { return run_verdict_of(.Inconclusive) }
+    // Нагрузку меняли на ходу: пороги видны, но не судят; остановка по SLO действует.
+    if s.control.len() > 0 { return run_verdict_of(if s.slo_stop is .Some(_) { .Fail } else { .Inconclusive }) }
+    if s.requests == 0 || s.workflows_dropped.len() > 0 { return run_verdict_of(.Unmeasured) }
+    if s.search is .Some(x) {
+        // Ступени выше предела проваливаются намеренно: судится ответ поиска.
+        return run_verdict_of(match x.end {
+            "precision" | "inconclusive_zone" | "holds_to" => .Pass
+            "below_from" => .Fail
+            "not_delivered" => .NotDelivered
+            "too_few" => .TooFew
+            _ => .Unmeasured
+        })
+    }
+    let rows: Vec<(StageSummary, StageVerdict)> = []
+    for (st, elapsed) in s.judged_stages() { rows.push((st.clone(), judge_stage(st, VerdictOptions { elapsed: .Some(elapsed), invalid_seconds: st.invalid_seconds.to_f64(), conditions: conditions.clone() }))) }
+    if rows.any({ x => x.1.outcome == .NotDelivered }) { return run_verdict_of(.NotDelivered) }
+    let o = VerdictOutcome.Pass
+    for (st, v) in rows {
+        // Мерить здесь нечего, а у соседнего сценария измерено: условие не об этой ступени.
+        let own = v.conditions.filter { c => !(c.outcome == .Unmeasured && st.requests > 0 && rows.any({ x => x.1.conditions.any({ d => (d.label == c.label || d.label.starts_with("${c.label} (")) && d.outcome != .Unmeasured }) })) }
+        o = std.num.min(o, conclude_stage(st, own, conditions).outcome)
+    }
+    // Окно остановки видело провал: ступень, где цель оправилась или мерить не успели, его не отменяет.
+    if s.slo_stop is .Some(x) && !(o == .TooFew && s.stopped_on_few(x, conditions)) { return run_verdict_of(.Fail) }
+    // Работа не доделана: измеренная часть проходного вердикта не даёт.
+    run_verdict_of(if o == .Pass && s.iteration_budget is .Some(b) && b.not_started + b.cut > 0 { .Inconclusive } else if o == .Pass && s.workflows.any({ w => w.not_started != "" }) { .Inconclusive } else { o })
+}
+
+/// Каждое условие, на котором остановились, само набрало за свою ступень меньше ответов, чем нужно вердикту. «Мало данных» у
+/// другого условия, соседней ступени или сценария остановку не отменяет.
+fn Summary.stopped_on_few(s: Summary, stop: SloStop, conditions: Vec<StopCondition>) -> bool {
+    let at = s.stages.filter { st => st.id == stop.stage_id }
+    if at.len() == 0 { at = s.judged_stages().map { x => x.0.clone() } }
+    stop.breached.len() > 0 && stop.breached.all { text =>
+        let broken = breached_conditions(text, conditions)
+        // Сводка нескольких машин ставит перед нарушением имя машины.
+        if broken.len() == 0 { broken = breached_conditions(text[std.num.min((text.find(": ") ?? text.len()) + 2, text.len())..], conditions) }
+        let few = false
+        let more = false
+        for st in at {
+            for v in judge_conditions(st, broken, 0.0, st.unsent_slot ?? 0, ScopeJudge { elapsed: st.duration_s, ramp: st.uneven() }) {
+                if v.outcome == .TooFew { few = true } else if v.outcome != .Unmeasured { more = true }
+            }
+        }
+        few && !more
+    }
+}
+
+/// Условия, о которых строка нарушения «имя: чем» или «имя (операция): чем»; из похожих имён — самое длинное.
+fn breached_conditions(text: str, conditions: Vec<StopCondition>) -> Vec<StopCondition> {
+    let own = conditions.filter { c => text == c.label || text.starts_with("${c.label}: ") || text.starts_with("${c.label} (") }
+    let longest: u64 = 0
+    for c in own { longest = std.num.max(longest, c.label.len()) }
+    own.filter { c => c.label.len() == longest }
+}
+
+/// Ступени, по которым судят прогон, и сколько секунд каждая шла: у каждого сценария со своим расписанием — последняя, что
+/// шла и входит в замер. Прогон постоянной частоты — одна ступень.
+fn Summary.judged_stages(s: Summary) -> Vec<(StageSummary, f64)> {
+    let out: Vec<(StageSummary, f64)> = []
+    let next = 0.0
+    for st in s.stages {
+        let start = st.start_s ?? next
+        next = start + st.duration_s
+        let missed = st.planned == .Some(0) && st.requests == 0 && (st.start_rps + st.target_rps) / 2.0 * st.duration_s >= 1.0
+        let elapsed = if missed { 0.0 } else { std.f64.min(st.duration_s, s.duration_s - start) }
+        if elapsed < 1.0 || st.measure == .Some(false) { continue }
+        out.retain(|x| x.0.workflow != st.workflow)
+        out.push((st.clone(), elapsed))
+    }
+    if out.len() > 0 { return out }
+    let st = if s.stages.len() > 0 { s.stages[s.stages.len() - 1].clone() } else { whole_run_stage(s) }
+    let long = st.duration_s
+    [(move st, long)]
+}
+
+/// Не прошла обязательная подготовка или после необязательных не осталось нагрузки.
+pub fn Summary.setups_failed(s: Summary) -> bool {
+    s.setups.any(|x| !x.ok && x.required is .None && x.outcome != "skipped") || (s.workflows_dropped.len() > 0 && s.requests == 0)
+}
+
+/// Прогон постоянной частоты как одна ступень.
+fn whole_run_stage(s: Summary) -> StageSummary {
+    let failed: Map<str, u64> = Map.new()
+    for f in s.failures { failed.insert(f.operation.clone(), f.failed) }
+    let invalid: u64 = 0
+    for t in s.timeline { invalid += t.invalid_seconds ?? 0 }
+    StageSummary {
+        id: "run",
+        duration_s: s.duration_s,
+        start_rps: s.rps_actual,
+        target_rps: s.rps_actual,
+        requests: s.requests,
+        business_operations: s.business_operations ?? s.requests,
+        failed_rate: s.failed_rate,
+        latency_ms: Triple { med: s.latency_ms.med, p95: s.latency_ms.p95, p99: s.latency_ms.p99 },
+        latency_hist: s.latency_hist.clone(),
+        planned: s.planned,
+        unsent_dispatch: .Some(s.unsent_dispatch),
+        unsent_slot: .Some(s.unsent_slot),
+        steps: s.operations.map { op => StageStep {
+            operation: op.operation.clone(),
+            requests: op.requests,
+            failed: failed.lookup(op.operation) ?? 0,
+            latency_ms: MedP95 { med: op.latency_ms.med, p95: op.latency_ms.p95 },
+            latency_hist: op.latency_hist.clone(),
+            intended_hist: op.intended_hist.clone(),
+            stream: op.stream.clone(),
+            voice: op.voice.clone(),
+        } },
+        invalid_seconds: invalid,
+        stream: s.stream.clone(),
+        websocket: s.websocket.clone(),
+        voice: s.voice.clone(),
+        judged_checks: s.judged_checks.clone(),
+    }
+}

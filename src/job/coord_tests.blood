@@ -1,0 +1,419 @@
+namespace loadgen
+
+priv const TEARDOWN: str = "{\"type\":\"run_teardown\",\"budget_ms\":3000}"
+priv const SUBMIT: str = "{\"type\":\"submit_result\"}"
+
+priv fn num_of(v: Val, key: str) -> f64 { if v.field(key) is .Some(x) { x.as_num() ?? -1.0 } else { -1.0 } }
+priv fn has(v: Val, key: str) -> bool { v.field(key) is .Some(_) }
+priv fn json_of(v: Val, key: str) -> str { if v.field(key) is .Some(x) { x.json() } else { "null" } }
+/// Нагрузка по видам: teardown проходит сразу, setup — с outputs.
+priv fn script(kind: LoadKind, body: Vec<(u64, SimLoad)>) -> Vec<(u64, SimLoad)> {
+    match kind {
+        .Setup => [(20, sim_setup(true))]
+        .Teardown => [(20, sim_teardown())]
+        _ => {
+            let out: Vec<(u64, SimLoad)> = []
+            for e in body {
+                let copy: SimLoad = match e.1 { .Snap { json } => .Snap { json: json.clone() }, .Order { order } => .Order { order: order.clone() }, .Done { res } => sim_done(res.summary, res.outcome, res.reason) }
+                out.push((e.0, move copy))
+            }
+            out
+        }
+    }
+}
+
+test "coord: to the end of the plan, setup by the leader" {
+    let s = sim_run(SimPlan { first: "{\"type\":\"run_setup\"}" },
+        { k, m, _n, now => match k {
+            "setup_done" => "{\"type\":\"start\",\"t0_ms\":${sim_wall(now) + 300},\"setup_outputs\":${json_of(m, "outputs")}}"
+            "drained" => SUBMIT
+            _ => ""
+        } },
+        { k => script(k, [(0, sim_snap(1, ",\"sent\":5")), (100, sim_done("{\"requests\":5}", .SelfStop, "slo_stop"))]) })
+    assert s.code == 0 && s.kinds == ["setup_done", "bucket", "drained"] && s.loads == [LoadKind.Setup, .Body]
+    assert s.outputs.json() == "{\"login\":{\"token\":\"abc\"}}" && s.load_at - SIM_START >= 300 * SIM_MS
+    assert s.seen[2].json() == "{\"part\":0,\"self_stop\":true,\"type\":\"drained\"}"
+    assert s.result.json() == "{\"requests\":5,\"setup\":{\"ok\":true}}" && s.exit_code == "99" && s.reason == "slo_stop"
+}
+
+test "coord: a stuck teardown ends at its budget" {
+    let s = sim_run(SimPlan { on_budget: [(1, sim_done("{\"teardown\":{\"ok\":false}}", .Completed, ""))] },
+        { k, _m, _n, _t => if k == "drained" { "{\"type\":\"run_teardown\",\"budget_ms\":300},$SUBMIT" } else { "" } },
+        { k => if k == .Teardown { [] } else { [(10, sim_done("{\"requests\":7}", .Completed, ""))] } })
+    assert s.code == 0 && s.cancels == [LoadKind.Teardown] && s.result.json() == "{\"requests\":7,\"teardown\":{\"ok\":false}}"
+    assert s.now - s.load_at < SECOND_NS
+}
+
+test "coord: a stop shortens a teardown that already runs" {
+    let s = sim_run(SimPlan { on_budget: [(1, sim_done("{\"teardown\":{\"ok\":false}}", .Completed, ""))] },
+        { k, _m, _n, _t => match k { "drained" => "{\"type\":\"run_teardown\",\"budget_ms\":60000}", "poll" => "{\"type\":\"run_teardown\",\"budget_ms\":1000}", "teardown_done" => SUBMIT, _ => "" } },
+        { k => if k == .Teardown { [] } else { [(10, sim_done("{\"requests\":7}", .Completed, ""))] } })
+    assert s.code == 0 && s.cancels == [LoadKind.Teardown] && num_of(s.result, "requests") == 7.0
+    assert s.now - s.load_at < 5 * SECOND_NS
+}
+
+test "coord: run_teardown in any answer is obeyed" {
+    let where_: Vec<str> = ["bucket", "drained"]
+    for on in where_ {
+        let s = sim_run(SimPlan {},
+            { k, _m, n, _t => if k == on && n == 1 { TEARDOWN } else if k == "teardown_done" { SUBMIT } else { "" } },
+            { k => script(k, [(0, sim_snap(1, "")), (50, sim_done("{\"requests\":7}", .Completed, ""))]) })
+        assert s.code == 0 && has(s.result, "teardown") && num_of(s.result, "requests") == 7.0
+    }
+    // Посреди нагрузки, вместе с drain.
+    let mid = sim_run(SimPlan { on_stop: [(300, sim_done("{\"requests\":7}", .Completed, ""))] },
+        { k, _m, n, _t => if k == "bucket" && n == 1 { "{\"type\":\"drain\",\"deadline_ms\":5000},$TEARDOWN" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, ""))]) })
+    assert mid.code == 0 && mid.stops == 1 && has(mid.result, "teardown") && num_of(mid.result, "requests") == 7.0
+}
+
+test "coord: a part waits for the others while the coordinator answers" {
+    for lose in 0..2u64 {
+        let s = sim_run(SimPlan { max_seconds: 300 },
+            { k, _m, n, now => if k == "drained" && n == 1 && lose == 1 { "lose" }
+                else if k == "teardown_done" { SUBMIT }
+                else if k == "poll" && now > SIM_START + 100 * SECOND_NS { TEARDOWN } else { "" } },
+            { k => script(k, [(10, sim_done("{\"requests\":7}", .Completed, ""))]) })
+        assert s.code == 0 && has(s.result, "teardown") && s.now > SIM_START + 100 * SECOND_NS && s.got("teardown_done").len() >= 1
+    }
+}
+
+test "coord: drained survives a lost answer" {
+    let s = sim_run(SimPlan {},
+        { k, _m, n, _t => if k != "drained" { "" } else if n == 1 { "lose" } else { SUBMIT } },
+        { k => script(k, [(10, sim_done("{\"requests\":7}", .Completed, ""))]) })
+    assert s.code == 0 && s.got("drained").len() == 2 && s.now - SIM_START < 2 * SECOND_NS
+}
+
+test "coord: teardown after MAX_SECONDS" {
+    let s = sim_run(SimPlan { max_seconds: 2, on_cancel: [(5, sim_done("{\"requests\":7}", .Aborted, "max_seconds reached"))] },
+        { k, _m, _n, _t => match k { "drained" => TEARDOWN, "teardown_done" => SUBMIT, _ => "" } },
+        { k => script(k, []) })
+    assert s.code == 0 && s.stops == 1 && has(s.result, "teardown") && s.exit_code == "1" && s.reason == "max_seconds reached"
+}
+
+test "coord: a silent coordinator does not hold the summary" {
+    let s = sim_run(SimPlan { mute: true, max_seconds: 20 }, { _k, _m, _n, _t => "" },
+        { k => script(k, [(10, sim_done("{\"requests\":7}", .Completed, ""))]) })
+    assert s.code == 0 && num_of(s.result, "requests") == 7.0
+    let waited = s.now - s.load_at
+    assert waited > 29 * SECOND_NS && waited < 34 * SECOND_NS
+}
+
+test "coord: drain stops the load" {
+    let s = sim_run(SimPlan { on_stop: [(5, sim_snap(2, ",\"sent\":8")), (6, sim_done("{\"requests\":8}", .Stopped, "stopped"))] },
+        { k, _m, n, _t => if k == "bucket" && n == 1 { "{\"type\":\"drain\",\"deadline_ms\":5000}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, ",\"sent\":5"))]) })
+    assert s.code == 0 && s.kinds == ["bucket", "bucket", "drained"] && num_of(s.result, "requests") == 8.0 && s.cancels.len() == 0
+}
+
+test "coord: a stuck load leaves an empty summary" {
+    let drain = sim_run(SimPlan {}, { k, _m, n, _t => if k == "bucket" && n == 1 { "{\"type\":\"drain\",\"deadline_ms\":100}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, ""))]) })
+    assert drain.code == 0 && drain.kinds == ["bucket", "drained"] && drain.result.json() == "{}" && drain.exit_code == "0" && drain.reason == "stopped"
+    let submit = sim_run(SimPlan {}, { k, _m, _n, _t => if k == "bucket" { "{\"type\":\"drain\",\"deadline_ms\":5000},$SUBMIT" } else { "" } },
+        { k => script(k, [(0, sim_snap(1, ""))]) })
+    assert submit.code == 0 && submit.kinds == ["bucket"] && submit.result.json() == "{}" && submit.reason == "stopped" && submit.cancels == [LoadKind.Body]
+    let limit = sim_run(SimPlan { max_seconds: 1 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, []) })
+    assert limit.code == 0 && limit.kinds == ["drained"] && limit.exit_code == "1" && limit.reason == "max_seconds reached"
+}
+
+test "coord: refused and stopped before the start" {
+    let early = sim_run(SimPlan { first: "{\"type\":\"refused\"}" }, { _k, _m, _n, _t => "" }, { _k => [] })
+    assert early.code == 0 && early.loads.len() == 0 && early.results == 0
+    let mid = sim_run(SimPlan {}, { k, _m, _n, _t => if k == "bucket" { "{\"type\":\"refused\"}" } else { "" } }, { k => script(k, [(0, sim_snap(1, ""))]) })
+    assert mid.code == 0 && mid.results == 0 && mid.cancels == [LoadKind.Body]
+    let stopped = sim_run(SimPlan { first: TEARDOWN }, { k, _m, _n, _t => if k == "teardown_done" { SUBMIT } else { "" } }, { k => script(k, []) })
+    assert stopped.code == 0 && stopped.loads == [LoadKind.Teardown] && stopped.result.json() == "{\"teardown\":{\"ok\":true}}"
+}
+
+test "coord: a failed setup is reported, also after lost requests" {
+    let first = "{\"type\":\"run_setup\"}"
+    let s = sim_run(SimPlan { first: first.clone() }, { _k, _m, _n, _t => "" }, { _k => [(5, sim_setup(false))] })
+    assert s.code == 1 && s.kinds == ["setup_done"] && json_of(s.seen[0], "ok") == "false" && s.results == 0 && s.logs == ["setup failed"]
+    let lost = sim_run(SimPlan { first: first.clone(), drop: SimDrop { kind: "setup_done", at: 1, before: true } }, { _k, _m, _n, _t => "" }, { _k => [(5, sim_setup(false))] })
+    assert lost.code == 1 && lost.kinds == ["setup_done"]
+}
+
+priv fn stage_json(kind: str, at: i64) -> str {
+    "{\"type\":\"$kind\",\"stage_id\":\"s1\",\"index\":2,\"total_rate_milli\":1500,\"cancel_streams\":true,\"last\":true,\"end\":\"pass\",\"effective_at_ms\":$at}"
+}
+
+test "coord: stages arrive in local time" {
+    let skew: i64 = 40_000
+    let at = SIM_WALL0 + 6000 + skew
+    let s = sim_run(SimPlan { skew_ms: skew, first: "${stage_json("stage", at)},{\"type\":\"start\",\"t0_ms\":0}" },
+        { k, _m, _n, _t => if k == "bucket" { stage_json("cut_stage", at) } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, "")), (1500, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 0 && s.stages.len() == 2 && s.stages[0].kind == .Stage && s.stages[1].kind == .CutStage
+    for c in s.stages {
+        assert sim_gap(c.effective_at, 6 * SECOND_NS) <= 20 * SIM_MS
+        assert c.stage_id == "s1" && c.index == 2 && c.total_rate_milli == 1500 && c.cancel_streams && c.last && c.end == "pass"
+    }
+}
+
+test "coord: a live command arrives in local time" {
+    let at = SIM_WALL0 + 6000
+    let s = sim_run(SimPlan {}, { k, m, _n, _t => if k == "bucket" && num_of(m, "seq") == 1.0 { "{\"type\":\"control\",\"id\":\"a\",\"do\":\"pause\",\"effective_at_ms\":$at}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, "")), (1500, sim_done("{}", .Completed, ""))]) })
+    assert s.controls.len() == 1 && s.controls[0].0.what == .Pause && s.controls[0].0.id == "a"
+    assert sim_gap(s.controls[0].1 ?? 0, 6 * SECOND_NS) <= 20 * SIM_MS
+}
+
+test "coord: a stage comes in time after a lost answer" {
+    let s = sim_run(SimPlan { drop: SimDrop { kind: "bucket", at: 2, before: false } },
+        { k, m, _n, now => if num_of(m, "seq") == 2.0 { "{\"type\":\"stage\",\"stage_id\":\"s2\",\"index\":1,\"effective_at_ms\":${sim_wall(now) + 2000}}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, "")), (1500, sim_snap(2, "")), (4000, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 0 && s.stages.len() >= 1 && s.stages[0].effective_at > s.stage_at[0] + 1500 * SIM_MS
+}
+
+test "coord: exact frames" {
+    let s = sim_run(SimPlan {}, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, [
+        (0, sim_snap(3, ",\"sent\":10,\"failed\":2,\"in_flight\":4,\"stage_id\":\"s1\",\"health\":{\"cpu_pct\":50},\"evidence\":{\"k\":2,\"stages\":{\"s1\":{\"win\":[1,2.5]}}},\"operations\":[{\"operation\":\"a\",\"sent\":10,\"failed\":2,\"reasons\":{\"5xx\":2}},{\"operation\":\"b\",\"sent\":4}]")),
+        (1200, sim_snap(4, ",\"sent\":15,\"failed\":3,\"media_failed\":{\"ice\":1},\"operations\":[{\"operation\":\"a\",\"sent\":15,\"failed\":3,\"reasons\":{\"5xx\":2,\"timeout\":1}},{\"operation\":\"b\",\"sent\":1}]")),
+        (2400, sim_snap(5, ",\"sent\":15,\"failed\":3,\"media_failed\":{\"ice\":3}")),
+        (2500, sim_done("{}", .Completed, "")),
+    ]) })
+    let want: Vec<str> = [
+        "{\"schema\":\"capacitylab.bucket/1\",\"part\":0,\"seq\":1,\"watermark\":2,\"buckets\":[{\"k\":2,\"stage_id\":\"s1\",\"sent\":10,\"failed\":2,\"in_flight_avg\":4,\"ops\":[{\"i\":0,\"operation\":\"a\",\"sent\":10,\"failed\":2,\"reasons\":{\"5xx\":2}},{\"i\":1,\"operation\":\"b\",\"sent\":4,\"failed\":0}],\"evidence\":{\"k\":2,\"stages\":{\"s1\":{\"win\":[1,2.5]}}}}],\"health\":{\"cpu_pct\":50,\"rss_mb\":0,\"sched_p99_ms\":0}}",
+        "{\"schema\":\"capacitylab.bucket/1\",\"part\":0,\"seq\":2,\"watermark\":3,\"buckets\":[{\"k\":3,\"stage_id\":\"default\",\"sent\":5,\"failed\":1,\"ops\":[{\"i\":0,\"operation\":\"a\",\"sent\":5,\"failed\":1,\"reasons\":{\"timeout\":1}},{\"i\":1,\"operation\":\"b\",\"sent\":0,\"failed\":0}],\"media_failed\":{\"ice\":1}}],\"health\":{\"cpu_pct\":0,\"rss_mb\":0,\"sched_p99_ms\":0}}",
+        "{\"schema\":\"capacitylab.bucket/1\",\"part\":0,\"seq\":3,\"watermark\":4,\"buckets\":[{\"k\":4,\"stage_id\":\"default\",\"sent\":0,\"failed\":0,\"media_failed\":{\"ice\":2}}],\"health\":{\"cpu_pct\":0,\"rss_mb\":0,\"sched_p99_ms\":0}}",
+    ]
+    let frames = s.got("bucket")
+    assert frames.len() == 3
+    for i in 0..3u64 { std.test.assert_eq("frame $i", frames[i].json(), want[i]) }
+}
+
+test "coord: the exchange fails at every step" {
+    let steps: Vec<(str, u64)> = [("sync", 1), ("sync", 2), ("setup_done", 1), ("bucket", 1), ("bucket", 2), ("drained", 1), ("teardown_done", 1)]
+    for step in steps {
+        for before in 0..2u64 {
+            let s = sim_run(SimPlan { first: "{\"type\":\"run_setup\"}", drop: SimDrop { kind: step.0.clone(), at: step.1, before: before == 1 } },
+                { k, m, _n, _t => match k {
+                    "setup_done" => "{\"type\":\"start\",\"t0_ms\":0,\"setup_outputs\":${json_of(m, "outputs")}}"
+                    "drained" => TEARDOWN
+                    "teardown_done" => SUBMIT
+                    _ => ""
+                } },
+                { k => script(k, [(0, sim_snap(1, ",\"sent\":5")), (1050, sim_snap(2, ",\"sent\":12")), (2100, sim_snap(3, ",\"sent\":20")), (3150, sim_done("{\"requests\":20}", .Completed, ""))]) })
+            assert s.code == 0 && s.loads == [LoadKind.Setup, .Body, .Teardown] && s.outputs.json() == "{\"login\":{\"token\":\"abc\"}}"
+            assert num_of(s.result, "requests") == 20.0 && has(s.result, "setup") && has(s.result, "teardown")
+            // Повтор кадра координатор считает по seq один раз.
+            let (seen, sent): (Vec<u64>, f64) = ([], 0.0)
+            for f in s.got("bucket") {
+                let seq = num_of(f, "seq").to_u64()
+                if seen.contains(seq) { continue }
+                seen.push(seq)
+                if resolve_pointer(f, "/buckets/0") is .Some(b) { sent += num_of(b, "sent") }
+            }
+            assert sent == 20.0
+        }
+    }
+}
+
+test "coord: frames keep their order while the coordinator is down" {
+    let body: Vec<(u64, SimLoad)> = []
+    for i in 0..6u64 { body.push((i * 1000 + 100, sim_snap(i + 1, ""))) }
+    body.push((6500, sim_done("{}", .Completed, "")))
+    let s = sim_run(SimPlan { down: 6 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, body) })
+    let seqs = s.got("bucket").map { f => num_of(f, "seq").to_u64() }
+    assert s.code == 0 && seqs == [1, 2, 3, 4, 5, 6]
+}
+
+test "coord: a hung exchange is not a lost part" {
+    let body: Vec<(u64, SimLoad)> = []
+    for i in 0..6u64 { body.push((i * 1000 + 100, sim_snap(i + 1, ""))) }
+    body.push((6500, sim_done("{}", .Completed, "")))
+    let s = sim_run(SimPlan { hang: 2 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, body) })
+    assert s.code == 0 && s.dropped && s.result.json() == "{}"
+    for i in 1..s.heard.len() { assert s.heard[i] - s.heard[i - 1] < 6 * SECOND_NS }
+}
+
+test "coord: a refused summary exits 1" {
+    let s = sim_run(SimPlan { result_codes: [422] }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, [(5, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 1 && s.logs == ["summary not delivered: HTTP 422"]
+}
+
+test "coord: the clock after a lost sync answer" {
+    // Смещение считается от повтора, и нагрузка не начинается раньше общего t0.
+    let t0 = SIM_WALL0 + 9000
+    let s = sim_run(SimPlan { drop: SimDrop { kind: "sync", at: 1, before: false }, skew_ms: 0, first: "{\"type\":\"start\",\"t0_ms\":$t0}" },
+        { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, [(5, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 0 && sim_gap(s.load_at, 9 * SECOND_NS) <= 20 * SIM_MS
+}
+
+// --- Ведущая часть.
+
+priv const LEAD: str = "{\"type\":\"start\",\"t0_ms\":0,\"leads\":true}"
+priv fn evidence_json(k: u64) -> str { "{\"type\":\"evidence\",\"k\":$k,\"parts\":[{\"k\":$k},{\"k\":$k,\"busy\":2}]}" }
+priv fn seconds_of(s: Sim) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in s.got("bucket") { if resolve_pointer(f, "/buckets/0/k") is .Some(k) { out.push((k.as_num() ?? 0.0).to_u64()) } }
+    out
+}
+
+test "coord: every second gets its frame, also behind a hung exchange" {
+    let body: Vec<(u64, SimLoad)> = []
+    for i in 0..6u64 { body.push((i * 1000 + 100, sim_snap(i + 1, ",\"sent\":${(i + 1) * 10},\"evidence\":{\"k\":$i}"))) }
+    // Последние две секунды приходят вместе с итогом.
+    body.push((5150, sim_snap(7, ",\"sent\":70,\"evidence\":{\"k\":6}")))
+    body.push((5150, sim_done("{}", .Completed, "")))
+    let s = sim_run(SimPlan { hang: 2 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, body) })
+    assert s.code == 0 && s.dropped && !s.leads && seconds_of(s) == [0, 1, 2, 3, 4, 5, 6]
+    for f in s.got("bucket") {
+        assert resolve_pointer(f, "/buckets/0/sent") is .Some(n) && n.as_num() == .Some(10.0) && resolve_pointer(f, "/buckets/0/evidence/k") is .Some(_)
+        // Не ведущая: ни `judged`, ни опроса чаще секунды.
+        assert !has(f, "judged") && !has(f, "stages") && !has(f, "order")
+    }
+}
+
+test "coord: the leader fetches evidence at once and drops repeats" {
+    let s = sim_run(SimPlan { first: LEAD },
+        { k, _m, n, _t => if k == "poll" { if n <= 2 { evidence_json(0) } else { "" } } else if k == "bucket" && n == 2 { "${evidence_json(0)},${evidence_json(1)}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, ",\"evidence\":{\"k\":0}")), (1000, sim_snap(2, ",\"evidence\":{\"k\":1}")), (2500, sim_snap(3, "")), (3000, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 0 && s.leads && s.stages.len() == 2 && s.stages[0].kind == .Evidence && s.stages[0].k == 0 && s.stages[1].k == 1
+    std.test.assert_eq("parts", [x.json() for x in s.stages[0].parts], ["{\"k\":0}", "{\"k\":0,\"busy\":2}"])
+    // Первый опрос — через 200 ms после кадра, а не через секунду.
+    assert s.stage_at[0] - s.load_at < 300 * SIM_MS
+    let judged = s.got("bucket").map { f => num_of(f, "judged") }
+    assert judged == [-1.0, 0.0, 1.0]
+}
+
+test "coord: without evidence the leader polls every 200 ms until drain" {
+    let s = sim_run(SimPlan { first: LEAD, on_stop: [(1000, sim_done("{}", .Stopped, "stopped"))] },
+        { k, _m, n, _t => if k == "poll" && n == 5 { "{\"type\":\"drain\",\"deadline_ms\":5000}" } else { submit_on_drained(k) } },
+        { k => script(k, [(0, sim_snap(1, ",\"evidence\":{\"k\":0}"))]) })
+    // Пять опросов по 210 ms, затем итог через секунду без частого опроса.
+    let took = (s.now - s.load_at) / SIM_MS
+    assert s.code == 0 && s.stops == 1 && took > 2000 && took < 2200 && (s.counts.lookup("poll") ?? 0) <= 6
+}
+
+test "coord: the pause between polls comes with the start" {
+    // Пять опросов ведущей без замеров: по 200 мс без поля, по 500 с ним; чужое число — в пределах.
+    for x in [("", 200u64), (",\"poll_ms\":500", 500), (",\"poll_ms\":5", 200), (",\"poll_ms\":60000", 1000)] {
+        let s = sim_run(SimPlan { first: "{\"type\":\"start\",\"t0_ms\":0,\"leads\":true${x.0}}", on_stop: [(1000, sim_done("{}", .Stopped, "stopped"))] },
+            { k, _m, n, _t => if k == "poll" && n == 5 { "{\"type\":\"drain\",\"deadline_ms\":5000}" } else { submit_on_drained(k) } },
+            { k => script(k, [(0, sim_snap(1, ",\"evidence\":{\"k\":0}"))]) })
+        let took = (s.now - s.load_at) / SIM_MS
+        assert s.code == 0 && took > 1000 + 5 * x.1 && took < 1200 + 5 * x.1
+    }
+}
+
+test "coord: a frame refused as too large is dropped, the run goes on" {
+    let body: Vec<(u64, SimLoad)> = []
+    for i in 0..15u64 { body.push((i * 1000 + 100, sim_snap(i + 1, ""))) }
+    body.push((15500, sim_done("{}", .Completed, "")))
+    let s = sim_run(SimPlan { large: 2 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, body) })
+    assert s.code == 0 && s.stops == 0
+    assert s.logs.any { x => x.contains("too large") }
+    assert (s.got("bucket").map { f => num_of(f, "seq").to_u64() }) == [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+}
+
+test "coord: a second that does not fit goes folded and is not judged" {
+    let steps = ""
+    for i in 0..4000u64 { steps.push("${if i == 0 { "" } else { "," }}\"$i\":{\"r\":2,\"f\":1,\"i\":{\"n\":2,\"s\":3,\"lo\":1,\"hi\":2,\"o\":10,\"b\":[1,0,0,0,0,0,0,0,0,0,1]}}") }
+    let extra = ",\"sent\":8000,\"evidence\":{\"k\":0,\"in_flight\":3,\"stages\":{\"s1\":{\"steps\":{$steps},\"planned\":9}}}"
+    let s = sim_run(SimPlan {}, { k, _m, _n, _t => submit_on_drained(k) }, { k => script(k, [(0, sim_snap(1, extra)), (1500, sim_done("{}", .Completed, ""))]) })
+    let f = s.got("bucket")[0]
+    assert f.json().len() < 262_144 && s.logs.any { x => x.contains("do not fit") }
+    assert resolve_pointer(f, "/buckets/0/sent") is .Some(n) && n.as_num() == .Some(8000.0)
+    std.test.assert_eq("folded", if resolve_pointer(f, "/buckets/0/evidence") is .Some(e) { e.json() } else { "" },
+        "{\"k\":0,\"in_flight\":3,\"stages\":{\"s1\":{\"steps\":{\"-1\":{\"r\":8000,\"f\":4000,\"i\":{\"n\":8000,\"s\":12000,\"lo\":1,\"hi\":2,\"o\":10,\"b\":[4000,0,0,0,0,0,0,0,0,0,4000]}}},\"planned\":9,\"invalid\":true}}}")
+}
+
+test "coord: an order does not wait for the end of the second" {
+    let order = StageOrder { cut: "s1", end: "pass", next: .Some(StageStart { index: 1, rate_milli: 5000 }) }
+    let last = StageOrder { cut: "s2", end: "fail", cancel_streams: true, last: true }
+    let s = sim_run(SimPlan { first: LEAD, drop: SimDrop { kind: "bucket", at: 3, before: false } },
+        { k, _m, _n, _t => submit_on_drained(k) },
+        { k => script(k, [(0, SimLoad.Order { order: order.clone() }), (500, sim_snap(1, ",\"health\":{\"cpu_pct\":50}")), (700, SimLoad.Order { order: last.clone() }), (1500, sim_done("{}", .Completed, ""))]) })
+    let frames = s.got("bucket")
+    // Третий кадр ушёл дважды: ответ на него потерялся.
+    assert s.code == 0 && frames.len() == 4 && frames[2].json() == frames[3].json()
+    let head = "{\"schema\":\"capacitylab.bucket/1\",\"part\":0"
+    std.test.assert_eq("first", frames[0].json(), "$head,\"seq\":1,\"watermark\":-1,\"buckets\":[],\"health\":{\"cpu_pct\":0,\"rss_mb\":0,\"sched_p99_ms\":0},\"order\":{\"cut\":\"s1\",\"end\":\"pass\",\"next\":{\"index\":1,\"rate_milli\":5000}}}")
+    std.test.assert_eq("last", frames[2].json(), "$head,\"seq\":3,\"watermark\":0,\"buckets\":[],\"health\":{\"cpu_pct\":50,\"rss_mb\":0,\"sched_p99_ms\":0},\"order\":{\"cut\":\"s2\",\"end\":\"fail\",\"cancel_streams\":true,\"last\":true}}")
+    assert order.wire().last is .None && StageOrder {}.is_empty() && !order.is_empty()
+}
+
+test "coord: commands before the start reach the load" {
+    let s = sim_run(SimPlan { first: "${evidence_json(0)},${stage_json("stage", SIM_WALL0 + 6000)},$LEAD" }, { k, _m, _n, _t => submit_on_drained(k) },
+        { k => script(k, [(100, sim_done("{}", .Completed, ""))]) })
+    assert s.code == 0 && s.stages.len() == 2 && s.stages[0].kind == .Evidence && s.stages[1].kind == .Stage
+}
+
+/// Нагрузка на минуту, снимок каждую секунду; после остановки дорабатывает секунду.
+priv fn minute_load(k: LoadKind) -> Vec<(u64, SimLoad)> {
+    if k != .Body && k != .Whole { return script(k, []) }
+    let out: Vec<(u64, SimLoad)> = []
+    for i in 1..61u64 { out.push((i * 1000, sim_snap(i, ""))) }
+    out.push((60_010, sim_done("{\"requests\":60}", .Completed, "")))
+    out
+}
+
+test "coord: nine seconds of silence do not touch the load" {
+    let s = sim_run(SimPlan { max_seconds: 90, quiet_from: 5000, quiet_to: 14_000 }, { k, _m, _n, _t => submit_on_drained(k) }, { k => minute_load(k) })
+    assert s.code == 0 && s.stops == 0 && s.lost_at == 0 && s.got("bucket").len() == 60 && num_of(s.result, "requests") == 60.0
+}
+
+test "coord: a part that lost the coordinator stops the load and still sends the summary" {
+    // Тишина, 503 и 400: связь, по которой команда не придёт, не лучше обрыва.
+    for code in [0u64, 503, 400] {
+        let s = sim_run(SimPlan { max_seconds: 90, quiet_from: 5000, quiet_to: 200_000, quiet_code: code, on_stop: [(1000, sim_done("{\"requests\":15}", .Aborted, COORDINATOR_LOST))] },
+            { _k, _m, _n, _t => "" }, { k => minute_load(k) })
+        assert s.stops == 1 && s.lost_at - s.last_ok <= 11 * SECOND_NS && s.lost_at - s.last_ok >= 10 * SECOND_NS - SIM_MS
+        assert s.results == 1 && s.exit_code == "1" && s.reason == "coordinator_lost" && num_of(s.result, "requests") == 15.0
+        assert s.logs.contains("engine: no answer from the coordinator for 10 s, stopping")
+    }
+    // Нагрузка не вернулась: сводка пустая, причина та же.
+    let stuck = sim_run(SimPlan { max_seconds: 90, quiet_from: 5000, quiet_to: 200_000 }, { _k, _m, _n, _t => "" }, { k => script(k, [(1000, sim_snap(1, ""))]) })
+    assert stuck.exit_code == "1" && stuck.reason == "coordinator_lost" && stuck.cancels == [LoadKind.Body]
+}
+
+test "coord: a part back after 15 s is refused and only hands in its summary" {
+    let refuse = "{\"type\":\"refused\",\"reason\":\"part_lost\"}"
+    let s = sim_run(SimPlan { max_seconds: 90, quiet_from: 5000, quiet_to: 20_000, on_stop: [(6000, sim_done("{\"requests\":15}", .Aborted, COORDINATOR_LOST))] },
+        { _k, _m, _n, t => if t > SIM_START + 15 * SECOND_NS { refuse.clone() } else { "" } }, { k => minute_load(k) })
+    assert s.code == 0 && s.stops == 1 && s.results == 1 && s.reason == "coordinator_lost" && s.got("drained").len() == 0
+    // Координатор потерял часть раньше, чем она заметила сама.
+    let first = sim_run(SimPlan { max_seconds: 90, on_stop: [(1000, sim_done("{\"requests\":3}", .Aborted, COORDINATOR_LOST))] },
+        { k, _m, n, _t => if k == "bucket" && n == 3 { refuse.clone() } else { "" } }, { k => minute_load(k) })
+    assert first.code == 0 && first.stops == 1 && first.results == 1 && num_of(first.result, "requests") == 3.0
+}
+
+test "job: a single machine stops after 30 s without answers" {
+    let ok = sim_run(SimPlan { job: "{}", max_seconds: 90, quiet_from: 5000, quiet_to: 30_000 }, { _k, _m, _n, _t => "" }, { k => minute_load(k) })
+    assert ok.code == 0 && ok.stops == 0 && ok.reason == ""
+    let lost = sim_run(SimPlan { job: "{}", max_seconds: 90, quiet_from: 5000, quiet_to: 200_000, on_stop: [(1000, sim_done("{}", .Aborted, COORDINATOR_LOST))] }, { _k, _m, _n, _t => "" }, { k => minute_load(k) })
+    assert lost.stops == 1 && lost.lost_at - lost.last_ok >= 30 * SECOND_NS - SIM_MS && lost.lost_at - lost.last_ok <= 31 * SECOND_NS && lost.reason == "coordinator_lost"
+    // Отвергнутый снимок — тоже ответ: сервис жив. До первого снимка (долгий setup) срок не идёт.
+    let rejected = sim_run(SimPlan { job: "{}", max_seconds: 90, progress_code: 413 }, { _k, _m, _n, _t => "" }, { k => minute_load(k) })
+    assert rejected.stops == 0 && rejected.reason == ""
+    let slow = sim_run(SimPlan { job: "{}", max_seconds: 90 }, { _k, _m, _n, _t => "" }, { _k => [(40_000, sim_snap(1, "")), (40_100, sim_done("{}", .Completed, ""))] })
+    assert slow.stops == 0
+}
+
+test "coord: the receiver of the export is checked before the clocks" {
+    let job = "{\"coordinator\":true,\"plan\":{\"telemetry\":{\"otlp\":{}}}}"
+    let good = sim_run(SimPlan { job: job.clone() }, { k, _m, _n, _t => submit_on_drained(k) },
+        { k => if k == .Check { [(5000, sim_done("{}", .Completed, ""))] } else { script(k, [(0, sim_snap(1, "")), (100, sim_done("{\"requests\":5}", .Completed, ""))]) } })
+    assert good.code == 0 && good.loads == [LoadKind.Check, .Body] && num_of(good.result, "requests") == 5.0
+    let bad = sim_run(SimPlan { job: job.clone() }, { _k, _m, _n, _t => "" }, { _k => [(20, sim_done("{\"otlp\":{}}", .Aborted, "export_unavailable: x"))] })
+    assert bad.code == 0 && bad.loads == [LoadKind.Check] && bad.kinds.len() == 0 && bad.exit_code == "1" && bad.reason == "export_unavailable: x"
+}
+
+test "coord: an armed run waits for the command longer than the common start" {
+    let job = "{\"coordinator\":true,\"part\":0,\"plan\":{\"start\":{\"mode\":\"command\",\"max_wait_s\":600}}}"
+    let s = sim_run(SimPlan { job: job.clone(), first: "{\"type\":\"run_setup\"}" },
+        { k, _m, _n, now => if k == "poll" && now > SIM_START + 590 * SECOND_NS { "{\"type\":\"start\",\"t0_ms\":${sim_wall(now) + 2000}}" } else { submit_on_drained(k) } },
+        { k => script(k, [(10, sim_done("{\"requests\":7}", .Completed, ""))]) })
+    assert s.code == 0 && s.loads == [LoadKind.Setup, .Body] && num_of(s.result, "requests") == 7.0
+    assert s.load_at > SIM_START + 591 * SECOND_NS && s.load_at < SIM_START + 594 * SECOND_NS
+    // Команды нет: teardown, нагрузки нет, машина уходит.
+    let none = sim_run(SimPlan { job, first: "{\"type\":\"run_setup\"}" },
+        { k, _m, _n, now => if k == "poll" && now > SIM_START + 300 * SECOND_NS { TEARDOWN } else if k == "teardown_done" { "{\"type\":\"refused\"}" } else { "" } },
+        { k => script(k, []) })
+    assert none.code == 0 && none.loads == [LoadKind.Setup, .Teardown] && none.results == 0
+    let bare = sim_run(SimPlan { first: "{\"type\":\"run_setup\"}" }, { _k, _m, _n, _t => "" }, { k => script(k, []) })
+    assert bare.code == 1 && bare.now < SIM_START + 190 * SECOND_NS
+}

@@ -1,0 +1,89 @@
+/// Группы шагов: время от начала до конца и чистое время ответов внутри.
+namespace loadgen
+
+/// Открытый проход группы; на его месте потом живёт другой.
+pub struct GroupRun {
+    path: str,
+    parent: Option<u64>,
+    begun: u64,
+    /// Запросов в полёте внутри, начало текущего отрезка и сумма прошлых.
+    active: u64 = 0,
+    since: u64 = 0,
+    response: u64 = 0,
+    asked: bool = false,
+    live: bool = true,
+}
+
+/// Узлу с повтором или группой нужен свой кадр.
+fn FlowNode.own_frame(n: FlowNode) -> bool { n.retry_times > 0 || n.group != "" }
+
+pub fn Flow.open_group(mut f: Flow, frame: u64, name: str) -> u64 {
+    let parent = f.frames[frame].group
+    let run = GroupRun { path: if parent is .Some(g) { "${f.groups[g].path}/$name" } else { name.clone() }, parent, begun: f.now }
+    for i in 0..f.groups.len() { if !f.groups[i].live { f.groups[i] = move run; return i } }
+    f.groups.push(move run)
+    f.groups.len() - 1
+}
+
+/// Условие группы видит последний ответ и выходы; не вычислилось — группа провалена, а место видно в `expression_failures`.
+pub fn Flow.group_verdict(mut f: Flow, e: Engine, p: Program, n: FlowNode, frame: u64) -> GroupEnd {
+    let holds = f.condition_holds(e, p, frame, n.verdict) catch { Fault { code, .. } => {
+        let _fault = f.fn_fail(n.id, if n.verdict_fails { "failWhen" } else { "successWhen" }, "", code)
+        return .Failed
+    } }
+    if holds == n.verdict_fails { .Failed } else { .Completed }
+}
+
+/// Пережитые провалы изнутри проваливают группу и переходят к внешней.
+/// `sure` — исход решило условие самой группы, и пережитые провалы его не меняют.
+pub fn Flow.close_group(mut f: Flow, g: u64, end: GroupEnd, sure: bool) {
+    // Провал программы мог миновать внутренние узлы.
+    for i in 0..f.groups.len() { if f.groups[i].live && f.groups[i].parent == .Some(g) { f.close_group(i, if end == .Completed { .Failed } else { end }, false) } }
+    let spoiled = false
+    let up = f.groups[g].parent
+    for s in mut f.spoils { if s.group == .Some(g) { spoiled = true; s.group = up } }
+    let x = f.groups[g].path.clone()
+    let took = f.now - f.groups[g].begun
+    let response: Option<u64> = if f.groups[g].asked { .Some(f.groups[g].response) } else { .None }
+    f.groups[g].live = false
+    f.out.push(.Group { path: x, end: if end == .Completed && spoiled && !sure { .Failed } else { end }, took, response })
+}
+
+/// Итерация кончилась: открытые закрываются изнутри наружу.
+pub fn Flow.close_groups(mut f: Flow, end: GroupEnd) {
+    let left = true
+    while left {
+        left = false
+        for g in 0..f.groups.len() {
+            if !f.groups[g].live { continue }
+            left = true
+            let inner = false
+            for x in f.groups { if x.live && x.parent == .Some(g) { inner = true } }
+            if !inner { f.close_group(g, end, false) }
+        }
+    }
+}
+
+/// Запрос ушёл или ответ пришёл. Сеанс WebSocket ответа не имеет: он только в длительности.
+pub fn Flow.group_wire(mut f: Flow, frame: u64, r: StepRequest, sent: bool) {
+    if r.websocket is .Some(_) { return }
+    if sent {
+        if f.wire_active == 0 { f.wire_since = f.now }
+        f.wire_active += 1
+    } else {
+        f.wire_active -= 1
+        if f.wire_active == 0 { f.wire_total += f.now - f.wire_since }
+    }
+    let at = f.frames[frame].group
+    while at is .Some(g) {
+        if sent {
+            if f.groups[g].active == 0 { f.groups[g].since = f.now }
+            f.groups[g].active += 1
+            f.groups[g].asked = true
+        } else {
+            f.groups[g].active -= 1
+            if f.groups[g].active == 0 { f.groups[g].response += f.now - f.groups[g].since }
+        }
+        at = f.groups[g].parent
+    }
+}

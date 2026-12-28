@@ -1,0 +1,25 @@
+--- a/vendor/ice/src/agent.blood
++++ b/vendor/ice/src/agent.blood
+@@ -1189,7 +1189,12 @@
+ 
+ /// Sends a check of the pair; `use` nominates the pair with it.
+ priv fn IceAgent.ping(mut a: IceAgent, k: u64, use: bool, now: u64) {
+-    if !a.sendable(k) || a.checks.len() >= ICE_MAX_CHECKS { return }
++    // fork: the next attempt is due later even when nothing can be sent now. A deadline left in the past would wake the
++    // driver again and again at the same moment.
++    a.pairs[k].at = now + a.cfg.check_ns
++    if a.checks.len() >= ICE_MAX_CHECKS { return }
++    a.pairs[k].tries += 1
++    if !a.sendable(k) { return }
+     let p = a.pairs[k]
+     let l = a.locals[p.local]
+     let id = a.dice.id()
+@@ -1204,8 +1209,6 @@
+     stun_seal(mut raw, a.remote_pwd)
+     a.checks.push(IceCheck { id, pair: k, sent: now, use, controlling: a.controlling })
+     if !(p.state is .Succeeded) { a.pairs[k].state = .InProgress }
+-    a.pairs[k].tries += 1
+-    a.pairs[k].at = now + a.cfg.check_ns
+     a.send_on(p.local, a.remotes[p.remote].addr, move raw)
+ }
+ 

@@ -1,0 +1,130 @@
+/// `extract`: выход шага на данном ответе. Свой только ввод и вывод: селектор исполняет настоящий шаг из одного запроса.
+namespace loadgen
+
+pub const TRY_INPUT_MAX: u64 = 33_554_432
+/// Столько тела видит шаг.
+const TRY_BODY_MAX: u64 = 10_485_760
+const TRY_SHOWN: u64 = 100
+const TRY_OK: u8 = 0
+const TRY_NOTHING: u8 = 1
+const TRY_REFUSED: u8 = 2
+
+priv struct TriedValue { value: Val = Val.Undefined }
+
+/// Вход — `{output, url?, status?, headers?, body}`, ответ — `{found, count?, picked?, value?, type?, reason?, matches}` или `{error}`.
+pub fn try_selector(input: [u8]) -> (Val, u8) {
+    let v = parse_val_bytes(input) catch { BadJson { .. } => return try_refused("the input is not JSON") }
+    let .Some(output) = v.field("output") else { return try_refused("the input has no output") }
+    let answer = HttpAnswer { status: 200, body: [] }
+    answer.body.push_bytes(field_str(v, "body"))
+    if v.field("status") is .Some(s) && s.as_num() is .Some(n) && n >= 100.0 && n < 1000.0 { answer.status = n.to_u64() }
+    if v.field("headers") is .Some(.List { items }) {
+        for h in items { if h.as_list() is .Some(pair) && pair.len() == 2 { let name = pair[0].as_str() ?? ""; let text = pair[1].as_str() ?? ""; answer.header.push((name.to_owned(), text.to_owned())) } }
+    }
+    answer.bytes_in = answer.body.len()
+    if answer.body.len() > TRY_BODY_MAX { return try_refused("the body is larger than $TRY_BODY_MAX bytes") }
+    let url = field_str(v, "url")
+    let main = try_output(url, output.to_owned(), answer) catch { BadPlan { detail } => return try_refused(detail) }
+    let o = Obj.new()
+    o.set("found", Val.boolean(!main.value.is_undefined()))
+    if !main.value.is_undefined() {
+        o.set("type", Val.str(val_type(main.value)))
+        o.set("value", main.value.clone())
+    } else {
+        o.set("reason", Val.str(if output.field("transform") is .Some(_) && !try_untransformed(url, output.to_owned(), answer).is_undefined() { "transform" } else { "not_found" }))
+    }
+    // Сколько совпадений и какие они — тот же выход с другим `match`, без преобразований.
+    if output.field("selector") is .Some(_) || output.field("match") is .Some(_) {
+        let count = try_output(url, with_match(output.to_owned(), "count"), answer) catch { _ => TriedValue {} }
+        if count.value.as_num() is .Some(n) {
+            o.set("count", Val.num(n))
+            if try_picked(output.to_owned(), n.to_u64()) is .Some(at) { o.set("picked", Val.num(at.to_f64())) }
+        }
+        let list = try_places(output.to_owned(), answer)
+        if list.len() == 0 {
+            let all = try_output(url, with_match(output.to_owned(), "all"), answer, true) catch { _ => TriedValue {} }
+            if all.value.as_list() is .Some(items) { for i in 0..std.num.min(items.len(), TRY_SHOWN) { list.push(shown_match(items[i], .None)) } }
+        }
+        o.set("matches", Val.List { items: move list })
+    }
+    (Val.object(move o), if main.value.is_undefined() { TRY_NOTHING } else { TRY_OK })
+}
+
+priv fn try_refused(why: str) -> (Val, u8) {
+    let o = Obj.new()
+    o.set("error", Val.str(why))
+    (Val.object(move o), TRY_REFUSED)
+}
+
+/// Выход `{context, type, selector…}` с другим `match`, без `transform`, `default` и `required`.
+priv fn with_match(output: Val, which: str) -> Val {
+    let o = Obj.new()
+    let own: Vec<str> = ["match", "transform", "default", "required"]
+    if output is .Obj { value } { for i in 0..value.len() { if !own.contains(value.keys[i]) { o.set(value.keys[i], value.vals[i].clone()) } } }
+    o.set("match", Val.str(which))
+    Val.object(move o)
+}
+
+/// Значение того же выхода до `transform`.
+priv fn try_untransformed(url: str, output: Val, a: HttpAnswer) -> Val {
+    let o = Obj.new()
+    if output is .Obj { value } { for i in 0..value.len() { if value.keys[i] != "transform" { o.set(value.keys[i], value.vals[i].clone()) } } }
+    let bare = try_output(url, Val.object(move o), a, true) catch { _ => return .Undefined }
+    bare.value.clone()
+}
+
+/// Номер взятого совпадения; `None` — их несколько, или решил случай.
+priv fn try_picked(output: Val, count: u64) -> Option<u64> {
+    if count == 0 { return .None }
+    match Which.of(output, "") catch { _ => return .None } {
+        .None => if field_str(output, "type") == "jsonpath" && count > 1 { .None } else { .Some(0) }
+        .Some(w) => match w { .First => .Some(0), .Last => .Some(count - 1), .At { n } => if n < count { .Some(n) } else { .None }, _ => .None }
+    }
+}
+
+priv fn shown_match(v: Val, at: Option<u64>) -> Val {
+    let one = Obj.new()
+    if at is .Some(n) { one.set("at", Val.num(n.to_f64())) }
+    one.set("type", Val.str(val_type(v)))
+    one.set("value", v.clone())
+    Val.object(move one)
+}
+
+/// Совпадения с местом в теле, байты с 0: место знает только поиск по тексту.
+priv fn try_places(output: Val, a: HttpAnswer) -> Vec<Val> {
+    if field_str(output, "context") != "$$response.body" { return [] }
+    let s: Vec<Selection> = [Selection.of(output, "") catch { _ => return [] }]
+    let out: Vec<Val> = []
+    if s[0] is .Regex { find } && std.bytes.is_valid_utf8(a.body) {
+        for m in find.spans(a.body, TRY_SHOWN, TRY_SHOWN).list { if find.group_at(a.body, m) is .Some(v) { out.push(shown_match(v, .Some(m.lo))) } }
+    }
+    out
+}
+
+/// Один шаг с одним выходом и готовым ответом.
+priv fn try_output(url: str, move output: Val, a: HttpAnswer, roomy: bool = false) -> TriedValue fails { BadPlan } {
+    let kind = if output.field("type") is .Some(t) && t is .Obj { .. } { field_str(t, "type") } else { field_str(output, "type") }
+    let s: Vec<Selection> = if output.field("selector") is .Some(_) { [Selection.of(output, "extract")?] } else { [] }
+    if s.len() > 0 && s[0] is .Bad { .. } { fail BadPlan { detail: "extract: not a $kind selector the engine reads: ${quoted(field_str(output, "selector"))}" } }
+    let cut = url.find("://") ?? 0
+    let slash = if cut > 0 { find_at(url, "/", cut + 3) ?? url.len() } else { 0 }
+    let base = if cut > 0 { url[0..slash].clone() } else { "http://localhost" }
+    let path = if slash < url.len() { url[slash..].clone() } else { "/" }
+    let text = parse_val("{\"schema\":\"capacitylab.load-plan/1\",\"compilerVersion\":\"extract\",\"loadPlanDigest\":\"extract\",\"requiredSecretEnv\":[],\"secrets\":[],\"correlation\":{\"profile\":\"capacitylab_target_telemetry\",\"traceContext\":\"w3c\",\"loadRunIdHeader\":\"x-capacitylab-load-run-id\"},\"targets\":{\"t\":${Val.str(base).json()}},\"operations\":[{\"id\":\"o\",\"deploymentId\":\"t\",\"method\":\"GET\",\"path\":${Val.str(path).json()},\"headers\":{},\"expectedStatuses\":[${a.status}],\"responseChecks\":[],\"businessRefusals\":[],\"maxResponseBytes\":$TRY_BODY_MAX}],\"workflows\":[{\"id\":\"w\",\"deploymentId\":\"t\",\"operationId\":\"w\",\"role\":\"load\",\"arrivals\":{\"kind\":\"once\"},\"maxInFlight\":1,\"drainSeconds\":1,\"phases\":[{\"id\":\"s\",\"startsAfterSeconds\":0,\"durationSeconds\":1,\"startRateMilli\":1000,\"rateMilli\":1000,\"measure\":true}],\"program\":{\"id\":\"w\",\"name\":\"w\",\"steps\":[{\"stepId\":\"extract\",\"operationId\":\"o\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[],\"outputs\":{\"value\":${output.json()}}}]}}]}") catch { BadJson { .. } => fail BadPlan { detail: "extract: the selector is not JSON" } }
+    let e = Engine.load(Plan.from_val(text)?, EngineOptions { load_run_id: "extract" })?
+    let .Some(p) = e.scenario("w") else { fail BadPlan { detail: "extract: no scenario" } }
+    let out: Vec<FlowAction> = []
+    let f = Flow.start(e, p, IterationStart { trace_id: "", trace_seed: "extract", traced: true, roomy }, 1, mut out)
+    let done = TriedValue {}
+    while out.len() > 0 {
+        let acts = std.mem.take(mut out)
+        for x in move acts {
+            match move x {
+                .Send { id, .. } => f.resume(e, p, .Answer { id, answer: Box.new(a.clone()) }, 1, mut out)
+                .Trace { fact: .StepEnd { outputs, .. } } => { for v in outputs { if v.name == "value" { done.value = v.value.clone() } } }
+                _ => {}
+            }
+        }
+    }
+    done
+}

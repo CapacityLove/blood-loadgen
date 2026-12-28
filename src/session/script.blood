@@ -1,0 +1,426 @@
+/// Ход сценария сообщений, общий у WebSocket и потоков gRPC: на каком элементе стоит сессия, чего ждёт и какие ответы должна.
+/// Байтов не видит: что отправить, говорит протоколу, а тот отвечает, ушло ли.
+namespace loadgen
+
+/// Измеряемый ответ `answers[i]`, который ждёт ответа сервера.
+@derive(Copy)
+priv struct PendingReply { answer: u64, sent: u64, deadline: u64, ticket: Option<u64> = .None }
+
+/// Ответ номер `answer` пора отправить; `Undefined` — готовый текст `send`. В `due` ближайший — последний.
+pub struct ScriptSay { pub answer: u64, pub value: Val, at: u64 = 0 }
+
+/// Чего ждёт текущий элемент.
+@derive(Copy, Eq)
+priv enum ScriptWait { Hold, Barrier, Expect, Reply { sent: u64 }, Pace, Collect }
+
+/// Что делать протоколу, войдя в элемент.
+pub enum ScriptStep { Send { value: Val }, Raw { data: Vec<u8> }, HalfClose, Cancel, Wait, Done, End { why: str } }
+
+/// Чем кончилось ожидание.
+pub enum ScriptTurn { Stay, Go, End { why: str } }
+
+/// Счёт ходов сессии.
+@derive(std.Default)
+pub struct Talk { pub replies: Vec<u64> = [], pub moves: Map<str, Move> = Map.new(), pub unanswered: u64 = 0, pub skipped: u64 = 0, pub marks: Vec<CheckMark> = [], pub repeats: Repeats = Repeats {} }
+
+/// Круги повторов: начато, начато позже срока, повторов без своего `until`.
+@derive(Copy, Eq)
+pub struct Repeats { pub rounds: u64 = 0, pub late: u64 = 0, pub unmet: u64 = 0 }
+
+pub fn Repeats.plus(a: Repeats, b: Repeats) -> Repeats { Repeats { rounds: a.rounds + b.rounds, late: a.late + b.late, unmet: a.unmet + b.unmet } }
+
+/// Идущий повтор: где начался, номер круга, начало первого и плановое начало текущего.
+@derive(Copy)
+priv struct Loop { start: u64, index: u64 = 0, began: u64, due: u64, met: bool = false, eager: u64 = 0 }
+
+/// Столько кругов без единого ожидания идут подряд, прежде чем сессия уступит поток.
+const EAGER_ROUNDS: u64 = 256
+
+pub struct Script {
+    /// Место в комнате; -1 — без комнаты.
+    priv seat: i64,
+    /// Ход, который ждал дольше, — неотвеченный, даже если сессия кончилась раньше его срока; 0 — порога нет.
+    priv bound: u64,
+    priv observe: bool,
+    priv payloads: Vec<Val> = [],
+    priv item: u64 = 0,
+    priv turn: Option<Loop> = .None,
+    priv wait: ScriptWait = ScriptWait.Hold,
+    priv timer: u64 = std.u64.MAX,
+    priv beat: u64 = std.u64.MAX,
+    priv waiting: Vec<PendingReply> = [],
+    priv due: Vec<ScriptSay> = [],
+    priv answered: u64 = 0,
+    /// Последнее сообщение подошло правилу answer или его ответу.
+    pub heard: bool = false,
+    priv rows: Vec<RowState> = [],
+    /// Номер, с которым ушло последнее сообщение; номер, которого ждёт текущий элемент.
+    pub ticket: Option<u64> = .None,
+    priv awaited: Option<u64> = .None,
+    /// Последнее сообщение забрал ряд сбора; чем провалился сбор, пусто — ничем.
+    pub took: bool = false,
+    pub fault: str = "",
+    pub talk: Talk = Talk {},
+}
+
+pub fn Script.start(seat: i64, bound: u64, observe: bool, body: str) -> Script {
+    let c = Script { seat, bound, observe }
+    c.load(body)
+    c
+}
+
+/// Тело после последнего сообщения: вход Socket.IO.
+pub fn Script.spare(mut c: Script, items: [WsScriptItem]) -> Val {
+    if c.payloads.len() > items.len() { std.mem.replace<Val>(mut c.payloads[items.len()], Val.Null) } else { Val.Undefined }
+}
+
+/// Начать сценарий сначала с новыми телами: элемент i — сообщение i.
+pub fn Script.load(mut c: Script, body: str) {
+    c.item = 0
+    c.turn = .None
+    c.payloads = if (try parse_val(body)) is .Ok(v) && v is .List { items } { items.clone() } else { [] }
+}
+
+pub fn Script.wake_at(c: Script) -> u64 {
+    let at = std.num.min<u64>(c.timer, c.beat)
+    if c.due.is_empty() { at } else { std.num.min<u64>(at, c.due[c.due.len() - 1].at) }
+}
+
+pub fn Script.start_beat(mut c: Script, every: u64, now: u64) { if every > 0 { c.beat = now + every } }
+
+/// Пора ли слать keepalive.
+pub fn Script.beats(mut c: Script, every: u64, now: u64) -> bool {
+    if now < c.beat { return false }
+    while c.beat <= now { c.beat += every }
+    true
+}
+
+/// Все элементы пройдены.
+pub fn Script.over(c: Script, items: [WsScriptItem]) -> bool { c.item >= items.len() }
+
+/// Сценарий больше ничего не ждёт; сессия ещё может ждать своего.
+pub fn Script.rest(mut c: Script) { c.wait = .Hold; c.timer = std.u64.MAX }
+
+/// Текущий элемент так и не дождался ответа, а сессия живёт дальше.
+pub fn Script.abandon(mut c: Script, items: [WsScriptItem], mut out: Vec<SessionAct>) {
+    if !c.over(items) && c.wait is .Reply { sent } { c.missed(items[c.item].name, sent, mut out) }
+    if !c.over(items) && c.wait == .Collect { c.scatter(items[c.item].collect, true, 0, mut out) }
+    c.fault = ""
+    c.rest()
+}
+
+/// Условие, которого ждёт текущий элемент.
+pub fn Script.expects(c: Script, items: [WsScriptItem]) -> Option<view Vec<Condition>> from { items } {
+    if c.wait == .Expect && !c.over(items) { .Some(items[c.item].expect) } else { .None }
+}
+
+/// Ожидаемое сообщение нашлось среди прошлых.
+pub fn Script.found(mut c: Script, items: [WsScriptItem]) { c.mark(items, .Passed); c.item += 1 }
+
+/// Исход мягкого ожидания; у прочих элементов — ничего.
+priv fn Script.mark(mut c: Script, items: [WsScriptItem], end: CheckEnd) { if items[c.item].warn { c.talk.marks.push(CheckMark { slot: items[c.item].slot, end }) } }
+
+/// Мягкое ожидание получило не то: сценарий идёт дальше; `true` — элемент сменился.
+pub fn Script.gave_way(mut c: Script, items: [WsScriptItem]) -> bool {
+    if c.over(items) || c.wait != .Expect || !items[c.item].warn { return false }
+    c.mark(items, .Failed)
+    c.item += 1
+    true
+}
+
+/// Входит в элемент: чужие места пропускает. После `Send` протокол зовёт `sent`.
+pub fn Script.next(mut c: Script, items: [WsScriptItem], mut st: SessionState, mut rng: std.rand.Rng, now: u64, mut out: Vec<SessionAct>) -> ScriptStep {
+    while c.item < items.len() {
+        let m: view WsScriptItem = items[c.item]
+        if m.repeat is .Some(_) {
+            c.turn = .Some(Loop { start: c.item, began: now, due: now })
+            c.round(mut st, 0)
+            continue
+        }
+        if m.repeats is .Some(start) {
+            if items[start].repeat is .Some(r) && c.around(r, mut st, mut rng, now) is .Some(step) { return step }
+            continue
+        }
+        if m.seats is .Some(seats) && c.seat >= 0 && !seats.contains(c.seat) || !m.barrier.is_empty() && m.hold == 0 && c.seat < 0 {
+            c.item += 1
+            continue
+        }
+        if m.half_close {
+            c.item += 1
+            return .HalfClose
+        }
+        if m.cancel { return .Cancel }
+        // hold сильнее ответа и ожидания: ничего не отправляется.
+        if m.hold > 0 {
+            c.wait = .Hold
+            c.timer = now + if m.hold_max > m.hold { m.hold + rng.below(m.hold_max - m.hold + 1) } else { m.hold }
+            return .Wait
+        }
+        if !m.collect.is_empty() {
+            c.gather(m.collect, now, mut out)
+            return .Wait
+        }
+        c.timer = now + m.timeout
+        if !m.barrier.is_empty() {
+            c.wait = .Barrier
+            out.push(.Barrier { name: m.barrier.clone() })
+            return .Wait
+        }
+        if !m.expect.is_empty() {
+            c.wait = .Expect
+            return .Wait
+        }
+        if m.raw is .Some(data) { return .Raw { data: data.clone() } }
+        if !m.value.is_absent() {
+            if st.render(m.value, Frame {}) is .Some(v) && draw_randoms(v, mut rng) is .Some(drawn) { return .Send { value: drawn.clone() } }
+            return .End { why: END_ENCODE }
+        }
+        return .Send { value: if c.item < c.payloads.len() { std.mem.replace<Val>(mut c.payloads[c.item], Val.Null) } else { Val.Null } }
+    }
+    .Done
+}
+
+/// Начинает круг номер `index`.
+priv fn Script.round(mut c: Script, mut st: SessionState, index: u64) {
+    let .Some(l) = c.turn else { return }
+    c.turn = .Some(Loop { index, met: false, ..l })
+    c.item = l.start + 1
+    c.talk.repeats.rounds += 1
+    st.values.insert(REPEAT_INDEX.clone(), Val.num(index.to_f64()))
+}
+
+/// Круг пройден: следующий — сейчас или в свой срок, либо повтор кончился. `None` — идти дальше без ожидания.
+priv fn Script.around(mut c: Script, r: Turns, mut st: SessionState, mut rng: std.rand.Rng, now: u64) -> Option<ScriptStep> {
+    let l = c.turn ?? { c.item += 1; return .None }
+    let next = l.index + 1
+    let every = r.every_min + if r.every_max > r.every_min { rng.below(r.every_max - r.every_min + 1) } else { 0 }
+    let due = l.due + every
+    let start = std.num.max<u64>(due, now)
+    let over = l.met || (r.count > 0 && next >= r.count) || (r.span > 0 && start - l.began >= r.span) || (r.most > 0 && next >= r.most)
+    if over {
+        c.item = r.end + 1
+        c.turn = .None
+        if r.until.is_empty() || l.met { return .None }
+        c.talk.repeats.unmet += 1
+        return .Some(.End { why: END_TIMEOUT })
+    }
+    let late = every > 0 && due < now
+    if late { c.talk.repeats.late += 1 }
+    let eager = if due > now { 0 } else { l.eager + 1 }
+    let rest = eager >= EAGER_ROUNDS
+    // Пропущенные сроки не догоняют: опоздавший круг задаёт новый отсчёт.
+    c.turn = .Some(Loop { due: start, eager: if rest { 0 } else { eager }, ..l })
+    c.round(mut st, next)
+    if due <= now && !rest { return .None }
+    c.wait = .Pace
+    c.timer = start
+    .Some(.Wait)
+}
+
+/// Пришло то, чего ждал повтор: круг обрывается, сценарий идёт за ним. `true` — элемент сменился.
+priv fn Script.repeat_met(mut c: Script, items: [WsScriptItem], st: SessionState, f: Frame, now: u64, mut out: Vec<SessionAct>) -> bool {
+    let .Some(l) = c.turn else { return false }
+    let .Some(r) = items[l.start].repeat else { return false }
+    if r.until.is_empty() || !st.matches(r.until, f) { return false }
+    if !c.over(items) && c.wait is .Reply { sent } { c.dropped(items[c.item].name, sent, now, mut out) }
+    c.turn = .None
+    c.wait = .Hold
+    c.item = r.end + 1
+    true
+}
+
+/// Сообщение элемента ушло; `true` — ответа не ждут, можно дальше.
+pub fn Script.sent(mut c: Script, items: [WsScriptItem], now: u64, mut out: Vec<SessionAct>) -> bool {
+    let m: view WsScriptItem = items[c.item]
+    c.awaited = std.mem.replace<Option<u64>>(mut c.ticket, .None)
+    if m.reply.is_empty() && !m.ack {
+        c.item += 1
+        return true
+    }
+    c.wait = .Reply { sent: now }
+    c.count_sent(m.name, now, mut out)
+    false
+}
+
+/// Барьер открылся; `true` — сессия стояла у него.
+pub fn Script.passed(mut c: Script, items: [WsScriptItem], name: str) -> bool {
+    if c.wait != .Barrier || c.over(items) || items[c.item].barrier != name { return false }
+    c.item += 1
+    true
+}
+
+/// Срок текущего элемента.
+pub fn Script.timed_out(mut c: Script, items: [WsScriptItem], now: u64) -> ScriptTurn {
+    if now < c.timer { return .Stay }
+    match c.wait {
+        .Hold => {
+            c.item += 1
+            .Go
+        }
+        .Pace => .Go
+        .Barrier => .End { why: END_ROOM_WAIT }
+        .Expect => if c.gave_way(items) { .Go } else { .End { why: END_TIMEOUT } }
+        .Reply { .. } | .Collect => .End { why: END_TIMEOUT }
+    }
+}
+
+/// Отложенный ответ, чьё время пришло.
+pub fn Script.ripe(mut c: Script, now: u64) -> Option<ScriptSay> {
+    if c.due.is_empty() || c.due[c.due.len() - 1].at > now { return .None }
+    .Some(c.due.pop() catch { std.NotFound { .. } => return .None })
+}
+
+/// Ответы сервера на измеряемые ответы и правила answer по порядку; что отправить сейчас — в списке.
+pub fn Script.hear(mut c: Script, answers: [WsAnswer], st: SessionState, f: Frame, mut rng: std.rand.Rng, now: u64, mut out: Vec<SessionAct>) -> Vec<ScriptSay> {
+    let say: Vec<ScriptSay> = []
+    c.heard = false
+    if answers.len() == 0 { return say }
+    c.expire(answers, now, mut out)
+    for p in std.mem.take(mut c.waiting) {
+        let a: view WsAnswer = answers[p.answer]
+        if p.ticket is .Some(_) && f.ack == p.ticket && !a.reply.is_empty() && !st.matches(a.reply, f) { c.fault = END_CHECK.clone() }
+        if if p.ticket is .Some(_) { f.ack == p.ticket } else { st.matches(a.reply, f) } { c.heard = true; c.replied(a.name, p.sent, now, mut out) } else { c.waiting.push(p) }
+    }
+    for i in 0..answers.len() {
+        let a: view WsAnswer = answers[i]
+        if !st.matches(a.when, f) { continue }
+        c.heard = true
+        // Готовый текст keepalive: на пинг сервера отвечаем, чего бы сценарий ни ждал.
+        if a.value.is_absent() { say.push(ScriptSay { answer: i, value: Val.Undefined }); continue }
+        let .Some(value) = st.render(a.value, f) else { c.talk.skipped += 1; continue }
+        if a.after_max == 0 { say.push(ScriptSay { answer: i, value: value.clone() }); continue }
+        let spread = if a.after_max > a.after_min { rng.below(a.after_max - a.after_min + 1) } else { 0 }
+        c.postpone(ScriptSay { answer: i, value: value.clone(), at: now + a.after_min + spread })
+    }
+    say
+}
+
+priv fn Script.postpone(mut c: Script, move say: ScriptSay) {
+    let at = say.at
+    c.due.push(say)
+    let k = c.due.len() - 1
+    while k > 0 && c.due[k - 1].at <= at {
+        c.due.swap(k, k - 1)
+        k -= 1
+    }
+}
+
+/// Ответов не больше предела: дальше они считаются пропущенными.
+pub fn Script.may_answer(c: Script) -> bool { c.answered < MAX_ANSWERS_SENT }
+
+/// Ответ ушёл или не ушёл.
+pub fn Script.said(mut c: Script, answers: [WsAnswer], i: u64, ok: bool, now: u64, mut out: Vec<SessionAct>) {
+    if !ok {
+        c.talk.skipped += 1
+        return
+    }
+    c.answered += 1
+    let a: view WsAnswer = answers[i]
+    let ticket = std.mem.replace<Option<u64>>(mut c.ticket, .None)
+    if a.reply.is_empty() && !a.ack { return }
+    c.waiting.push(PendingReply { ticket, answer: i, sent: now, deadline: now + a.reply_timeout })
+    c.count_sent(a.name, now, mut out)
+}
+
+/// Дождался ли текущий элемент этого сообщения; `until` повтора смотрит после него.
+pub fn Script.matched(mut c: Script, items: [WsScriptItem], st: SessionState, f: Frame, now: u64, mut out: Vec<SessionAct>) -> bool {
+    c.took = false
+    let own = c.answers_item(items, st, f, now, mut out)
+    c.repeat_met(items, st, f, now, mut out) || own
+}
+
+priv fn Script.answers_item(mut c: Script, items: [WsScriptItem], st: SessionState, f: Frame, now: u64, mut out: Vec<SessionAct>) -> bool {
+    if c.over(items) { return false }
+    let m: view WsScriptItem = items[c.item]
+    match c.wait {
+        .Expect => {
+            if !st.matches(m.expect, f) { return false }
+            c.mark(items, .Passed)
+        }
+        .Reply { sent } => {
+            if c.awaited is .Some(_) {
+                if f.ack != c.awaited { return false }
+                if !m.reply.is_empty() && !st.matches(m.reply, f) { c.took = true; c.fault = END_CHECK.clone(); return false }
+            } else if !st.matches(m.reply, f) { return false }
+            c.replied(m.name, sent, now, mut out)
+        }
+        .Collect => return c.collect(m.collect, st, f, now, mut out)
+        _ => return false
+    }
+    c.wait = .Hold
+    c.item += 1
+    true
+}
+
+/// Соединение оборвалось, а сессия переподключится: ответов на отправленное не будет, отложенное забыто. `true` — элемент
+/// ждал ответа и пропущен: сообщение могло дойти, поэтому оно не повторяется.
+pub fn Script.cut(mut c: Script, items: [WsScriptItem], answers: [WsAnswer], mut out: Vec<SessionAct>) -> bool {
+    for p in std.mem.take(mut c.waiting) { c.missed(answers[p.answer].name, p.sent, mut out) }
+    c.due = []
+    c.beat = std.u64.MAX
+    if c.over(items) || !(c.wait is .Reply { .. }) { return false }
+    c.abandon(items, mut out)
+    c.item += 1
+    true
+}
+
+/// Счёт другого сценария этой же сессии.
+pub fn Script.absorb(mut c: Script, move t: Talk) {
+    let Talk { replies, moves, unanswered, skipped, .. } = move t
+    for x in replies { c.talk.replies.push(x) }
+    for e in moves.entries() {
+        with_move(mut c.talk.moves, e.0) { mut m =>
+            m.sent += e.1.sent
+            m.unanswered += e.1.unanswered
+            for x in e.1.replies { m.replies.push(x) }
+        }
+    }
+    c.talk.unanswered += unanswered
+    c.talk.skipped += skipped
+}
+
+/// Сообщение не закодировалось: ждать ответа на неотправленное — выдать ошибку сценария за молчание цели.
+pub fn Script.give_up(mut c: Script) { c.wait = .Hold }
+
+/// Конец сессии. `target` — из-за цели или сценария: сообщение, которое ждёт ответа, тогда неотвеченный ход.
+pub fn Script.close(mut c: Script, items: [WsScriptItem], answers: [WsAnswer], target: bool, now: u64, mut out: Vec<SessionAct>) {
+    if !c.over(items) && c.wait is .Reply { sent } {
+        if target { c.missed(items[c.item].name, sent, mut out) } else { c.dropped(items[c.item].name, sent, now, mut out) }
+    }
+    if !c.over(items) && c.wait == .Collect { c.scatter(items[c.item].collect, target, now, mut out) }
+    c.expire(answers, now, mut out)
+    for p in std.mem.take(mut c.waiting) { c.dropped(answers[p.answer].name, p.sent, now, mut out) }
+    c.due = []
+}
+
+/// Ход не дождался ответа.
+fn Script.missed(mut c: Script, name: str, sent: u64, mut out: Vec<SessionAct>) {
+    c.talk.unanswered += 1
+    with_move(mut c.talk.moves, name) { mut m => m.unanswered += 1 }
+    if c.observe { out.push(.Unanswered { sent }) }
+}
+
+/// Ход больше не ждут не по вине цели: неотвеченный, только если ждал дольше порога.
+fn Script.dropped(mut c: Script, name: str, sent: u64, now: u64, mut out: Vec<SessionAct>) {
+    if c.bound > 0 && now - sent > c.bound { c.missed(name, sent, mut out) }
+    else if c.observe { out.push(.Abandoned { sent }) }
+}
+
+/// Измеряемые ответы с истёкшим сроком. Как в Go, считаются по следующему сообщению или концу сессии.
+priv fn Script.expire(mut c: Script, answers: [WsAnswer], now: u64, mut out: Vec<SessionAct>) {
+    for p in std.mem.take(mut c.waiting) {
+        if now > p.deadline { c.missed(answers[p.answer].name, p.sent, mut out) } else { c.waiting.push(p) }
+    }
+}
+
+fn Script.count_sent(mut c: Script, name: str, now: u64, mut out: Vec<SessionAct>) {
+    with_move(mut c.talk.moves, name) { mut m => m.sent += 1 }
+    if c.observe { out.push(.Sent { name: name.clone(), sent: now }) }
+}
+
+fn Script.replied(mut c: Script, name: str, sent: u64, now: u64, mut out: Vec<SessionAct>) {
+    let took = now - sent
+    c.talk.replies.push(took)
+    with_move(mut c.talk.moves, name) { mut m => m.replies.push(took) }
+    if c.observe { out.push(.Reply { name: name.clone(), sent, took }) }
+}

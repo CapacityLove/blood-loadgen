@@ -1,0 +1,189 @@
+/// Приёмка 0.12 на рядах секунд: 60 с, порог p95 200 мс.
+namespace loadgen
+
+fn sick_row(n: u64, bad: (u64) -> bool, row: SelfSecond) -> Vec<SelfSecond> { Vec.from_fn(n) { i => if bad(i) { row } else { SelfSecond {} } } }
+
+const WHOLE: StageStarts = StageStarts { planned: 1000, sent: 1000 }
+
+/// Вердикт ступени из 1000 ответов по `ms`.
+fn sick_verdict(o: Overload, starts: StageStarts, ms: u64) -> VerdictOutcome {
+    let h = Histogram {}
+    for _i in 0..1000 { h.record_ns(ms * 1_000_000) }
+    let st = StageSummary {
+        id: "s", duration_s: 60.0, start_rps: 16.0, target_rps: 16.0, requests: 1000, latency_hist: h.encode(5), planned: .Some(starts.planned),
+        unsent_dispatch: .Some(starts.unsent_dispatch), unsent_slot: .Some(starts.unsent_slot), seconds: o.bad.len(), invalid_seconds: o.seconds(),
+        lateness_ms: o.lateness(), causes: o.causes.clone(),
+    }
+    let slo = StopCondition { label: "p95<200ms", bounds: [Bound { metric: .Latency, percentile: 95, max_ms: 200.0 }] }
+    stage_verdict(st, VerdictOptions { invalid_seconds: o.seconds().to_f64(), conditions: [slo] }).outcome
+}
+
+fn sick_codes(o: Overload) -> str { std.text.join(["${c.code} ${c.seconds} ${c.worst}" for c in o.causes], ", ") }
+
+test "overload: a busy thread hides the target" {
+    let o = overload(sick_row(60, { i => i >= 10 && i < 34 }, SelfSecond { thread: 97.0 }), WHOLE)
+    std.test.assert_eq("thread", sick_codes(o), "thread 24 97.0")
+    assert o.seconds() == 24 && o.lateness() is .None && sick_verdict(o, WHOLE, 400) == .NotDelivered
+}
+
+test "overload: late starts do not excuse a slow target" {
+    let o = overload(sick_row(60, { _i => true }, SelfSecond { late_ms: 20.0 }), WHOLE)
+    std.test.assert_eq("late", sick_codes(o), "dispatch 60 20.0")
+    assert sick_verdict(o, WHOLE, 700) == .Fail && sick_verdict(o, WHOLE, 100) == .NotDelivered
+    // К опозданию добавилась занятость: ответам верить нельзя.
+    let both = overload(sick_row(60, { _i => true }, SelfSecond { late_ms: 20.0, cpu: 95.0 }), WHOLE)
+    assert sick_verdict(both, WHOLE, 700) == .NotDelivered
+}
+
+test "overload: short strains are noise" {
+    let o = overload(sick_row(60, { i => i < 48 && i % 2 == 0 }, SelfSecond { thread: 97.0, cpu: 97.0, quota_ms: 90.0, memory: 90.0 }), WHOLE)
+    assert o.causes.len() == 0 && sick_verdict(o, WHOLE, 400) == .Fail && sick_verdict(o, WHOLE, 100) == .Pass
+    let four = overload(sick_row(60, { i => i % 5 != 0 }, SelfSecond { cpu: 97.0 }), WHOLE)
+    assert four.seconds() == 0
+    let quota = overload(sick_row(60, { i => i < 5 }, SelfSecond { quota_ms: 60.0, memory: 86.0 }), WHOLE)
+    std.test.assert_eq("quota", sick_codes(quota), "cpu_quota 5 60.0, memory 5 86.0")
+}
+
+test "overload: less than the plan" {
+    let short = StageStarts { planned: 1000, sent: 940 }
+    let o = overload(sick_row(60, { _i => false }, SelfSecond {}), short)
+    std.test.assert_eq("below", sick_codes(o), "below_plan 60 94.0")
+    assert sick_verdict(o, short, 100) == .NotDelivered
+    let slots = StageStarts { planned: 1000, sent: 940, unsent_slot: 60 }
+    let held = overload(sick_row(60, { _i => false }, SelfSecond {}), slots)
+    // Тики без слота — нарушения SLO: 60 из 1060 больше 5 %.
+    assert held.causes.len() == 0 && sick_verdict(held, slots, 100) != .NotDelivered
+    assert overload([], StageStarts { planned: 1000, sent: 940, rate_capped: 60 }).causes.len() == 0
+}
+
+test "overload: files and ports" {
+    let few = overload(sick_row(60, { i => i == 3 }, SelfSecond { ports: 10 }), WHOLE)
+    std.test.assert_eq("few", sick_codes(few), "ports 1 1.0")
+    assert few.seconds() == 1 && sick_verdict(few, WHOLE, 100) == .Pass
+    let many = overload(sick_row(60, { i => i == 3 }, SelfSecond { files: 11 }), WHOLE)
+    std.test.assert_eq("many", sick_codes(many), "files 1 1.1")
+    assert sick_verdict(many, WHOLE, 100) == .NotDelivered
+}
+
+test "overload: TCP retransmissions only hint" {
+    let o = overload(sick_row(60, { _i => true }, SelfSecond { retrans: 5.0 }), WHOLE)
+    std.test.assert_eq("network", sick_codes(o), "network 60 5.0")
+    assert o.seconds() == 0 && sick_verdict(o, WHOLE, 100) == .Pass && sick_verdict(o, WHOLE, 400) == .Fail
+}
+
+/// Сводка 60 секунд ступени; `hold` — она полка, у `loud` секунд высокий p99 цикла без поздних стартов.
+fn sick_stage(hold: bool, busy: u64, loud: f64) -> StageSummary fails { SummaryTooLarge } {
+    let c = one_step([SummaryStage { id: "a", duration: 60 * SECOND_NS }], .None, 0)
+    if hold { c.set_hold(0) }
+    for s in 0u64..60 {
+        for k in 0u64..4 { c.record_tick(s * SECOND_NS + k, SUMMARY_MS / 10, 0, 1) }
+        c.record_second(s, SelfSample { sched_p99_ms: loud, cpu_pct: if s < busy { 95.0 } else { 10.0 } }, 0, .None)
+    }
+    c.build([], 60 * SECOND_NS)?.summary.stages[0].clone()
+}
+
+test "overload: a scheduler burst without late starts, the settling of a hold" {
+    let loud = sick_stage(false, 0, 40.0)?
+    assert loud.seconds == 60 && loud.invalid_seconds == 0 && loud.causes.len() == 0 && loud.lateness_ms is .None
+    let hold = sick_stage(true, 5, 0.0)?
+    assert hold.seconds == 55 && hold.invalid_seconds == 0 && hold.causes.len() == 0
+    let step = sick_stage(false, 5, 0.0)?
+    assert step.seconds == 60 && step.invalid_seconds == 5 && step.causes == [StageCause { code: "cpu", seconds: 5, worst: 95.0 }]
+}
+
+test "overload: threads add up in the summary" {
+    let stages: Vec<SummaryStage> = [SummaryStage { id: "a", duration: 10 * SECOND_NS }]
+    let main = one_step(stages.clone(), .None, 0)
+    for n in 0u64..3 {
+        let c = one_step(stages.clone(), .None, 0)
+        for s in 0u64..10 { c.record_thread(s, if n == 1 { 97.0 } else { 20.0 }) }
+        c.record_own_fault(2 * SECOND_NS, .GeneratorPorts)
+        main.merge(c)
+    }
+    for s in 0u64..10 { main.record_second(s, SelfSample { thread_pct: 30.0 }, 0, .None) }
+    let b = main.build([Stage { id: "a", planned: 100, sent: 100 }], 10 * SECOND_NS)?.summary
+    assert b.stages[0].causes == [StageCause { code: "thread", seconds: 10, worst: 97.0 }, StageCause { code: "ports", seconds: 1, worst: 3.0 }]
+    assert b.stages[0].unreliable && (b.generator.clone() ?? GeneratorHealth {}).thread_pct_max == .Some(97.0)
+}
+
+priv fn late_row(ms: f64) -> SelfSecond { SelfSecond { late_ms: ms } }
+
+test "overload: a start five seconds late spoils the seconds the process stood still" {
+    let rows: Vec<SelfSecond> = []
+    for ms in [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5056.0, 0.0] { add_second(mut rows, late_row(ms)) }
+    let o = overload(rows, StageStarts {})
+    assert o.bad == [false, false, true, true, true, true, true, true, false]
+    // До пропуска — перехода между ступенями — опоздание не идёт.
+    let gap: Vec<SelfSecond> = [late_row(0.0), late_row(0.0)]
+    add_second(mut gap, late_row(0.0), 2)
+    add_second(mut gap, late_row(3000.0), 2)
+    assert overload(gap, StageStarts {}).bad == [false, false, true, true]
+    assert o.causes == [StageCause { code: "dispatch", seconds: 6, worst: 5056.0 }] && o.lateness() == .Some(10112.0)
+    assert overload([late_row(0.0), late_row(900.0)], StageStarts {}).lateness() == .Some(1800.0)
+    assert overload([late_row(0.0), late_row(90.0)], StageStarts {}).lateness() == .Some(90.0)
+}
+
+/// Секунды по одной, как их видит прогон: 1 — потоку не хватает ядра.
+priv fn strained(pattern: str, after: u64) -> Vec<GeneratorStop> {
+    let w = OverloadWatch.new(after, true)
+    let rows: Vec<SelfSecond> = []
+    for k in 0..pattern.len {
+        rows.push(SelfSecond { late_ms: if pattern.byte(k) == '1' { 20.0 } else { 0.0 } })
+        let _ = w.note(k, [strain_of(rows)])
+    }
+    if w.fired is .Some(x) { [x.clone()] } else { [] }
+}
+
+test "overload: 14 bad seconds, a good one and 14 more go on, 15 in a row stop" {
+    let bad = "11111111111111"
+    assert strained("0${bad}0$bad", 15).len() == 0
+    assert strained("000${bad}1", 15) == [GeneratorStop { reason: "generator_overloaded", cause: "dispatch", from_s: 3, seconds: 15 }]
+}
+
+test "overload: a resource is named when it was short for half of the seconds, one machine spoils the second" {
+    let rows = Vec.from_fn(6) { i => SelfSecond { cpu: 99.0, late_ms: if i > 1 { 30.0 } else { 0.0 } } }
+    assert strain_of(rows) == Strain { seconds: 6, cause: "cpu" }
+    assert strain_of(rows[0..4].to_vec()) == Strain { seconds: 2, cause: "dispatch" }
+    let w = OverloadWatch.new(5, true)
+    for k in 0..4u64 { assert !w.note(k, [Strain {}, Strain {}]) }
+    // Пятая секунда подряд открывает и четыре прежних.
+    assert w.note(4, [Strain {}, Strain { seconds: 5, cause: "thread" }])
+    assert !w.note(4, [Strain { seconds: 9 }])
+}
+
+priv fn ended_search(move end: str) -> SummarySearch {
+    SummarySearch { from: 100.0, to: 900.0, precision: 0.1, last_pass: .Some(100.0), first_fail: .None, end, decisions: [SearchDecision { stage: "s2", start_s: 10.0, outcome: "not_delivered" }] }
+}
+
+test "overload: a search that ended on short bursts names the longest one of its last stage" {
+    let w = OverloadWatch.new(15, true)
+    let rows: Vec<SelfSecond> = []
+    let pattern = "1111111100001100111110001"
+    for k in 0..pattern.len {
+        rows.push(SelfSecond { late_ms: if pattern.byte(k) == '1' { 20.0 } else { 0.0 } })
+        assert !w.note(k, [strain_of(rows)])
+    }
+    let s = Summary { search: .Some(ended_search("not_delivered")) }
+    s.name_shortage(w)
+    assert s.generator_stop == .Some(GeneratorStop { reason: "generator_overloaded", cause: "dispatch", from_s: 16, seconds: 5 })
+    let passed = Summary { search: .Some(ended_search("precision")) }
+    passed.name_shortage(w)
+    assert passed.generator_stop is .None
+}
+
+test "overload: a search stopped by the generator keeps what it has proved" {
+    let won = SummarySearch { from: 100.0, to: 900.0, precision: 0.1, last_pass: .Some(200.0), first_fail: .None, end: "stopped", decisions: [SearchDecision { stage: "s1", outcome: "pass" }, SearchDecision { stage: "s2", outcome: "stopped" }] }
+    let s = Summary { search: .Some(won) }
+    s.generator_gave_up(GeneratorStop { reason: "generator_overloaded", cause: "cpu", from_s: 9, seconds: 15 })
+    let x = s.search ?? SummarySearch {}
+    assert x.end == "not_delivered" && x.last_pass == .Some(200.0) && x.decisions[1].outcome == "not_delivered"
+}
+
+test "overload: a strain longer than short stages belongs to each of them" {
+    let stages: Vec<SummaryStage> = Vec.from_fn(3) { i => SummaryStage { id: "s$i", start: 4 * i * SECOND_NS, duration: 4 * SECOND_NS } }
+    let c = one_step(stages, .None, 0)
+    for s in 0u64..12 { c.record_second(s, SelfSample { cpu_pct: if s < 8 { 95.0 } else { 10.0 } }, 0, .None) }
+    let b = c.build([Stage { id: "s0" }, Stage { id: "s1" }, Stage { id: "s2" }], 12 * SECOND_NS)?.summary
+    assert b.stages[0].causes == [StageCause { code: "cpu", seconds: 4, worst: 95.0 }] && b.stages[0].unreliable && b.stages[1].unreliable
+    assert b.stages[2].causes.len() == 0 && !b.stages[2].unreliable
+}

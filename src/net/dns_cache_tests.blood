@@ -1,0 +1,34 @@
+namespace loadgen
+
+test "dns cache: ttl 0 asks for every new connection, inf asks once" {
+    let one: Vec<std.sys.IpAddr> = [std.sys.IpAddr.parse("10.0.0.1")?]
+    let b = DnsBook.new(.First, 0, 1, 0)
+    assert b.find("a", 0) == (.None, true)
+    // Второе соединение того же мига ждёт того же ответа.
+    assert b.find("a", 0) == (.None, false)
+    assert b.answer("a", one.clone(), 1) == one
+    assert b.find("a", 1) == (.None, true)
+    let f = DnsBook.new(.First, 0, 1, DNS_FOREVER)
+    let _ = f.find("a", 0)
+    let _ = f.answer("a", one.clone(), 1)
+    assert f.find("a", 86_400_000_000_000) == (.Some(one.clone()), false)
+}
+
+test "dns cache: threads agree on one change, order is not a change" {
+    let a: Vec<std.sys.IpAddr> = [std.sys.IpAddr.parse("10.0.0.1")?, std.sys.IpAddr.parse("10.0.0.2")?]
+    let b: Vec<std.sys.IpAddr> = [std.sys.IpAddr.parse("10.0.0.2")?, std.sys.IpAddr.parse("10.0.0.1")?]
+    let c: Vec<std.sys.IpAddr> = [std.sys.IpAddr.parse("10.0.0.3")?]
+    let sum: Vec<DnsStat> = []
+    for shift in 0..3 {
+        let d = DnsBook.new(.First, 0, 1, 1_000_000_000)
+        d.seed("a", a.clone(), 0)
+        let steps: Vec<(u64, Vec<std.sys.IpAddr>)> = [(2, b.clone()), (4, c.clone()), (6, [])]
+        for step in steps {
+            let at = (step.0 * 1000 + shift * 100) * 1_000_000
+            let _ = d.find("a", at)
+            let _ = d.answer("a", step.1.clone(), at)
+        }
+        add_dns_stats(mut sum, d.stats)
+    }
+    assert sum == [DnsStat { host: "a", lookups: 9, failures: 3, changes: [(4_000_000_000, ["10.0.0.3"])] }]
+}

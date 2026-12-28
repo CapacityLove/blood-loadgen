@@ -1,0 +1,79 @@
+/// Группы: длительность, чистое время ответов и исходы.
+namespace loadgen
+
+fn grouped(name: str, more: str = "") -> str { "\"group\":\"$name\"${if more == "" { "" } else { ",$more" }}" }
+fn group_line(g: (str, GroupEnd, u64, Option<u64>)) -> str {
+    let end = match g.1 { .Completed => "ok", .Failed => "failed", .Refused => "refused", .Cut => "cut" }
+    "${g.0} $end ${g.2}/${if g.3 is .Some(n) { "$n" } else { "-" }}"
+}
+fn group_lines(r: TimedRun) -> Vec<str> { [group_line(g) for g in r.groups] }
+fn timed_steps(steps: Vec<str>, ms: u64, bad: Vec<u64>) -> TimedRun fails { BadPlan } {
+    drive_timed(shop_plan(steps)?) { _c, n => (ms, json_answer(if bad.contains(n) { 500 } else { 200 }, OK_BODY)) }?
+}
+
+fn nested(c: str) -> Vec<str> { [block_node("checkout", [node("cart", "a", "null", "", ""), block_node("payment", [node("x", "b", "null", "", c)], "null", grouped("pay"))], "null", grouped("checkout"))] }
+
+test "flow group: pauses count in the duration, parallel answers once in the response" {
+    let page: Vec<str> = [node("x", "a", "null", "", ""), wait_node("think", "{\"minMs\":1000,\"maxMs\":1000}", ""), node("y", "b", "[\"think\"]", "", ""), node("z", "c", "[\"think\"]", "", "")]
+    let r = drive_timed(shop_plan([block_node("page", page, "null", grouped("page"))])?) { c, _n => same_ms(if c.operation == "a" { 100 } else { 300 }, OK_BODY) }?
+    assert group_lines(r) == ["page ok 1400/400"] && r.calls.len() == 3
+}
+
+test "flow group: a failure inside spoils every group around it, unless it does not count" {
+    assert group_lines(timed_steps(nested(""), 10, [])?) == ["checkout/pay ok 10/10", "checkout ok 20/20"]
+    assert group_lines(timed_steps(nested(""), 10, [1])?) == ["checkout/pay failed 10/10", "checkout failed 20/20"]
+    assert group_lines(timed_steps(nested(GO_ON), 10, [1])?) == ["checkout/pay failed 10/10", "checkout failed 20/20"]
+    assert group_lines(timed_steps(nested(ASIDE), 10, [1])?) == ["checkout/pay ok 10/10", "checkout ok 20/20"]
+}
+
+test "flow group: a retried block does not spoil its group" {
+    let retry = "\"blockRetry\":{\"times\":2,\"delayMs\":100,\"reset\":false}"
+    let r = timed_steps([block_node("one", [node("x", "a", "null", "", GO_ON), node("y", "b", "null", "", "")], "null", grouped("one", retry))], 10, [0, 1])?
+    assert group_lines(r) == ["one ok 140/40"]
+}
+
+test "flow group: passes of a loop inside and around" {
+    let times = "\"maxVisits\":1,\"repetition\":{\"kind\":\"times\",\"times\":3,\"maxItems\":3}"
+    let step = node("x", "a", "null", "", "")
+    let inside = timed_steps([block_node("loop", [block_node("one", [step.clone()], "null", grouped("one"))], "null", times)], 10, [])?
+    assert group_lines(inside) == ["one ok 10/10", "one ok 10/10", "one ok 10/10"]
+    let around = timed_steps([block_node("loop", [step], "null", grouped("all", times))], 10, [])?
+    assert group_lines(around) == ["all ok 30/30"]
+    assert group_lines(timed_steps([wait_node("think", "{\"minMs\":50,\"maxMs\":50}", grouped("think"))], 1, [])?) == ["think ok 50/-"]
+}
+
+test "flow group: a skipped node opens nothing, a request keeps its answer and outputs" {
+    let skip = "\"when\":[{\"kind\":\"simple\",\"left\":\"~statusCode\",\"op\":\"==\",\"right\":404}]"
+    let done = "\"onSuccess\":[{\"kind\":\"end\",\"name\":\"done\",\"criteria\":[{\"kind\":\"simple\",\"left\":\"~statusCode\",\"op\":\"==\",\"right\":404}]}]"
+    let steps: Vec<str> = [node("x", "a", "null", out_of("id"), grouped("first", done)), node("y", "b", "null", "", grouped("never", skip)), node("z", "c", "null", x_header("{~steps.x.outputs.id}"), "")]
+    let r = drive_timed(shop_plan(steps)?) { _c, _n => same_ms(1, "{\"id\":\"v\"}") }?
+    assert r.outcome.outcome == "completed" && group_lines(r) == ["first ok 1/1"] && r.heads == ["", "v"]
+}
+
+fn rule_of(name: str, left: str, right: str) -> str { "\"$name\":[{\"kind\":\"simple\",\"left\":\"$left\",\"op\":\"==\",\"right\":$right}]" }
+fn judged(rule: str, bad: Vec<u64>) -> TimedRun fails { BadPlan } {
+    let inner = block_node("pay", [node("x", "a", "null", "", GO_ON), node("y", "b", "null", "", ""), wait_node("think", "{\"minMs\":5,\"maxMs\":5}", "")], "null", grouped("pay", rule))
+    timed_steps([block_node("all", [inner], "null", grouped("all"))], 10, bad)?
+}
+
+test "flow group: its own condition decides, and the groups around and the iteration stay as they were" {
+    let wins = rule_of("successWhen", "~statusCode", "200")
+    let r = judged(wins, [0])?
+    assert group_lines(r) == ["all/pay ok 25/20", "all failed 25/20"] && r.calls.len() == 2 && r.outcome.outcome == judged("", [0])?.outcome.outcome
+    assert group_lines(judged(rule_of("failWhen", "~statusCode", "200"), [])?)[0] == "all/pay failed 25/20"
+    assert group_lines(judged(rule_of("failWhen", "~statusCode", "500"), [0])?)[0] == "all/pay ok 25/20"
+    let r = judged(rule_of("successWhen", "~response.body#/nope", "1"), [])?
+    assert group_lines(r)[0] == "all/pay failed 25/20"
+    assert r.outcome.outcome == "completed" && r.outcome.fn_failures.len() == 1 && r.outcome.fn_failures[0].place == "successWhen"
+    let _both = judged("$wins,${rule_of("failWhen", "~statusCode", "500")}", []) catch { _ => return }
+    assert false
+}
+
+fn simulated(fail_share: str) -> str { "{\"kind\":\"wait\",\"stepId\":\"play\",\"pause\":{\"minMs\":50,\"maxMs\":50},\"simulate\":{\"fail\":$fail_share},\"outputs\":{\"id\":\"v7\"},\"successCriteria\":[],\"controls\":${node_controls("null", grouped("play"))}}" }
+
+test "flow group: a simulated step waits, fails its share and has outputs" {
+    let r = drive_timed(shop_plan([simulated("0"), node("z", "c", "null", x_header("{~steps.play.outputs.id}"), "")])?) { _c, _n => same_ms(1, "{}") }?
+    assert group_lines(r) == ["play ok 50/-"] && r.heads == ["v7"] && r.counted == ["play simulated 1"]
+    let r = drive_timed(shop_plan([simulated("1"), node("z", "c", "null", "", "")])?) { _c, _n => same_ms(1, "{}") }?
+    assert r.outcome.outcome == "failed" && r.calls.len() == 0 && r.counted.contains("play simulated_failed 1")
+}

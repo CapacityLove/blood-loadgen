@@ -1,0 +1,46 @@
+namespace loadgen
+
+test "сообщения, которые различаются числами и именами, — один текст" {
+    for (was, want) in [
+        ("Lock wait timeout exceeded for order 1234567", "Lock wait timeout exceeded for order *"),
+        ("Connection pool  exhausted:\n 50/50 in use", "Connection pool exhausted: */* in use"),
+        ("order A-17 of 3f2504e0-4f89-11d3-9a0c-0305e82c3301.", "order A-* of *"),
+        ("deadbeef1 took 12.5 ms at 10.0.0.1:5432", "* took * ms at *:*"),
+        ("bad face", "bad face"),
+        ("at /${std.text.repeat("x", 32)} now", "at * now"),
+        ("  ", ""),
+    ] { assert error_shape(was) == want }
+}
+
+test "текст режется по границе символа и не длиннее предела" {
+    for lead in ["", "a", "ab"] {
+        let s = error_shape("$lead${std.text.repeat("ошибка ", 40)}")
+        assert s.len() <= ERROR_TEXT_BYTES && s.len() > ERROR_TEXT_BYTES - 6 && s.ends_with("…")
+    }
+}
+
+test "секрет заменён раньше обрезки, поле с секретным именем скрыто целиком" {
+    let r = Redactor.new(["tok-4f1c9a77-SECRET"], [])
+    let spec = ErrorTextSpec { pointer: "/error/message" }
+    for lead in 180..205u64 {
+        let words = "${std.text.repeat("aa ", lead / 3)}${std.text.repeat("b", lead % 3)}"
+        let text = error_shape(body_error_text(r, spec, std.bytes.of_str("{\"error\":{\"message\":${go_json("$words tok-4f1c9a77-SECRET tail")}}}")) ?? "")
+        assert !text.contains("tok") && !text.contains("SECRET") && text.len() <= ERROR_TEXT_BYTES
+    }
+    assert !(body_error_text(r, ErrorTextSpec { pointer: "/password" }, std.bytes.of_str("{\"password\":\"hunter2\"}")) ?? "hunter2").contains("hunter2")
+}
+
+test "нет текста: не JSON, нет поля, не строка, тело длиннее предела" {
+    let r = Redactor.new([], [])
+    let spec = ErrorTextSpec { pointer: "/error" }
+    for body in ["<html>", "{}", "{\"error\":7}", "{\"error\":\"\"}", "", "{\"error\":\"${std.text.repeat("x", ERROR_BODY_BYTES)}\"}"] { assert body_error_text(r, spec, std.bytes.of_str(body)) is .None }
+}
+
+test "пять частых текстов, остальное — в счёт прочих" {
+    let list: Vec<FailureText> = []
+    for i in 0..50u64 { list.push(FailureText { reason: "500", text: "t${i % 10}", count: i + 1 }) }
+    let (top, rest) = merged_texts(list)
+    let sum = rest
+    for t in top { sum += t.count }
+    assert top.len() == ERROR_TEXTS && top[0].text == "t9" && sum == 1275
+}

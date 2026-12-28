@@ -1,0 +1,115 @@
+/// Fork: password-protected PKCS#8 keys (RFC 8018 PBES2: PBKDF2 with HMAC-SHA-1/256/512 and AES-CBC), as
+/// `openssl pkcs8 -topk8` and `openssl genpkey -aes256` write them. Data only, like `server_config.blood`.
+namespace vtls
+
+@derive(Copy, Eq, Show)
+pub enum KeyLock { BadPem, Unsupported, WrongPassword }
+
+/// OpenSSL writes 2048; more than this is a broken or hostile file.
+priv const PBES2_ROUNDS_MAX: u64 = 5_000_000
+priv const PBES2_LABEL: str = "ENCRYPTED PRIVATE KEY"
+priv const OID_PBES2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d]
+priv const OID_PBKDF2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c]
+priv const OID_HMAC: [u8; 7] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02]
+priv const OID_AES: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01]
+
+/// Whether the text holds a key that needs a password this module can use.
+pub fn key_is_locked(pem: [u8]) -> bool { cfg_contains(pem, PBES2_LABEL) }
+
+/// The key as an ordinary `PRIVATE KEY` block. The caller wipes the answer.
+pub fn unlock_key_pem(pem: [u8], password: [u8]) -> std.bytes.Bytes fails { KeyLock } {
+    let text = std.bytes.Bytes.with_capacity(pem.len)
+    defer text.zeroize()
+    let at: u64 = 0
+    while at < pem.len {
+        let line = pem_line(pem, at)
+        at = line.next
+        let .Some(label) = pem_label(pem, line, PEM_BEGIN) else { continue }
+        if !pem[label.from..label.to].eq(PBES2_LABEL) { continue }
+        let _ = try { pem_block(pem, at, label, true, mut text)? } catch { _ => fail KeyLock.BadPem }
+        break
+    }
+    if text.is_empty() { fail KeyLock.BadPem }
+    let der = cfg_decode(text) catch { _ => fail KeyLock.BadPem }
+    let plain = pbes2_open(der.view_of(), password)?
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    let body = std.enc.base64_str(plain.view_of(), .Standard)
+    let out = std.bytes.Bytes.with_capacity(body.len() + body.len() / 64 + 64)
+    out.push_str("-----BEGIN PRIVATE KEY-----\n")
+    let from: u64 = 0
+    while from < body.len() {
+        let to = if from + 64 < body.len() { from + 64 } else { body.len() }
+        out.push_str(body[from..to])
+        out.push_str("\n")
+        from = to
+    }
+    out.push_str("-----END PRIVATE KEY-----\n")
+    out
+}
+
+priv fn pbes2_open(der: [u8], password: [u8]) -> Vec<u8> fails { KeyLock } {
+    try { pbes2_read(der, password)? } catch {
+        BadDer { .. } => fail KeyLock.BadPem
+        KeyLock.BadPem => fail KeyLock.BadPem
+        KeyLock.Unsupported => fail KeyLock.Unsupported
+        KeyLock.WrongPassword => fail KeyLock.WrongPassword
+    }
+}
+
+priv fn pbes2_read(der: [u8], password: [u8]) -> Vec<u8> fails { BadDer, KeyLock } {
+    let r = DerReader.new(der)
+    let all: DerReader = r.enter(r.expect(der, DER_SEQUENCE)?)?
+    let scheme: DerReader = all.enter(all.expect(der, DER_SEQUENCE)?)?
+    let secret: std.bytes.Span = all.expect(der, DER_OCTET_STRING)?.body
+    if !span_bytes(der, der_oid(der, scheme.expect(der, DER_OID)?)?).eq(OID_PBES2) { fail KeyLock.Unsupported }
+    let params: DerReader = scheme.enter(scheme.expect(der, DER_SEQUENCE)?)?
+    let kdf: DerReader = params.enter(params.expect(der, DER_SEQUENCE)?)?
+    let cipher: DerReader = params.enter(params.expect(der, DER_SEQUENCE)?)?
+    if !span_bytes(der, der_oid(der, kdf.expect(der, DER_OID)?)?).eq(OID_PBKDF2) { fail KeyLock.Unsupported }
+    let how: DerReader = kdf.enter(kdf.expect(der, DER_SEQUENCE)?)?
+    let salt: std.bytes.Span = how.expect(der, DER_OCTET_STRING)?.body
+    let rounds: u64 = der_u64(der, how.expect(der, DER_INTEGER)?)?
+    if rounds == 0 || rounds > PBES2_ROUNDS_MAX { fail KeyLock.Unsupported }
+    if how.peek(der) is .Some(tag) && tag == DER_INTEGER { let _ = how.next(der)? }
+    // Absent PRF is HMAC-SHA-1 (RFC 8018, A.2).
+    let prf: u8 = 7
+    if !how.done() {
+        let own: DerReader = how.enter(how.expect(der, DER_SEQUENCE)?)?
+        let oid = span_bytes(der, der_oid(der, own.expect(der, DER_OID)?)?)
+        if oid.len != 8 || !oid[0..7].eq(OID_HMAC) { fail KeyLock.Unsupported }
+        prf = oid[7]
+    }
+    let oid = span_bytes(der, der_oid(der, cipher.expect(der, DER_OID)?)?)
+    if oid.len != 9 || !oid[0..8].eq(OID_AES) { fail KeyLock.Unsupported }
+    let size: u64 = match oid[8] { 2 => 16, 22 => 24, 42 => 32, _ => fail KeyLock.Unsupported }
+    let iv = span_bytes(der, cipher.expect(der, DER_OCTET_STRING)?.body)
+    let body = span_bytes(der, secret)
+    if iv.len != 16 || body.len == 0 || body.len % 16 != 0 { fail KeyLock.BadPem }
+
+    let key: Vec<u8> = try {
+        match prf {
+            7 => std.crypto.pbkdf2_hmac_sha1(password, span_bytes(der, salt), rounds.to_u32(), size)?
+            9 => std.crypto.pbkdf2_hmac_sha256(password, span_bytes(der, salt), rounds.to_u32(), size)?
+            11 => std.crypto.pbkdf2_hmac_sha512(password, span_bytes(der, salt), rounds.to_u32(), size)?
+            _ => fail KeyLock.Unsupported
+        }
+    } catch { _ => fail KeyLock.Unsupported }
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let keys: Vec<u8> = []
+    defer std.crypto.Wipe.wipe_in_place(mut keys)
+    aes_expand(key.view_of(), mut keys)
+    let out: Vec<u8> = Vec.with_capacity(body.len)
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+    for b in 0..body.len / 16 {
+        let block: [u8; 16] = array16(body[b * 16..b * 16 + 16])
+        aes_decrypt(keys.view_of(), mut block)
+        for i in 0..16u64 { out.push(block[i] ^ if b == 0 { iv[i] } else { body[b * 16 - 16 + i] }) }
+    }
+    let pad: u64 = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > 16 { fail KeyLock.WrongPassword }
+    for i in 0..pad { if out[out.len() - 1 - i].to_u64() != pad { fail KeyLock.WrongPassword } }
+    // A wrong password passes the padding once in 256 tries; the plain text is a SEQUENCE.
+    if out[0] != DER_SEQUENCE { fail KeyLock.WrongPassword }
+    out.truncate(out.len() - pad)
+    out
+}

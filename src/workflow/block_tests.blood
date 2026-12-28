@@ -1,0 +1,122 @@
+/// Вложенные блоки, циклы и условия структурной программы.
+namespace loadgen
+
+const OK_BODY: str = "{\"token\":\"t1\",\"id\":7,\"state\":\"wait\"}"
+
+/// Блок со своим списком шагов.
+fn block_node(step: str, inner: Vec<str>, deps: str, controls: str) -> str {
+    "{\"kind\":\"block\",\"stepId\":\"$step\",\"successCriteria\":[],\"controls\":${node_controls(deps, controls)},\"steps\":[${std.text.join(inner, ",")}]}"
+}
+
+fn out_of(name: str) -> str { "\"outputs\":{\"$name\":\"~response.body#/$name\"}" }
+fn header_from(name: str, value: str) -> str { "\"parameters\":[{\"in\":\"header\",\"name\":\"$name\",\"value\":\"$value\"}]" }
+
+fn shop_plan(steps: Vec<str>) -> Plan fails { BadPlan } { shop_limits(steps, "")? }
+fn shop_limits(steps: Vec<str>, limits: str) -> Plan fails { BadPlan } {
+    let leaves: Vec<str> = [leaf_id("main", l) for l in ["login", "cart", "pay", "receipt", "x", "y", "z", "i", "poll"]]
+    leaves.push(leaf_id("lib", "i"))
+    Plan.decode(plan_text(structured_text(in_order("{\"main\":${wf_text(steps, "")},\"lib\":${wf_text([block_node("in", [node("i", "b", "null", out_of("id"), "")], "null", "")], "\"outputs\":{\"id\":\"~steps.i.outputs.id\"}")}}"), leaves, limits), "", ""))?
+}
+
+/// `null` вместо списка зависимостей здесь — порядок списка.
+fn in_order(text: str) -> str { text.replace("{\"kind\":\"dependencies\",\"steps\":null}", "{\"kind\":\"sequence\"}") }
+
+fn ops_of(r: TestRun) -> Vec<str> { [c.operation.clone() for c in r.calls] }
+
+const GO_END: str = "\"onSuccess\":[{\"kind\":\"end\",\"name\":\"stop\",\"criteria\":[]}]"
+
+test "flow block: steps share the scope of their workflow" {
+    let cart = node("cart", "b", "null", "${out_of("id")},${header_from("Authorization", "Bearer {~steps.login.outputs.token}")}", "")
+    let pay = node("pay", "c", "null", "\"replacements\":[{\"target\":\"/x\",\"value\":\"~steps.cart.outputs.id\"}]", "")
+    let login = node("login", "a", "null", out_of("token"), "")
+    let receipt = node("receipt", "g", "null", header_from("X-Cart", "{~steps.cart.outputs.id}"), "")
+    let plain = run_main(shop_plan([login.clone(), cart.clone(), pay.clone(), receipt.clone()])?) { _c, _n => json_answer(200, OK_BODY) }
+    let nested = run_main(shop_plan([move login, block_node("checkout", [move cart, move pay], "null", ""), move receipt])?) { _c, _n => json_answer(200, OK_BODY) }
+    assert nested.outcome.outcome == "completed" && ops_of(nested) == ["a", "b", "c", "g"]
+    assert header_of(nested.calls[1], "Authorization") == "Bearer t1" && header_of(nested.calls[3], "X-Cart") == "7"
+    assert std.text.from_utf8_lossy(nested.calls[2].body.flat([])) == "{\"x\":7,\"y\":\"\"}"
+    // Имена замера и сами запросы — как без блока.
+    assert [c.step.clone() for c in plain.calls] == [c.step.clone() for c in nested.calls]
+    assert [c.header.clone() for c in plain.calls] == [c.header.clone() for c in nested.calls]
+}
+
+test "flow block: end leaves every level and goto stays inside" {
+    let deep = block_node("one", [block_node("two", [block_node("three", [node("x", "a", "null", "", GO_END), node("y", "b", "null", "", "")], "null", "")], "null", ""), node("z", "c", "null", "", "")], "null", "")
+    let r = run_main(shop_plan([deep.clone(), node("receipt", "g", "null", "", "")])?) { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.outcome == "completed" && ops_of(r) == ["a"]
+    // Соседний список параллельный: `end` из блока кончает и его.
+    let side = run_main(shop_plan([deep, node("pay", "b", "[]", "", ""), node("receipt", "g", "null", "", "")])?) { _c, _n => json_answer(200, "{}") }
+    assert side.outcome.outcome == "completed" && ops_of(side) == ["a", "b"]
+    let back = "\"maxVisits\":3,\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"over\",\"target\":{\"kind\":\"step\",\"stepId\":\"z\"},\"criteria\":[]}]"
+    let jump = run_main(shop_plan([block_node("one", [node("x", "a", "null", "", back), node("y", "b", "null", "", ""), node("z", "c", "null", "", "")], "null", ""), node("receipt", "g", "null", "", "")])?) { _c, _n => json_answer(200, "{}") }
+    assert jump.outcome.outcome == "completed" && ops_of(jump) == ["a", "c", "g"]
+}
+
+test "flow block: a failure names the inner step and the block can recover" {
+    let inner: Vec<str> = [node("cart", "a", "null", "", ""), node("pay", "b", "null", "", "")]
+    let bad = run_main(shop_plan([block_node("checkout", inner, "null", ""), node("receipt", "g", "null", "", "")])?) { _c, n => json_answer(if n == 1 { 500 } else { 200 }, "{}") }
+    assert bad.outcome.outcome == "failed" && bad.outcome.breaking_step == leaf_id("main", "pay") && bad.calls.len() == 2
+    let over = "\"onFailure\":[{\"kind\":\"goto\",\"name\":\"over\",\"target\":{\"kind\":\"step\",\"stepId\":\"receipt\"},\"criteria\":[{\"kind\":\"simple\",\"left\":\"~statusCode\",\"op\":\"==\",\"right\":500}]}]"
+    let saved = run_main(shop_plan([block_node("checkout", inner, "null", over), node("x", "c", "null", "", ""), node("receipt", "g", "null", "", "")])?) { _c, n => json_answer(if n == 1 { 500 } else { 200 }, "{}") }
+    assert saved.outcome.outcome == "completed" && ops_of(saved) == ["a", "b", "g"]
+    let refused = run_main(shop_plan([block_node("checkout", inner, "null", over), node("receipt", "g", "null", "", "")])?) { _c, _n => json_answer(409, "{}") }
+    assert refused.outcome.outcome == "refused" && refused.outcome.breaking_step == leaf_id("main", "cart")
+}
+
+test "flow block: independent blocks overlap within maxConcurrency" {
+    let two: Vec<str> = [block_node("one", [node("cart", "a", "null", "", ""), node("pay", "b", "null", "", "")], "[]", ""), block_node("two", [node("x", "a", "null", "", ""), node("y", "b", "null", "", "")], "[]", "")]
+    let r = run_main(shop_plan(two)?) { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.outcome == "completed" && r.peak == 2 && ops_of(r) == ["a", "a", "b", "b"]
+    assert run_main(shop_limits(two, "\"maxConcurrency\":1")?) { _c, _n => json_answer(200, "{}") }.peak == 1
+}
+
+test "flow block: a call inside a block and a block inside a call" {
+    let steps: Vec<str> = [node("x", "a", "null", out_of("id"), ""), block_node("one", [call_node("lib", "lib", "null"), node("i", "c", "null", "\"replacements\":[{\"target\":\"/x\",\"value\":\"~steps.x.outputs.id\"},{\"target\":\"/y\",\"value\":\"~workflows.lib.outputs.id\"}]", "")], "null", "")]
+    let r = run_main(shop_plan(steps)?) { _c, n => json_answer(200, "{\"id\":$n}") }
+    assert r.outcome.outcome == "completed" && std.text.from_utf8_lossy(r.calls[2].body.flat([])) == "{\"x\":0,\"y\":1}"
+    assert [c.step.clone() for c in r.calls] == [leaf_id("main", "x"), leaf_id("lib", "i"), leaf_id("main", "i")]
+}
+
+test "flow block: a deferred input belongs to the workflow, the last answer to everyone" {
+    let id = "\"parameters\":[{\"in\":\"header\",\"name\":\"X\",\"value\":\"~inputs.u\"}]"
+    let steps: Vec<str> = [node("x", "a", "null", "", ""), block_node("one", [node("y", "b", "null", id, "")], "null", ""), node("z", "c", "null", id, "")]
+    let main_wf = wf_text(steps, "\"inputs\":{\"u\":{\"kind\":\"template\",\"parts\":[\"~inputs.v\"]},\"v\":{\"kind\":\"pick\",\"from\":\"~steps.x.outputs.l\"}}").replace("\"stepId\":\"x\",\"operationId\":\"a\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}],\"outputs\":{}",
+        "\"stepId\":\"x\",\"operationId\":\"a\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[],\"outputs\":{\"l\":\"~response.body#/l\"}")
+    let leaves: Vec<str> = [leaf_id("main", "x"), leaf_id("main", "y"), leaf_id("main", "z")]
+    let r = run_main(Plan.decode(plan_text(structured_text(in_order("{\"main\":$main_wf}"), leaves, ""), "", ""))?) { _c, _n => json_answer(200, "{\"l\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\"]}") }
+    assert r.outcome.outcome == "completed" && header_of(r.calls[1], "X").len() == 1 && header_of(r.calls[1], "X") == header_of(r.calls[2], "X")
+}
+
+test "flow block: setup keeps the outputs of inner steps" {
+    let read = "{\"id\":{\"kind\":\"setup\",\"from\":\"~steps.create.outputs.id\"}}"
+    let e = load_test(setup_plan(read, [block_node("seed", [node("create", "a", "null", out_of("id"), "")], "null", "")], main_leaves())?)?
+    let .Some(setup) = e.setup() else { assert false; return }
+    let r = drive_flow(e, setup, setup_start(0), 0, false) { _c, _n => json_answer(200, "{\"id\":\"p1\"}") }
+    assert r.outcome.outcome == "completed" && r.outcome.outputs.get("create") is .Some(v) && v.json() == "{\"id\":\"p1\"}"
+    let big = drive_flow(e, setup, setup_start(0), 0, false) { _c, _n => json_answer(200, "{\"id\":\"${"x".repeat(5000)}\"}") }
+    assert big.outcome.outcome == "failed" && big.outcome.breaking_step == leaf_id("main", "create")
+}
+
+test "flow block: what a plan cannot say" {
+    let leaf = node("x", "a", "null", "", "")
+    for depth in [8u64, 9] {
+        let text = leaf.clone()
+        for i in 0..depth { text = block_node("b$i", [text.clone()], "null", "") }
+        let got = try shop_plan([move text])
+        if depth == 8 {
+            assert got is .Ok(p) && run_main(p) { _c, _n => json_answer(200, "{}") }.outcome.outcome == "completed"
+        } else { assert got is .Err(x) && x.detail.contains("at most 8 levels") }
+    }
+    assert load_error(shop_plan([block_node("one", [leaf.clone()], "null", ""), leaf.clone()])?).contains("unique across the workflow")
+    assert load_error(shop_plan([block_node("one", [], "null", "")])?).contains("a block needs steps")
+    assert load_error(shop_plan([block_node("one", [leaf.clone()], "null", ""), node("y", "b", "[\"x\"]", "", "")])?).contains("depends on unknown step")
+    let out = "\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"lib\",\"target\":{\"kind\":\"workflow\",\"workflowId\":\"lib\",\"arguments\":{}},\"criteria\":[]}]"
+    assert load_error(shop_plan([block_node("one", [node("x", "a", "null", "", out)], "null", "")])?).contains("a block cannot leave the workflow")
+}
+
+test "flow block: visits multiply by the outer loops" {
+    let each = "\"maxVisits\":1,\"repetition\":{\"kind\":\"foreach\",\"from\":[1,2,3],\"input\":\"n\",\"maxItems\":3}"
+    let inner = node("x", "a", "null", header_from("N", "{~inputs.n}"), "\"maxVisits\":1")
+    let r = run_main(shop_plan([block_node("one", [move inner], "null", each)])?) { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.outcome == "completed" && [header_of(c, "N") for c in r.calls] == ["1", "2", "3"]
+}

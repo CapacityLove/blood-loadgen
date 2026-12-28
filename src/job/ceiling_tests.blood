@@ -1,0 +1,54 @@
+/// Предел генератора: что считается упором, какой план идёт на ступень, какие адреса приняты.
+namespace loadgen
+
+priv fn why(calm: Rung, r: Rung) -> str { r.limit(calm) ?? "" }
+priv fn sink_of(s: str) -> SinkRequest { sink_request(std.bytes.of_str(s)) }
+priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr { std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([a, b, c, d])) }
+
+test "ceiling: what stopped a step" {
+    let calm = Rung { rate: 100.0, rps: 100.0, planned: 500, started: 500, med_ms: 0.2, cpu_pct: 5.0 }
+    assert why(calm, calm) == ""
+    assert why(calm, Rung { cpu_pct: 90.0, ..calm }) == "cpu"
+    assert why(calm, Rung { late_ms: 11.0, ..calm }) == "cpu"
+    assert why(calm, Rung { memory_pct: 90.0, ..calm }) == "memory"
+    assert why(calm, Rung { ports: 1, ..calm }) == "ports"
+    // Места кончились: цель отвечает как прежде — упор в maxVUs, медленнее — в цель.
+    assert why(calm, Rung { no_slot: 200, started: 300, ..calm }) == "in_flight"
+    assert why(calm, Rung { no_slot: 200, started: 300, med_ms: 40.0, ..calm }) == "target"
+    assert why(calm, Rung { failed: 0.5, ..calm }) == "target"
+}
+
+test "ceiling: up by a quarter, then between the last good and the first bad" {
+    assert next_rung(100.0, 0.0) == .Some(125.0) && next_rung(100000.0, 0.0) is .None
+    assert next_rung(0.0, 100.0) == .Some(50.0) && next_rung(0.0, 1.0) is .None
+    let good = 100.0
+    let steps: u64 = 0
+    while next_rung(good, 125.0) is .Some(rate) { assert rate > good && rate < 125.0; good = rate; steps += 1 }
+    assert steps == 3 && good > 121.0
+}
+
+test "ceiling: only this computer" {
+    for good in ["http://127.0.0.1:9000", "http://127.8.8.8/x", "http://localhost:1", "https://[::1]:9"] { assert ceiling_local(good) }
+    for bad in ["http://example.com", "http://127.0.0.1.example.com", "http://127.0.0.1@example.com", "http://localhost.example.com", "http://10.0.0.1", "127.0.0.1:9000", "http://[::1].example.com", "http://127.0.0.999"] {
+        assert !ceiling_local(bad)
+    }
+    assert AddressPolicy.Loopback.allows(ip4(127, 0, 0, 1))
+    assert !AddressPolicy.Loopback.allows(ip4(10, 0, 0, 1))
+    assert !AddressPolicy.Loopback.allows(ip4(8, 8, 8, 8))
+}
+
+test "ceiling: a step keeps the mix and drops what would leave the machine" {
+    let plan = parse_val("{\"targets\":{\"a\":\"https://a.example.com\",\"b\":\"https://b.example.com\"},\"telemetry\":{},\"stopConditions\":{},\"workflows\":[{\"id\":\"x\",\"role\":\"load\",\"arrivals\":{\"kind\":\"open\"},\"phases\":[{\"startRateMilli\":0,\"rateMilli\":3000}]},{\"id\":\"y\",\"role\":\"load\",\"arrivals\":{\"kind\":\"open\"},\"phases\":[{\"startRateMilli\":1000,\"rateMilli\":1000}]},{\"id\":\"z\",\"role\":\"background\",\"arrivals\":{\"kind\":\"open\"},\"phases\":[{\"startRateMilli\":2000,\"rateMilli\":2000}]}]}")?
+    assert ceiling_plan_rate(plan) == 4.0
+    let text = ceiling_plan(plan, "http://127.0.0.1:9", 100.0).json()
+    assert text.contains("\"targets\":{\"a\":\"http://127.0.0.1:9\",\"b\":\"http://127.0.0.1:9\"}")
+    assert !text.contains("example.com") && !text.contains("telemetry") && !text.contains("stopConditions")
+    assert text.contains("\"rateMilli\":75000") && text.contains("\"rateMilli\":25000") && text.contains("\"rateMilli\":2000")
+}
+
+test "sink: where a request ends" {
+    assert sink_of("GET / HTTP/1.1\r\nHost: x\r\n") == SinkRequest {}
+    assert sink_of("GET / HTTP/1.1\r\n\r\nGET") == SinkRequest { head: 18 }
+    assert sink_of("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello") == SinkRequest { head: 38, body: 5 }
+    assert sink_of("HEAD / HTTP/1.1\r\n\r\n") == SinkRequest { head: 19, bare: true }
+}

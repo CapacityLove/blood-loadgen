@@ -1,0 +1,320 @@
+/// Проверка значения по JSON Schema: подмножество 2020-12. Входы workflow (порт internal/workflow/schema.go, корпус
+/// testdata/golden/input-schema.json) и ответы (`json_schema`, JSON-Schema-Test-Suite в oracle/schema).
+namespace loadgen
+
+@derive(Eq, std.Show)
+pub struct BadInputSchema { pub detail: str }
+
+/// Разобранные `pattern` схемы: чтобы не разбирать их на каждой итерации.
+pub struct SchemaPatterns { priv compiled: Map<str, regex.Matcher> }
+
+pub fn SchemaPatterns.new() -> SchemaPatterns { SchemaPatterns { compiled: Map.new() } }
+
+/// Разбирает все `pattern` схемы; шаблон, которого нет в RE2, отклоняет план.
+pub fn check_schema_patterns(where_at: str, schema: Val) -> SchemaPatterns fails { BadInputSchema } {
+    let out = SchemaPatterns.new()
+    collect_patterns(where_at, schema, mut out)?
+    out
+}
+
+/// Обходит только подсхемы: `pattern` внутри default, const или enum — данные.
+priv fn collect_patterns(where_at: str, schema: Val, mut out: SchemaPatterns) fails { BadInputSchema } {
+    let .Some(s) = schema.as_obj() else { return }
+    if s.get("pattern") is .Some(.Str { value: text }) && !out.compiled.contains(text) {
+        let .Some(re) = re2_compile(text) else { fail BadInputSchema { detail: regex_error("$where_at input schema", text) } }
+        out.compiled.insert(text.clone(), re.clone())
+    }
+    if s.get("patternProperties") is .Some(.Obj { value: named }) {
+        for text in named.keys {
+            if out.compiled.contains(text) { continue }
+            let .Some(re) = re2_compile(text) else { fail BadInputSchema { detail: regex_error("$where_at input schema", text) } }
+            out.compiled.insert(text.clone(), re.clone())
+        }
+    }
+    for i in 0..s.len() {
+        match s.keys[i] {
+            "items" | "additionalProperties" | "not" => collect_patterns(where_at, s.vals[i], mut out)?
+            "properties" | "patternProperties" | "$$defs" | "definitions" => if s.vals[i] is .Obj { value: named } {
+                for sub in named.vals { collect_patterns(where_at, sub, mut out)? }
+            }
+            "prefixItems" | "allOf" | "anyOf" | "oneOf" => if s.vals[i] is .List { items } {
+                for sub in items { collect_patterns(where_at, sub, mut out)? }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Текст отказа плану с шаблоном, который движок не исполнит так, как JS.
+pub fn regex_error(where_at: str, pattern: str) -> str {
+    "$where_at: regular expression ${Val.str(pattern).json()} is not supported: JSONPath match()/search() take I-Regexp (RFC 9485) and input schemas RE2 syntax; JavaScript-only syntax such as lookahead or back-references is refused"
+}
+
+pub fn input_values_valid(schema: Val, value: Val) -> bool { input_values_valid_with(SchemaPatterns.new(), schema, value) }
+
+/// Та же проверка с шаблонами, разобранными при загрузке ([[check_schema_patterns]]).
+pub fn input_values_valid_with(patterns: SchemaPatterns, schema: Val, value: Val) -> bool {
+    let w = SchemaWalk { budget: INPUT_STEPS, deepest: JSON_MAX_DEPTH }
+    schema is .Obj { .. } && value is .Obj { .. } && schema_holds(patterns, schema, schema, value, SchemaAt {}, mut w)
+}
+
+/// Шагов на один ответ и вложенность его данных; у входов свои пределы ставит компилятор.
+pub const SCHEMA_STEPS: u64 = 200_000
+pub const SCHEMA_DEPTH: u64 = 64
+const INPUT_STEPS: u64 = 50_000_000
+/// Подряд правил над одним значением (`$$ref`, `allOf`…): больше — только у цикла ссылок.
+const SCHEMA_SAME: u64 = 128
+const SCHEMA_PATH_CHARS: u64 = 400
+
+/// Первое нарушение: место в значении, правило, что оно требует и что пришло.
+pub struct SchemaBreach { pub path: str = "", pub rule: str, pub expected: Val, pub actual: Val }
+
+pub struct SchemaWalk {
+    pub budget: u64 = SCHEMA_STEPS,
+    pub deepest: u64 = SCHEMA_DEPTH,
+    pub steps: u64 = 0,
+    /// Бюджет или глубина кончились: ответа нет, ложь ничего не значит.
+    pub spent: bool = false,
+    pub breach: Option<SchemaBreach> = .None,
+    /// Внутри `anyOf`, `oneOf` и `not` провал ветки — ещё не нарушение.
+    priv quiet: u64 = 0,
+}
+
+/// Сколько правил уже над этим значением и как глубоко оно в данных.
+@derive(Copy)
+struct SchemaAt { same: u64 = 0, depth: u64 = 0 }
+priv fn SchemaAt.again(a: SchemaAt) -> SchemaAt { SchemaAt { same: a.same + 1, depth: a.depth } }
+priv fn SchemaAt.inside(a: SchemaAt) -> SchemaAt { SchemaAt { depth: a.depth + 1 } }
+
+priv fn SchemaWalk.no(mut w: SchemaWalk, rule: str, expected: Val, actual: Val) -> bool {
+    if w.quiet == 0 && !w.spent && w.breach is .None { w.breach = .Some(SchemaBreach { rule: rule.clone(), expected: expected.clone(), actual: actual.clone() }) }
+    false
+}
+/// Нарушение внутри: дописывает шаг пути; у схемы `false` своего правила нет — им становится слово, что её держит.
+priv fn SchemaWalk.under(mut w: SchemaWalk, token: str, rule: str) -> bool {
+    if w.quiet > 0 { return false }
+    if w.breach is .Some(b) {
+        let rest = b.path.clone()
+        let own = if b.rule.is_empty() { rule.clone() } else { b.rule.clone() }
+        if rest.len() < SCHEMA_PATH_CHARS { rest = "/${pointer_escape(short_text(token, SCHEMA_PATH_CHARS))}$rest" }
+        w.breach = .Some(SchemaBreach { path: move rest, rule: move own, expected: b.expected.clone(), actual: b.actual.clone() })
+    }
+    false
+}
+
+/// Подходит ли значение; первое нарушение остаётся в `w.breach`.
+pub fn schema_check(s: AnswerSchema, v: Val, mut w: SchemaWalk) -> bool { schema_holds(s.patterns, s.root, s.root, v, SchemaAt {}, mut w) }
+
+priv fn schema_holds(patterns: SchemaPatterns, root: Val, schema: Val, v: Val, at: SchemaAt, mut w: SchemaWalk) -> bool {
+    w.steps += 1
+    if w.steps > w.budget || at.same > SCHEMA_SAME || at.depth > w.deepest { w.spent = true }
+    if w.spent { return false }
+    if schema is .Bool { value } { return value || w.no("", schema, v) }
+    let .Some(s) = schema.as_obj() else { return true }
+    if s.get("type") is .Some(t) {
+        let ok = false
+        if t is .List { items } { for x in items { ok = ok || schema_type_is(x, v) } } else { ok = schema_type_is(t, v) }
+        if !ok { return w.no("type", t, v) }
+    }
+    for i in 0..s.len() {
+        let rule = s.vals[i]
+        match s.keys[i] {
+            "$$ref" => {
+                let .Some(target) = schema_target(root, rule) else { return w.no("$$ref", rule, v) }
+                if !schema_holds(patterns, root, target, v, at.again(), mut w) { return false }
+            }
+            "const" => { if !rule.equal(v) { return w.no("const", rule, v) } }
+            "enum" => {
+                let found = false
+                if rule is .List { items } { w.steps += items.len(); for x in items { found = found || x.equal(v) } }
+                if !found { return w.no("enum", rule, v) }
+            }
+            "allOf" => if rule is .List { items } {
+                for sub in items { if !schema_holds(patterns, root, sub, v, at.again(), mut w) { return w.named("allOf") } }
+            }
+            "anyOf" | "oneOf" => if rule is .List { items } {
+                let fits: u64 = 0
+                w.quiet += 1
+                for sub in items {
+                    if schema_holds(patterns, root, sub, v, at.again(), mut w) { fits += 1 }
+                    if fits > 0 && s.keys[i] == "anyOf" { break }
+                }
+                w.quiet -= 1
+                if fits != 1 { return w.no(s.keys[i], Val.str(if fits == 0 { "one of ${items.len()} schemas" } else { "one schema, $fits fit" }), v) }
+            }
+            "not" => {
+                w.quiet += 1
+                let fits = schema_holds(patterns, root, rule, v, at.again(), mut w)
+                w.quiet -= 1
+                if fits || w.spent { return w.no("not", rule, v) }
+            }
+            _ => {}
+        }
+    }
+    match v {
+        .Str { value: text } => {
+            if s.get("minLength") is .Some(_) || s.get("maxLength") is .Some(_) {
+                if size_breaks(s, "minLength", "maxLength", char_count(text)) is .Some(key) { return w.no(key, s.get(key) ?? Val.Null, v) }
+            }
+            if s.get("pattern") is .Some(p) {
+                w.steps += text.len() / 256
+                if !pattern_holds(patterns, p.as_str() ?? "", text) { return w.no("pattern", p, v) }
+            }
+            true
+        }
+        .Num { value: x } => if number_breaks(s, x) is .Some(key) { w.no(key, s.get(key) ?? Val.Null, v) } else { true }
+        .List { items } => list_holds(patterns, root, s, items, v, at, mut w)
+        .Obj { value: o } => object_holds(patterns, root, s, o, v, at, mut w)
+        _ => true
+    }
+}
+
+priv fn SchemaWalk.named(mut w: SchemaWalk, rule: str) -> bool {
+    if w.quiet == 0 && w.breach is .Some(b) && b.rule.is_empty() {
+        w.breach = .Some(SchemaBreach { path: b.path.clone(), rule: rule.clone(), expected: b.expected.clone(), actual: b.actual.clone() })
+    }
+    false
+}
+
+priv fn list_holds(patterns: SchemaPatterns, root: Val, s: Obj, items: Vec<Val>, v: Val, at: SchemaAt, mut w: SchemaWalk) -> bool {
+    if size_breaks(s, "minItems", "maxItems", items.len()) is .Some(key) { return w.no(key, s.get(key) ?? Val.Null, v) }
+    let first: u64 = 0
+    if s.get("prefixItems") is .Some(.List { items: own }) {
+        first = own.len()
+        for i in 0..std.num.min(own.len(), items.len()) {
+            if !schema_holds(patterns, root, own[i], items[i], at.inside(), mut w) { return w.under("$i", "prefixItems") }
+        }
+    }
+    if s.get("items") is .Some(sub) {
+        for i in first..std.num.max(first, items.len()) {
+            if !schema_holds(patterns, root, sub, items[i], at.inside(), mut w) { return w.under("$i", "items") }
+        }
+    }
+    if s.get("uniqueItems") is .Some(.Bool { value: unique }) && unique && !items_unique(items, mut w) { return w.no("uniqueItems", Val.boolean(true), v) }
+    true
+}
+
+/// Простые значения сравнивает таблицей, вложенные — попарно, пока хватает бюджета.
+priv fn items_unique(items: Vec<Val>, mut w: SchemaWalk) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..items.len() {
+        w.steps += 1
+        if !items[i].is_container() {
+            let key = items[i].json()
+            if seen.contains(key) { return false }
+            seen.insert(move key, true)
+            continue
+        }
+        for k in 0..i {
+            if !items[k].is_container() { continue }
+            w.steps += 1
+            if w.steps > w.budget { w.spent = true; return false }
+            if items[i].equal(items[k]) { return false }
+        }
+    }
+    true
+}
+
+priv fn object_holds(patterns: SchemaPatterns, root: Val, s: Obj, o: Obj, v: Val, at: SchemaAt, mut w: SchemaWalk) -> bool {
+    if s.get("required") is .Some(.List { items: names }) {
+        for name in names { if !o.has(name.as_str() ?? "") { return w.no("required", name, v) } }
+    }
+    if size_breaks(s, "minProperties", "maxProperties", o.len()) is .Some(key) { return w.no(key, s.get(key) ?? Val.Null, v) }
+    let props = s.get("properties")
+    let shaped = s.get("patternProperties")
+    let extra = s.get("additionalProperties")
+    if props is .None && shaped is .None && extra is .None { return true }
+    for i in 0..o.len() {
+        let known = false
+        if props is .Some(list) && list.field(o.keys[i]) is .Some(own) {
+            known = true
+            if !schema_holds(patterns, root, own, o.vals[i], at.inside(), mut w) { return w.under(o.keys[i], "properties") }
+        }
+        if shaped is .Some(.Obj { value: list }) {
+            for k in 0..list.len() {
+                w.steps += 1
+                if !pattern_holds(patterns, list.keys[k], o.keys[i]) { continue }
+                known = true
+                if !schema_holds(patterns, root, list.vals[k], o.vals[i], at.inside(), mut w) { return w.under(o.keys[i], "patternProperties") }
+            }
+        }
+        if !known && extra is .Some(sub) {
+            if !schema_holds(patterns, root, sub, o.vals[i], at.inside(), mut w) { return w.under(o.keys[i], "additionalProperties") }
+        }
+    }
+    true
+}
+
+/// Куда ведёт `$$ref`: указатель внутри того же документа, `%xx` раскрыты.
+priv fn schema_target(root: Val, ref: Val) -> Option<view Val> {
+    let .Some(text) = ref.as_str() else { return .None }
+    if !text.starts_with("#") { return .None }
+    if text.starts_with("#/$$defs/") && root.field("$$defs") is .Some(d) && d.as_obj() is .Some(defs) && defs.index(text[8..text.len()]) is .Some(i) { return .Some(defs.vals[i]) }
+    let pointer = fragment_text(text)
+    if !pointer_valid(pointer) { return .None }
+    resolve_pointer(root, pointer)
+}
+
+/// `#/a%25b` → `/a%b`; не шестнадцатеричное после `%` остаётся как есть.
+priv fn fragment_text(ref: str) -> str {
+    if !ref.contains("%") { return ref[1..ref.len()].clone() }
+    let b = std.bytes.of_str(ref)
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_value(b[i + 1]) is .Some(hi) && hex_value(b[i + 2]) is .Some(lo) {
+            out.push(hi * 16 + lo)
+            i += 3
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn schema_num(s: Obj, key: str) -> Option<f64> { if s.get(key) is .Some(.Num { value }) { .Some(value) } else { .None } }
+
+/// Слово, чей предел размера нарушен.
+priv fn size_breaks(s: Obj, min: str, max: str, n: u64) -> Option<str> {
+    let x = n.to_f64()
+    if schema_num(s, min) is .Some(m) && x < m { return .Some(min.clone()) }
+    if schema_num(s, max) is .Some(m) && x > m { return .Some(max.clone()) }
+    .None
+}
+
+priv fn number_breaks(s: Obj, x: f64) -> Option<str> {
+    if schema_num(s, "minimum") is .Some(m) && x < m { return .Some("minimum") }
+    if schema_num(s, "maximum") is .Some(m) && x > m { return .Some("maximum") }
+    if schema_num(s, "exclusiveMinimum") is .Some(m) && x <= m { return .Some("exclusiveMinimum") }
+    if schema_num(s, "exclusiveMaximum") is .Some(m) && x >= m { return .Some("exclusiveMaximum") }
+    if schema_num(s, "multipleOf") is .Some(m) && m > 0.0 && !multiple_of(std.f64.abs(x), m) { return .Some("multipleOf") }
+    .None
+}
+
+/// Кратно с точностью двоичной дроби: 19.99 кратно 0.01. Где погрешность больше шага, различить нечем — кратно.
+priv fn multiple_of(x: f64, m: f64) -> bool {
+    // Расстояние до ближайшего кратного, как math.Remainder.
+    let rest = x % m
+    let near = std.num.min(rest, m - rest)
+    let slack = x * 4.0e-16
+    near <= slack && (near == 0.0 || x / m <= std.f64.MAX)
+}
+
+priv fn pattern_holds(patterns: SchemaPatterns, pattern: str, text: str) -> bool {
+    if patterns.compiled.get_view(pattern) is .Some(re) { return regex.is_match(re, text) }
+    if re2_compile(pattern) is .Some(re) { regex.is_match(re, text) } else { false }
+}
+
+priv fn schema_type_is(name: Val, v: Val) -> bool {
+    match name.as_str() ?? "" {
+        "string" => v is .Str { .. }
+        "number" => v is .Num { .. }
+        "integer" => v is .Num { value } && value == std.f64.trunc(value)
+        "boolean" => v is .Bool { .. }
+        "null" => v is .Null
+        "array" => v is .List { .. }
+        "object" => v is .Obj { .. }
+        _ => false
+    }
+}

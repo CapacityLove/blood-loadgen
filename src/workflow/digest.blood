@@ -1,0 +1,170 @@
+/// Вход Digest (RFC 7616): разбор вызова, ответ на него и счётчик nonce, один на всю итерацию.
+namespace loadgen
+
+/// Вызов сервера и то, чем на него отвечают. `nc` растёт с каждым запросом, `cnonce` на один nonce один:
+/// у `-sess` от него зависит ключ всего сеанса.
+pub struct DigestState {
+    pub site: str,
+    realm: str,
+    nonce: str,
+    opaque: Option<str>,
+    /// `md5` или `sha256` и как алгоритм назвал сервер; пусто — не назвал.
+    hash: str,
+    spelled: str,
+    sess: bool,
+    qop: bool,
+    utf8: bool,
+    pub stale: bool,
+    cnonce: str,
+    nc: u64 = 0,
+}
+
+/// Тело длиннее первый запрос к источнику не везёт: его всё равно придётся слать снова.
+pub const DIGEST_PROBE_BYTES: u64 = 65_536
+const CHALLENGES_READ: u64 = 16
+
+struct Challenge { scheme: str, fields: Vec<(str, str)> = [] }
+
+priv fn Challenge.get(c: Challenge, name: str) -> Option<str> {
+    for x in c.fields { if x.0 == name { return .Some(x.1.clone()) } }
+    .None
+}
+
+priv fn header_token(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && !one_of(s.byte(i), " \t,=\"") { i += 1 }
+    i
+}
+
+/// Вызовы одного `WWW-Authenticate`: их может быть несколько через запятую.
+priv fn challenges_in(s: str, mut out: Vec<Challenge>) {
+    let i: u64 = 0
+    while i < s.len() && out.len() < CHALLENGES_READ {
+        if one_of(s.byte(i), " \t,=\"") { i += 1; continue }
+        let end = header_token(s, i)
+        let word = s[i..end].lower()
+        let at = end
+        while at < s.len() && one_of(s.byte(at), " \t") { at += 1 }
+        if at >= s.len() || s.byte(at) != '=' || out.len() == 0 {
+            out.push(Challenge { scheme: word })
+            i = end
+            continue
+        }
+        at += 1
+        while at < s.len() && one_of(s.byte(at), " \t") { at += 1 }
+        let value = ""
+        if at < s.len() && s.byte(at) == '"' {
+            let bytes: Vec<u8> = []
+            at += 1
+            while at < s.len() && s.byte(at) != '"' {
+                if s.byte(at) == '\\' && at + 1 < s.len() { at += 1 }
+                bytes.push(s.byte(at))
+                at += 1
+            }
+            value = std.text.from_utf8_lossy(bytes)
+            at += 1
+        } else {
+            let stop = header_token(s, at)
+            value = s[at..stop].clone()
+            at = stop
+        }
+        let last = out.len() - 1
+        out[last].fields.push((word, value))
+        i = at
+    }
+}
+
+/// Сильнейший знакомый вызов Digest; `None` — отвечать не на что.
+pub fn DigestState.of(site: str, headers: Vec<(str, str)>, cnonce: str) -> Option<DigestState> {
+    let all: Vec<Challenge> = []
+    for h in headers { if h.0.eq_ignore_ascii_case("www-authenticate") { challenges_in(h.1, mut all) } }
+    let best: Option<DigestState> = .None
+    for c in all {
+        if c.scheme != "digest" { continue }
+        let nonce = c.get("nonce") ?? continue
+        let realm = c.get("realm") ?? continue
+        let spelled = c.get("algorithm") ?? ""
+        let name = spelled.lower()
+        let hash = if name == "" || name == "md5" || name == "md5-sess" { "md5" } else if name == "sha-256" || name == "sha-256-sess" { "sha256" } else { continue }
+        let offered = c.get("qop")
+        if offered is .Some(q) { if !q.lower().split(",").any(|x| x.trim() == "auth") { continue } }
+        if best is .Some(b) && (b.hash == "sha256" || hash == "md5") { continue }
+        best = .Some(DigestState {
+            site: site.clone(), realm, nonce, opaque: c.get("opaque"), hash: hash.clone(), sess: name.ends_with("-sess"), spelled, qop: offered is .Some(_),
+            utf8: (c.get("charset") ?? "").lower() == "utf-8", stale: (c.get("stale") ?? "").lower() == "true", cnonce: cnonce.clone(),
+        })
+    }
+    best
+}
+
+priv fn quoted_value(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+priv fn ascii_text(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 0x80 { return false } }
+    true
+}
+priv fn DigestState.hex(d: DigestState, text: str) -> str { std.enc.hex_str(hash_of(d.hash, std.bytes.of_str(text)) ?? []) }
+
+/// Значение `Authorization` следующего запроса.
+pub fn DigestState.answer(mut d: DigestState, user: str, password: str, method: str, uri: str) -> str {
+    d.nc += 1
+    let nc = std.text.fmt_hex_u64(d.nc, 8)
+    let key = d.hex("$user:${d.realm}:$password")
+    if d.sess { key = d.hex("$key:${d.nonce}:${d.cnonce}") }
+    let request = d.hex("$method:$uri")
+    let response = if d.qop { d.hex("$key:${d.nonce}:$nc:${d.cnonce}:auth:$request") } else { d.hex("$key:${d.nonce}:$request") }
+    let name = if ascii_text(user) || !d.utf8 { "username=\"${quoted_value(user)}\"" } else {
+        let coded = ""
+        for i in 0..user.len() { let b = user.byte(i); if std.text.is_ascii_alnum(b) { coded.push_byte(b & 127) } else { push_percent(mut coded, b) } }
+        "username*=UTF-8''$coded"
+    }
+    let out = "Digest $name, realm=\"${quoted_value(d.realm)}\", nonce=\"${quoted_value(d.nonce)}\", uri=\"$uri\", response=\"$response\""
+    if d.spelled != "" { out.push(", algorithm=${d.spelled}") }
+    if d.opaque is .Some(x) { out.push(", opaque=\"${quoted_value(x)}\"") }
+    if d.qop { out.push(", qop=auth, nc=$nc") }
+    if d.qop || d.sess { out.push(", cnonce=\"${d.cnonce}\"") }
+    out
+}
+
+/// Подписывает запрос, если вызов источника уже известен; ложь — неизвестен.
+pub fn Flow.digest_sign(mut f: Flow, login: Vec<Val>, mut call: HttpCall) -> bool {
+    let u = http.parse_url(call.url) catch { _ => return false }
+    let site = Origin.of(u).key()
+    for k in 0..f.digests.len() {
+        if f.digests[k].site != site { continue }
+        put_header(mut call.header, "Authorization", f.digests[k].answer(login[0].as_str() ?? "", login[1].as_str() ?? "", call.method, u.target))
+        return true
+    }
+    false
+}
+
+/// `nextnonce` из ответа: сервер просит дальше считать от него.
+pub fn Flow.digest_next(mut f: Flow, url: str, headers: Vec<(str, str)>) {
+    let info = header_value(headers, "authentication-info") ?? return
+    let all: Vec<Challenge> = [Challenge { scheme: "" }]
+    challenges_in(info, mut all)
+    let next = all[0].get("nextnonce") ?? return
+    let u = http.parse_url(url) catch { _ => return }
+    let site = Origin.of(u).key()
+    for d in mut f.digests { if d.site == site && d.nonce != next { d.nonce = next.clone(); d.nc = 0 } }
+}
+
+/// Ответ 401: запрос с ответом на вызов или причина, по которой его не будет. `last` — отправленный запрос.
+pub fn Flow.digest_retry(mut f: Flow, login: Vec<Val>, last: HttpCall, tries: u64, headers: Vec<(str, str)>) -> Result<HttpCall, FaultCode> {
+    let u = http.parse_url(last.url) catch { _ => return .Err(.DigestChallenge) }
+    let site = Origin.of(u).key()
+    let signed = header_value(last.header, "authorization")
+    let fresh = DigestState.of(site, headers, f.uuid())
+    if signed is .Some(_) && !(fresh is .Some(d) && d.stale) { return .Err(.DigestRejected) }
+    if tries >= 2 { return .Err(.DigestRejected) }
+    let new = fresh ?? return .Err(.DigestChallenge)
+    let known: Option<u64> = .None
+    for k in 0..f.digests.len() { if f.digests[k].site == site { known = .Some(k) } }
+    if known is .Some(k) {
+        // Соседний шаг уже ответил на свой вызов: счёт идёт дальше с его nonce.
+        let same = f.digests[k].realm == new.realm && !(signed is .Some(s) && s.contains("nonce=\"${quoted_value(f.digests[k].nonce)}\""))
+        if !same { f.digests[k] = move new }
+    } else { f.digests.push(move new) }
+    let call = last.clone()
+    let _ = f.digest_sign(login, mut call)
+    .Ok(move call)
+}

@@ -1,0 +1,39 @@
+/// Что автоматы ступеней просят сделать раннер. Эффекты применяются по порядку.
+namespace loadgen
+
+pub enum HoldEffect {
+    Log { line: str }
+    /// Остановить прогон с причиной.
+    Halt { reason: str }
+    /// Закончить нагрузку без причины самоостановки (ранний unstable).
+    StopGraceful
+    /// `Collector.set_stage`: ступени поиска назначены начало (от старта нагрузки, нс) и уровень.
+    SetStage { index: u64, start: u64, rps: f64 }
+    /// `Collector.cut_stage`: ступень кончилась в `end` от старта нагрузки, нс.
+    CutStage { index: u64, end: u64 }
+    /// `Collector.skip_slo_stage`.
+    SkipSloStage { index: u64 }
+    /// Диспетчерам: фаза `id` кончилась в момент `at`, следующие сдвигаются.
+    CutPhase { id: str, at: u64 }
+    /// Полка закрылась во время поиска ёмкости; забирает [[SearchHold]], до раннера не доходит.
+    StageEnded { index: u64, end: str, verdict: VerdictOutcome, at: u64 }
+    /// Детектору target_stop: считать заново с момента `at`.
+    ResetDetector { at: u64 }
+    /// С момента `at` итерации ступени не начинают шагов, их потоки и сессии закрываются; запрос в полёте доходит.
+    CancelStage { index: u64, at: u64 }
+    /// Поиск кончился: закрыть открытые потоки, остальное дорабатывает.
+    SearchOver
+    /// Начать комнату `room` на ступени `stage`; по концу — `RoomSearch.room_ended`.
+    StartRoom { room: u64, stage: u64 }
+    /// Отменить комнату: `RoomState.cancel(why)`.
+    CancelRoom { room: u64, why: RoomStop }
+    /// Разбудить поиск комнат (`RoomSearch.wake`) в этот момент.
+    WakeAt { at: u64 }
+}
+
+/// `%.0f` из Go.
+fn whole(v: f64) -> str {
+    let out = ""
+    std.text.push_f64_ties_even(mut out, v, 0)
+    out
+}

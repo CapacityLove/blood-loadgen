@@ -1,0 +1,603 @@
+/// Отправка в Kafka: разделы тем, пачки по разделам, соединения к лидерам, повтор после смены лидера.
+/// У каждого потока свой набор: соединений — по одному на брокера.
+namespace loadgen
+
+/// Неподтверждённых пачек на соединение.
+const KAFKA_IN_FLIGHT: u64 = 5
+/// Записей, ещё не подтверждённых, на поток.
+const KAFKA_MAX_HELD: u64 = 33_554_432
+/// Пауза перед новым вопросом о лидерах.
+const KAFKA_RETRY: u64 = 100_000_000
+const KAFKA_ANSWER: u64 = 5_000_000_000
+/// За столько брокеры узнают друг от друга о только что созданной теме.
+const KAFKA_SPREAD: u64 = 2_000_000_000
+const KAFKA_NOT_OURS: u64 = 0xffff_ffff
+
+pub struct KafkaItem {
+    job: WireJob,
+    due: u64,
+    record: KafkaRecord,
+    size: u64,
+    /// Шаг уже кончился: запись ждёт только своего места в ответе.
+    over: bool = false,
+    /// Раздел, который назвал шаг.
+    want: Option<u64> = .None,
+    retried: u64 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum KafkaState { Open, Queued, Flying }
+
+pub struct KafkaBatch {
+    topic: u64,
+    partition: u64,
+    state: KafkaState = .Open,
+    line: u64 = 0,
+    corr: u32 = 0,
+    /// Копить до этого часа.
+    flush_at: u64,
+    sent_at: u64 = 0,
+    bytes: u64 = 0,
+    items: Vec<KafkaItem> = [],
+}
+
+pub struct KafkaTopic {
+    name: str,
+    /// Точка лидера каждого раздела; [[KAFKA_NOT_OURS]] — лидера сейчас нет.
+    leaders: Vec<u64> = [],
+    code: str = "",
+    /// Раздел записей без ключа до конца пачки.
+    sticky: u64 = 0,
+}
+
+pub struct KafkaHub {
+    at: u64,
+    topics: Vec<KafkaTopic> = [],
+    batches: Vec<KafkaBatch> = [],
+    /// Точка брокера → соединение.
+    lines: Vec<(u64, u64)> = [],
+    /// Вопрос о лидерах: соединение, номер и срок ответа.
+    asked: Option<(u64, u32, u64)> = .None,
+    /// Лидеры устарели; спросить не раньше `ask_at`.
+    stale: bool = true,
+    ask_at: u64 = 0,
+    /// Кого спрашивать следующим.
+    turn: u64 = 0,
+    warming: bool = false,
+    warm_from: u64 = 0,
+    warm_until: u64 = 0,
+    /// Чужой адрес в ответе кластера: дальше ни одной записи.
+    foreign: str = "",
+    held: u64 = 0,
+    alarm_at: u64 = 0,
+    /// Чтение: у таких наборов свои соединения, долгий вопрос задержал бы отправку.
+    intake: Vec<KafkaIntake> = [],
+    /// Доставки, чей получатель — этот брокер.
+    listens: Vec<u64> = [],
+}
+
+fn Runner.open_kafka(mut r: Runner, info: RunInfo) {
+    for at in 0..info.engine.endpoints.len() {
+        let .Some(p) = info.engine.endpoints[at].kafka else { continue }
+        if p.peers[0] != at { continue }
+        for read in [false, true] {
+            // Читает один поток на машину.
+            if read && r.shard > 0 { continue }
+            let h = KafkaHub { at, topics: [KafkaTopic { name: name.clone() } for name in info.engine.kafka_topics(at, read)] }
+            if h.topics.len() == 0 { continue }
+            if read {
+                h.intake = [KafkaIntake.new(h.topics.len())]
+                h.intake[0].deaf = h.topics.map { t => !info.engine.programs.any { p => p.wire_specs.any { s => s.endpoint == at && s.what is .Kafka { spec } && spec.read && spec.topic == t.name } } }
+                h.listens = [i for i in 0..info.engine.deliveries.len() if info.engine.deliveries[i].endpoint == at]
+            }
+            r.kafka.push(move h)
+        }
+    }
+}
+
+/// До нагрузки: лидеры всех тем известны, а адреса кластера — из списка.
+fn Runner.warm_kafka(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for h in 0..r.kafka.len() {
+        r.kafka[h].warming = true
+        r.kafka[h].warm_from = now
+        r.kafka[h].warm_until = now + info.engine.endpoints[r.kafka[h].at].connect
+        r.wire.warming += 1
+        r.kafka_pump(info, h, now)
+    }
+}
+
+priv fn Runner.kafka_hub(r: Runner, info: RunInfo, endpoint: u64) -> u64 {
+    let home = if info.engine.endpoints[endpoint].kafka is .Some(p) { p.peers[0] } else { endpoint }
+    r.kafka.find_index(|h| h.at == home && h.intake.len() == 0) ?? 0
+}
+
+/// Чьё это соединение.
+priv fn Runner.kafka_of(r: Runner, k: u64) -> Option<u64> { r.kafka.find_index(|h| h.lines.any(|x| x.1 == k)) }
+
+fn Runner.start_kafka(mut r: Runner, info: RunInfo, at: u64, spec: KafkaSpec, move job: WireJob, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let h = r.kafka_hub(info, at)
+    let .Some(point) = info.engine.endpoints[at].kafka else { return }
+    let t = r.kafka[h].topics.find_index(|x| x.name == spec.topic) ?? 0
+    if r.kafka[h].foreign != "" {
+        r.wire_fail(info, job, WIRE_ADDRESS, r.kafka[h].foreign.clone(), .None, now)
+        return
+    }
+    let record = kafka_record(job.input) ?? {
+        r.wire_fail(info, job, "value_rejected", "", .None, now)
+        return
+    }
+    let size = 32 + (record.key ?? []).len() + (record.value ?? []).len()
+    for x in record.headers { size += x.0.len() + x.1.len() + 4 }
+    if size > WIRE_MAX_MESSAGE {
+        r.wire_fail(info, job, WIRE_TOO_LARGE, "", .None, now)
+        return
+    }
+    if r.kafka[h].held + size > KAFKA_MAX_HELD {
+        r.wire_fail(info, job, WIRE_POOL_WAIT, "kafka_buffer", .None, now)
+        return
+    }
+    let want: Option<u64> = .None
+    if job.input.field("partition") is .Some(x) && !(x is .Null | .Undefined) {
+        let n = x.as_num() ?? -1.0
+        if n < 0.0 || n.to_u64().to_f64() != n {
+            r.wire_fail(info, job, "value_rejected", "", .None, now)
+            return
+        }
+        want = .Some(n.to_u64())
+    }
+    record.at_ms = (r.wall_base + now) / 1_000_000
+    let due = now + if job.limit > 0 { job.limit } else { WIRE_STEP_NS }
+    r.kafka[h].held += size
+    r.kafka[h].put(t, KafkaItem { job, due, record, size, want }, point, now)
+    r.kafka_pump(info, h, now)
+}
+
+/// Кладёт запись в пачку её раздела; пока разделы неизвестны — в пачку без раздела.
+priv fn KafkaHub.put(mut h: KafkaHub, t: u64, move x: KafkaItem, point: KafkaPoint, now: u64) {
+    let parts = h.topics[t].leaders.len()
+    let partition = if parts == 0 { KAFKA_NOT_OURS } else if x.want is .Some(n) { n } else if x.record.key is .Some(k) { kafka_partition(k, parts) } else { h.topics[t].sticky % parts }
+    let n = h.batches.find_index(|b| b.state == .Open && b.topic == t && b.partition == partition) ?? {
+        h.batches.push(KafkaBatch { topic: t, partition, flush_at: now + point.linger })
+        h.batches.len() - 1
+    }
+    // Не лезет — прежняя пачка уходит, эта запись начинает новую.
+    if h.batches[n].items.len() > 0 && h.batches[n].bytes + x.size > point.batch && parts > 0 {
+        h.batches[n].state = .Queued
+        h.batches.push(KafkaBatch { topic: t, partition, flush_at: now + point.linger })
+        n = h.batches.len() - 1
+    }
+    h.batches[n].bytes += x.size
+    h.batches[n].items.push(move x)
+    if (point.linger == 0 || h.batches[n].bytes >= point.batch) && parts > 0 {
+        h.batches[n].state = .Queued
+    }
+}
+
+/// Разделы стали известны: записи, что их ждали, расходятся по местам.
+priv fn KafkaHub.assign(mut h: KafkaHub, point: KafkaPoint, now: u64) {
+    for i in 0..h.batches.len() {
+        if h.batches[i].partition != KAFKA_NOT_OURS || h.topics[h.batches[i].topic].leaders.len() == 0 { continue }
+        let t = h.batches[i].topic
+        h.batches[i].state = .Queued
+        for x in move std.mem.take(mut h.batches[i].items) { h.put(t, move x, point, now) }
+    }
+}
+
+/// Ключ, значение и заголовки шага; `None` — не разобрались.
+priv fn kafka_record(v: Val) -> Option<KafkaRecord> {
+    let out = KafkaRecord {}
+    if v.field("key") is .Some(k) && !(k is .Null | .Undefined) { out.key = .Some(wire_bytes(k)?) }
+    let value = v.field("value")?
+    if !(value is .Null) { out.value = .Some(wire_bytes(value)?) }
+    if v.field("headers") is .Some(x) && x is .List { items } {
+        for one in items {
+            let .List { items: pair } = one else { return .None }
+            if pair.len() != 2 { return .None }
+            out.headers.push((pair[0].js_string(), wire_bytes(pair[1])?))
+        }
+    }
+    .Some(out)
+}
+
+/// Отправляет готовые пачки, открывает недостающие соединения и спрашивает о лидерах.
+priv fn Runner.kafka_pump(mut r: Runner, info: RunInfo, h: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let at = r.kafka[h].at
+    let .Some(point) = info.engine.endpoints[at].kafka else { return }
+    r.kafka[h].assign(point, now)
+    for b in mut r.kafka[h].batches { if b.state == .Open && b.partition != KAFKA_NOT_OURS && b.flush_at <= now && b.items.len() > 0 { b.state = .Queued } }
+    for i in 0..r.kafka[h].batches.len() {
+        let b = r.kafka[h].batches[i]
+        if b.state == .Queued && b.partition != KAFKA_NOT_OURS && b.partition >= r.kafka[h].topics[b.topic].leaders.len() { r.kafka_settle(info, h, i, "value_rejected", "UNKNOWN_TOPIC_OR_PARTITION", 0, 0, 0, now) }
+    }
+    if r.kafka[h].stale && r.kafka[h].asked is .None && r.kafka[h].ask_at <= now { r.kafka_question(info, h, now) }
+    if r.kafka[h].intake.len() > 0 {
+        r.kafka_read(info, h, now)
+        r.kafka_alarm(h, now)
+        return
+    }
+    if !r.kafka[h].warming {
+        for peer in point.peers {
+            while true {
+                let picked = r.kafka[h].ripe(peer)
+                if picked.len() == 0 { break }
+                let .Some(k) = r.kafka[h].line_to(peer) else {
+                    // Соединение, которое только что не открылось, ждёт новых лидеров.
+                    if r.kafka[h].stale { break }
+                    let k = r.wire_dial(info, peer, 0, "", now)
+                    r.kafka[h].lines.push((peer, k))
+                    break
+                }
+                if r.wire.lines[k].phase != .Ready || r.kafka[h].flying(k) >= KAFKA_IN_FLIGHT { break }
+                r.kafka_send(info, h, k, picked, now)
+                // Записи без ключа идут в один раздел до конца пачки, дальше — в случайный.
+                for i in picked { r.kafka[h].topics[r.kafka[h].batches[i].topic].sticky = std.bytes.load_u32_be(rtc_random(4), 0).to_u64() }
+            }
+        }
+        r.kafka[h].batches.retain(|b| b.items.len() > 0)
+    }
+    r.kafka_alarm(h, now)
+}
+
+fn KafkaHub.line_to(h: KafkaHub, peer: u64) -> Option<u64> {
+    for x in h.lines { if x.0 == peer { return .Some(x.1) } }
+    .None
+}
+
+/// Запросов в полёте на соединении.
+priv fn KafkaHub.flying(h: KafkaHub, k: u64) -> u64 {
+    let seen: Vec<u32> = []
+    for b in h.batches { if b.state == .Flying && b.line == k && !seen.contains(b.corr) { seen.push(b.corr) } }
+    seen.len()
+}
+
+/// Пачки одного запроса к лидеру: по одной на раздел и не больше предела сообщения вместе.
+priv fn KafkaHub.ripe(h: KafkaHub, peer: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bytes: u64 = 0
+    for i in 0..h.batches.len() {
+        let b = h.batches[i]
+        if b.state != .Queued || b.items.len() == 0 { continue }
+        if b.partition >= h.topics[b.topic].leaders.len() || h.topics[b.topic].leaders[b.partition] != peer { continue }
+        if out.any(|j| h.batches[j].topic == b.topic && h.batches[j].partition == b.partition) { continue }
+        if out.len() > 0 && bytes + b.bytes > WIRE_MAX_MESSAGE { continue }
+        bytes += b.bytes
+        out.push(i)
+    }
+    out
+}
+
+priv fn Runner.kafka_send(mut r: Runner, info: RunInfo, h: u64, k: u64, picked: Vec<u64>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(point) = info.engine.endpoints[r.kafka[h].at].kafka else { return }
+    let body: Vec<u8> = []
+    body.push_u16_be(0xffff)
+    body.push_u16_be(point.acks)
+    body.push_u32_be(30_000)
+    body.push_u32_be(picked.len().to_u32())
+    let sizes: Vec<u64> = []
+    for i in picked {
+        let first = r.kafka[h].batches[i].items[0].record.at_ms
+        let last = first
+        let packed: Vec<u8> = []
+        let n: u64 = 0
+        for x in r.kafka[h].batches[i].items {
+            packed.push_bytes(x.record.packed(n, x.record.at_ms.saturating_sub(first)))
+            last = std.num.max(last, x.record.at_ms)
+            n += 1
+        }
+        let bytes = kafka_batch(packed, n, first, last)
+        push_kafka_text(mut body, r.kafka[h].topics[r.kafka[h].batches[i].topic].name)
+        body.push_u32_be(1)
+        body.push_u32_be(r.kafka[h].batches[i].partition.to_u32())
+        body.push_u32_be(bytes.len().to_u32())
+        body.push_bytes(bytes)
+        sizes.push(bytes.len())
+    }
+    let (corr, frame) = r.wire.lines[k].kafka[0].ask(KAFKA_PRODUCE, body)
+    for i in picked {
+        r.kafka[h].batches[i].state = .Flying
+        r.kafka[h].batches[i].line = k
+        r.kafka[h].batches[i].corr = corr
+        r.kafka[h].batches[i].sent_at = now
+        // Время шага идёт с отправки пачки: ожидание в ней — отдельно.
+        for x in r.kafka[h].batches[i].items {
+            if r.iter_of(x.job.iter) is .Some(it) && r.call_at(it, x.job.call) is .Some(c) {
+                r.iters[it].calls[c].sent = now
+                r.iters[it].calls[c].first = now
+            }
+        }
+    }
+    r.wire.lines[k].idle_from = now
+    if r.wire.lines[k].net is .Some(net) { let _ = r.net.write(net, frame, false, now) }
+    if point.acks != 0 { return }
+    // Подтверждений не просили: успех — это отправка.
+    for n in 0..picked.len() { r.kafka_settle(info, h, picked[n], "", "", 0, sizes[n], 0, now) }
+}
+
+/// Кончает шаги пачки одним исходом; пачка пустеет.
+priv fn Runner.kafka_settle(mut r: Runner, info: RunInfo, h: u64, i: u64, reason: str, code: str, base: u64, bytes_out: u64, bytes_in: u64, now: u64) needs { std.sys.Stdio } {
+    let items = std.mem.take(mut r.kafka[h].batches[i].items)
+    let sent_at = r.kafka[h].batches[i].sent_at
+    let sent = sent_at > 0
+    let k = r.kafka[h].batches[i].line
+    let topic = r.kafka[h].topics[r.kafka[h].batches[i].topic].name.clone()
+    let partition = r.kafka[h].batches[i].partition
+    let acks: u16 = if info.engine.endpoints[r.kafka[h].at].kafka is .Some(p) { p.acks } else { 0 }
+    let n: u64 = 0
+    for x in move items {
+        r.kafka[h].held = r.kafka[h].held.saturating_sub(x.size)
+        let offset = base + n
+        let first = n == 0
+        n += 1
+        if x.over { continue }
+        // Неотправленной записи брокер не видел: ни отправки, ни ответа, ни пачки у неё нет.
+        let out = if sent { WireResult { reason: reason.clone(), began: sent_at, first: now, ended: now, sent: 1, answered: true, untimed: acks == 0 } } else { WireResult { reason: reason.clone(), began: x.job.asked, ended: now } }
+        if sent && acks != 0 { out.received = 1 }
+        if code != "" { out.codes = [code.clone()] }
+        if sent { out.times.push(("linger", sent_at.saturating_sub(x.job.asked))) }
+        if x.retried > 0 { out.counts.push(("retried", x.retried)) }
+        if first && sent {
+            out.counts.push(("batches", 1))
+            out.bytes_out = bytes_out
+            out.bytes_in = bytes_in
+            if r.wire.lines[k].fresh {
+                r.wire.lines[k].fresh = false
+                out.opened = 1
+            }
+        }
+        if reason == "" {
+            let body = Obj.new()
+            body.set("topic", Val.str(topic))
+            body.set("partition", Val.num(partition.to_f64()))
+            if acks != 0 { body.set("offset", Val.num(offset.to_f64())) }
+            out.body = Val.object(move body)
+        }
+        r.wire_answer(x.job, move out, NetTiming { reused: true, got_conn: true, ttfb: if sent { now - sent_at } else { 0 } }, .None, now)
+    }
+}
+
+/// Спрашивает о лидерах на любом готовом соединении, иначе открывает следующее.
+priv fn Runner.kafka_question(mut r: Runner, info: RunInfo, h: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for x in r.kafka[h].lines {
+        if r.wire.lines[x.1].phase != .Ready { continue }
+        let b: Vec<u8> = []
+        b.push_u32_be(r.kafka[h].topics.len().to_u32())
+        for t in r.kafka[h].topics { push_kafka_text(mut b, t.name) }
+        // Темы не создаём: опечатка в имени — ошибка, а не новая тема в чужом кластере.
+        b.push(0)
+        let (corr, frame) = r.wire.lines[x.1].kafka[0].ask(KAFKA_METADATA, b)
+        r.wire.lines[x.1].idle_from = now
+        if r.wire.lines[x.1].net is .Some(net) { let _ = r.net.write(net, frame, false, now) }
+        r.kafka[h].asked = .Some((x.1, corr, now + KAFKA_ANSWER))
+        return
+    }
+    if r.kafka[h].lines.len() > 0 { return }
+    let .Some(point) = info.engine.endpoints[r.kafka[h].at].kafka else { return }
+    let peer = point.peers[r.kafka[h].turn % point.peers.len()]
+    r.kafka[h].turn += 1
+    let k = r.wire_dial(info, peer, 0, "", now)
+    r.kafka[h].lines.push((peer, k))
+}
+
+fn Runner.kafka_ready(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(h) = r.kafka_of(k) else { return }
+    r.kafka_pump(info, h, now)
+}
+
+fn Runner.kafka_reply(mut r: Runner, info: RunInfo, k: u64, corr: u32, move body: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(h) = r.kafka_of(k) else { return }
+    if r.kafka[h].asked is .Some(q) && q.0 == k && q.1 == corr {
+        r.kafka[h].asked = .None
+        r.kafka_leaders(info, h, move body, now)
+        r.kafka_pump(info, h, now)
+        return
+    }
+    if r.kafka[h].intake.len() > 0 {
+        r.kafka_heard(info, h, k, corr, move body, now)
+        r.kafka_pump(info, h, now)
+        return
+    }
+    let size = body.len() + 8
+    let b = KafkaReader.new(body)
+    let topics = b.count()
+    for _ in 0..topics {
+        let name = b.text()
+        let parts = b.count()
+        for _ in 0..parts {
+            let partition = b.i32()
+            let code = b.i16()
+            let base = b.i64()
+            let _ = b.bytes(16)
+            if b.bad { break }
+            let i = r.kafka[h].batches.find_index(|x| x.state == .Flying && x.line == k && x.corr == corr && x.partition == partition && r.kafka[h].topics[x.topic].name == name) ?? continue
+            let sent = r.kafka[h].batches[i].bytes
+            if code == 0 { r.kafka_settle(info, h, i, "", "", base, sent, size, now); size = 0; continue }
+            if kafka_retriable(code) {
+                r.kafka[h].again(i)
+                r.kafka[h].stale = true
+                r.kafka[h].ask_at = now + KAFKA_RETRY
+                continue
+            }
+            // Одна негодная запись не губит соседей: каждая пробует ещё раз сама.
+            if r.kafka[h].batches[i].items.len() > 1 && (code == 10 || code == 87 || code == 2) {
+                r.kafka[h].split(i)
+                continue
+            }
+            r.kafka_settle(info, h, i, if code == 10 { WIRE_TOO_LARGE } else if code == 29 || code == 31 { WIRE_AUTH } else { WIRE_PROTOCOL }, kafka_code(code), 0, sent, size, now)
+        }
+    }
+    r.kafka_pump(info, h, now)
+}
+
+/// Пачка идёт заново без тех, кто уже не ждёт.
+priv fn KafkaHub.again(mut h: KafkaHub, i: u64) {
+    // Из пачки, которая не в полёте, только убирают тех, кто не ждёт: повтора нет.
+    let again: u64 = if h.batches[i].state == .Flying { 1 } else { 0 }
+    h.batches[i].state = .Queued
+    let gone: u64 = 0
+    for x in h.batches[i].items { if x.over { gone += x.size } }
+    h.held = h.held.saturating_sub(gone)
+    h.batches[i].bytes = h.batches[i].bytes.saturating_sub(gone)
+    h.batches[i].items.retain(|x| !x.over)
+    for x in mut h.batches[i].items { x.retried += again }
+}
+
+priv fn KafkaHub.split(mut h: KafkaHub, i: u64) {
+    h.again(i)
+    let topic = h.batches[i].topic
+    let partition = h.batches[i].partition
+    for x in move std.mem.take(mut h.batches[i].items) { h.batches.push(KafkaBatch { topic, partition, state: .Queued, flush_at: 0, bytes: x.size, items: [x] }) }
+}
+
+/// Разбирает ответ о лидерах. Адрес вне списка останавливает всё: генератор шлёт только туда, куда разрешили.
+priv fn Runner.kafka_leaders(mut r: Runner, info: RunInfo, h: u64, move body: Vec<u8>, now: u64) needs { std.sys.Stdio } {
+    let .Some(point) = info.engine.endpoints[r.kafka[h].at].kafka else { return }
+    let b = KafkaReader.new(body)
+    let _ = b.i32()
+    let nodes: Vec<(u64, u64)> = []
+    let count = b.count()
+    for _ in 0..count {
+        let id = b.i32()
+        let host = b.text().lower()
+        let port = b.i32()
+        let _ = b.text()
+        let peer = KAFKA_NOT_OURS
+        for p in point.peers { if info.engine.endpoints[p].addr.host == host && info.engine.endpoints[p].addr.port.to_u64() == port { peer = p } }
+        if peer == KAFKA_NOT_OURS && !b.bad { r.kafka[h].foreign = "$host:$port" }
+        nodes.push((id, peer))
+    }
+    let _ = b.text()
+    let _ = b.i32()
+    let whole = !b.bad
+    let bad = ""
+    let topics = b.count()
+    for _ in 0..topics {
+        let code = b.i16()
+        let name = b.text()
+        let _ = b.i8()
+        let parts = b.count()
+        let leaders: Vec<u64> = [KAFKA_NOT_OURS for _ in 0..parts]
+        for _ in 0..parts {
+            let _ = b.i16()
+            let index = b.i32()
+            let leader = b.i32()
+            for _ in 0..3 { let n = b.count(); let _ = b.bytes(n * 4) }
+            if b.bad || index >= parts { whole = false; break }
+            for n in nodes { if n.0 == leader { leaders[index] = n.1 } }
+        }
+        if b.bad { whole = false; break }
+        if code != 0 && (!kafka_retriable(code) || code == 3 && now >= r.kafka[h].warm_from + KAFKA_SPREAD) { bad = "${kafka_code(code)} ${quoted(name)}" }
+        if leaders.len() == 0 || leaders.any(|x| x == KAFKA_NOT_OURS) { whole = false }
+        for t in mut r.kafka[h].topics {
+            if t.name != name { continue }
+            t.code = kafka_code(code)
+            // Временная пустота не стирает числа разделов: от него зависит, куда лягут ключи.
+            if leaders.len() > 0 { t.leaders = leaders.clone() }
+        }
+    }
+    r.kafka[h].stale = !whole
+    r.kafka[h].ask_at = now + KAFKA_RETRY
+    if r.kafka[h].foreign != "" {
+        r.kafka[h].stale = false
+        r.kafka_stop(info, h, WIRE_ADDRESS, r.kafka[h].foreign.clone(), .None, now)
+    } else if r.kafka[h].warming && bad != "" { r.kafka_stop(info, h, WIRE_PROTOCOL, bad, .None, now) }
+    if r.kafka[h].intake.len() > 0 {
+        // Прогрев чтения кончается, когда известны концы разделов.
+        if r.kafka[h].foreign == "" { r.kafka_parts(info, h, now) }
+        return
+    }
+    if whole && r.kafka[h].warming {
+        r.kafka[h].warming = false
+        r.wire.warming -= 1
+    }
+}
+
+/// Дальше этой цели отправлять нечем: до нагрузки — отказ, во время неё — провал всех, кто ждёт.
+fn Runner.kafka_stop(mut r: Runner, info: RunInfo, h: u64, reason: str, code: str, fault: Option<NetError>, now: u64) needs { std.sys.Stdio } {
+    if r.kafka[h].warming {
+        r.kafka[h].warming = false
+        r.wire.warming -= 1
+        r.wire.warm_fault = warm_why(reason, code, fault)
+        return
+    }
+    if r.kafka[h].intake.len() > 0 { r.kafka_give_up(h, { _w => true }, reason, code, now) }
+    for i in 0..r.kafka[h].batches.len() {
+        if r.kafka[h].batches[i].state == .Flying { continue }
+        r.kafka_settle(info, h, i, reason, code, 0, 0, 0, now)
+    }
+}
+
+/// Соединиться или войти не вышло.
+fn Runner.kafka_refused(mut r: Runner, info: RunInfo, k: u64, reason: str, code: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(h) = r.kafka_of(k) else { return }
+    let .Some(point) = info.engine.endpoints[r.kafka[h].at].kafka else { return }
+    // Пароль и версия у всех брокеров одни; неоткрывшийся адрес — ещё не весь кластер.
+    if reason == WIRE_AUTH || reason == WIRE_PROTOCOL || (r.kafka[h].warming && r.kafka[h].turn >= point.peers.len() && (now >= r.kafka[h].warm_until || point.peers.len() == 1)) { r.kafka_stop(info, h, reason, code, r.wire.lines[k].fault.clone(), now) }
+    r.wire_over(info, k, now)
+}
+
+/// Соединения с брокером больше нет: его пачки ждут нового лидера.
+fn Runner.kafka_lost(mut r: Runner, info: RunInfo, k: u64, _fault: Option<NetError>, now: u64) {
+    for h in 0..r.kafka.len() {
+        if !r.kafka[h].lines.any(|x| x.1 == k) { continue }
+        r.kafka[h].lines.retain(|x| x.1 != k)
+        if r.kafka[h].asked is .Some(q) && q.0 == k { r.kafka[h].asked = .None }
+        if r.kafka[h].intake.len() > 0 { r.kafka[h].intake[0].asks.retain(|a| a.line != k) }
+        for i in 0..r.kafka[h].batches.len() { if r.kafka[h].batches[i].state == .Flying && r.kafka[h].batches[i].line == k { r.kafka[h].again(i) } }
+        r.kafka[h].batches.retain(|b| b.items.len() > 0)
+        r.kafka[h].stale = true
+        r.kafka[h].ask_at = now + KAFKA_RETRY
+        r.kafka_alarm(h, now)
+    }
+}
+
+fn Runner.kafka_alarm(mut r: Runner, h: u64, now: u64) {
+    let at: u64 = 0
+    let sooner = [b.flush_at for b in r.kafka[h].batches if b.state == .Open && b.items.len() > 0 && b.partition != KAFKA_NOT_OURS]
+    // Срок у шагов прогона обычно один: первая запись пачки и ждёт дольше всех.
+    for b in r.kafka[h].batches { for x in b.items { if !x.over { sooner.push(x.due); break } } }
+    if r.kafka[h].asked is .Some(q) { sooner.push(q.2) } else if r.kafka[h].stale && (r.kafka[h].warming || r.kafka[h].batches.len() > 0 || r.kafka[h].intake.len() > 0) { sooner.push(std.num.max(r.kafka[h].ask_at, now + 1_000_000)) }
+    if r.kafka[h].warming { sooner.push(r.kafka[h].warm_until) }
+    if r.kafka[h].intake.len() > 0 {
+        for a in r.kafka[h].intake[0].asks { sooner.push(a.until) }
+        if r.kafka[h].intake[0].due > 0 { sooner.push(r.kafka[h].intake[0].due) }
+    }
+    for x in sooner { if at == 0 || x < at { at = x } }
+    if at == 0 || (r.kafka[h].alarm_at > now && r.kafka[h].alarm_at <= at) { return }
+    r.kafka[h].alarm_at = at
+    r.alarm(at, .Kafka { hub: h })
+}
+
+fn Runner.kafka_wake(mut r: Runner, info: RunInfo, h: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.kafka[h].alarm_at > now { return }
+    r.kafka[h].alarm_at = 0
+    if r.kafka[h].warming && now >= r.kafka[h].warm_until {
+        r.kafka_stop(info, h, WIRE_TIMEOUT, "no leaders", .None, now)
+        return
+    }
+    if r.kafka[h].asked is .Some(q) && now >= q.2 { r.wire_over(info, q.0, now) }
+    if r.kafka[h].intake.len() > 0 { r.kafka_read_due(info, h, now) }
+    for i in 0..r.kafka[h].batches.len() {
+        for n in 0..r.kafka[h].batches[i].items.len() {
+            if r.kafka[h].batches[i].items[n].over || r.kafka[h].batches[i].items[n].due > now { continue }
+            r.kafka[h].batches[i].items[n].over = true
+            let sent_at = r.kafka[h].batches[i].sent_at
+            let asked = r.kafka[h].batches[i].items[n].job.asked
+            let out = WireResult { reason: WIRE_TIMEOUT, began: if sent_at > 0 { sent_at } else { asked }, ended: now, sent: if sent_at > 0 { 1 } else { 0 } }
+            let job = std.mem.replace<WireJob>(mut r.kafka[h].batches[i].items[n].job, WireJob { key: 0, iter: 0, call: 0, spec: 0, input: Val.Undefined, asked: 0 })
+            r.wire_answer(job, move out, NetTiming { reused: true, got_conn: true }, .Some(NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: .Wait, place: "" }), now)
+        }
+        // Неотправленной записи, которую никто не ждёт, на проводе не место.
+        if r.kafka[h].batches[i].state != .Flying && r.kafka[h].batches[i].items.any(|x| x.over) {
+            let state = r.kafka[h].batches[i].state
+            r.kafka[h].again(i)
+            r.kafka[h].batches[i].state = state
+        }
+    }
+    // Запрос, ответа на который уже никто не ждёт: брокер молчит, и место в полёте само не освободится.
+    let silent: Vec<u64> = []
+    for b in r.kafka[h].batches { if b.state == .Flying && b.items.len() > 0 && b.items.all(|x| x.over) && !silent.contains(b.line) { silent.push(b.line) } }
+    for k in silent { r.wire_over(info, k, now) }
+    r.kafka_pump(info, h, now)
+}

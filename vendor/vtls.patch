@@ -1,0 +1,36 @@
+diff --git a/vendor/vtls/io/stream.blood b/vendor/vtls/io/stream.blood
+index 290ea3d..03a2791 100644
+--- a/vendor/vtls/io/stream.blood
++++ b/vendor/vtls/io/stream.blood
+@@ -121,6 +121,9 @@ pub fn Stream.from_session(move wire: Wire, move session: vtls.Session, alpn: Op
+     Stream { wire, session, peer_closed: false, alpn: alpn.clone() }
+ }
+ 
++/// Protocol version and cipher, for a log line.
++pub fn Stream.negotiated(s: Stream) -> (str, str) { s.session.negotiated() }
++
+ /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
+ pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
+ 
+diff --git a/vendor/vtls/types.blood b/vendor/vtls/types.blood
+index eebb5c4..0e40226 100644
+--- a/vendor/vtls/types.blood
++++ b/vendor/vtls/types.blood
+@@ -1224,6 +1224,17 @@ pub struct Session { priv guard: SessionGuard, priv state: TrafficState }
+ /// True once the peer's close_notify has been received, including before a Stream is wrapped.
+ pub fn Session.peer_closed(s: Session) -> bool { s.state.peer_closed }
+ 
++/// Protocol version and record protection of the session, for a log line.
++pub fn Session.negotiated(s: Session) -> (str, str) {
++    let alg = match s.state.read.key.alg() { .Aes128Gcm => "AES_128", .Aes256Gcm => "AES_256", .ChaCha20Poly1305 => "CHACHA20_POLY1305" }
++    match s.state.read.style {
++        .New | .Quic => ("1.3", match s.state.suite { .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256", .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384", .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256" })
++        .Gcm => ("1.2", "ECDHE_${alg}_GCM")
++        .Chacha => ("1.2", "ECDHE_$alg")
++        .Cbc => ("1.2", "ECDHE_${alg}_CBC_SHA")
++    }
++}
++
+ /// URI subjectAltName identities from the authenticated peer leaf, in certificate order.
+ pub fn Session.peer_uri_sans(s: Session) -> Vec<str> {
+     let .Some(der) = s.state.peer_cert else { return [] }

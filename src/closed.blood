@@ -1,0 +1,493 @@
+/// Закрытая модель: постоянное население, каждый пользователь крутит итерации подряд с паузой. Перенос runner/closed.go
+/// в автомат: `step` отдаёт готовые старты, `finish` — конец итерации пользователя.
+namespace loadgen
+
+/// Ступень населения: линейно от `from` к `to` за `dur`; `start` — от начала нагрузки.
+@derive(Copy, std.Eq, std.Show)
+pub struct ClosedStage { pub start: u64, pub dur: u64, pub from: u64, pub to: u64 }
+
+/// Сколько людей положено через `x` от начала ступени, с округлением вниз.
+priv fn ClosedStage.active(s: ClosedStage, x: u64) -> u64 {
+    if s.to >= s.from { s.from + (s.to - s.from) * x / s.dur } else { s.from - ((s.from - s.to) * x + s.dur - 1) / s.dur }
+}
+
+/// Первый миг не раньше `t`, когда место `n` занято; `None` — уже не будет.
+pub fn closed_enter_at(stages: [ClosedStage], n: u64, t: u64) -> Option<u64> {
+    for s in stages {
+        if t >= s.start + s.dur { continue }
+        let x = std.num.max(t, s.start) - s.start
+        if s.active(x) > n { return .Some(s.start + x) }
+        if s.to <= n || s.to <= s.from { continue }
+        let up = ((n + 1 - s.from) * s.dur + s.to - s.from - 1) / (s.to - s.from)
+        if up < s.dur { return .Some(s.start + std.num.max(up, x)) }
+    }
+    .None
+}
+
+/// Первый миг не раньше `t`, когда место `n` лишнее; самое позднее — конец ступеней.
+pub fn closed_leave_at(stages: [ClosedStage], n: u64, t: u64) -> u64 {
+    let end: u64 = 0
+    for s in stages {
+        end = s.start + s.dur
+        if t >= end { continue }
+        let x = std.num.max(t, s.start) - s.start
+        if s.active(x) <= n { return s.start + x }
+        if s.to <= n { return s.start + std.num.max((s.from - n - 1) * s.dur / (s.from - s.to) + 1, x) }
+    }
+    end
+}
+
+pub struct ClosedConfig {
+    pub users: u64,
+    /// 1 / потолок частоты.
+    pub interval: u64,
+    pub think_min: u64,
+    pub think_max: u64,
+    /// Неравномерная пауза между теми же границами.
+    pub think: Shape = Shape.Uniform,
+    /// От начала до начала итераций одного человека; действует больший из сроков с паузой.
+    pub pace_min: u64 = 0,
+    pub pace_max: u64 = 0,
+    pub ramp_up: u64,
+    /// Начало модели от начала нагрузки; остальные сроки — от него.
+    pub start_after: u64 = 0,
+    /// Конец удержания от старта.
+    pub end: u64,
+    pub drain: u64,
+    /// Доля машины и потока: свои пользователи и номера очереди те, чьи тики были бы у неё.
+    pub own: Segment = Segment {},
+    /// Население по ступеням; пусто — `users` с разгоном `ramp_up`.
+    pub stages: Vec<ClosedStage> = [],
+    /// Сколько ждать итерацию ушедшего.
+    pub grace: u64 = 0,
+    /// Итераций на всех и на каждого; 0 — без числа.
+    pub total: u64 = 0,
+    pub per_user: u64 = 0,
+    /// Подготовка до первой итерации и прощание после последней.
+    pub care: UserCare = UserCare {},
+}
+
+pub fn ClosedConfig.of(w: Workflow, own: Segment) -> ClosedConfig {
+    let a = w.arrivals.clone()
+    let phases = phases_after(w.phases, a.start_after_s)
+    ClosedConfig {
+        users: std.num.max(w.max_in_flight, 1),
+        interval: (1e12 / std.num.max(a.max_rate_milli, 1).to_f64()).to_u64(),
+        think_min: a.think_min_ms * 1_000_000,
+        think_max: std.num.max(a.think_max_ms, a.think_min_ms) * 1_000_000,
+        think: Shape.of(a.think_shape) ?? .Uniform,
+        pace_min: a.pace_min_ms * 1_000_000,
+        pace_max: std.num.max(a.pace_max_ms, a.pace_min_ms) * 1_000_000,
+        ramp_up: a.ramp_up_seconds * SECOND_NS,
+        end: if a.max_duration_s > 0 { a.max_duration_s * SECOND_NS } else if a.stages.len() > 0 { phases.fold(0) { n, p => std.num.max(n, p.starts_after_s + p.duration_s) } * SECOND_NS }
+            else { (a.ramp_up_seconds + a.hold_seconds) * SECOND_NS },
+        drain: (w.hard_drain_seconds ?? w.drain_seconds) * SECOND_NS,
+        own,
+        stages: closed_stages(a.stages, phases),
+        start_after: a.start_after_s * SECOND_NS,
+        grace: a.ramp_down_grace_s * SECOND_NS,
+        total: a.total, per_user: a.per_user, care: user_care(w),
+    }
+}
+
+/// Фазы от начала самой модели.
+priv fn phases_after(phases: Vec<Phase>, seconds: u64) -> Vec<Phase> {
+    phases.map { p => Phase { starts_after_s: p.starts_after_s.saturating_sub(seconds), ..p.clone() } }
+}
+
+priv fn closed_stages(stages: Vec<PlanUsers>, phases: Vec<Phase>) -> Vec<ClosedStage> {
+    Vec.from_fn(stages.len()) { i => ClosedStage { start: phases[i].starts_after_s * SECOND_NS, dur: phases[i].duration_s * SECOND_NS, from: stages[i].start_users, to: stages[i].users } }
+}
+
+@derive(Copy, std.Eq)
+priv enum UserWait {
+    /// Вход или пауза: дальше — номер итерации.
+    Think,
+    /// Ждёт своей очереди `target` под итерацию `k`.
+    Turn { k: u64, target: u64, capped: bool },
+    Running,
+    /// Прощается; потом место свободно, закрыто или достаётся новому человеку.
+    Closing { after: AfterUser },
+    /// Место свободно: ступень держит меньше людей.
+    Away,
+    Gone,
+}
+
+priv struct ClosedUser {
+    wait: UserWait = .Think,
+    /// Подготовлен; `entered` — есть с кем прощаться.
+    ready: bool = false,
+    entered: bool = false,
+    /// Выбыл насовсем, а не потому, что ступень держит меньше людей.
+    lost: bool = false,
+    tries: UserTries = UserTries {},
+    /// Когда пользователь готов начать: вход по разгону, дальше — конец итерации плюс пауза.
+    ready_at: u64,
+    rng: Pcg,
+    last: Option<u64> = .None,
+    /// Начало последней итерации.
+    began: u64 = 0,
+    iter: u64 = 0,
+}
+
+/// Старт итерации пользователя; ключ — `user:U/iter:I`.
+/// `user` — место в этом потоке, `who` — номер среди всех на всех машинах.
+@derive(Copy)
+pub struct ClosedStart { pub user: u64, pub who: u64, pub iter: u64, pub tick: Tick, pub part: UserPart = UserPart.Iteration }
+
+pub struct ClosedModel {
+    /// Расписание меняли на ходу: и без людей (пауза) модель ждёт этого срока — их ещё могут вернуть.
+    awake: Option<u64> = .None,
+    priv cfg: ClosedConfig,
+    priv start: u64,
+    priv users: Vec<ClosedUser>,
+    priv timers: std.sys.TimerHeap,
+    /// Очередей под потолком частоты и итераций: подготовка тоже занимает очередь.
+    priv next: u64 = 0,
+    priv begun: u64 = 0,
+    priv stopped: bool = false,
+    priv phases: Vec<Phase>,
+    pub running: u64 = 0,
+    pub stages: Vec<Stage>,
+    /// Сроки итераций тех, кто уже лишний.
+    priv cuts: std.sys.TimerHeap,
+    /// Людей сейчас и с какого мига; по ступеням это человеко-секунды `user_ns`.
+    priv present: u64 = 0,
+    priv present_at: u64 = 0,
+    /// Места, которые больше никто не займёт.
+    priv gone: u64 = 0,
+    /// Места, которые освободили ступени: память и соединения человека больше не нужны.
+    pub left: Vec<u64> = [],
+    priv closing: std.VecDeque<u64>,
+    /// Прощаться уже некогда; `missed` — со сколькими не простились.
+    priv shut: bool = false,
+    pub missed: u64 = 0,
+    /// Итерации длиннее темпа: следующая начинается сразу.
+    pub pace_missed: u64 = 0,
+}
+
+pub fn ClosedModel.new(move cfg: ClosedConfig, phases: Vec<Phase>, seed: str, run_start: u64) -> ClosedModel {
+    let start = run_start + cfg.start_after
+    let phases = phases_after(phases, cfg.start_after / SECOND_NS)
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(seed) { hash = fnv_step(hash, b) }
+    let own = cfg.own.owned_below(cfg.users)
+    let users = Vec.from_fn(own) { u => ClosedUser {
+        ready_at: if cfg.stages.len() == 0 { start + cfg.ramp_up * (cfg.own.nth(u) + 1) / cfg.users }
+            else { start + (closed_enter_at(cfg.stages, cfg.own.nth(u), 0) ?? cfg.end) },
+        wait: if cfg.stages.len() == 0 { UserWait.Think } else { UserWait.Away },
+        rng: Pcg.new((seed.len() << 32) | (cfg.own.nth(u)), hash),
+    } }
+    let timers = std.sys.TimerHeap.new()
+    for u in 0..own { timers.set(u, .Some(users[u].ready_at)) }
+    ClosedModel { cfg, start, users, timers, phases: phases.clone(), stages: phases.map { p => Stage { id: p.id.clone() } }, cuts: std.sys.TimerHeap.new(), present_at: start, closing: std.VecDeque.new() }
+}
+
+/// Человек пришёл или ушёл.
+priv fn ClosedModel.move_user(mut m: ClosedModel, comes: bool, now: u64) {
+    m.count_users(now)
+    if comes { m.present += 1 } else { m.present -= std.num.min(m.present, 1) }
+}
+
+priv fn ClosedModel.count_users(mut m: ClosedModel, now: u64) {
+    for i in 0..m.phases.len() {
+        let from = std.num.max(m.start + m.phases[i].starts_after_s * SECOND_NS, m.present_at)
+        let to = std.num.min(m.start + (m.phases[i].starts_after_s + m.phases[i].duration_s) * SECOND_NS, now)
+        m.stages[i].user_ns += to.saturating_sub(from) * m.present
+    }
+    m.present_at = now
+}
+
+/// Человек, который не в итерации, уходит с места: сначала прощается, если есть с кем.
+priv fn ClosedModel.depart(mut m: ClosedModel, u: u64, now: u64, after: AfterUser) {
+    match m.users[u].wait {
+        .Gone => return
+        .Closing { .. } => {
+            if after != .Again { m.users[u].wait = .Closing { after } }
+            return
+        }
+        _ => ()
+    }
+    if m.cfg.care.teardown && m.users[u].entered {
+        m.users[u].entered = false
+        if !m.shut {
+            m.users[u].wait = .Closing { after }
+            m.timers.set(u, .None)
+            m.closing.push_back(u)
+            return
+        }
+        m.missed += 1
+    }
+    m.settle(u, now, after)
+}
+
+/// Место после ухода: на подъёме или вместо невернувшегося его займёт новый человек.
+priv fn ClosedModel.settle(mut m: ClosedModel, u: u64, now: u64, after: AfterUser) {
+    m.users[u].ready = false
+    m.users[u].entered = false
+    m.users[u].tries = UserTries {}
+    if after == .Again && !m.stopped {
+        m.left.push(u)
+        m.users[u].wait = .Think
+        m.timers.set(u, .Some(std.num.max(std.num.min(m.users[u].ready_at, m.until(u, now)), now)))
+        return
+    }
+    if after == .Gone { m.users[u].lost = true }
+    let staged = m.cfg.stages.len() > 0
+    if m.users[u].wait != .Away && m.users[u].wait != .Gone {
+        if staged { m.move_user(false, now) }
+        m.left.push(u)
+    }
+    let at = if m.stopped || !staged || after == .Gone { Option<u64>.None } else { closed_enter_at(m.cfg.stages, m.cfg.own.nth(u), now - m.start) }
+    m.users[u].wait = if at is .Some(_) { .Away } else { .Gone }
+    if at is .None { m.gone += 1 }
+    if at is .Some(t) { m.users[u].ready_at = m.start + t }
+    m.timers.set(u, if at is .Some(t) { .Some(m.start + t) } else { .None })
+}
+
+/// Когда место `u` станет лишним; без ступеней — в конце.
+priv fn ClosedModel.until(m: ClosedModel, u: u64, now: u64) -> u64 {
+    if m.cfg.stages.len() == 0 { return m.start + m.cfg.end }
+    m.start + closed_leave_at(m.cfg.stages, m.cfg.own.nth(u), now - m.start)
+}
+
+/// Место, чью итерацию пора оборвать.
+pub fn ClosedModel.cut(mut m: ClosedModel, now: u64) -> Option<u64> { m.cuts.pop_due(now) }
+
+pub fn ClosedModel.next_due(m: ClosedModel) -> Option<u64> {
+    if m.closing.len() > 0 { return .Some(0) }
+    let due = m.awake
+    for x in [m.timers.next(), m.cuts.next()] { if x is .Some(at) { due = .Some(std.num.min(due ?? at, at)) } }
+    due
+}
+
+pub fn ClosedModel.over(m: ClosedModel) -> bool { m.running == 0 && m.timers.next() is .None && m.closing.len() == 0 && m.awake is .None }
+
+/// Людей, которых ещё можно ждать: по ступеням — вошедшие, без них — все, кто не выбыл.
+pub fn ClosedModel.alive(m: ClosedModel) -> u64 { if m.cfg.stages.len() > 0 { m.present } else { m.users.len() - m.gone } }
+pub fn ClosedModel.ended(m: ClosedModel, now: u64) -> bool { m.stopped || now >= m.start + m.cfg.end }
+
+/// Срок итераций в полёте.
+pub fn ClosedModel.deadline(m: ClosedModel) -> u64 { m.start + m.cfg.end + m.cfg.drain }
+
+pub fn ClosedModel.stop(mut m: ClosedModel, now: u64) {
+    m.stopped = true
+    m.awake = .None
+    for u in 0..m.users.len() {
+        m.timers.set(u, .None)
+        match m.users[u].wait { .Think | .Turn { .. } => m.depart(u, now, .Leave), .Away => { m.users[u].wait = .Gone; m.gone += 1 }, _ => () }
+    }
+}
+
+/// Население с этого мига другое: `phases` — всё расписание, частоты в нём — люди. Лишние доделывают итерацию.
+pub fn ClosedModel.steer(mut m: ClosedModel, phases: Vec<Phase>, now: u64) {
+    if m.stopped { return }
+    m.count_users(now)
+    // Без ступеней ждущий своего входа на разгоне — ещё не пришёл.
+    if m.cfg.stages.len() == 0 {
+        for x in mut m.users {
+            if x.wait is .Think && x.last is .None && !x.ready && x.ready_at > now { x.wait = .Away } else if x.wait != .Gone { m.present += 1 }
+        }
+    }
+    m.cfg.stages = phases.map { p => ClosedStage { start: p.starts_after_s * SECOND_NS, dur: p.duration_s * SECOND_NS, from: p.start_rate_milli, to: p.rate_milli } }
+    m.cfg.end = schedule_end_s(phases) * SECOND_NS
+    m.cfg.grace = m.cfg.end
+    m.awake = .Some(m.start + m.cfg.end)
+    // Разгон и удержание без ступеней — два отрезка одной ступени: счёт остаётся у первого.
+    m.stages = Vec.from_fn(phases.len()) { k =>
+        let i = m.stages.find_index { s => s.id == phases[k].id }
+        if i is .Some(j) && (k == 0 || phases[k - 1].id != phases[k].id) { m.stages[j].clone() } else { Stage { id: phases[k].id.clone() } }
+    }
+    m.phases = phases.clone()
+    for u in 0..m.users.len() {
+        match m.users[u].wait {
+            .Away => m.come_back(u, now)
+            .Gone if !m.users[u].lost => m.come_back(u, now)
+            .Think | .Turn { .. } => {
+                let due = if m.users[u].wait is .Turn { target, .. } { target } else { m.users[u].ready_at }
+                m.timers.set(u, .Some(std.num.min(due, m.until(u, now))))
+            }
+            .Running => m.cuts.set(u, .None)
+            _ => ()
+        }
+    }
+}
+
+/// Срок, когда свободное место снова займут.
+priv fn ClosedModel.come_back(mut m: ClosedModel, u: u64, now: u64) {
+    let at = closed_enter_at(m.cfg.stages, m.cfg.own.nth(u), now.saturating_sub(m.start))
+    if m.users[u].wait == .Gone { m.gone -= 1 }
+    m.users[u].wait = if at is .Some(_) { .Away } else { .Gone }
+    if at is .None { m.gone += 1 }
+    if at is .Some(t) { m.users[u].ready_at = m.start + t }
+    m.timers.set(u, if at is .Some(t) { .Some(m.start + t) } else { .None })
+}
+
+/// Срок остановки вышел: кто не простился, уже не успеет.
+pub fn ClosedModel.shut(mut m: ClosedModel, now: u64) {
+    m.shut = true
+    while m.closing.pop_front() is .Some(u) {
+        m.missed += 1
+        if m.users[u].wait is .Closing { after } { m.settle(u, now, after) }
+    }
+}
+
+/// Один готовый старт; `None` — до `next_due` никто не начинает.
+pub fn ClosedModel.step(mut m: ClosedModel, now: u64) -> Option<ClosedStart> {
+    if m.closing.pop_front() is .Some(u) {
+        m.running += 1
+        return .Some(m.start_of(u, 0, UserPart.Teardown, now, now))
+    }
+    let stop = m.start + m.cfg.end
+    if m.awake is .Some(at) && now >= at { m.awake = .None }
+    while !m.stopped && m.timers.pop_due(now) is .Some(u) {
+        if now >= stop {
+            m.depart(u, now, .Gone)
+            if m.closing.len() > 0 { return m.step(now) }
+            continue
+        }
+        let until = m.until(u, now)
+        if until <= now {
+            m.depart(u, now, .Leave)
+            if m.closing.len() > 0 { return m.step(now) }
+            continue
+        }
+        if m.users[u].wait is .Away {
+            m.move_user(true, now)
+            m.users[u].wait = .Think
+        }
+        if m.users[u].ready_at > now {
+            m.timers.set(u, .Some(std.num.min(m.users[u].ready_at, until)))
+            continue
+        }
+        if m.users[u].wait is .Think && ((m.cfg.per_user > 0 && m.users[u].iter >= m.cfg.per_user) || (m.cfg.total > 0 && m.cfg.own.nth(m.begun) >= m.cfg.total)) {
+            m.depart(u, now, .Gone)
+            if m.closing.len() > 0 { return m.step(now) }
+            continue
+        }
+        if m.users[u].wait is .Think {
+            let due = m.start + m.cfg.interval * m.cfg.own.nth(m.next)
+            m.next += 1
+            // Очередь на итерацию сразу занимает её номер: иначе ждущие вышли бы за бюджет.
+            let k = m.cfg.own.nth(m.begun)
+            if !m.cfg.care.setup || m.users[u].ready { m.begun += 1 }
+            if m.users[u].last is .Some(last) { due = std.num.max(due, last + m.cfg.interval * m.cfg.users) }
+            // Плановый старт — пользователь готов и потолок разрешает: ожидание потолка цели не засчитывается, а
+            // опоздание самого таймера видно в `dispatch_delay`.
+            let ready = m.users[u].ready_at
+            let target = std.num.max(due, ready)
+            m.users[u].wait = .Turn { k, target, capped: due > ready }
+            if target > now {
+                m.timers.set(u, .Some(std.num.min(target, until)))
+                continue
+            }
+        }
+        if m.users[u].wait is .Turn { k, target, capped } {
+            if target > now {
+                m.timers.set(u, .Some(std.num.min(target, until)))
+                continue
+            }
+            if until < stop { m.cuts.set(u, .Some(until + m.cfg.grace)) }
+            m.users[u].wait = .Running
+            m.users[u].last = .Some(now)
+            if m.cfg.care.setup && !m.users[u].ready {
+                m.users[u].entered = false
+                m.running += 1
+                return .Some(m.start_of(u, k, UserPart.Setup, target, now))
+            }
+            m.users[u].entered = true
+            m.users[u].began = now
+            let iter = m.users[u].iter
+            m.users[u].iter += 1
+            let ph = phase_index_at(m.phases, now - m.start)
+            m.stages[ph].planned += 1
+            m.stages[ph].sent += 1
+            if capped { m.stages[ph].rate_capped += 1 }
+            m.stages[ph].dispatch_delay.record_ns(now - target)
+            m.running += 1
+            return .Some(ClosedStart { user: u, who: m.cfg.own.nth(u), iter, tick: Tick { stage: ph, index: k, intended: target, sent: now, dispatch_delay: now - target, slot_wait: 0 } })
+        }
+    }
+    .None
+}
+
+/// Подготовка или прощание места `u`: ступени их не считают.
+priv fn ClosedModel.start_of(m: ClosedModel, u: u64, k: u64, part: UserPart, intended: u64, now: u64) -> ClosedStart {
+    let iter = if part == .Setup { m.users[u].tries.setups } else { 0 }
+    ClosedStart { user: u, who: m.cfg.own.nth(u), iter, part, tick: Tick { stage: 0, index: k, intended, sent: now, dispatch_delay: 0, slot_wait: 0 } }
+}
+
+/// Итерация пользователя кончилась: пауза и следующая. `true` — он выбыл.
+pub fn ClosedModel.finish(mut m: ClosedModel, user: u64, now: u64, how: UserEnd = UserEnd {}) -> bool {
+    m.running -= 1
+    m.users[user].wait = .Think
+    m.cuts.set(user, .None)
+    let lost = m.users[user].tries.iteration(how)
+    if how.renew { m.users[user].ready = false }
+    let paced: u64 = 0
+    if m.cfg.pace_max > 0 {
+        paced = m.users[user].began + m.cfg.pace_min
+        if m.cfg.pace_max > m.cfg.pace_min { paced += m.users[user].rng.below(m.cfg.pace_max - m.cfg.pace_min) }
+        if paced < now { m.pace_missed += 1 }
+    }
+    let until = m.until(user, now)
+    if lost || m.stopped || until <= now {
+        m.depart(user, now, if lost { .Gone } else { .Leave })
+        return lost
+    }
+    let think = m.cfg.think_min
+    if m.cfg.think != .Uniform { think = m.cfg.think.pause(m.users[user].rng.float64(), think / 1_000_000, m.cfg.think_max / 1_000_000) } else if m.cfg.think_max > think { think += m.users[user].rng.below(m.cfg.think_max - think) }
+    m.users[user].ready_at = std.num.max(now + think, paced)
+    m.timers.set(user, .Some(std.num.min(m.users[user].ready_at, until)))
+    if how.fresh { m.depart(user, now, .Again) }
+    false
+}
+
+/// Подготовка кончилась. `true` — попытки вышли, человек выбыл.
+pub fn ClosedModel.finish_setup(mut m: ClosedModel, user: u64, now: u64, ok: bool) -> bool {
+    m.running -= 1
+    m.users[user].wait = .Think
+    m.cuts.set(user, .None)
+    m.users[user].ready = ok
+    m.users[user].entered = ok
+    let lost = m.users[user].tries.setup(ok, m.cfg.care)
+    let until = m.until(user, now)
+    if lost || m.stopped || until <= now {
+        m.depart(user, now, if lost { .Gone } else { .Leave })
+        return lost
+    }
+    m.users[user].ready_at = if ok { now } else { now + m.cfg.care.delay }
+    m.timers.set(user, .Some(std.num.min(m.users[user].ready_at, until)))
+    false
+}
+
+/// Прощание кончилось: место свободно.
+pub fn ClosedModel.finish_teardown(mut m: ClosedModel, user: u64, now: u64) {
+    m.running -= 1
+    if m.users[user].wait is .Closing { after } { m.settle(user, now, after) }
+}
+
+/// Пользователь, чья итерация только что кончилась, больше не начинает новых.
+pub fn ClosedModel.retire(mut m: ClosedModel, user: u64, now: u64) { m.depart(user, now, .Gone) }
+
+/// Больше никто не начнёт.
+pub fn ClosedModel.retired(m: ClosedModel) -> bool { m.users.all { u => u.wait is .Gone } }
+
+/// Фаза, в окне которой начинается итерация; после последней — последняя.
+priv fn phase_index_at(phases: Vec<Phase>, elapsed: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..phases.len() { if phases[i].starts_after_s * SECOND_NS <= elapsed { at = i } }
+    at
+}
+
+/// `rand.Int64N`: [0, n).
+@overflow(wrap)
+pub fn Pcg.below(mut p: Pcg, n: u64) -> u64 {
+    if n & (n - 1) == 0 { return p.next_u64() & (n - 1) }
+    let x = p.next_u64()
+    while x * n < n && x * n < (0 - n) % n { x = p.next_u64() }
+    std.u64.mul_hi(x, n)
+}
+
+@overflow(wrap)
+pub fn fnv_step(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100_0000_01b3 }

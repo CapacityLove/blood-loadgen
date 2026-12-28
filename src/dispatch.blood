@@ -1,0 +1,363 @@
+/// Диспетчер открытой модели как чистый автомат: на вход время, на выход следующий шаг. Ни часов, ни
+/// сети внутри нет, поэтому живой прогон и симуляция используют один и тот же учёт.
+///
+/// Перенос internal/dispatch: planned = sent + unsent_dispatch + unsent_slot, опоздание тика делится на
+/// задержку отправки (слот был) и ожидание слота. Фаза, закрытая досрочно (`close_phase`), сдвигает следующие раньше.
+namespace loadgen
+
+pub struct Stage {
+    pub id: str,
+    pub planned: u64 = 0,
+    pub sent: u64 = 0,
+    pub unsent_dispatch: u64 = 0,
+    pub unsent_slot: u64 = 0,
+    /// Хоть один тик ждал слота или не получил его.
+    pub limited_by_in_flight: bool = false,
+    /// Старты закрытой модели, которые ждали потолка частоты, а не пользователя.
+    pub rate_capped: u64 = 0,
+    pub dispatch_delay: Histogram = Histogram {},
+    pub slot_wait: Histogram = Histogram {},
+    /// Закрытая модель со ступенями: сколько люди провели в ступени вместе, нс.
+    pub user_ns: u64 = 0,
+    /// Первый и последний настоящий старт каждого залпа; 0 — не начинался.
+    pub bursts: Vec<BurstSpan> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BurstSpan { pub first: u64 = 0, pub last: u64 = 0 }
+
+/// Залпы соседней части: первый старт — раньший, последний — поздний.
+pub fn Stage.merge_bursts(mut s: Stage, spans: [BurstSpan]) {
+    for i in 0..spans.len() {
+        if spans[i].last == 0 { continue }
+        while s.bursts.len() <= i { s.bursts.push(BurstSpan {}) }
+        let own = s.bursts[i]
+        s.bursts[i] = BurstSpan {
+            first: if own.last == 0 { spans[i].first } else { std.num.min(own.first, spans[i].first) },
+            last: std.num.max(own.last, spans[i].last),
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Tick {
+    /// Номер фазы в `stages` диспетчера.
+    pub stage: u64,
+    /// Номер тика фазы.
+    pub index: u64,
+    pub intended: u64,
+    pub sent: u64,
+    pub dispatch_delay: u64,
+    pub slot_wait: u64,
+    /// Номер залпа с единицы; 0 — обычный тик.
+    pub burst: u64 = 0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Step {
+    Send { tick: Tick },
+    /// До этого момента делать нечего.
+    Sleep { until: u64 },
+    /// Все слоты заняты: ждать `finish` или этого момента.
+    AwaitSlot { until: u64 },
+    /// Частоту фазы назначают на ходу: ждать `give_phase` или `no_more_phases`.
+    AwaitPhase { index: u64 },
+    /// Тиков больше нет; запросы в полёте ещё могут отвечать.
+    Drained,
+}
+
+/// Тики, которым не досталось отправки; `at` — их плановое время.
+@derive(Copy, std.Eq, std.Show)
+pub struct Unsent { pub stage: u64, pub at: u64, pub slot: bool, pub n: u64 }
+
+pub struct DispatchConfig {
+    pub phases: Vec<Phase>,
+    pub start: u64 = 0,
+    pub in_flight: u64 = 10_000,
+    /// Доля этой части прогона: чужие тики не планируются и не учитываются.
+    pub segment: Segment = Segment {},
+    pub poisson: bool = false,
+    pub seed: u64 = 0,
+    /// Фазы могут закрыть досрочно.
+    pub cuts: bool = false,
+    /// Тиков во всём расписании не больше; 0 — сколько даст частота.
+    pub limit: u64 = 0,
+    /// Занятый слот: тик пропускается, а не ждёт.
+    pub skip_busy: bool = false,
+    /// Фазы назначает поиск; `phases` задают только их число.
+    pub assigned: bool = false,
+}
+
+pub struct Dispatcher {
+    priv cfg: DispatchConfig,
+    priv in_flight: u64 = 0,
+    priv phase: u64 = 0,
+    /// Открытая фаза; `None` — следующую ещё не начали.
+    priv open: Option<OpenPhase> = .None,
+    priv given: Option<(Phase, u64)> = .None,
+    /// Тиков в пройденных фазах.
+    priv before: u64 = 0,
+    /// На сколько раньше расписания идут фазы после досрочно закрытых.
+    pub ahead: u64 = 0,
+    /// Когда последний раз дождались слота: опоздание до этого момента — ожидание слота.
+    priv slot_free_at: u64 = 0,
+    priv blocked_since: Option<u64> = .None,
+    priv closed: Map<str, u64>,
+    priv over: bool = false,
+    /// Расписание переписано на ходу: сроки фаз настоящие, срезанная следующих не двигает.
+    priv steered: bool = false,
+    pub stages: Vec<Stage>,
+    pub unsent: Vec<Unsent> = [],
+    /// Сколько итераций разом выдержат сеансы пула; `None` — пула нет.
+    pub room: Option<u64> = .None,
+    /// Когда `step` снова что-то скажет сам; `None` — ждёт фазу или кончился.
+    pub wait: Option<u64> = .None,
+}
+
+priv struct OpenPhase {
+    cursor: Cursor,
+    id: str,
+    base: u64,
+    end: u64,
+    k: u64 = 0,
+    burst: u64 = 0,
+    /// Окно без стартов: последнее в расписании тоже длится до конца.
+    silent: bool = false,
+    /// Тики кончились, а фазу ещё могут закрыть досрочно или она — окно без стартов.
+    tail: bool = false,
+}
+
+pub fn Dispatcher.new(move cfg: DispatchConfig) -> Dispatcher {
+    let stages = cfg.phases.map { p => Stage { id: p.id.clone() } }
+    Dispatcher { cfg, stages, closed: Map.new<str, u64>() }
+}
+
+/// Есть ли место ещё одной итерации.
+priv fn Dispatcher.free(d: Dispatcher) -> bool { d.in_flight < d.cfg.in_flight && (if d.room is .Some(n) { d.in_flight < n } else { true }) }
+
+pub fn Dispatcher.in_flight(d: Dispatcher) -> u64 { d.in_flight }
+
+/// Закрывает фазу `id` в момент `at`: до него она идёт как шла. Повторное закрытие ничего не меняет.
+pub fn Dispatcher.close_phase(mut d: Dispatcher, id: str, at: u64) {
+    if !d.closed.contains(id) { d.closed.insert(id.clone(), at) }
+}
+
+/// Тиков больше не будет; запросы в полёте считает раннер.
+pub fn Dispatcher.drained(d: Dispatcher) -> bool { d.over || d.phase >= d.cfg.phases.len() }
+
+/// Назначает фазу, которую просил `AwaitPhase`; её тики считаются от `base`.
+pub fn Dispatcher.give_phase(mut d: Dispatcher, move p: Phase, base: u64) { d.given = .Some((p, base)) }
+
+pub fn Dispatcher.no_more_phases(mut d: Dispatcher) { d.over = true }
+
+/// Расписание с `at_s` другое: `phases` — всё целиком, пройденные фазы в нём прежние. `earlier` — на сколько раньше
+/// кончится нагрузка, с.
+pub fn Dispatcher.steer(mut d: Dispatcher, phases: Vec<Phase>, at_s: u64, earlier: u64) {
+    if d.over { return }
+    let cut = d.cfg.start + at_s * SECOND_NS
+    let stages: Vec<Stage> = []
+    for p in phases {
+        if p.starts_after_s < at_s && p.starts_after_s + p.duration_s == at_s { d.close_phase(p.id, cut) }
+        let row = Stage { id: p.id.clone() }
+        for x in d.stages { if x.id == p.id { row = x.clone(); break } }
+        stages.push(move row)
+    }
+    d.stages = move stages
+    d.cfg.phases = phases.clone()
+    d.cfg.cuts = true
+    d.steered = true
+    d.ahead = earlier * SECOND_NS
+}
+
+/// Следующий шаг в момент `now`. После `Send` вызывающий обязан ровно один раз вызвать `finish`.
+pub fn Dispatcher.step(mut d: Dispatcher, now: u64) -> Step {
+    let s = d.next(now)
+    d.wait = match s { .Sleep { until } | .AwaitSlot { until } => .Some(until), _ => .None }
+    s
+}
+
+priv fn Dispatcher.next(mut d: Dispatcher, now: u64) -> Step {
+    while !d.over && d.phase < d.cfg.phases.len() {
+        if d.open is .None && d.cfg.limit > 0 && d.before >= d.cfg.limit {
+            d.over = true
+            break
+        }
+        if d.open is .None && !d.enter() { return Step.AwaitPhase { index: d.phase } }
+        let held = std.mem.replace<Option<OpenPhase>>(mut d.open, .None)
+        let .Some(o) = move held else { break }
+        let out = d.advance(mut o, now)
+        if out is .Some(s) {
+            d.open = .Some(o)
+            return s
+        }
+        d.phase += 1
+    }
+    Step.Drained
+}
+
+priv fn Dispatcher.enter(mut d: Dispatcher) -> bool {
+    let i = d.phase
+    let p = d.cfg.phases[i].clone()
+    let base = d.cfg.start
+    if d.cfg.assigned {
+        let given = std.mem.replace<Option<(Phase, u64)>>(mut d.given, .None)
+        let .Some(g) = move given else { return false }
+        p = g.0.clone()
+        base = g.1
+        d.stages[i].id = p.id.clone()
+    } else {
+        // Сдвиг применяется к началу фазы: до старта прогона он не уводит.
+        base += p.starts_after_s * SECOND_NS - (if d.steered { 0 } else { std.num.min(d.ahead, p.starts_after_s * SECOND_NS) })
+        p.starts_after_s = 0
+    }
+    let end = base + (p.starts_after_s + p.duration_s) * SECOND_NS
+    let cursor = Cursor.new(p, d.cfg.seed, d.cfg.poisson)
+    if d.cfg.limit > 0 { cursor.keep(d.cfg.limit - d.before) }
+    d.before += cursor.planned()
+    d.open = .Some(OpenPhase { cursor, id: p.id.clone(), base, end, burst: p.burst, silent: p.silent() })
+    true
+}
+
+priv fn Dispatcher.cut_of(d: Dispatcher, o: OpenPhase) -> Option<u64> {
+    if !d.cfg.cuts { return .None }
+    d.closed.get_cloned(o.id)
+}
+
+priv fn Dispatcher.shift(mut d: Dispatcher, o: OpenPhase, end: u64) { if !d.steered { d.ahead += o.end - std.num.min(end, o.end) } }
+
+/// Ведёт открытую фазу; `None` — фаза кончилась.
+priv fn Dispatcher.advance(mut d: Dispatcher, mut o: OpenPhase, now: u64) -> Option<Step> {
+    let i = d.phase
+    let cut = d.cut_of(o)
+    while true {
+        if o.tail {
+            let end = if cut is .Some(end) { std.num.min(end, o.end) } else { o.end }
+            if now < end { return .Some(Step.Sleep { until: end }) }
+            d.shift(o, end)
+            return .None
+        }
+        let .Some(off) = o.cursor.at(o.k) else {
+            // Последний тик редкой фазы мог пройти до её конца: закрытие ещё сдвинет следующую.
+            if o.silent && i + 1 == d.cfg.phases.len() {
+                o.tail = true
+                continue
+            }
+            if d.cfg.cuts && (d.cfg.assigned || i + 1 < d.cfg.phases.len()) {
+                o.tail = true
+                continue
+            }
+            return .None
+        }
+        if !d.cfg.segment.owns(o.k) {
+            o.k += 1
+            continue
+        }
+        let at = o.base + off
+        let free = d.free()
+        if d.blocked_since is .Some(since) {
+            let rest: Option<u64> = if cut is .Some(end) && now >= end {
+                d.shift(o, end)
+                .Some(std.num.max(1, d.due(mut o, end)))
+            } else if now >= o.end {
+                // Слот не освободился до конца фазы: этот и все оставшиеся её тики — без слота.
+                .Some(d.cfg.segment.owned_below(o.cursor.planned()) - d.cfg.segment.owned_below(o.k))
+            } else { .None }
+            if rest is .Some(n) {
+                d.blocked_since = .None
+                d.no_slot(at, n)
+                return .None
+            }
+            if !free { return .Some(Step.AwaitSlot { until: if cut is .Some(end) { std.num.min(end, o.end) } else { o.end } }) }
+            let ready = std.num.max(at, d.slot_free_at)
+            d.blocked_since = .None
+            d.slot_free_at = now
+            return .Some(d.send(mut o, at, now, since - std.num.min(ready, since), ready - at + (now - since)))
+        }
+        if cut is .Some(end) && at >= end {
+            d.shift(o, end)
+            return .None
+        }
+        if now < at { return .Some(Step.Sleep { until: at }) }
+        if now >= o.end {
+            // Фаза кончилась раньше, чем цикл дошёл до тика.
+            if free {
+                d.stages[i].planned += 1
+                d.stages[i].unsent_dispatch += 1
+                d.unsent.push(Unsent { stage: i, at, slot: false, n: 1 })
+            } else { d.no_slot(at, 1) }
+            o.k += 1
+            continue
+        }
+        if !free {
+            d.stages[i].limited_by_in_flight = true
+            if d.cfg.skip_busy {
+                d.no_slot(at, 1)
+                o.k += 1
+                continue
+            }
+            d.blocked_since = .Some(now)
+            continue
+        }
+        let ready = std.num.max(at, d.slot_free_at)
+        if ready > at { d.stages[i].limited_by_in_flight = true }
+        return .Some(d.send(mut o, at, now, now - std.num.min(ready, now), ready - at))
+    }
+    .None
+}
+
+priv fn Dispatcher.no_slot(mut d: Dispatcher, at: u64, n: u64) {
+    let i = d.phase
+    d.stages[i].planned += n
+    d.stages[i].unsent_slot += n
+    d.stages[i].limited_by_in_flight = true
+    if n > 0 { d.unsent.push(Unsent { stage: i, at, slot: true, n }) }
+}
+
+/// Тики фазы с текущего, плановое время которых раньше `until`.
+priv fn Dispatcher.due(d: Dispatcher, mut o: OpenPhase, until: u64) -> u64 {
+    let n: u64 = 0
+    let k = o.k
+    while o.cursor.at(k) is .Some(off) && o.base + off < until {
+        if d.cfg.segment.owns(k) { n += 1 }
+        k += 1
+    }
+    n
+}
+
+priv fn Dispatcher.send(mut d: Dispatcher, mut o: OpenPhase, at: u64, now: u64, delay: u64, wait: u64) -> Step {
+    let i = d.phase
+    d.stages[i].planned += 1
+    d.stages[i].sent += 1
+    d.stages[i].dispatch_delay.record_ns(delay)
+    d.stages[i].slot_wait.record_ns(wait)
+    d.in_flight += 1
+    let index = o.k
+    o.k += 1
+    Step.Send { tick: Tick { stage: i, index, intended: at, sent: now, dispatch_delay: delay, slot_wait: wait, burst: if o.burst == 0 { 0 } else { index / o.burst + 1 } } }
+}
+
+/// Тик залпа действительно начат в момент `at`.
+pub fn Dispatcher.fired(mut d: Dispatcher, tick: Tick, at: u64) {
+    let spans: Vec<BurstSpan> = Vec.from_fn(tick.burst) { i => if i + 1 == tick.burst { BurstSpan { first: at, last: at } } else { BurstSpan {} } }
+    d.stages[tick.stage].merge_bursts(spans)
+}
+
+/// Обрыв нагрузки: новых тиков нет; просроченные из-за занятых слотов учтены без слота.
+pub fn Dispatcher.stop(mut d: Dispatcher, now: u64) {
+    if d.over { return }
+    d.over = true
+    let held = std.mem.replace<Option<OpenPhase>>(mut d.open, .None)
+    let .Some(o) = move held else { return }
+    if o.tail { return }
+    let blocked = d.blocked_since is .Some(_)
+    if !blocked && d.free() { return }
+    while o.k < o.cursor.planned() && !d.cfg.segment.owns(o.k) { o.k += 1 }
+    let .Some(off) = o.cursor.at(o.k) else { return }
+    let at = o.base + off
+    if !blocked && at >= now { return }
+    let n = d.due(mut o, std.num.min(now, o.end))
+    d.no_slot(at, if blocked { std.num.max(1, n) } else { n })
+}
+
+/// Итерация закончилась: слот свободен.
+pub fn Dispatcher.finish(mut d: Dispatcher) { d.in_flight -= 1 }

@@ -1,0 +1,33 @@
+namespace loadgen
+
+test "jsonv: numbers print like JS" {
+    let cases: Vec<(f64, str)> = [(0.0, "0"), (1.0, "1"), (-1.5, "-1.5"), (0.1, "0.1"), (100.0, "100"), (1e21, "1e+21"),
+        (123456789012345680000.0, "123456789012345680000"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1.5e-9, "1.5e-9"),
+        (1.7976931348623157e308, "1.7976931348623157e+308"), (5e-324, "5e-324"), (0.30000000000000004, "0.30000000000000004"),
+        (12345.678, "12345.678"), (9007199254740993.0, "9007199254740992")]
+    for c in cases { assert js_number(c.0) == c.1 }
+}
+
+test "jsonv: parse and stringify keep order, duplicates replace in place" {
+    let v = parse_val(" {\"b\":1,\"a\":[true,null,\"\\u0416\\n\\u0001\"],\"b\":2,\"\":{}} ")?
+    assert v.json() == "{\"b\":2,\"a\":[true,null,\"Ж\\n\\u0001\"],\"\":{}}"
+    let big = "{"
+    for i in 0..20 { big.push("\"k$i\":$i,") }
+    big.push("\"k5\":105}")
+    let o = parse_val(big)?
+    assert o.field("k5") is .Some(x) && x.as_num() is .Some(n) && n == 105.0
+    assert o.as_obj() is .Some(obj) && obj.len() == 20
+    for bad in ["", "{", "[1,]", "01", "1 2", "{\"a\"}", "tru", "\"\n\"", "+1", ".5", "1."] {
+        assert (try parse_val(bad)) is .Err(_)
+    }
+}
+
+test "jsonv: set_pointer copies" {
+    let doc = parse_val("{\"a\":[1,{\"b/c\":2}],\"\":3}")?
+    let x = Val.str("x")
+    assert set_pointer(doc, "/a/1/b~1c", x.clone())?.json() == "{\"a\":[1,{\"b/c\":\"x\"}],\"\":3}"
+    assert set_pointer(doc, "/", x.clone())?.json() == "{\"a\":[1,{\"b/c\":2}],\"\":\"x\"}"
+    assert set_pointer(doc, "", x.clone())?.json() == "\"x\""
+    for bad in ["/no", "/a/2", "/a/01", "/a/-1", "/a/0/x", "/no/x"] { assert (try set_pointer(doc, bad, x.clone())) is .Err(_) }
+    assert doc.json() == "{\"a\":[1,{\"b/c\":2}],\"\":3}"
+}

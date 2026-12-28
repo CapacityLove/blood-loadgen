@@ -1,0 +1,196 @@
+namespace loadgen
+
+priv fn search_config(from: u64, to: u64, precision: f64) -> SearchConfig fails { BadPlan } {
+    let w: Vec<Workflow> = [search_workflow("w", 60, from)]
+    SearchConfig.expand(search_of(from, to, precision, ""), .Some(20), mut w)?
+}
+
+priv fn search_workflow(id: str, seconds: u64, rate: u64) -> Workflow {
+    Workflow {
+        id: id.clone(), deployment_id: "", operation_id: "", role: "load",
+        program: PlanProgram { id: "", name: "", inputs: .Undefined, input_schema: .Undefined, steps: [], program: .None },
+        phases: [Phase { id: "h", duration_s: seconds, start_rate_milli: rate, rate_milli: rate }],
+        arrivals: Arrivals { kind: "open", intervals: "", max_rate_milli: 0, think_min_ms: 0, think_max_ms: 0, think_shape: PlanShape { kind: "", a: 0.0, b: 0.0, from: Val.Undefined, unit: "", default_ms: .None, factor: 1.0 }, ramp_up_seconds: 0, hold_seconds: 0 },
+        max_in_flight: 1, drain_seconds: 0, connections: "", room: .None, user: .None,
+    }
+}
+
+priv fn search_of(from: u64, to: u64, precision: f64, unit: str) -> Search {
+    Search { from_milli: from, to_milli: to, precision, unit: unit.clone(), units: .None, room_start_every_ms: 0 }
+}
+
+/// Пройденные частоты и паузы, пока `outcome` отвечает на частоту и номер ступени.
+priv fn search_walk(c: SearchConfig, outcome: (u64, u64) -> SearchOutcome) -> (Vec<u64>, Vec<bool>, SearchAlg) {
+    let s = SearchAlg.new(c)
+    let rates: Vec<u64> = []
+    let pauses: Vec<bool> = []
+    let rate = c.from
+    while true {
+        assert rates.len() < c.stages
+        let o = outcome(rate, rates.len())
+        rates.push(rate)
+        let next = s.next(rate, o, StepMetrics {})
+        pauses.push(next is .Some(p) && p.pause)
+        let .Some(n) = next else { break }
+        rate = n.rate
+    }
+    (rates, pauses, s)
+}
+
+@derive(std.Json)
+priv struct SearchCorpus { cases: Vec<SearchCase> }
+@derive(std.Json)
+priv struct SearchCase { name: str, config: CaseConfig, steps: Vec<CaseStep>, expect: CaseExpect }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct CaseConfig { from_milli: u64, to_milli: u64, precision: f64, stages: u64 }
+@derive(std.Json)
+priv struct CaseStep { rate: u64, outcome: str, metrics: StepMetrics = StepMetrics {} }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct CaseExpect { next: Vec<u64>, pauses: Vec<bool>, end: str = "", last_pass: u64 = 0, first_fail: u64 = 0 }
+
+test "search: corpus of decisions" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<SearchCorpus>(std.sys.Fs.read_text("testdata/golden/search-decisions.json")?)?
+        assert corpus.cases.len() == 5
+        for c in corpus.cases {
+            let s = SearchAlg.new(SearchConfig { from: c.config.from_milli, to: c.config.to_milli, precision: c.config.precision, stages: c.config.stages })
+            for i in 0..c.steps.len() {
+                let st = c.steps[i]
+                let o: SearchOutcome = match st.outcome { "pass" => .Pass, "fail" => .Fail, "inconclusive" => .Inconclusive, _ => .Stopped }
+                assert o.text() == st.outcome
+                let next = s.next(st.rate, o, st.metrics) ?? SearchNext { rate: 0 }
+                std.test.assert_eq("${c.name} $i", next, SearchNext { rate: c.expect.next[i], pause: c.expect.pauses[i] })
+            }
+            let end = if s.end is .Some(e) { e.text() } else { "" }
+            assert end == c.expect.end && s.last_pass == c.expect.last_pass && s.first_fail == c.expect.first_fail
+        }
+    }
+}
+
+test "search: doubling, then bisection" {
+    let c = search_config(10_000, 2_000_000, 0.1)?
+    assert c.stages == 14
+    let (rates, pauses, s) = search_walk(c, { rate, _n => if rate < 200_000 { SearchOutcome.Pass } else { SearchOutcome.Fail } })
+    assert rates == [10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 240_000, 200_000, 180_000, 190_000]
+    assert pauses == [false, false, false, false, false, true, true, true, false, false]
+    assert s.end == .Some(.Precision) && s.last_pass == 190_000 && s.first_fail == 200_000
+}
+
+test "search: holds to, below from" {
+    let c = search_config(10_000, 75_000, 0.1)?
+    let (rates, _, s) = search_walk(c, { _r, _n => SearchOutcome.Pass })
+    assert rates == [10_000, 20_000, 40_000, 75_000] && s.end == .Some(.HoldsTo) && s.first_fail == 0
+    let (one, _, t) = search_walk(c, { _r, _n => SearchOutcome.Fail })
+    assert one.len() == 1 && t.end == .Some(.BelowFrom)
+}
+
+test "search: inconclusive counts as a fail, two in one zone stop" {
+    let (_, _, a) = search_walk(search_config(10_000, 1_000_000, 0.1)?, { r, _n =>
+        if r < 150_000 { SearchOutcome.Pass } else if r <= 260_000 { SearchOutcome.Inconclusive } else { SearchOutcome.Fail } })
+    assert a.end == .Some(.Precision) && a.last_pass >= 140_000 && a.first_fail <= 160_000
+    let (rates, _, b) = search_walk(search_config(100_000, 1_000_000, 0.1)?, { r, _n =>
+        if r <= 200_000 { SearchOutcome.Pass } else if r < 400_000 { SearchOutcome.Inconclusive } else { SearchOutcome.Fail } })
+    assert b.end == .Some(.InconclusiveZone) && rates == [100_000, 200_000, 400_000, 300_000, 250_000, 225_000, 212_500]
+    let (wide, _, w) = search_walk(search_config(100_000, 1_000_000, 0.3)?, { r, _n =>
+        if r <= 200_000 { SearchOutcome.Pass } else if r < 400_000 { SearchOutcome.Inconclusive } else { SearchOutcome.Fail } })
+    assert w.end == .Some(.InconclusiveZone) && wide == [100_000, 200_000, 400_000, 300_000, 250_000]
+}
+
+test "search: not delivered, too few and stopped end it" {
+    let ends: Vec<(SearchOutcome, SearchEnd)> = [(.NotDelivered, .NotDelivered), (.TooFew, .TooFew), (.Stopped, .Stopped)]
+    for e in ends {
+        let (rates, _, s) = search_walk(search_config(10_000, 1_000_000, 0.1)?, { r, _n => if r < 40_000 { SearchOutcome.Pass } else { e.0 } })
+        assert rates.len() == 3 && s.end == .Some(e.1) && s.last_pass == 20_000 && s.first_fail == 0
+    }
+}
+
+test "search: target_stop retries lower once" {
+    let c = search_config(10_000, 1_000_000, 0.1)?
+    let (rates, pauses, s) = search_walk(c, { r, _n =>
+        if r >= 160_000 { SearchOutcome.TargetStop } else if r > 100_000 { SearchOutcome.Fail } else { SearchOutcome.Pass } })
+    assert s.end == .Some(.Precision) && rates[4] == 160_000 && rates[5] == 120_000 && pauses[4] && s.last_pass >= 90_000 && s.first_fail <= 110_000
+    let (dead, _, d) = search_walk(c, { _r, n => if n >= 3 { SearchOutcome.TargetStop } else { SearchOutcome.Pass } })
+    assert d.end == .Some(.TargetStop) && dead == [10_000, 20_000, 40_000, 80_000, 60_000]
+    let (first, _, f) = search_walk(c, { _r, _n => SearchOutcome.TargetStop })
+    assert f.end == .Some(.TargetStop) && first.len() == 1
+}
+
+test "search: expand splits the mix and refuses bad plans" {
+    let search = search_of(10_000, 80_000, 0.1, "")
+    let ws: Vec<Workflow> = [search_workflow("a", 90, 7_500), search_workflow("b", 90, 2_500), Workflow { role: "background", ..search_workflow("bg", 999, 1000) }]
+    let c = SearchConfig.expand(search, .Some(20), mut ws)?
+    assert c.stages == 9 && ws[0].phases.len() == 9 && ws[1].phases[2].id == "s3" && ws[1].phases[2].starts_after_s == 180 && ws[2].phases.len() == 1
+    let ph = c.phase(3, "a", 40_000)
+    assert ph.rate_milli == 30_000 && ph.start_rate_milli == 30_000 && ph.duration_s == 90 && ph.id == "s4" && c.rps(40_000) == 40.0
+
+    for bad in 0..7u64 {
+        let s = search_of(if bad == 6 { 1000 } else { 10_000 }, if bad == 1 { 1 } else { 80_000 }, if bad == 2 { 1.0 } else if bad == 3 { 0.6 } else { 0.1 }, "")
+        let two: Vec<Workflow> = [search_workflow("a", if bad == 4 { 10 } else { 90 }, 5000), search_workflow("b", 90, if bad == 6 { 50 } else { 5000 })]
+        if bad == 5 { let again = two[0].phases[0].clone(); two[0].phases.push(move again) }
+        let got = try SearchConfig.expand(s, if bad == 0 { .None } else { .Some(20) }, mut two)
+        assert got is .Err(e) && e.detail.starts_with("plan: search")
+    }
+}
+
+test "search: rooms ignore precision and use whole rooms" {
+    let s = SearchAlg.new(SearchConfig { from: 2000, to: 16_000, precision: 0.1, rooms: true, stages: 8 })
+    let steps: Vec<(u64, SearchOutcome, u64, bool)> = [(2, .Pass, 4, false), (4, .Pass, 8, false), (8, .Fail, 6, true), (6, .Pass, 7, false), (7, .Fail, 0, false)]
+    for st in steps { assert (s.next(st.0 * 1000, st.1, StepMetrics {}) ?? SearchNext { rate: 0 }) == SearchNext { rate: st.2 * 1000, pause: st.3 } }
+    assert s.end == .Some(.Precision) && s.last_pass == 6000 && s.first_fail == 7000
+
+    let ws: Vec<Workflow> = [Workflow { room: .Some(Room { size: 1 }), ..search_workflow("r", 60, 1000) }]
+    let c = SearchConfig.expand(search_of(1000, 16_000, 0.1, "rooms"), .Some(20), mut ws)?
+    assert c.stages == 9 && c.workflow == "r" && c.rooms && ws[0].phases.len() == 9
+}
+
+priv fn pause_run(rooms: bool) -> SearchRun {
+    let c = SearchConfig { from: 2000, to: 16_000, precision: 0.1, hold_max_s: 120, stages: 8, rooms }
+    c.shares.insert("w", 1.0)
+    let r = SearchRun.new(move c, false)
+    r.begin(SECOND_NS)
+    let _ = r.decide(0, .Pass, SECOND_NS, StepMetrics {})
+    r
+}
+
+test "search: a pause ends after two quiet seconds" {
+    let r = pause_run(false)
+    let t = 21 * SECOND_NS
+    let d = r.decide(1, .Fail, t, StepMetrics {})
+    assert r.pausing() && d.next_rps == .Some(3.0) && r.phase(2, "w") is .Wait && r.take_assigned().len() == 2
+    assert r.tick_pause(t + 2 * SECOND_NS, 0) is .None
+    assert r.tick_pause(t + 3 * SECOND_NS, 0) is .Some(x) && x.pause_s == .Some(3.0) && x.recovery_timeout is .None
+    assert !r.pausing() && r.end() == "" && r.phase(2, "w") is .Ready { phase, at } && at == t + 3 * SECOND_NS && phase.rate_milli == 3000
+    assert r.stage_at(t + SECOND_NS) == "s2" && r.stage_at(t + 4 * SECOND_NS) == "s3"
+}
+
+test "search: a pause times out at its limit and a stop ends the search" {
+    let r = pause_run(false)
+    let t = 21 * SECOND_NS
+    let _ = r.decide(1, .Fail, t, StepMetrics {})
+    for s in 1..30u64 { assert r.tick_pause(t + s * SECOND_NS, 4) is .None }
+    assert r.tick_pause(t + 30 * SECOND_NS, 4) is .Some(x) && x.pause_s == .Some(30.0) && x.recovery_timeout == .Some(true)
+
+    let q = pause_run(false)
+    let _ = q.decide(1, .Fail, t, StepMetrics {})
+    assert q.stop_pause(t + 7 * SECOND_NS) is .Some(y) && y.pause_s == .Some(7.0) && q.end() == "stopped" && q.phase(2, "w") is .Over
+    let rep = q.report(2, t + 8 * SECOND_NS)
+    assert rep.end == "stopped" && rep.decisions.len() == 2 && rep.last_pass == .Some(2.0) && rep.first_fail == .Some(4.0) && rep.decisions[1].pause_s == .Some(7.0)
+}
+
+test "search: rooms keep a fixed pause" {
+    let r = pause_run(true)
+    let d = r.decide(1, .Fail, 21 * SECOND_NS, StepMetrics {})
+    assert !r.pausing() && d.pause_s == .Some(10.0) && r.phase(2, "w") is .Ready { phase: _, at } && at == 31 * SECOND_NS
+}
+
+test "search: a coordinated run takes stages from commands" {
+    let c = SearchConfig { from: 2000, to: 16_000, precision: 0.1, hold_max_s: 60, stages: 4 }
+    c.shares.insert("w", 1.0)
+    let r = SearchRun.new(move c, true)
+    r.stage(1, 4000, 70 * SECOND_NS)
+    r.stage(1, 9000, 90 * SECOND_NS)
+    r.stage(9, 9000, 90 * SECOND_NS)
+    assert r.take_assigned() == [SearchAssigned { stage: 1, rps: 4.0, at: 70 * SECOND_NS }] && r.current() == 1
+    r.finish()
+    assert r.phase(2, "w") is .Over && r.phase(1, "w") is .Ready { .. }
+}

@@ -1,0 +1,131 @@
+/// JSON-значения движка: порядок ключей сохраняется, `Undefined` отличается от `Null`, числа — f64, как в JS.
+/// Порт internal/jsonv; сверяется корпусом testdata/golden.
+namespace loadgen
+
+pub enum Val {
+    Undefined
+    Null
+    Bool { value: bool }
+    Num { value: f64 }
+    Str { value: str }
+    List { items: Vec<Val> }
+    Obj { value: Obj }
+}
+
+/// Объект с порядком ключей; повторный ключ заменяет значение на месте.
+pub struct Obj {
+    pub keys: Vec<str> = [],
+    pub vals: Vec<Val> = [],
+}
+
+pub fn Obj.new() -> Obj { Obj {} }
+pub fn Obj.len(o: Obj) -> u64 { o.keys.len() }
+
+pub fn Obj.index(o: Obj, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+pub fn Obj.has(o: Obj, key: str) -> bool { o.index(key) is .Some(_) }
+
+pub fn Obj.get(o: Obj, key: str) -> Option<view Val> {
+    if o.index(key) is .Some(i) { return .Some(o.vals[i]) }
+    .None
+}
+
+pub fn Obj.set(mut o: Obj, key: str, move v: Val) {
+    if o.index(key) is .Some(i) {
+        o.vals[i] = move v
+        return
+    }
+    o.keys.push(key.clone())
+    o.vals.push(move v)
+}
+
+pub fn Val.str(s: str) -> Val { Val.Str { value: s.clone() } }
+pub fn Val.num(n: f64) -> Val { Val.Num { value: n } }
+pub fn Val.boolean(b: bool) -> Val { Val.Bool { value: b } }
+pub fn Val.object(move o: Obj) -> Val { Val.Obj { value: move o } }
+
+pub fn Val.is_undefined(v: Val) -> bool { v is .Undefined }
+/// `null` или нет значения.
+pub fn Val.is_absent(v: Val) -> bool { v is .Undefined | .Null }
+pub fn Val.is_container(v: Val) -> bool { v is .List { .. } | .Obj { .. } }
+
+pub fn Val.as_str(v: Val) -> Option<view str> { if v is .Str { value } { .Some(value) } else { .None } }
+pub fn Val.as_num(v: Val) -> Option<f64> { if v is .Num { value } { .Some(value) } else { .None } }
+pub fn Val.as_bool(v: Val) -> Option<bool> { if v is .Bool { value } { .Some(value) } else { .None } }
+pub fn Val.as_obj(v: Val) -> Option<view Obj> { if v is .Obj { value } { .Some(value) } else { .None } }
+pub fn Val.as_list(v: Val) -> Option<[Val]> { if v is .List { items } { .Some(items.view_of()) } else { .None } }
+
+/// Поле объекта; `None` и у не-объекта.
+pub fn Val.field(v: Val, key: str) -> Option<view Val> {
+    if v is .Obj { value } && value.index(key) is .Some(i) { return .Some(value.vals[i]) }
+    .None
+}
+
+pub fn Val.truthy(v: Val) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { value } => value
+        .Num { value } => value != 0.0 && value == value
+        .Str { value } => !value.is_empty()
+        .List { .. } | .Obj { .. } => true
+    }
+}
+
+/// `===` из JS: контейнеры не равны никогда.
+pub fn Val.strict_equal(a: Val, b: Val) -> bool {
+    match a {
+        .Undefined => b is .Undefined
+        .Null => b is .Null
+        .Bool { value } => b is .Bool { value: y } && value == y
+        .Num { value } => b is .Num { value: y } && value == y
+        .Str { value } => b is .Str { value: y } && value == y
+        .List { .. } | .Obj { .. } => false
+    }
+}
+
+/// Глубокое равенство; порядок ключей не важен.
+pub fn Val.equal(a: Val, b: Val) -> bool {
+    match a {
+        .List { items } => {
+            let .List { items: other } = b else { return false }
+            if items.len() != other.len() { return false }
+            for i in 0..items.len() { if !items[i].equal(other[i]) { return false } }
+            true
+        }
+        .Obj { value } => {
+            let .Obj { value: other } = b else { return false }
+            if value.len() != other.len() { return false }
+            for i in 0..value.len() {
+                let .Some(y) = other.get(value.keys[i]) else { return false }
+                if !value.vals[i].equal(y) { return false }
+            }
+            true
+        }
+        _ => a.strict_equal(b)
+    }
+}
+
+/// Копия, как `JSON.parse(JSON.stringify(v))`: `undefined` в списке становится `null`, в объекте пропадает.
+pub fn Val.json_clone(v: Val) -> Val {
+    match v {
+        .List { items } => {
+            let out: Vec<Val> = []
+            for x in items { out.push(if x.is_undefined() { Val.Null } else { x.json_clone() }) }
+            Val.List { items: move out }
+        }
+        .Obj { value } => {
+            let out = Obj.new()
+            for i in 0..value.len() {
+                if !value.vals[i].is_undefined() {
+                    out.keys.push(value.keys[i].clone())
+                    out.vals.push(value.vals[i].json_clone())
+                }
+            }
+            Val.object(move out)
+        }
+        _ => v.clone()
+    }
+}

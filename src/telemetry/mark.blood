@@ -1,0 +1,34 @@
+/// Отметки прогона и ступеней по сводке.
+namespace loadgen
+
+/// Span прогона и его ступеней. `stages` — начало и длительность ступеней от старта нагрузки, ns; `start` — unix ns.
+pub fn run_marks(s: Summary, stages: Vec<(u64, u64)>, start: u64, duration: u64, run_id: str, end: str) -> (OtlpMark, Vec<OtlpMark>) {
+    let attrs: Vec<OtlpAttr> = [
+        OtlpAttr.str("capacitylab.run.id", run_id), OtlpAttr.str("capacitylab.run.end", end),
+        OtlpAttr.int("capacitylab.requests", s.requests.to_i64()), OtlpAttr.float("capacitylab.failed_rate", s.failed_rate),
+        OtlpAttr.float("capacitylab.latency.p99_ms", s.latency_ms.p99),
+    ]
+    if s.search is .Some(x) {
+        attrs.push(OtlpAttr.str("capacitylab.search.end", x.end))
+        if x.last_pass is .Some(v) { attrs.push(OtlpAttr.float("capacitylab.search.last_pass_rps", v)) }
+        if x.first_fail is .Some(v) { attrs.push(OtlpAttr.float("capacitylab.search.first_fail_rps", v)) }
+    }
+    let error = if s.slo_stop is .Some(x) { "slo_stop: ${std.text.join(x.breached, ", ")}" } else { "" }
+    let marks: Vec<OtlpMark> = []
+    for i in 0..std.num.min(s.stages.len(), stages.len()) {
+        let st = s.stages[i]
+        // Ступень поиска, которой не было, или ступень без запросов.
+        if st.requests == 0 { continue }
+        let own: Vec<OtlpAttr> = [
+            OtlpAttr.str("capacitylab.stage", st.id), OtlpAttr.float("capacitylab.stage.start_rps", st.start_rps),
+            OtlpAttr.float("capacitylab.stage.target_rps", st.target_rps), OtlpAttr.int("capacitylab.requests", st.requests.to_i64()),
+            OtlpAttr.float("capacitylab.failed_rate", st.failed_rate), OtlpAttr.float("capacitylab.latency.p99_ms", st.latency_ms.p99),
+            OtlpAttr.boolean("capacitylab.stage.unreliable", st.unreliable),
+        ]
+        if st.adaptive_hold is .Some(h) { own.push(OtlpAttr.str("capacitylab.stage.end", h.end)) }
+        let from = start + stages[i].0
+        let broke = s.slo_stop is .Some(x) && x.stage_id == st.id
+        marks.push(OtlpMark { name: "stage ${st.id}", start: from, end: from + stages[i].1, attrs: move own, error: if broke { error.clone() } else { "" } })
+    }
+    (OtlpMark { name: "capacitylab run", start, end: start + duration, attrs: move attrs, error: move error }, move marks)
+}

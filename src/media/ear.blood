@@ -1,0 +1,51 @@
+/// Слух звонка: декодирует речь агента и отдаёт громкость каждых 20 мс. Перенос voiceDecoder из internal/media/voice.go.
+namespace loadgen
+
+const EAR_CHUNK: u64 = 960
+/// Тише этого — тишина.
+const EAR_FLOOR_DB: f64 = -120.0
+
+/// Рабочая память декодеров, одна на поток.
+pub struct EarDesk {
+    scratch: opus.OpusScratch,
+    pcm: Vec<i16>,
+}
+
+pub fn EarDesk.new() -> EarDesk { EarDesk { scratch: opus.OpusScratch.new(), pcm: Vec.filled(opus.OPUS_MAX_SAMPLES * 2, 0) } }
+
+pub struct VoiceEar {
+    /// Ноль или один: моно и стерео декодируют разные декодеры.
+    decoder: Vec<opus.OpusDecoder> = [],
+    channels: u64 = 0,
+    /// Сумма квадратов и число отсчётов неполного куска.
+    energy: f64 = 0.0,
+    have: u64 = 0,
+}
+
+/// Дописывает в `out` громкость, дБ, каждых полных 20 мс; испорченный пакет пропускается.
+pub fn VoiceEar.hear(mut e: VoiceEar, mut desk: EarDesk, packet: [u8], mut out: Vec<f64>) {
+    if packet.len == 0 { return }
+    let channels: u64 = if packet[0] & 4 != 0 { 2 } else { 1 }
+    if channels != e.channels {
+        e.channels = channels
+        e.decoder = [opus.OpusDecoder.new(channels)]
+        e.energy = 0.0
+        e.have = 0
+    }
+    let n = e.decoder[0].decode(mut desk.scratch, packet, mut desk.pcm[..]) ?? return
+    for i in 0..n {
+        let v = if channels == 2 { (desk.pcm[2 * i].to_i32() + desk.pcm[2 * i + 1].to_i32()) / 2 } else { desk.pcm[i].to_i32() }
+        e.energy += (v * v).to_f64()
+        e.have += 1
+        if e.have < EAR_CHUNK { continue }
+        out.push(ear_db(e.energy / EAR_CHUNK.to_f64()))
+        e.energy = 0.0
+        e.have = 0
+    }
+}
+
+priv fn ear_db(square: f64) -> f64 {
+    let rms = std.f64.sqrt(square) / 32768.0
+    if rms <= 0.0 { return EAR_FLOOR_DB }
+    std.f64.max(EAR_FLOOR_DB, 20.0 * std.f64.log10(rms))
+}

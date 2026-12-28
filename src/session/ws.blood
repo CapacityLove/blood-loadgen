@@ -1,0 +1,821 @@
+/// Одна сессия WebSocket: автомат без ввода-вывода. Драйвер открывает сокет, отдаёт байты, конец соединения, время и
+/// открытие барьеров, а исполняет действия из `out`. Спецификация не копируется в сессию, а приходит с каждым событием.
+namespace loadgen
+
+/// Значение повторяемого сообщения не вычислилось.
+pub const NO_VALUE: str = "a value of messages[].send did not resolve"
+pub const WS_HANDSHAKE_TIMEOUT: u64 = 60 * SECOND
+/// Собеседник, который перестал читать, не держит сессию вечно: если байты `Write` не ушли в сокет за этот срок,
+/// драйвер зовёт `closed`.
+pub const WS_WRITE_TIMEOUT: u64 = 10 * SECOND
+
+/// Что сессия получает от итерации.
+pub struct WsEnv {
+    pub values: Map<str, Val> = Map.new(),
+    /// Место в комнате; -1 — без комнаты: барьеры пропускаются, `seats` не действуют.
+    pub seat: i64 = -1,
+    /// Самый широкий порог reply_pXX шага: ход, который ждал дольше, — неотвеченный, даже если сессия кончилась раньше
+    /// его срока; 0 — порога нет.
+    pub reply_bound: u64 = 0,
+    /// Нужны действия живого учёта (`Opened`, `Sent`, `Reply`, `Unanswered`, `Abandoned`, `Received`).
+    pub observe: bool = false,
+    pub tape: Vec<Tape> = [],
+}
+
+@derive(Copy, Eq)
+priv enum WsPhase { Handshake, Open, Down, Finished }
+
+/// Чем открыть соединение ещё раз.
+priv struct WsDoor { call: NetCall, host: str, target: str, protocol: str }
+
+/// Ping, на которые ждут ответа, по времени отправки. Pong узнают по содержимому: чужой и повторный не считаются.
+pub struct PingClock { priv waits: Vec<(Vec<u8>, u64)> = [], pub lost: u64 = 0 }
+
+/// Ушёл ping; ждут не больше MAX_PINGS разом, старший тогда потерян.
+pub fn PingClock.sent(mut p: PingClock, data: [u8], now: u64) {
+    if p.waits.len() >= MAX_PINGS { let _ = try p.waits.remove(0); p.lost += 1 }
+    p.waits.push((data.to_vec(), now))
+}
+
+/// Время туда-обратно, если это ответ на один из ping.
+pub fn PingClock.answered(mut p: PingClock, data: [u8], now: u64) -> Option<u64> {
+    let said = data.to_vec()
+    for i in 0..p.waits.len() {
+        if p.waits[i].0 != said { continue }
+        let took = now - p.waits[i].1
+        let _ = try p.waits.remove(i)
+        return .Some(took)
+    }
+    .None
+}
+
+/// Списывает ping, чей срок вышел; `true` — такие были.
+pub fn PingClock.expire(mut p: PingClock, timeout: u64, now: u64) -> bool {
+    let was = p.lost
+    while p.waits.len() > 0 && now >= p.waits[0].1 + timeout { let _ = try p.waits.remove(0); p.lost += 1 }
+    p.lost > was
+}
+
+pub struct WsSession {
+    pub result: WsResult,
+    priv env: WsEnv,
+    priv state: SessionState,
+    priv rng: std.rand.Rng,
+    priv started: u64,
+    priv phase: WsPhase = WsPhase.Handshake,
+    priv key: str = "",
+    priv head: Vec<u8> = [],
+    priv decoder: WsDecoder = WsDecoder {},
+    priv script: Script,
+    /// Срок рукопожатия.
+    priv timer: u64 = 0,
+    priv media_open: bool = false,
+    priv pings: PingClock = PingClock {},
+    /// Следующий ping, номер последнего и метка сессии в нём.
+    priv ping_at: u64 = std.u64.MAX,
+    priv ping_n: u32 = 0,
+    priv ping_mark: u32 = 0,
+    /// Сценарий пройден, закрытие послано и ждёт встречного кадра: когда это случилось.
+    priv parted: Option<u64> = .None,
+    /// Именованная сессия: открытие уже отвечено; сейчас её никто не ждёт; начало текущего шага; закрытие послано и ждёт встречного.
+    priv shared: bool = false,
+    priv resting: bool = false,
+    /// Итог шага отдан, но ещё не взят: дальше не читаем, чтобы он не смешался с концом сессии.
+    priv handed: bool = false,
+    priv turn_at: u64 = 0,
+    priv closing: bool = false,
+    priv back: Lookback = Lookback {},
+    /// Переподключение: дверь (пусто — его нет), с какого мига соединения нет, попыток подряд, начало попытки.
+    priv door: Vec<WsDoor> = [],
+    priv fell: Option<u64> = .None,
+    priv tries: u64 = 0,
+    priv tried_at: u64 = 0,
+    /// Идущий `onConnected`; пока он идёт или соединения нет, сценарий ждёт. Начат ли сценарий; просит ли он ход.
+    priv hello: Vec<Script> = [],
+    priv begun: bool = false,
+    priv owed: bool = false,
+    /// Вход Socket.IO; пусто — обычный сокет.
+    priv io: Vec<IoState> = [],
+}
+
+/// Значение Sec-WebSocket-Protocol; `None` — элемент не вычислился или не token.
+priv fn ws_subprotocol(spec: WsSpec, values: Map<str, Val>) -> Option<str> {
+    let parts: Vec<str> = []
+    for e in spec.subprotocol {
+        let text = e.clone()
+        if iteration_ref(e) {
+            let v = values.get_view_str(e) ?? return .None
+            text = if v is .Str { value } { value.clone() } else if v is .Num { value } { js_number(value) } else { "" }
+        }
+        if !http_token(text) { return .None }
+        parts.push(move text)
+    }
+    .Some(std.text.join(parts, ", "))
+}
+
+/// Начинает сессию. Без рукопожатия (`refused`) кончается сразу: проверяйте `finished`.
+/// Тело запроса `call` — JSON-список: элемент i — сообщение i; `seed` — засев масок и случайностей.
+pub fn WsSession.start(spec: WsSpec, move env: WsEnv, move call: NetCall, host: str, target: str, seed: u64, now: u64, mut out: Vec<SessionAct>) -> WsSession {
+    let script = Script.start(env.seat, env.reply_bound, env.observe, std.text.from_utf8_lossy(call.body.flat([])))
+    let state = SessionState { values: std.mem.take(mut env.values), tape: std.mem.take(mut env.tape) }
+    let s = WsSession { result: WsResult { step: spec.step.clone() }, env: move env, state: move state,
+        rng: std.rand.seeded(seed), started: now, script: move script, back: Lookback { most: spec.back_messages, age: spec.back_age } }
+    let .Some(protocol) = ws_subprotocol(spec, s.state.values) else {
+        s.refuse(0, .None, now)
+        out.push(.Close)
+        return s
+    }
+    let door = WsDoor { call: move call, host: host.clone(), target: target.clone(), protocol: move protocol }
+    if spec.io is .Some(io) { s.io = [IoState { auth: if io.auth { s.script.spare(spec.messages) } else { Val.Undefined } }] }
+    if s.approach(spec, door, now, mut out) {
+        if spec.again is .Some(_) || spec.io is .Some(_) { door.call.body = NetBody {}; s.door.push(move door) }
+        return s
+    }
+    s.refuse(0, .Some("websocket: duplicate header not allowed"), now)
+    out.push(.Close)
+    s
+}
+
+/// Открывает соединение и шлёт рукопожатие; `false` — среди заголовков есть чужие.
+fn WsSession.knock(mut s: WsSession, spec: WsSpec, door: WsDoor, now: u64, mut out: Vec<SessionAct>) -> bool {
+    let nonce: Vec<u8> = []
+    nonce.push_u64_be(s.rng.next())
+    nonce.push_u64_be(s.rng.next())
+    s.key = std.enc.base64_str(nonce, .Standard)
+    let .Some(request) = ws_handshake(door.host, door.target, s.key, door.protocol, door.call.headers, if spec.compress { WS_DEFLATE_OFFER } else { "" }) else { return false }
+    s.timer = now + WS_HANDSHAKE_TIMEOUT
+    s.phase = .Handshake
+    let call: view NetCall = door.call
+    out.push(.Open { call: NetCall { method: "GET", url: call.url.clone(), body: NetBody.of(move request), counted: call.counted, raw: true, sink: .Stream, peek: call.peek, limits: call.limits, proxy: call.proxy.clone(), certificate: call.certificate, queue_limit: if spec.send_queue > 0 { spec.send_queue } else { std.u64.MAX } } })
+    true
+}
+
+pub fn WsSession.finished(s: WsSession) -> bool { s.phase == .Finished }
+
+/// Когда звать `wake`; `None` — сессия кончилась.
+pub fn WsSession.wake_at(s: WsSession, spec: WsSpec) -> Option<u64> {
+    if s.finished() { return .None }
+    if s.closing || s.phase == .Handshake && s.fell is .None { return .Some(s.timer) }
+    let at = std.num.min<u64>(s.script.wake_at(), s.ping_at)
+    if s.io.len() > 0 && s.phase == .Open { at = std.num.min<u64>(at, s.io[0].quiet_at) }
+    if s.phase != .Open { return .Some(std.num.min<u64>(at, s.timer)) }
+    if s.hello.len() > 0 { at = std.num.min<u64>(at, s.hello[0].wake_at()) }
+    .Some(if s.pings.waits.len() > 0 { std.num.min<u64>(at, s.pings.waits[0].1 + spec.ping_timeout) } else { at })
+}
+
+fn WsSession.refuse(mut s: WsSession, status: u64, move err: Option<str>, now: u64) {
+    s.phase = .Finished
+    s.result.status = status
+    s.result.err = move err
+    s.result.end = END_REFUSED
+    s.result.session = now - s.started
+}
+
+/// Байты сокета.
+pub fn WsSession.receive(mut s: WsSession, spec: WsSpec, part: WsSpec, bytes: [u8], now: u64, mut out: Vec<SessionAct>) {
+    match s.phase {
+        .Finished | .Down => return
+        .Open => s.decoder.feed(bytes)
+        .Handshake => {
+            s.head.push_bytes(bytes)
+            match ws_read_head(s.head) {
+                .Incomplete => return
+                .Bad => {
+                    s.shut_out(spec, part, 0, "malformed HTTP response", now, mut out)
+                    return
+                }
+                .Ready { head } => {
+                    if s.fell is .None { for h in head.header { s.result.header.push(h.clone()) } }
+                    if !ws_upgraded(head, s.key) {
+                        s.shut_out(spec, part, head.status, "websocket: bad handshake", now, mut out)
+                        return
+                    }
+                    if spec.strict_protocol && s.wrong_protocol(spec, head.header) is .Some(why) {
+                        s.shut_out(spec, part, 0, why, now, mut out)
+                        s.result.mismatch = why
+                        return
+                    }
+                    if spec.compress && !s.agree(spec, part, ws_deflate_answer(head.header), now, mut out) { return }
+                    s.decoder.feed(s.head[head.len..s.head.len()])
+                    s.head = []
+                    s.opened(spec, part, now, mut out)
+                }
+            }
+        }
+    }
+    while !s.finished() && !s.handed {
+        match s.decoder.next() {
+            .More => return
+            .Pong { data } => { s.state.tape_beat(); if s.pings.answered(data, now) is .Some(took) { s.result.pings.push(took) } }
+            // После своего закрытия кадров не шлют.
+            .Ping { data } => if !s.closing { s.frame(http.WS_OPCODE_PONG, data, mut out) }
+            .Close { .. } if s.closing => s.finish(spec, part, END_DONE, true, now, mut out)
+            .Close { code, why } => {
+                s.state.tape_end("in", "close", "${if code == 0 { 1005u16 } else { code }}", why, [])
+                s.result.said = why.clone()
+                // Кадр без кода — 1005: так его называют и правила шага.
+                let seen = if code == 0 { 1005u16 } else { code }
+                s.result.closed = "r$seen"
+                if !spec.close_expect.contains(seen) && spec.again is .Some(r) && r.codes.contains(seen) {
+                    s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(code, ""), mut out)
+                    out.push(.Close)
+                    s.fall(spec, part, now, mut out)
+                    return
+                }
+                let echo: Vec<u8> = if code == 0 { [] } else { ws_close_payload(code, "") }
+                s.frame(http.WS_OPCODE_CLOSE, echo, mut out)
+                s.finish(spec, part, if spec.close_expect.contains(seen) { END_DONE } else { END_CLOSED_EARLY }, true, now, mut out)
+            }
+            .Bad { code, why } => {
+                s.result.closed = "s$code"
+                s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(code, why), mut out)
+                s.finish(spec, part, END_CLOSED_EARLY, true, now, mut out)
+            }
+            .Torn => {
+                s.result.closed = "s1007"
+                s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(1007, ""), mut out)
+                s.finish(spec, part, END_COMPRESSION, true, now, mut out)
+            }
+            .Message { text, data } => { s.result.body_in += data.len(); s.message(spec, part, text, data, now, mut out) }
+        }
+    }
+}
+
+/// Сервер выбрал не тот подпротокол: причина с обоими именами.
+priv fn WsSession.wrong_protocol(s: WsSession, spec: WsSpec, header: Vec<(str, str)>) -> Option<str> {
+    let asked = ws_subprotocol(spec, s.state.values) ?? ""
+    let chosen = ""
+    for h in header { if h.0.lower() == "sec-websocket-protocol" { chosen = h.1.clone() } }
+    if asked.split(", ").contains(chosen) { return .None }
+    .Some("websocket: the step speaks $asked, the server chose ${if chosen.is_empty() { "no subprotocol" } else { chosen }}")
+}
+
+/// Ответ сервера на предложение сжатия; `false` — читать такое не умеем, и сессии конец.
+priv fn WsSession.agree(mut s: WsSession, spec: WsSpec, part: WsSpec, said: WsDeflate, now: u64, mut out: Vec<SessionAct>) -> bool {
+    if said == .Agreed { s.decoder.deflate = true; s.result.pack.negotiated += 1; return true }
+    if said == .Refused { s.result.pack.refused += 1; return true }
+    if s.fell is .None { s.upgraded(now, mut out) }
+    s.phase = .Open
+    s.result.closed = "s1010"
+    s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(1010, ""), mut out)
+    s.finish(spec, part, END_EXTENSION, true, now, mut out)
+    false
+}
+
+/// Рукопожатие не удалось. У попытки переподключиться отказ сервера 4xx, кроме 408 и 429, — последний.
+fn WsSession.shut_out(mut s: WsSession, spec: WsSpec, part: WsSpec, status: u64, why: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.fell is .None {
+        s.refuse(status, .Some(why.clone()), now)
+        out.push(.Close)
+        return
+    }
+    if status >= 400 && status < 500 && status != 408 && status != 429 {
+        s.result.again.gave_up = 1
+        s.finish(spec, part, END_REFUSED, true, now, mut out)
+        s.result.status = status
+        return
+    }
+    out.push(.Close)
+    s.retry(spec, part, now, mut out)
+}
+
+/// Соединение оборвалось, а сессия умеет переподключаться.
+priv fn WsSession.fall(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.result.lost.push(std.mem.replace<str>(mut s.result.closed, ""))
+    // Обрыв внутри `onConnected` — та же серия.
+    if s.fell is .None { s.result.again.drops += 1; s.fell = .Some(now) }
+    s.pings.waits = []
+    s.ping_at = std.u64.MAX
+    if s.hello.len() > 0 {
+        let h = take_at(mut s.hello, 0)
+        let _ = h.cut(spec.hellos, [], mut out)
+        s.script.absorb(std.mem.take(mut h.talk))
+    }
+    if s.script.cut(part.messages, spec.answers, mut out) { s.owed = true }
+    s.retry(spec, part, now, mut out)
+}
+
+/// Ждёт следующей попытки или сдаётся.
+priv fn WsSession.retry(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    let .Some(r) = spec.again else { return }
+    s.head = []
+    s.decoder = WsDecoder {}
+    if s.tries >= r.most {
+        s.result.again.gave_up = 1
+        s.finish(spec, part, END_RECONNECT, true, now, mut out)
+        return
+    }
+    s.tries += 1
+    s.phase = .Down
+    s.timer = now + r.pause(s.tries, (s.rng.next() >> 11).to_f64() / 9_007_199_254_740_992.0)
+}
+
+/// Соединение есть и `onConnected` пройден: сценарий идёт с того места, где стоял.
+priv fn WsSession.ready(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.fell is .Some(at) {
+        s.result.again.restored += 1
+        s.result.again.downtime.push(now - at)
+        s.fell = .None
+        s.tries = 0
+    }
+    if s.begun && !s.owed { return }
+    s.begun = true
+    s.owed = false
+    s.enter(spec, part, now, mut out)
+}
+
+/// Сценарий просит хода: сейчас или когда соединение снова готово.
+priv fn WsSession.go(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Open && s.hello.len() == 0 { s.enter(spec, part, now, mut out); return }
+    s.owed = true
+    s.script.rest()
+}
+
+/// Ведёт `onConnected` до ожидания или конца.
+priv fn WsSession.greet(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    while true {
+        match s.hello[0].next(spec.hellos, mut s.state, mut s.rng, now, mut out) {
+            .Send { value } => {
+                if spec.io is .Some(io) { s.hello[0].ticket = s.emit(spec, io, value, spec.hellos[s.hello[0].item].ack, mut out) }
+                else if !s.write(spec, value, mut out) {
+                    s.hello[0].give_up()
+                    s.leave(spec, part, END_ENCODE, now, mut out)
+                    return
+                }
+                if !s.hello[0].sent(spec.hellos, now, mut out) { return }
+            }
+            .Raw { data } => {
+                s.data(spec, http.WS_OPCODE_BINARY, data, mut out)
+                if !s.hello[0].sent(spec.hellos, now, mut out) { return }
+            }
+            .Wait => return
+            .End { why } => {
+                if why == END_ENCODE { s.result.encode_fail = NO_VALUE.clone() }
+                s.leave(spec, part, why, now, mut out)
+                return
+            }
+            .HalfClose | .Cancel | .Done => break
+        }
+    }
+    let h = take_at(mut s.hello, 0)
+    s.script.absorb(std.mem.take(mut h.talk))
+    s.ready(spec, part, now, mut out)
+}
+
+priv fn WsSession.upgraded(mut s: WsSession, now: u64, mut out: Vec<SessionAct>) {
+    s.result.status = 101
+    s.result.connect = now - s.started
+    s.result.upgraded = true
+    if s.env.observe { out.push(.Opened) }
+}
+
+priv fn WsSession.opened(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.phase = .Open
+    if s.fell is .None { s.upgraded(now, mut out) } else { s.result.again.connects.push(now - s.tried_at) }
+    s.script.start_beat(spec.heartbeat_every, now)
+    if spec.ping_every > 0 {
+        // Первый — в случайный миг первого периода: иначе тысячи сессий шлют их разом.
+        s.ping_at = now + 1 + s.rng.below(spec.ping_every)
+        s.ping_mark = (s.rng.next() >> 32).to_u32()
+    }
+    if s.io.len() > 0 { s.io_opened(spec, now, mut out) } else { s.settle(spec, part, now, mut out) }
+}
+
+/// Войдя, сессия здоровается (`onConnected`) и берётся за сценарий.
+fn WsSession.settle(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if spec.hellos.is_empty() { s.ready(spec, part, now, mut out); return }
+    s.hello = [Script.start(s.env.seat, s.env.reply_bound, s.env.observe, "")]
+    s.greet(spec, part, now, mut out)
+}
+
+/// Соединение не открылось, закрылось или запись не удалась; `why` — причина для отчёта, если апгрейда ещё не было.
+pub fn WsSession.closed(mut s: WsSession, spec: WsSpec, part: WsSpec, why: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Handshake { s.shut_out(spec, part, 0, why, now, mut out); return }
+    if s.phase == .Open && s.closing {
+        s.finish(spec, part, END_DONE, true, now, mut out)
+        return
+    }
+    if s.phase == .Open {
+        s.result.closed = "r1006"
+        if spec.again is .Some(r) && r.broken { s.fall(spec, part, now, mut out); return }
+        s.finish(spec, part, END_CLOSED_EARLY, true, now, mut out)
+    }
+}
+
+/// Цель не читает, и очередь отправки полна. Закрытие в неё тоже не поместится.
+pub fn WsSession.backlog(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Open { s.finish(spec, part, END_BACKLOG, true, now, mut out) }
+}
+
+/// Прогон остановлен или комната отменена. `upgraded == false` — сессии не было, учитывать нечего.
+pub fn WsSession.cancel(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Open {
+        if !s.closing { s.bye(spec, mut out) }
+        s.finish(spec, part, END_ABORTED, false, now, mut out)
+    } else if s.fell is .Some(_) && s.phase != .Finished {
+        s.finish(spec, part, END_ABORTED, false, now, mut out)
+    } else if s.phase == .Handshake {
+        s.phase = .Finished
+        s.result.end = END_ABORTED
+        s.result.session = now - s.started
+        out.push(.Close)
+    }
+}
+
+pub fn WsSession.barrier_opened(mut s: WsSession, spec: WsSpec, part: WsSpec, name: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished || !s.begun || !s.script.passed(part.messages, name) { return }
+    s.go(spec, part, now, mut out)
+}
+
+/// Шаг на открытой сессии: свои сообщения и значения, а настройки, переменные и счётчики — сессии.
+pub fn WsSession.resume(mut s: WsSession, spec: WsSpec, part: WsSpec, move values: Map<str, Val>, body: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Open { return }
+    for e in values.entries() { s.state.values.insert(e.0.clone(), e.1.clone()) }
+    s.script.load(body)
+    s.result.step = part.step.clone()
+    s.resting = false
+    s.turn_at = now
+    s.enter(spec, part, now, mut out)
+}
+
+/// Шаг закрывает сессию и ждёт встречного кадра не дольше `wait`.
+pub fn WsSession.shut(mut s: WsSession, spec: WsSpec, wait: u64, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Open { return }
+    s.bye(spec, mut out)
+    s.resting = false
+    s.closing = true
+    s.timer = now + wait
+}
+
+/// Итерация кончилась, а сессию никто не закрыл.
+pub fn WsSession.forget(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Open { return }
+    s.result.named.forgotten = 1
+    s.resting = false
+    if !s.closing { s.bye(spec, mut out) }
+    s.finish(spec, part, END_DONE, false, now, mut out)
+}
+
+/// Шаг кончил свой сценарий, сессия живёт дальше.
+priv fn WsSession.part_over(mut s: WsSession, part: WsSpec, end: str, mut out: Vec<SessionAct>) {
+    s.script.abandon(part.messages, mut out)
+    s.resting = true
+    s.handed = true
+    out.push(.Part { end: end.clone() })
+}
+
+/// Итог шага, после которого сессия живёт: открытие или работа на открытой.
+pub fn WsSession.take_part(mut s: WsSession, spec: WsSpec, end: str, now: u64) -> WsResult {
+    s.count()
+    let next = WsResult { step: spec.step.clone(), status: 101, connect: s.result.connect, upgraded: true, part: .Ended }
+    let r = std.mem.replace<WsResult>(mut s.result, move next)
+    r.part = if s.shared { SessionPart.Used } else { SessionPart.Opened }
+    r.named.opened = if s.shared { 0 } else { 1 }
+    r.end = end.clone()
+    r.status = if end == END_DONE { 101 } else { 0 }
+    r.session = now - s.turn_at
+    r.captured = s.state.vars.clone()
+    s.shared = true
+    s.handed = false
+    r
+}
+
+/// Счёт сценария и просмотра назад — в итог.
+priv fn WsSession.count(mut s: WsSession) {
+    let Talk { replies, moves, unanswered, skipped, marks, repeats } = std.mem.take(mut s.script.talk)
+    s.result.replies = replies
+    s.result.moves = moves
+    s.result.marks = marks
+    s.result.repeats = repeats
+    s.result.answer_unanswered = unanswered
+    if s.io.len() > 0 { s.result.io.ack_missing = unanswered }
+    s.result.answer_skipped = skipped
+    s.result.named.hits = std.mem.replace<u64>(mut s.back.hits, 0)
+    s.result.named.evicted = std.mem.replace<u64>(mut s.back.evicted, 0)
+}
+
+/// Медиа сессии сорвалось: сессии конец.
+pub fn WsSession.media_failed(mut s: WsSession, spec: WsSpec, part: WsSpec, why: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Open { return }
+    s.result.media_fail = why.clone()
+    s.bye(spec, mut out)
+    s.finish(spec, part, END_MEDIA, false, now, mut out)
+}
+
+/// Путь токена: литералы и значения уровня итерации; `""` — значение не вычислилось.
+priv fn WsSession.media_path(s: WsSession, m: MediaSpec) -> str {
+    let out = ""
+    for part in m.token_path {
+        if !iteration_ref(part) { out.push(part); continue }
+        match s.state.lookup_ref(part) ?? return "" {
+            .Str { value } => push_path_escaped(mut out, value)
+            .Num { value } => out.push(js_number(value))
+            _ => return ""
+        }
+    }
+    out
+}
+
+/// Время пришло; лишний вызов безвреден.
+pub fn WsSession.wake(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Handshake && now >= s.timer { s.shut_out(spec, part, 0, "i/o timeout", now, mut out) }
+    if s.phase == .Down && now >= s.timer && s.door.len() > 0 {
+        s.result.again.attempts += 1
+        s.tried_at = now
+        let door = take_at(mut s.door, 0)
+        s.door.push(move door)
+        s.io_again(spec, now, mut out)
+    }
+    if s.phase == .Finished || s.phase == .Handshake && s.fell is .None { return }
+    if s.phase != .Open { s.watch(spec, part, now, mut out); return }
+    if s.closing {
+        if now >= s.timer { s.finish(spec, part, if s.parted is .Some(_) { END_DONE } else { END_TIMEOUT }, false, now, mut out) }
+        return
+    }
+    if s.io.len() > 0 && now >= s.io[0].quiet_at { s.leave(spec, part, END_TIMEOUT, now, mut out); return }
+    while s.script.ripe(now) is .Some(say) { s.say(spec, say, now, mut out) }
+    if s.script.beats(spec.heartbeat_every, now) { s.heartbeat(spec, mut out) }
+    if s.pings.expire(spec.ping_timeout, now) && spec.ping_close {
+        s.leave(spec, part, END_PONG, now, mut out)
+        return
+    }
+    if now >= s.ping_at { s.ping(spec, now, mut out) }
+    if s.hello.len() > 0 && s.hello[0].timed_out(spec.hellos, now) is .End { why } { s.state.tape_late(s.hello[0].miss(spec.hellos, s.state, Frame {})); s.leave(spec, part, why, now, mut out); return }
+    s.watch(spec, part, now, mut out)
+}
+
+/// Ещё одна попытка той же дверью.
+priv fn WsSession.io_again(mut s: WsSession, spec: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    let door = take_at(mut s.door, 0)
+    let _ = s.approach(spec, door, now, mut out)
+    s.door.push(move door)
+}
+
+/// Сроки сценария: они идут и без соединения.
+priv fn WsSession.watch(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    match s.script.timed_out(part.messages, now) {
+        .Stay => {}
+        .Go => s.go(spec, part, now, mut out)
+        .End { why } => {
+            if why == END_TIMEOUT && s.state.tape.len() > 0 { s.state.tape_late(s.script.miss(part.messages, s.state, Frame {})) }
+            if s.shared { s.part_over(part, why, mut out) } else { s.leave(spec, part, why, now, mut out) }
+        }
+    }
+}
+
+/// Ping: номер и метка сессии. Пропущенные периоды не догоняет.
+priv fn WsSession.ping(mut s: WsSession, spec: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    let data: Vec<u8> = []
+    data.push_u32_be(s.ping_n)
+    data.push_u32_be(s.ping_mark)
+    s.ping_n += 1
+    s.frame(http.WS_OPCODE_PING, data, mut out)
+    s.pings.sent(data, now)
+    while s.ping_at <= now { s.ping_at += spec.ping_every }
+}
+
+priv fn WsSession.heartbeat(mut s: WsSession, spec: WsSpec, mut out: Vec<SessionAct>) {
+    if spec.heartbeat_value.is_absent() {
+        s.state.tape_hush(true)
+        s.data(spec, http.WS_OPCODE_TEXT, spec.heartbeat_send, mut out)
+    } else {
+        let .Some(v) = s.state.render(spec.heartbeat_value, Frame {}) else { return }
+        let .Some(drawn) = draw_randoms(v, mut s.rng) else { return }
+        s.state.tape_hush(true)
+        let _ = s.write(spec, drawn, mut out)
+    }
+    // Не закодировалось — метка не достаётся следующему настоящему сообщению.
+    s.state.tape_hush(false)
+}
+
+/// Обычное закрытие с нашей стороны.
+priv fn WsSession.bye(mut s: WsSession, spec: WsSpec, mut out: Vec<SessionAct>) {
+    if spec.io is .Some(io) { s.io_bye(spec, io, mut out) }
+    s.result.closed = "s${spec.close_code}"
+    s.state.tape_end("out", "close", "${spec.close_code}", spec.close_reason, [])
+    s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(spec.close_code, spec.close_reason), mut out)
+}
+
+priv fn WsSession.frame(mut s: WsSession, opcode: u8, payload: [u8], mut out: Vec<SessionAct>) {
+    if opcode == http.WS_OPCODE_TEXT || opcode == http.WS_OPCODE_BINARY { s.result.body_out += payload.len() }
+    if opcode == http.WS_OPCODE_PING || opcode == http.WS_OPCODE_PONG { s.state.tape_beat() }
+    out.push(.Write { bytes: ws_client_frame(opcode, payload, mut s.rng), end: false })
+}
+
+/// Сообщение: со сжатием, если оно согласовано и сообщение не короче порога.
+fn WsSession.data(mut s: WsSession, spec: WsSpec, opcode: u8, payload: [u8], mut out: Vec<SessionAct>) {
+    if s.state.tape.len() > 0 {
+        // Пакеты 2 и 3 — ping и pong самого Socket.IO.
+        if spec.io is .Some(_) && payload.len() > 0 && (payload[0] == '2' || payload[0] == '3') { s.state.tape_beat() } else { s.state.tape_out(opcode == http.WS_OPCODE_TEXT, payload) }
+    }
+    if !s.decoder.deflate { s.frame(opcode, payload, mut out); return }
+    s.result.pack.sent_raw += payload.len()
+    if payload.len() < spec.compress_min {
+        s.result.pack.sent_wire += payload.len()
+        s.frame(opcode, payload, mut out)
+        return
+    }
+    let packed = ws_packed(payload)
+    s.result.pack.sent_wire += packed.len()
+    s.result.body_out += payload.len()
+    out.push(.Write { bytes: ws_packed_frame(opcode, packed, mut s.rng), end: false })
+}
+
+/// Отправляет значение: при кодеке — кадром protobuf, иначе строка — как есть, прочее — JSON. false — не закодировалось,
+/// причина — в `encode_fail`.
+priv fn WsSession.write(mut s: WsSession, spec: WsSpec, v: Val, mut out: Vec<SessionAct>) -> bool {
+    if spec.codec is .Some(codec) {
+        let bytes = codec.encode(codec.send, v) catch { e => {
+            s.result.encode_fail = e.detail
+            return false
+        } }
+        s.state.tape_shown(v)
+        s.data(spec, http.WS_OPCODE_BINARY, bytes, mut out)
+    } else if v is .Str { value } {
+        s.data(spec, http.WS_OPCODE_TEXT, value, mut out)
+    } else {
+        s.data(spec, http.WS_OPCODE_TEXT, v.json(), mut out)
+    }
+    true
+}
+
+/// Сценарий сам кончает сессию: собеседнику уходит обычное закрытие.
+fn WsSession.leave(mut s: WsSession, spec: WsSpec, part: WsSpec, end: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Open { s.finish(spec, part, end, true, now, mut out); return }
+    s.bye(spec, mut out)
+    if end == END_DONE && spec.close_wait > 0 {
+        s.closing = true
+        s.parted = .Some(now)
+        s.timer = now + spec.close_wait
+        return
+    }
+    s.finish(spec, part, end, true, now, mut out)
+}
+
+/// `target` — конец из-за цели или сценария: сообщение, которое ждёт ответа, тогда неотвеченный ход.
+priv fn WsSession.finish(mut s: WsSession, spec: WsSpec, part: WsSpec, end: str, target: bool, now: u64, mut out: Vec<SessionAct>) {
+    if s.hello.len() > 0 {
+        let h = take_at(mut s.hello, 0)
+        h.close(spec.hellos, [], target, now, mut out)
+        s.script.absorb(std.mem.take(mut h.talk))
+    }
+    s.script.close(part.messages, spec.answers, target, now, mut out)
+    s.back.trim(now)
+    s.count()
+    if s.resting && (end == END_CLOSED_EARLY || end == END_BACKLOG || end == END_PONG) { s.result.named.dropped_idle = 1 }
+    let _ = s.pings.expire(spec.ping_timeout, now)
+    s.result.ping_lost = s.pings.lost
+    s.result.ping_bound = spec.ping_timeout
+    s.result.captured = std.mem.take(mut s.state.vars)
+    s.phase = .Finished
+    s.result.end = end.clone()
+    // Апгрейд был, а ответа сессии нет: статус 0, причину называет end.
+    if end != END_DONE { s.result.status = 0 }
+    // Ожидание встречного закрытия — не время сессии.
+    s.result.session = (s.parted ?? now) - s.started
+    out.push(.Close)
+}
+
+/// Ведёт сценарий до первого ожидания.
+priv fn WsSession.enter(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    while true {
+        match s.script.next(part.messages, mut s.state, mut s.rng, now, mut out) {
+            .Send { value } => {
+                if spec.io is .Some(io) { s.script.ticket = s.emit(spec, io, value, part.messages[s.script.item].ack, mut out) }
+                else if !s.write(spec, value, mut out) {
+                    if s.shared { s.part_over(part, END_ENCODE, mut out); return }
+                    s.script.give_up()
+                    s.frame(http.WS_OPCODE_CLOSE, ws_close_payload(1000, ""), mut out)
+                    s.finish(spec, part, END_ENCODE, false, now, mut out)
+                    return
+                }
+                if !s.script.sent(part.messages, now, mut out) { return }
+            }
+            .Raw { data } => {
+                s.data(spec, http.WS_OPCODE_BINARY, data, mut out)
+                if !s.script.sent(part.messages, now, mut out) { return }
+            }
+            .Wait => {
+                let caught = s.script.catch_up(part.messages, mut s.back, s.state, now, mut out)
+                if s.failed_row(spec, part, now, mut out) { return }
+                if !caught && !s.recall(part, now) { return }
+            }
+            // Половину закрыть и отменить умеет только поток gRPC.
+            .HalfClose | .Cancel | .Done => break
+            .End { why } => {
+                if why == END_ENCODE { s.result.encode_fail = NO_VALUE.clone() }
+                if s.shared { s.part_over(part, why, mut out) } else { s.leave(spec, part, why, now, mut out) }
+                return
+            }
+        }
+    }
+    if spec.named.is_empty() { s.leave(spec, part, END_DONE, now, mut out) } else { s.part_over(part, END_DONE, mut out) }
+}
+
+/// Ряд сбора провалился: шагу или сессии конец.
+priv fn WsSession.failed_row(mut s: WsSession, spec: WsSpec, part: WsSpec, now: u64, mut out: Vec<SessionAct>) -> bool {
+    if s.script.fault.is_empty() { return false }
+    let why = s.script.fault.clone()
+    if s.shared { s.part_over(part, why, mut out) } else { s.leave(spec, part, why, now, mut out) }
+    true
+}
+
+/// Ожидаемое пришло раньше, чем его стали ждать.
+priv fn WsSession.recall(mut s: WsSession, part: WsSpec, now: u64) -> bool {
+    let .Some(want) = s.script.expects(part.messages) else { return false }
+    if !s.back.take(s.state, want, now) { return false }
+    s.script.found(part.messages)
+    true
+}
+
+priv fn decoded_frame(codec: ProtobufSchema, data: [u8]) -> Option<Frame> {
+    let doc = codec.decode(codec.receive, data) catch { ProtobufError { .. } => return .None }
+    .Some(Frame { docs: [move doc], decoded: true, raw: data.to_vec() })
+}
+
+priv fn WsSession.decode(mut s: WsSession, spec: WsSpec, text: bool, data: [u8]) -> Option<Frame> {
+    let .Some(codec) = spec.codec else {
+        if !text { return .Some(Frame { decoded: true, raw: data.to_vec() }) }
+        return .Some(Frame.of_text(std.text.from_utf8_lossy(data), spec.reads_json))
+    }
+    let doc = if text { .None } else { decoded_frame(codec, data) }
+    if doc is .None { s.result.undecoded += 1 }
+    doc
+}
+
+/// Входящее сообщение: capture, tally, ответы на измеряемые ответы и правила answer по порядку, потом — текущий элемент.
+priv fn WsSession.message(mut s: WsSession, spec: WsSpec, part: WsSpec, text: bool, data: [u8], now: u64, mut out: Vec<SessionAct>) {
+    if s.decoder.deflate {
+        s.result.pack.received_raw += data.len()
+        s.result.pack.received_wire += std.mem.replace<u64>(mut s.decoder.wire, 0)
+    }
+    let event: Option<Frame> = .None
+    if spec.io is .Some(io) {
+        // Служебный пакет пишется до ответа на него, событие — ниже, со своими аргументами.
+        if s.state.tape.len() > 0 {
+            if text && data.len() > 0 && (data[0] == '2' || data[0] == '3') { s.state.tape_beat() }
+            else if !text || data.len() < 2 || data[0] != '4' || !IO_EVENTS.any({ x => x == data[1] }) { s.state.tape_in(text, data) }
+        }
+        event = s.io_message(spec, part, io, text, data, now, mut out)
+        if event is .None {
+            // Начало события с вложениями: они придут следом своими кадрами.
+            if s.state.tape.len() > 0 && text && data.len() > 1 && data[0] == '4' && (data[1] == '5' || data[1] == '6') && s.io[0].left > 0 { s.state.tape_in(text, data) }
+            return
+        }
+    }
+    s.result.received += 1
+    if !text { s.result.binary += 1 }
+    if s.env.observe { out.push(.Received) }
+    let f = if move event is .Some(own) { own } else if s.decode(spec, text, data) is .Some(own) { own } else { s.state.tape_in(text, data); return }
+    for c in spec.captures { s.state.capture(c, f) }
+    let own = s.shared && !s.resting && !s.closing
+    if own { for c in part.captures { s.state.capture(c, f) } }
+    if s.state.tape.len() > 0 {
+        if spec.io is .None || text { s.state.tape_in(text, data, if f.decoded && f.docs.len() > 0 { f.docs[0].clone() } else { Val.Undefined }) }
+        s.judge(spec, part, f)
+    }
+    if spec.media is .Some(m) && !s.media_open && s.state.matches(spec.media_when, f) {
+        s.media_open = true
+        out.push(.Media { path: s.media_path(m) })
+    }
+    for t in spec.tallies { if s.state.matches(t.when, f) { count_tally(mut s.result.tally, t.name) } }
+    if own { for t in part.tallies { if s.state.matches(t.when, f) { count_tally(mut s.result.tally, t.name) } } }
+    if s.closing { return }
+    for e in spec.errors { if s.state.matches(e, f) { s.leave(spec, part, END_ERROR, now, mut out); return } }
+    for say in s.script.hear(spec.answers, s.state, f, mut s.rng, now, mut out) { s.say(spec, say, now, mut out) }
+    let heard = s.script.heard
+    if s.hello.len() > 0 {
+        if s.hello[0].matched(spec.hellos, s.state, f, now, mut out) { s.greet(spec, part, now, mut out); return }
+        if !s.hello[0].fault.is_empty() { s.leave(spec, part, END_CHECK, now, mut out); return }
+    }
+    if !s.begun { return }
+    while true {
+        if s.script.matched(part.messages, s.state, f, now, mut out) { s.go(spec, part, now, mut out); return }
+        if s.failed_row(spec, part, now, mut out) || heard || s.script.took { return }
+        // Мягкое ожидание уступило: сообщение примеряют и к следующему ожиданию.
+        if !s.script.gave_way(part.messages) { break }
+        s.go(spec, part, now, mut out)
+        if s.owed || s.phase != .Open || s.resting || s.script.expects(part.messages) is .None { break }
+    }
+    s.back.keep(move f, data.len(), now)
+}
+
+/// Переписка: чему подошло сообщение, а если ничему — почему.
+priv fn WsSession.judge(mut s: WsSession, spec: WsSpec, part: WsSpec, f: Frame) {
+    if spec.errors.any(|e| s.state.matches(e, f)) { s.state.tape_mark("error", .None); return }
+    if s.hello.len() > 0 { s.state.judge(s.hello[0], spec.hellos, spec.answers, f); return }
+    if s.begun { s.state.judge(s.script, part.messages, spec.answers, f) } else { s.state.judge(s.script, [], spec.answers, f) }
+}
+
+/// Отправляет ответ; узлы `$random` — сейчас.
+priv fn WsSession.say(mut s: WsSession, spec: WsSpec, say: ScriptSay, now: u64, mut out: Vec<SessionAct>) {
+    if say.value is .Undefined {
+        s.data(spec, http.WS_OPCODE_TEXT, spec.answers[say.answer].send, mut out)
+        return
+    }
+    let ok = false
+    if s.script.may_answer() && draw_randoms(say.value, mut s.rng) is .Some(v) {
+        if spec.io is .Some(io) { s.script.ticket = s.emit(spec, io, v, spec.answers[say.answer].ack, mut out); ok = true } else { ok = s.write(spec, v, mut out) }
+    }
+    s.script.said(spec.answers, say.answer, ok, now, mut out)
+}

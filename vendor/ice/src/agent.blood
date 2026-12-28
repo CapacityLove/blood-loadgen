@@ -1,0 +1,1252 @@
+/// ICE agent (RFC 8445, 8838, 7675, 6544) without I/O: bytes and time in, `IceAction` out.
+///
+/// Call order: `new`, `add_socket`, `add_server`, `gather_done`; `set_remote` and `add_remote` as signaling arrives.
+/// After every call the driver drains actions with `take`, and calls `tick` by the time `next_at` gives.
+/// Data bypasses the queue: `send_media` and `datagram` do not allocate.
+namespace ice
+
+/// 8 checks of a pair 200 ms apart, then it fails, as in pion.
+const ICE_TRIES: u32 = 8
+/// How long to wait for the answer to a check.
+const ICE_CHECK_LIFE: u64 = 4 * ICE_SEC
+/// Type preference 100, one address per socket.
+const ICE_SRFLX_PRIORITY: u32 = 0x64ff_ffff
+const ICE_MAX_REMOTES: u64 = 64
+const ICE_MAX_PAIRS: u64 = 200
+const ICE_MAX_CHECKS: u64 = 512
+const ICE_MAX_HELD: u64 = 8
+const ICE_MAX_STREAM: u64 = 1_048_576
+
+/// Default timings match pion/ice v4.
+pub struct IceConfig {
+    pub controlling: bool,
+    /// TURN only: neither local addresses nor direct connections.
+    pub relay_only: bool = false,
+    /// Connect to the peer's TCP candidates.
+    pub tcp: bool = true,
+    /// Raise `Ask` for every peer IP; `false` allows everything.
+    pub ask: bool = true,
+    /// This much silence until `Disconnected`.
+    pub disconnected_ns: u64 = 5_000_000_000,
+    /// This much more until `Failed`. Connecting takes no longer than the sum of the two.
+    pub failed_ns: u64 = 25_000_000_000,
+    pub keepalive_ns: u64 = 2_000_000_000,
+    /// Between repeated checks of one pair.
+    pub check_ns: u64 = 200_000_000,
+    /// Between first checks of different pairs.
+    pub pace_ns: u64 = 20_000_000,
+    /// How long the controlling side waits for a better pair before nominating one of this kind.
+    pub srflx_wait_ns: u64 = 500_000_000,
+    pub prflx_wait_ns: u64 = 1_000_000_000,
+    pub relay_wait_ns: u64 = 2_000_000_000,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IceRemoteSet {
+    Bad,
+    /// The same ufrag and password as already set.
+    Same,
+    Started,
+    /// The peer changed its ufrag: the agent has restarted; its own `ufrag` and `pwd` are new too and must go into the answer.
+    Restarted,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IceAdd {
+    Bad,
+    /// End of candidates, a name instead of an address, a foreign ufrag, an unsupported transport, a denied address or a duplicate.
+    Ignored,
+    Added,
+}
+
+/// What the packet contained.
+@derive(Copy, std.Eq, std.Show)
+pub enum IceInput {
+    /// Foreign or malformed: the packet is dropped.
+    Dropped,
+    /// A control packet, handled by the agent.
+    Taken,
+    /// DTLS or SRTP from the peer: bytes `[from, to)` of the same packet.
+    Media { from: u64, to: u64 },
+}
+
+/// Where to send data. `framed` means send the contents of `out`; otherwise send the data itself as is.
+@derive(Copy, std.Eq)
+pub struct IceSend {
+    pub route: IceRoute,
+    pub framed: bool,
+}
+
+/// What a local candidate sends through.
+@derive(Copy, std.Eq)
+enum IceBase {
+    Gone,
+    Udp { sock: u32 },
+    Relay { turn: u64 },
+    Tcp { conn: u32 },
+}
+
+@derive(Copy)
+struct IceLocal {
+    base: IceBase,
+    addr: std.sys.SocketAddr,
+    kind: IceType,
+    priority: u32,
+    group: u32,
+}
+
+@derive(Copy)
+struct IceRemote {
+    addr: std.sys.SocketAddr,
+    stream: bool,
+    kind: IceType,
+    priority: u32,
+    group: u32,
+    /// The address is allowed and its pairs are created.
+    ready: bool = false,
+}
+
+/// `Frozen` is checked after every `Waiting`: a similar pair is already being checked.
+@derive(Copy, std.Eq)
+enum IcePairState { Frozen, Waiting, InProgress, Succeeded, Failed }
+
+@derive(Copy)
+struct IcePair {
+    local: u64,
+    remote: u64,
+    state: IcePairState,
+    tries: u32 = 0,
+    at: u64 = 0,
+    rtt: u64 = 0,
+    /// The peer nominated the pair before our own check succeeded.
+    nominated: bool = false,
+}
+
+@derive(Copy)
+struct IceCheck {
+    id: [u8; 12],
+    pair: u64,
+    sent: u64,
+    use: bool,
+    controlling: bool,
+}
+
+/// The data path. Survives an ICE restart until a new pair is selected.
+@derive(Copy)
+struct IcePath {
+    local: u64,
+    to: std.sys.SocketAddr,
+    /// `None` means the path is left over from the previous generation.
+    pair: Option<u64>,
+    heard: u64,
+    /// The peer's last valid answer: its consent to receive (RFC 7675).
+    consent: u64,
+    ping_at: u64,
+    rtt: u64,
+}
+
+@derive(Copy, std.Eq)
+enum IceGate { Open, Asked, Shut }
+
+/// A request from an address that has not been approved yet.
+struct IceHeld {
+    local: u64,
+    from: std.sys.SocketAddr,
+    bytes: std.bytes.Bytes,
+}
+
+struct IceConn {
+    id: u32,
+    /// `None` means this is the peer's TCP candidate.
+    turn: Option<u64>,
+    local: u64,
+    to: std.sys.SocketAddr,
+    up: bool = false,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// A request to a STUN server.
+struct IceProbe {
+    sock: u32,
+    server: std.sys.SocketAddr,
+    id: [u8; 12],
+    at: u64,
+    wait: u64,
+    tries: u32 = 0,
+    done: bool = false,
+}
+
+@derive(Copy)
+struct IceSocket {
+    sock: u32,
+    addr: std.sys.SocketAddr,
+}
+
+/// The address our socket is seen under from outside: an srflx candidate.
+@derive(Copy)
+struct IceMapped {
+    addr: std.sys.SocketAddr,
+    base: std.sys.SocketAddr,
+    group: u32,
+}
+
+pub struct IceAgent {
+    priv cfg: IceConfig,
+    priv dice: IceDice,
+    priv ufrag: str,
+    priv pwd: str,
+    priv remote_ufrag: str = "",
+    priv remote_pwd: str = "",
+    priv controlling: bool,
+    priv tie: u64,
+    priv state: IceState = .New,
+    /// When `Checking` began.
+    priv since: u64,
+    /// When the peer's credentials became known: waiting for a better pair counts from here.
+    priv ready_at: u64 = 0,
+    priv pace_at: u64 = 0,
+    priv sockets: Vec<IceSocket> = [],
+    priv locals: Vec<IceLocal> = [],
+    priv mapped: Vec<IceMapped> = [],
+    priv remotes: Vec<IceRemote> = [],
+    priv pairs: Vec<IcePair> = [],
+    priv checks: Vec<IceCheck> = [],
+    priv nominee: Option<u64> = .None,
+    priv path: Option<IcePath> = .None,
+    priv gates: Vec<(std.sys.IpAddr, IceGate)> = [],
+    priv held: Vec<IceHeld> = [],
+    priv turns: Vec<TurnClient> = [],
+    priv probes: Vec<IceProbe> = [],
+    priv conns: Vec<IceConn> = [],
+    priv next_conn: u32 = 1,
+    priv sealed: bool = false,
+    priv gathered: bool = false,
+    priv queue: std.VecDeque<IceAction> = std.VecDeque.new<IceAction>(),
+    priv timer: u64 = ICE_NEVER,
+}
+
+/// New agent. `seed` is 32 random bytes from the OS, unique per call: the ufrag, password and transaction IDs derive from it.
+pub fn IceAgent.new(move cfg: IceConfig, seed: [u8; 32], now: u64) -> IceAgent {
+    let dice = IceDice { seed }
+    let ufrag = dice.text(16)
+    let pwd = dice.text(32)
+    let tie = dice.number()
+    let controlling = cfg.controlling
+    IceAgent { cfg, dice, ufrag, pwd, controlling, tie, since: now }
+}
+
+/// Local ufrag for the SDP.
+pub fn IceAgent.ufrag(a: IceAgent) -> str { a.ufrag.clone() }
+
+/// Local password for the SDP.
+pub fn IceAgent.pwd(a: IceAgent) -> str { a.pwd.clone() }
+
+pub fn IceAgent.state(a: IceAgent) -> IceState { a.state }
+
+/// Whether this side is controlling now: a role conflict may have changed it.
+pub fn IceAgent.is_controlling(a: IceAgent) -> bool { a.controlling }
+
+/// Round-trip time of the selected pair from the last successful check, ns.
+pub fn IceAgent.rtt_ns(a: IceAgent) -> Option<u64> {
+    let .Some(p) = a.path else { return .None }
+    if p.rtt == 0 { .None } else { .Some(p.rtt) }
+}
+
+/// Whether data from this address is taken: the peer named it, or proved with a signed check that it is there.
+pub fn IceAgent.knows(a: IceAgent, addr: std.sys.SocketAddr) -> bool { a.find_remote(false, ice_plain(addr)) is .Some(i) && a.remotes[i].ready }
+
+/// Whether the selected path goes to this address and the peer has lately answered a check there.
+pub fn IceAgent.holds(a: IceAgent, addr: std.sys.SocketAddr, now: u64) -> bool {
+    a.path is .Some(p) && p.to == ice_plain(addr) && now - std.num.min(p.consent, now) < std.num.max(a.cfg.disconnected_ns, 2 * a.cfg.keepalive_ns)
+}
+
+/// The next action for the driver; `None` means nothing for now.
+pub fn IceAgent.take(mut a: IceAgent) -> Option<IceAction> { a.queue.pop_front() }
+
+/// `tick` is due no later than this moment; `u64.MAX` means it is not needed.
+pub fn IceAgent.next_at(a: IceAgent) -> u64 { a.timer }
+
+/// Adds a driver UDP socket. `addr` is its address as the peer sees it, not `0.0.0.0`. Add sockets before servers.
+pub fn IceAgent.add_socket(mut a: IceAgent, sock: u32, addr: std.sys.SocketAddr, now: u64) -> bool {
+    let own = ice_plain(addr)
+    if ice_blank(own) { return false }
+    a.sockets.push(IceSocket { sock, addr: own })
+    if !a.cfg.relay_only {
+        // Priorities of addresses on one machine must differ.
+        let pref = 65_535 - std.num.min(a.sockets.len() - 1, 1_000).to_u32()
+        a.add_local(IceBase.Udp { sock }, own, .Host, ice_priority(126, pref), .None, now)
+    }
+    a.plan()
+    true
+}
+
+/// Adds a server from `iceServers`: `addr` is the address for `url`, resolved by the driver and approved by the application.
+/// `false` means the server is unusable: STUN over TLS, TURN over DTLS, or no socket of the right address family.
+pub fn IceAgent.add_server(mut a: IceAgent, url: IceUrl, addr: std.sys.SocketAddr, user: str, pass: str, now: u64) -> bool {
+    let server = ice_plain(addr)
+    if ice_blank(server) || url.tls && !url.tcp { return false }
+    if !url.turn {
+        if url.tcp { return false }
+        // With local addresses hidden, srflx is not wanted either.
+        if a.cfg.relay_only { return true }
+        let any = false
+        for s in a.sockets {
+            if s.addr.is_v4() != server.is_v4() { continue }
+            any = true
+            a.probes.push(IceProbe { sock: s.sock, server, id: a.dice.id(), at: now, wait: TURN_RTO / 2 })
+        }
+        a.tick(now)
+        return any
+    }
+    let route = if url.tcp { IceRoute.Stream { conn: 0 } } else {
+        let .Some(sock) = a.socket_for(server) else { return false }
+        IceRoute.Datagram { sock, to: server }
+    }
+    let name = if url.tcp { url.host.clone() } else { "" }
+    a.turns.push(TurnClient { route, server, name, tls: url.tls, user: user.clone(), pass: pass.clone() })
+    a.allocate(a.turns.len() - 1, now)
+    a.plan()
+    true
+}
+
+/// No more sockets or servers will come: `Gathered` follows once the servers have answered.
+pub fn IceAgent.gather_done(mut a: IceAgent) {
+    a.sealed = true
+    a.check_gathered()
+}
+
+/// The peer's credentials from its SDP. `lite` means it has `a=ice-lite`, in which case we are controlling.
+pub fn IceAgent.set_remote(mut a: IceAgent, ufrag: str, pwd: str, lite: bool, now: u64) -> IceRemoteSet {
+    if ufrag.len() == 0 || pwd.len() == 0 || ufrag.len() > 256 || pwd.len() > 256 || a.state is .Closed { return .Bad }
+    if a.remote_ufrag == ufrag && a.remote_pwd == pwd { return .Same }
+    let again = a.remote_ufrag != ""
+    if again { a.restart(now) }
+    a.remote_ufrag = ufrag.clone()
+    a.remote_pwd = pwd.clone()
+    if lite { a.controlling = true }
+    a.ready_at = now
+    if a.state is .New {
+        a.since = now
+        a.set_state(.Checking)
+    }
+    a.tick(now)
+    if again { .Restarted } else { .Started }
+}
+
+/// ICE restart: new local `ufrag` and `pwd`, candidates are announced again, then `set_remote` is needed.
+/// Data uses the old pair until a new one is selected. If the peer sent new credentials, `set_remote` does this itself.
+pub fn IceAgent.restart(mut a: IceAgent, now: u64) {
+    if a.state is .Closed { return }
+    a.ufrag = a.dice.text(16)
+    a.pwd = a.dice.text(32)
+    a.remote_ufrag = ""
+    a.remote_pwd = ""
+    a.forget()
+    if a.path is .Some(p) {
+        let old = p
+        old.pair = .None
+        a.path = .Some(old)
+    }
+    let keep = if a.path is .Some(p) { p.local } else { ICE_NEVER }
+    for i in 0..a.locals.len() {
+        if i == keep { continue }
+        if a.locals[i].base is .Tcp { conn } {
+            a.hang(conn)
+            a.locals[i].base = .Gone
+        }
+    }
+    a.gathered = false
+    for i in 0..a.locals.len() { if !(a.locals[i].base is .Gone | .Tcp { .. }) { a.announce(i, .None) } }
+    for i in 0..a.mapped.len() {
+        let m = a.mapped[i]
+        a.say(m.addr, .Srflx, ICE_SRFLX_PRIORITY, m.group, .Some(m.base))
+    }
+    for t in 0..a.turns.len() { if a.turns[t].state is .Dead { a.allocate(t, now) } }
+    a.since = now
+    if !(a.state is .New) { a.set_state(.Checking) }
+    a.check_gathered()
+    a.plan()
+}
+
+/// A peer candidate: a `candidate:…` line; an empty one means end of candidates.
+pub fn IceAgent.add_remote(mut a: IceAgent, line: str, now: u64) -> IceAdd {
+    let text = line.trim()
+    if text == "" || text == "end-of-candidates" || text == "a=end-of-candidates" || text == "candidate:" { return .Ignored }
+    match (try IceCandidate.parse(text)) {
+        .Err(.Name) => .Ignored
+        .Err(.Malformed) => .Bad
+        .Ok(c) => a.add_candidate(c, now)
+    }
+}
+
+/// The same for an already parsed candidate.
+pub fn IceAgent.add_candidate(mut a: IceAgent, c: IceCandidate, now: u64) -> IceAdd {
+    if a.state is .Failed | .Closed || c.component != 1 || ice_blank(c.addr) { return .Ignored }
+    if c.ufrag != "" && a.remote_ufrag != "" && c.ufrag != a.remote_ufrag { return .Ignored }
+    // An active candidate itself connects to passive ones, and we have none.
+    let stream = c.tcp is .Passive
+    if !stream && !(c.tcp is .Udp) { return .Ignored }
+    if stream && (!a.cfg.tcp || a.cfg.relay_only) { return .Ignored }
+    let group = std.hash.crc32(c.foundation)
+    if a.find_remote(stream, c.addr) is .Some(i) {
+        // A signaled candidate is more accurate than one learned from a request (RFC 8838 §11.4).
+        if !(a.remotes[i].kind is .Prflx) { return .Ignored }
+        a.remotes[i].kind = c.kind
+        a.remotes[i].priority = c.priority
+        a.remotes[i].group = group
+        a.tick(now)
+        return .Added
+    }
+    if a.remotes.len() >= ICE_MAX_REMOTES { return .Ignored }
+    let gate = a.gate(c.addr.ip())
+    if gate is .Shut { return .Ignored }
+    a.remotes.push(IceRemote { addr: c.addr, stream, kind: c.kind, priority: c.priority, group })
+    if gate is .Open { a.open_remote(a.remotes.len() - 1, now) }
+    a.tick(now)
+    .Added
+}
+
+/// The answer to `Ask`. The agent sends nothing to a denied address.
+pub fn IceAgent.allow(mut a: IceAgent, ip: std.sys.IpAddr, ok: bool, now: u64) {
+    if a.state is .Closed { return }
+    for i in 0..a.gates.len() { if a.gates[i].0 == ip { a.gates[i].1 = if ok { .Open } else { .Shut } } }
+    if ok {
+        for i in 0..a.remotes.len() { if !a.remotes[i].ready && a.remotes[i].addr.ip() == ip { a.open_remote(i, now) } }
+    }
+    let held = std.mem.replace<Vec<IceHeld>>(mut a.held, [])
+    for h in move held {
+        if h.from.ip() != ip { a.held.push(move h) } else if ok { let _ = a.stun(h.local, h.from, h.bytes.view_of(), now) }
+    }
+    a.tick(now)
+}
+
+/// The connection from `Connect` is up (for TLS, after the handshake).
+pub fn IceAgent.conn_up(mut a: IceAgent, conn: u32, now: u64) {
+    let .Some(k) = a.find_conn(conn) else { return }
+    if a.conns[k].up { return }
+    a.conns[k].up = true
+    if a.conns[k].turn is .Some(t) { a.turns[t].start(mut a.dice, mut a.queue, now) }
+    a.tick(now)
+}
+
+/// The connection failed or was closed.
+pub fn IceAgent.conn_down(mut a: IceAgent, conn: u32, now: u64) {
+    let .Some(k) = a.find_conn(conn) else { return }
+    let turn = a.conns[k].turn
+    let local = a.conns[k].local
+    let _ = try a.conns.swap_remove(k)
+    if turn is .Some(t) {
+        a.turns[t].fail("connection lost")
+        a.turn_changed(t, true, now)
+    } else {
+        a.drop_local(local)
+    }
+    a.tick(now)
+}
+
+/// A datagram from socket `sock`. Peer data stays in `b`, nothing is copied.
+pub fn IceAgent.datagram(mut a: IceAgent, sock: u32, from: std.sys.SocketAddr, b: [u8], now: u64) -> IceInput {
+    let peer = ice_plain(from)
+    match ice_kind(b) {
+        .Media => if a.heard(.Udp { sock }, peer, now) { .Media { from: 0, to: b.len } } else { .Dropped }
+        .Other => .Dropped
+        _ => {
+            for t in 0..a.turns.len() {
+                if a.turns[t].route == (IceRoute.Datagram { sock, to: peer }) && !a.is_probe(b) { return a.from_server(t, b, now) }
+            }
+            if !(ice_kind(b) is .Stun) { return .Dropped }
+            if a.is_probe(b) { return a.probed(sock, peer, b, now) }
+            let .Some(local) = a.find_local(.Udp { sock }) else { return .Dropped }
+            a.stun(local, peer, b, now)
+        }
+    }
+}
+
+/// Bytes from a connection. Follow with `stream_next` for as long as it returns `true`.
+pub fn IceAgent.stream_in(mut a: IceAgent, conn: u32, b: [u8]) {
+    let .Some(k) = a.find_conn(conn) else { return }
+    a.conns[k].rx.push_bytes(b)
+}
+
+/// Parses the connection's next frame. `true` means `out` holds peer data, `false` means no complete frames are left.
+pub fn IceAgent.stream_next(mut a: IceAgent, conn: u32, mut out: std.bytes.Bytes, now: u64) -> bool {
+    while a.find_conn(conn) is .Some(k) {
+        let turn = a.conns[k].turn
+        let got = ice_frame(a.conns[k].rx.view_of(), turn.is_some())
+        let .Whole { from, to, next } = got else {
+            // A stream that lost its frame boundaries can no longer be read.
+            if got is .Broken || a.conns[k].rx.len() > ICE_MAX_STREAM {
+                a.queue.push_back(.Hangup { conn })
+                a.conn_down(conn, now)
+            }
+            break
+        }
+        out.clear()
+        out.push_bytes(a.conns[k].rx.view_range(from, to))
+        a.conns[k].rx.consume(next)
+        let local = a.conns[k].local
+        let peer = a.conns[k].to
+        let input: IceInput = if turn is .Some(t) { a.from_server(t, out.view_of(), now) } else {
+            match ice_kind(out.view_of()) {
+                .Media => if a.heard(.Tcp { conn }, peer, now) { .Media { from: 0, to: out.len() } } else { .Dropped }
+                .Stun => a.stun(local, peer, out.view_of(), now)
+                _ => .Dropped
+            }
+        }
+        if input is .Media { from: start, to: end } {
+            out.truncate(end)
+            out.consume(start)
+            return true
+        }
+    }
+    false
+}
+
+/// Sends data to the peer over the selected pair. `None` means there is no pair. When `framed`, the packet is built in `out`.
+pub fn IceAgent.send_media(a: IceAgent, payload: [u8], mut out: std.bytes.Bytes) -> Option<IceSend> {
+    let .Some(p) = a.path else { return .None }
+    match a.locals[p.local].base {
+        .Gone => .None
+        .Udp { sock } => .Some(IceSend { route: .Datagram { sock, to: p.to }, framed: false })
+        .Relay { turn } => {
+            if !a.turns[turn].wrap(p.to, payload, mut out) { return .None }
+            .Some(IceSend { route: a.turns[turn].route, framed: true })
+        }
+        .Tcp { conn } => {
+            if payload.len > 65_535 { return .None }
+            out.clear()
+            out.push_u16_be(payload.len.to_u16())
+            out.push_bytes(payload)
+            .Some(IceSend { route: .Stream { conn }, framed: true })
+        }
+    }
+}
+
+/// Time is due: retries, checks, deadlines.
+pub fn IceAgent.tick(mut a: IceAgent, now: u64) {
+    if a.state is .Closed { return }
+    for t in 0..a.turns.len() {
+        let ready = a.turns[t].state is .Ready
+        a.turns[t].tick(mut a.dice, mut a.queue, now)
+        a.turn_changed(t, ready, now)
+    }
+    a.probe(now)
+    a.checks.retain { c => now - std.num.min(c.sent, now) < ICE_CHECK_LIFE }
+    if a.path is .Some(p) && p.pair is .Some(k) {
+        a.keep_alive(p, k, now)
+    } else if a.state is .Checking {
+        if a.cfg.failed_ns != 0 && now >= a.since + a.cfg.disconnected_ns + a.cfg.failed_ns {
+            a.give_up()
+            a.set_state(.Failed)
+        } else { a.contact(now) }
+    }
+    a.plan()
+}
+
+/// End of the call: TURN allocations are released, connections closed. The actions still have to be drained with `take`.
+pub fn IceAgent.close(mut a: IceAgent) {
+    if a.state is .Closed { return }
+    a.give_up()
+    a.set_state(.Closed)
+    a.timer = ICE_NEVER
+}
+
+/// Common ending for `Failed` and `close`.
+priv fn IceAgent.give_up(mut a: IceAgent) {
+    a.path = .None
+    a.forget()
+    for t in mut a.turns { t.release(mut a.dice, mut a.queue) }
+    for c in a.conns { a.queue.push_back(.Hangup { conn: c.id }) }
+    a.conns.clear()
+    a.probes.clear()
+    for l in mut a.locals { if !(l.base is .Udp { .. }) { l.base = .Gone } }
+}
+
+/// Forgets pairs and peer candidates.
+priv fn IceAgent.forget(mut a: IceAgent) {
+    a.pairs.clear()
+    a.checks.clear()
+    a.remotes.clear()
+    a.held.clear()
+    a.nominee = .None
+}
+
+priv fn IceAgent.set_state(mut a: IceAgent, s: IceState) {
+    if a.state == s { return }
+    a.state = s
+    a.queue.push_back(.State(s))
+}
+
+// Local candidates.
+
+fn ice_blank(a: std.sys.SocketAddr) -> bool {
+    a.port() == 0 || a.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) || a.ip() == std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED)
+}
+
+fn ice_priority(kind: u32, pref: u32) -> u32 { (kind << 24) | (pref << 8) | 255 }
+
+priv fn IceAgent.socket_for(a: IceAgent, server: std.sys.SocketAddr) -> Option<u32> {
+    for s in a.sockets { if s.addr.is_v4() == server.is_v4() { return .Some(s.sock) } }
+    .None
+}
+
+/// Creates a local candidate and its pairs with the peer candidates known so far.
+priv fn IceAgent.add_local(mut a: IceAgent, base: IceBase, addr: std.sys.SocketAddr, kind: IceType, priority: u32, related: Option<std.sys.SocketAddr>, now: u64) -> u64 {
+    let stream = base is .Tcp { .. }
+    let tag = "$kind ${addr.ip()} ${if stream { "tcp" } else { "udp" }}"
+    let l = IceLocal { base, addr, kind, priority, group: std.hash.crc32(tag) }
+    let i: u64 = 0
+    // A slot of a previous-generation candidate is free once nothing refers to it.
+    while i < a.locals.len() && !(a.locals[i].base is .Gone && !a.uses(i)) { i += 1 }
+    if i == a.locals.len() { a.locals.push(l) } else { a.locals[i] = l }
+    if stream { return i }
+    a.announce(i, related)
+    for r in 0..a.remotes.len() { if a.remotes[r].ready { let _ = a.match_up(i, r, now) } }
+    i
+}
+
+priv fn IceAgent.uses(a: IceAgent, local: u64) -> bool {
+    if a.path is .Some(p) && p.local == local { return true }
+    for p in a.pairs { if p.local == local { return true } }
+    false
+}
+
+priv fn IceAgent.announce(mut a: IceAgent, local: u64, related: Option<std.sys.SocketAddr>) {
+    let l = a.locals[local]
+    let via = if l.kind is .Relay && related is .None { a.base_of(l.base) } else { related }
+    a.say(l.addr, l.kind, l.priority, l.group, via)
+}
+
+/// raddr for relay: the address the TURN server sees us under.
+priv fn IceAgent.base_of(a: IceAgent, base: IceBase) -> Option<std.sys.SocketAddr> {
+    if base is .Relay { turn } { a.turns[turn].mapped } else { .None }
+}
+
+priv fn IceAgent.say(mut a: IceAgent, addr: std.sys.SocketAddr, kind: IceType, priority: u32, group: u32, related: Option<std.sys.SocketAddr>) {
+    let c = IceCandidate { foundation: "$group", priority, addr, kind, related, ufrag: a.ufrag.clone() }
+    a.queue.push_back(.Candidate { line: c.text() })
+}
+
+/// srflx forms no pair of its own: its checks leave from the same socket as host (RFC 8445 §6.1.2.4).
+priv fn IceAgent.reflexive(mut a: IceAgent, addr: std.sys.SocketAddr, sock: u32, server: std.sys.SocketAddr) {
+    if a.cfg.relay_only { return }
+    let seen = ice_plain(addr)
+    for s in a.sockets {
+        if s.addr == seen { return }
+        if s.sock == sock {
+            let r = IceMapped { addr: seen, base: s.addr, group: std.hash.crc32("srflx ${s.addr.ip()} ${server.ip()}") }
+            for old in a.mapped { if old.addr == seen { return } }
+            a.mapped.push(r)
+            a.say(seen, .Srflx, ICE_SRFLX_PRIORITY, r.group, .Some(r.base))
+            return
+        }
+    }
+}
+
+priv fn IceAgent.drop_local(mut a: IceAgent, local: u64) {
+    a.locals[local].base = .Gone
+    for p in mut a.pairs { if p.local == local { p.state = .Failed } }
+    if a.nominee is .Some(k) && a.pairs[k].local == local { a.nominee = .None }
+}
+
+/// Starts an allocation on a TURN server.
+priv fn IceAgent.allocate(mut a: IceAgent, t: u64, now: u64) {
+    if a.turns[t].is_stream() {
+        let conn = a.dial(a.turns[t].server, a.turns[t].tls, a.turns[t].name, .Some(t), 0)
+        a.turns[t].reset(.Stream { conn })
+        a.turns[t].state = .Working
+        return
+    }
+    a.turns[t].reset(a.turns[t].route)
+    a.turns[t].start(mut a.dice, mut a.queue, now)
+}
+
+/// Notices that an allocation has appeared or gone.
+priv fn IceAgent.turn_changed(mut a: IceAgent, t: u64, was_ready: bool, now: u64) {
+    let state = a.turns[t].state
+    if state is .Dead && a.turns[t].why != "" {
+        a.queue.push_back(.ServerFailed { server: a.turns[t].server, why: std.mem.replace<str>(mut a.turns[t].why, "") })
+        if a.find_local(.Relay { turn: t }) is .Some(l) { a.drop_local(l) }
+        if a.turns[t].route is .Stream { conn } { a.hang(conn) }
+        a.check_gathered()
+    }
+    if !(state is .Ready) || was_ready { return }
+    if a.turns[t].mapped is .Some(m) && a.turns[t].route is .Datagram { sock, .. } { a.reflexive(m, sock, a.turns[t].server) }
+    let pref: u32 = if a.turns[t].tls { 0 } else if a.turns[t].is_stream() { 1 } else { 3 }
+    if a.turns[t].relayed is .Some(addr) {
+        let _ = a.add_local(IceBase.Relay { turn: t }, ice_plain(addr), .Relay, ice_priority(0, pref), .None, now)
+    }
+    a.check_gathered()
+}
+
+priv fn IceAgent.check_gathered(mut a: IceAgent) {
+    if a.gathered || !a.sealed || a.state is .Failed | .Closed { return }
+    for p in a.probes { if !p.done { return } }
+    for t in a.turns { if t.state is .Idle | .Working { return } }
+    a.gathered = true
+    a.queue.push_back(.Gathered)
+}
+
+// STUN servers.
+
+priv fn IceAgent.is_probe(a: IceAgent, b: [u8]) -> bool {
+    if b.len < STUN_HEADER { return false }
+    for p in a.probes { if !p.done && ice_same(p.id, b[8..20]) { return true } }
+    false
+}
+
+priv fn IceAgent.probe(mut a: IceAgent, now: u64) {
+    let ended = false
+    for i in 0..a.probes.len() {
+        if a.probes[i].done || a.probes[i].at > now { continue }
+        if a.probes[i].tries >= TURN_RETRIES {
+            a.probes[i].done = true
+            ended = true
+            a.queue.push_back(.ServerFailed { server: a.probes[i].server, why: "no answer" })
+            continue
+        }
+        let raw = std.bytes.Bytes.with_capacity(28)
+        stun_begin(mut raw, .Request, STUN_BINDING, a.probes[i].id)
+        stun_mark(mut raw)
+        a.queue.push_back(.Send { route: .Datagram { sock: a.probes[i].sock, to: a.probes[i].server }, bytes: raw })
+        a.probes[i].tries += 1
+        a.probes[i].wait = std.num.min(a.probes[i].wait * 2, TURN_RTO_MAX)
+        a.probes[i].at = now + a.probes[i].wait
+    }
+    if ended { a.check_gathered() }
+}
+
+priv fn IceAgent.probed(mut a: IceAgent, sock: u32, from: std.sys.SocketAddr, b: [u8], now: u64) -> IceInput {
+    let .Some(m) = stun_parse(b) else { return .Dropped }
+    for i in 0..a.probes.len() {
+        if a.probes[i].done || !ice_same(a.probes[i].id, m.id) || a.probes[i].server != from || a.probes[i].sock != sock { continue }
+        a.probes[i].done = true
+        if m.class is .Success && m.mapped is .Some(addr) { a.reflexive(addr, sock, from) } else {
+            a.queue.push_back(.ServerFailed { server: from, why: "error ${m.error}" })
+        }
+        a.check_gathered()
+        a.tick(now)
+        return .Taken
+    }
+    .Dropped
+}
+
+// Connections.
+
+priv fn IceAgent.find_conn(a: IceAgent, conn: u32) -> Option<u64> {
+    for i in 0..a.conns.len() { if a.conns[i].id == conn { return .Some(i) } }
+    .None
+}
+
+priv fn IceAgent.dial(mut a: IceAgent, to: std.sys.SocketAddr, tls: bool, name: str, turn: Option<u64>, local: u64) -> u32 {
+    let id = a.next_conn
+    a.next_conn += 1
+    a.conns.push(IceConn { id, turn, local, to })
+    a.queue.push_back(.Connect { conn: id, to, tls, name: name.clone() })
+    id
+}
+
+priv fn IceAgent.hang(mut a: IceAgent, conn: u32) {
+    let .Some(k) = a.find_conn(conn) else { return }
+    let _ = try a.conns.swap_remove(k)
+    a.queue.push_back(.Hangup { conn })
+}
+
+@derive(Copy, std.Eq)
+enum IceFrame { Partial, Broken, Whole { from: u64, to: u64, next: u64 } }
+
+/// Bounds of the first frame: STUN or padded ChannelData for TURN (RFC 8656 §12.5), RFC 4571 for a TCP candidate.
+fn ice_frame(b: [u8], turn: bool) -> IceFrame {
+    if !turn {
+        if b.len < 2 { return .Partial }
+        let to = 2 + std.bytes.load_u16_be(b, 0).to_u64()
+        return if b.len < to { .Partial } else { .Whole { from: 2, to, next: to } }
+    }
+    if b.len < 4 { return .Partial }
+    let size = std.bytes.load_u16_be(b, 2).to_u64()
+    let to = match ice_kind(b) {
+        .Stun => STUN_HEADER + size
+        .Channel => 4 + size
+        _ => return .Broken
+    }
+    let next = (to + 3) / 4 * 4
+    if b.len < next { .Partial } else { .Whole { from: 0, to, next } }
+}
+
+// Incoming packets.
+
+priv fn IceAgent.find_local(a: IceAgent, base: IceBase) -> Option<u64> {
+    for i in 0..a.locals.len() { if a.locals[i].base == base { return .Some(i) } }
+    .None
+}
+
+priv fn IceAgent.find_remote(a: IceAgent, stream: bool, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..a.remotes.len() { if a.remotes[i].stream == stream && a.remotes[i].addr == addr { return .Some(i) } }
+    .None
+}
+
+/// Data is accepted only from the peer's addresses. Also records that the peer is alive.
+@inline
+priv fn IceAgent.heard(mut a: IceAgent, base: IceBase, from: std.sys.SocketAddr, now: u64) -> bool {
+    if a.path is .Some(p) && p.to == from && a.locals[p.local].base == base {
+        let fresh = p
+        fresh.heard = now
+        a.path = .Some(fresh)
+        return true
+    }
+    if !(base is .Tcp { .. }) && a.find_local(base) is .None { return false }
+    a.find_remote(base is .Tcp { .. }, from) is .Some(i) && a.remotes[i].ready
+}
+
+/// A packet from the TURN server: an answer to us or wrapped peer data.
+priv fn IceAgent.from_server(mut a: IceAgent, t: u64, b: [u8], now: u64) -> IceInput {
+    if ice_kind(b) is .Channel {
+        let .Some((peer, end)) = a.turns[t].unwrap(b) else { return .Dropped }
+        return a.relayed(t, peer, b, 4, end, now)
+    }
+    let .Some(m) = stun_parse(b) else { return .Dropped }
+    match m.class {
+        .Request => .Dropped
+        .Indication => {
+            let .Some(peer) = m.peer else { return .Dropped }
+            let .Some(data) = m.data else { return .Dropped }
+            if m.method != TURN_DATA { return .Dropped }
+            a.relayed(t, ice_plain(peer), b, data.from, data.to, now)
+        }
+        _ => {
+            let ready = a.turns[t].state is .Ready
+            a.turns[t].answer(b, m, mut a.dice, mut a.queue, now)
+            a.turn_changed(t, ready, now)
+            a.tick(now)
+            .Taken
+        }
+    }
+}
+
+priv fn IceAgent.relayed(mut a: IceAgent, t: u64, peer: std.sys.SocketAddr, b: [u8], from: u64, to: u64, now: u64) -> IceInput {
+    match ice_kind(b[from..to]) {
+        .Media => if a.heard(.Relay { turn: t }, peer, now) { .Media { from, to } } else { .Dropped }
+        .Stun => {
+            let .Some(local) = a.find_local(.Relay { turn: t }) else { return .Dropped }
+            a.stun(local, peer, b[from..to], now)
+        }
+        _ => .Dropped
+    }
+}
+
+/// A connectivity check, an answer to one, or an error.
+priv fn IceAgent.stun(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8], now: u64) -> IceInput {
+    let .Some(m) = stun_parse(b) else { return .Dropped }
+    if m.method != STUN_BINDING || a.state is .Failed | .Closed { return .Dropped }
+    let taken = match m.class {
+        .Request => a.on_request(local, from, b, m, now)
+        .Success => a.on_success(local, from, b, m, now)
+        .Failure => a.on_failure(local, from, b, m, now)
+        .Indication => a.heard(a.locals[local].base, from, now)
+    }
+    if !taken { return .Dropped }
+    a.tick(now)
+    .Taken
+}
+
+priv fn IceAgent.on_request(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8], m: StunMsg, now: u64) -> bool {
+    let user = b[m.username.from..m.username.to]
+    let n = a.ufrag.len()
+    // The peer's ufrag is unknown until it answers, but a signature under our password already proves it is the peer.
+    if user.len <= n || user[n] != ':' || !ice_same(user[..n], a.ufrag) { return false }
+    if a.remote_ufrag != "" && !ice_same(user[n + 1..], a.remote_ufrag) { return false }
+    if !stun_verify(b, m, a.pwd) { return false }
+
+    let stream = a.locals[local].base is .Tcp { .. }
+    let known = a.find_remote(stream, from)
+    let ready = known is .Some(i) && a.remotes[i].ready
+    if !ready {
+        match a.gate(from.ip()) {
+            .Shut => return false
+            .Asked => {
+                a.hold(local, from, b)
+                return true
+            }
+            .Open => ()
+        }
+    }
+    let remote = known ?? a.remotes.len()
+    if known is .None {
+        if a.remotes.len() >= ICE_MAX_REMOTES { return false }
+        let priority = m.priority ?? ice_priority(110, 65_535)
+        // A group of its own: nothing is known about how a learned address resembles the others.
+        a.remotes.push(IceRemote { addr: from, stream, kind: .Prflx, priority, group: remote.to_u32(), ready: true })
+        if a.locals[local].base is .Relay { turn } { a.turns[turn].permit(from.ip(), mut a.dice, mut a.queue, now) }
+    }
+
+    let clash = if a.controlling { m.controlling } else { m.controlled }
+    if clash is .Some(tie) {
+        // The larger or equal tie-breaker stays controlling (RFC 8445 §7.3.1.1).
+        if a.controlling == (a.tie >= tie) {
+            let raw = std.bytes.Bytes.with_capacity(96)
+            stun_begin(mut raw, .Failure, STUN_BINDING, m.id)
+            stun_put_error(mut raw, 487, "Role Conflict")
+            stun_seal(mut raw, a.pwd)
+            a.send_on(local, from, move raw)
+            return true
+        }
+        a.set_role(!a.controlling)
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(96)
+    stun_begin(mut raw, .Success, STUN_BINDING, m.id)
+    stun_put_addr(mut raw, AT_XOR_MAPPED, from)
+    stun_seal(mut raw, a.pwd)
+    a.send_on(local, from, move raw)
+    let _ = a.heard(a.locals[local].base, from, now)
+
+    let .Some(k) = a.match_up(local, remote, now) else { return true }
+    if m.use_candidate && !a.controlling {
+        if a.pairs[k].state is .Succeeded { a.accept(k, now) } else { a.pairs[k].nominated = true }
+    }
+    // Triggered check right away: the peer has just proved that the path is open (RFC 8445 §7.3.1.4).
+    // The controlled side also checks a succeeded pair while none is selected: on this request pion nominates at once rather
+    // than on its timer. The controlling side does not, or two agents would bounce checks back and forth forever.
+    let waiting = !a.controlling && !a.settled()
+    if (waiting || !(a.pairs[k].state is .Succeeded)) && a.remote_ufrag != "" {
+        if a.pairs[k].state is .Failed { a.pairs[k].tries = 0 }
+        a.ping(k, false, now)
+    }
+    true
+}
+
+priv fn IceAgent.on_success(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8], m: StunMsg, now: u64) -> bool {
+    let .Some(c) = a.checked(local, from, b, m) else { return false }
+    let k = c.pair
+    let rtt = std.num.max(now - std.num.min(c.sent, now), 1)
+    a.pairs[k].state = .Succeeded
+    a.pairs[k].rtt = rtt
+    a.thaw(k)
+    if a.path is .Some(p) && p.pair is .Some(x) && x == k {
+        let fresh = p
+        fresh.heard = now
+        fresh.consent = now
+        fresh.rtt = rtt
+        a.path = .Some(fresh)
+        return true
+    }
+    if a.controlling {
+        if c.use && !a.settled() { a.choose(k, now) }
+    } else if a.pairs[k].nominated {
+        a.accept(k, now)
+    }
+    true
+}
+
+/// Role conflict: the peer kept its role, so we change ours. Other errors mean nothing, a retry will settle them.
+priv fn IceAgent.on_failure(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8], m: StunMsg, now: u64) -> bool {
+    if m.error != 487 { return false }
+    let .Some(c) = a.checked(local, from, b, m) else { return false }
+    if a.controlling == c.controlling {
+        a.set_role(!c.controlling)
+        a.tie = a.dice.number()
+    }
+    if !(a.pairs[c.pair].state is .Succeeded) {
+        a.pairs[c.pair].tries = 0
+        a.ping(c.pair, false, now)
+    }
+    true
+}
+
+/// Finds and removes our check that this answers: signature, address and path must all match.
+priv fn IceAgent.checked(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8], m: StunMsg) -> Option<IceCheck> {
+    for i in 0..a.checks.len() {
+        if !ice_same(a.checks[i].id, m.id) { continue }
+        let c = a.checks[i]
+        let p = a.pairs[c.pair]
+        if p.local != local || a.remotes[p.remote].addr != from || !stun_verify(b, m, a.remote_pwd) { return .None }
+        let _ = try a.checks.swap_remove(i)
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn IceAgent.set_role(mut a: IceAgent, controlling: bool) {
+    a.controlling = controlling
+    a.nominee = .None
+}
+
+// Application approval.
+
+/// The verdict on an address; for an unknown one, asks the driver.
+priv fn IceAgent.gate(mut a: IceAgent, ip: std.sys.IpAddr) -> IceGate {
+    if !a.cfg.ask { return .Open }
+    for g in a.gates { if g.0 == ip { return g.1 } }
+    if a.gates.len() >= 2 * ICE_MAX_REMOTES { return .Shut }
+    a.gates.push((ip, IceGate.Asked))
+    a.queue.push_back(.Ask { ip })
+    .Asked
+}
+
+/// Holds a request until `allow`; only the latest one per address is kept.
+priv fn IceAgent.hold(mut a: IceAgent, local: u64, from: std.sys.SocketAddr, b: [u8]) {
+    for h in mut a.held {
+        if h.local == local && h.from == from {
+            h.bytes.clear()
+            h.bytes.push_bytes(b)
+            return
+        }
+    }
+    if a.held.len() >= ICE_MAX_HELD { return }
+    let bytes = std.bytes.Bytes.with_capacity(b.len)
+    bytes.push_bytes(b)
+    a.held.push(IceHeld { local, from, bytes })
+}
+
+/// The address is allowed: create pairs with it or connect to it.
+priv fn IceAgent.open_remote(mut a: IceAgent, r: u64, now: u64) {
+    a.remotes[r].ready = true
+    let to = a.remotes[r].addr
+    if !a.remotes[r].stream {
+        for l in 0..a.locals.len() { let _ = a.match_up(l, r, now) }
+        return
+    }
+    // Our own port is not known yet; an active candidate is written with 9 (RFC 6544 §4.5).
+    let from = std.sys.SocketAddr.from_ip(if to.is_v4() { .V4(std.sys.Ipv4Addr.UNSPECIFIED) } else { .V6(std.sys.Ipv6Addr.UNSPECIFIED) }, 9)
+    for s in a.sockets { if s.addr.is_v4() == to.is_v4() { from = s.addr.with_port(9) } }
+    let local = a.add_local(IceBase.Tcp { conn: a.next_conn }, from, .Host, ice_priority(99, (6 << 13) + 8_191), .None, now)
+    let _ = a.dial(to, false, "", .None, local)
+    let _ = a.match_up(local, r, now)
+}
+
+// Pairs.
+
+/// Finds or creates a pair. `None` means these candidates do not go together.
+priv fn IceAgent.match_up(mut a: IceAgent, l: u64, r: u64, now: u64) -> Option<u64> {
+    for k in 0..a.pairs.len() { if a.pairs[k].local == l && a.pairs[k].remote == r { return .Some(k) } }
+    let base = a.locals[l].base
+    if base is .Gone || (base is .Tcp { .. }) != a.remotes[r].stream || a.locals[l].addr.is_v4() != a.remotes[r].addr.is_v4() { return .None }
+    if a.pairs.len() >= ICE_MAX_PAIRS { return .None }
+    if base is .Relay { turn } { a.turns[turn].permit(a.remotes[r].addr.ip(), mut a.dice, mut a.queue, now) }
+    let state: IcePairState = .Waiting
+    for p in a.pairs { if a.alike(p, l, r) && p.state is .Waiting | .InProgress { state = .Frozen } }
+    a.pairs.push(IcePair { local: l, remote: r, state })
+    .Some(a.pairs.len() - 1)
+}
+
+priv fn IceAgent.alike(a: IceAgent, p: IcePair, l: u64, r: u64) -> bool {
+    a.locals[p.local].group == a.locals[l].group && a.remotes[p.remote].group == a.remotes[r].group
+}
+
+/// A similar pair succeeded: the others like it no longer wait behind the rest.
+priv fn IceAgent.thaw(mut a: IceAgent, k: u64) {
+    let p = a.pairs[k]
+    for i in 0..a.pairs.len() { if a.pairs[i].state is .Frozen && a.alike(a.pairs[i], p.local, p.remote) { a.pairs[i].state = .Waiting } }
+}
+
+/// Pair priority (RFC 8445 §6.1.2.3).
+priv fn IceAgent.rank(a: IceAgent, k: u64) -> u64 {
+    let l = a.locals[a.pairs[k].local].priority.to_u64()
+    let r = a.remotes[a.pairs[k].remote].priority.to_u64()
+    let (g, d) = if a.controlling { (l, r) } else { (r, l) }
+    let bonus: u64 = if g > d { 1 } else { 0 }
+    // Times 2^32-1 rather than 2^32, as in pion: otherwise the two highest priorities would overflow u64.
+    0xffff_ffff * std.num.min(g, d) + 2 * std.num.max(g, d) + bonus
+}
+
+/// Whether the pair can send a packet: the connection is up, the TURN permission is granted.
+priv fn IceAgent.sendable(a: IceAgent, k: u64) -> bool {
+    match a.locals[a.pairs[k].local].base {
+        .Gone => false
+        .Udp { .. } => true
+        .Tcp { conn } => a.find_conn(conn) is .Some(i) && a.conns[i].up
+        .Relay { turn } => a.turns[turn].permitted(a.remotes[a.pairs[k].remote].addr.ip())
+    }
+}
+
+/// Whether a pair has been selected in this generation.
+priv fn IceAgent.settled(a: IceAgent) -> bool { a.path is .Some(p) && p.pair.is_some() }
+
+/// The best pair that satisfies `want`.
+priv fn IceAgent.best(a: IceAgent, want: IcePair -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top: u64 = 0
+    for k in 0..a.pairs.len() {
+        if want(a.pairs[k]) && (best is .None || a.rank(k) > top) {
+            best = .Some(k)
+            top = a.rank(k)
+        }
+    }
+    best
+}
+
+/// Checks pairs until one is selected.
+priv fn IceAgent.contact(mut a: IceAgent, now: u64) {
+    if a.remote_ufrag == "" { return }
+    if a.nominee is .Some(k) {
+        if a.pairs[k].at > now { return }
+        if a.pairs[k].tries < ICE_TRIES {
+            a.ping(k, true, now)
+            return
+        }
+        // The pair died between check and nomination: look for another.
+        a.pairs[k].state = .Failed
+        a.nominee = .None
+    }
+    if a.controlling && a.nominate(now) { return }
+    for k in 0..a.pairs.len() {
+        if !(a.pairs[k].state is .InProgress) || a.pairs[k].at > now || !a.sendable(k) { continue }
+        if a.pairs[k].tries >= ICE_TRIES { a.pairs[k].state = .Failed } else { a.ping(k, false, now) }
+    }
+    if a.pace_at > now { return }
+    if a.next_pair() is .Some(k) {
+        a.pace_at = now + a.cfg.pace_ns
+        a.ping(k, false, now)
+    }
+}
+
+/// The next pair not checked yet: the best of `Waiting`, or of `Frozen` if there are none.
+priv fn IceAgent.next_pair(a: IceAgent) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top: (bool, u64) = (false, 0)
+    for k in 0..a.pairs.len() {
+        if !(a.pairs[k].state is .Waiting | .Frozen) || !a.sendable(k) { continue }
+        let rank = (a.pairs[k].state is .Waiting, a.rank(k))
+        if best is .None || rank > top {
+            best = .Some(k)
+            top = rank
+        }
+    }
+    best
+}
+
+/// When the controlling side will settle for pair `k`.
+priv fn IceAgent.patience(a: IceAgent, k: u64) -> u64 {
+    let best = a.best({ p => !(p.state is .Failed) })
+    // A better pair is still being checked: give it one round.
+    let wait: u64 = if best is .Some(x) && x == k { 0 } else { a.cfg.check_ns }
+    for kind in [a.locals[a.pairs[k].local].kind, a.remotes[a.pairs[k].remote].kind] {
+        wait = std.num.max(wait, match kind {
+            .Host => 0
+            .Srflx => a.cfg.srflx_wait_ns
+            .Prflx => a.cfg.prflx_wait_ns
+            .Relay => if a.cfg.relay_only { 0 } else { a.cfg.relay_wait_ns }
+        })
+    }
+    a.ready_at + wait
+}
+
+/// Nominates the best succeeded pair and tells the peer. `true` means a pair was nominated.
+priv fn IceAgent.nominate(mut a: IceAgent, now: u64) -> bool {
+    let .Some(k) = a.best({ p => p.state is .Succeeded }) else { return false }
+    if a.patience(k) > now { return false }
+    a.nominee = .Some(k)
+    a.pairs[k].tries = 0
+    a.ping(k, true, now)
+    true
+}
+
+/// Controlled side: the peer nominated pair `k`. Among several nominations the higher priority wins, unless that pair is silent.
+priv fn IceAgent.accept(mut a: IceAgent, k: u64, now: u64) {
+    if a.path is .Some(p) && p.pair is .Some(x) {
+        if x == k { return }
+        if a.rank(k) <= a.rank(x) && now - std.num.min(p.heard, now) <= a.cfg.disconnected_ns { return }
+    }
+    a.choose(k, now)
+}
+
+priv fn IceAgent.choose(mut a: IceAgent, k: u64, now: u64) {
+    let p = a.pairs[k]
+    let l = a.locals[p.local]
+    let r = a.remotes[p.remote]
+    let old = a.path
+    a.nominee = .None
+    a.path = .Some(IcePath { local: p.local, to: r.addr, pair: .Some(k), heard: now, consent: now, ping_at: now + a.cfg.keepalive_ns, rtt: p.rtt })
+    if l.base is .Relay { turn } { a.turns[turn].bind(r.addr, mut a.dice, mut a.queue, now) }
+    // The previous generation's connection has served its purpose.
+    if old is .Some(o) && o.pair is .None && o.local != p.local && a.locals[o.local].base is .Tcp { conn } {
+        a.hang(conn)
+        a.locals[o.local].base = .Gone
+    }
+    a.queue.push_back(.Selected(IceChosen { local: l.addr, local_kind: l.kind, remote: r.addr, remote_kind: r.kind, tcp: r.stream }))
+    a.set_state(.Connected)
+}
+
+/// The selected pair: consent, `Disconnected` and `Failed`.
+priv fn IceAgent.keep_alive(mut a: IceAgent, p: IcePath, k: u64, now: u64) {
+    let quiet = now - std.num.min(p.heard, now)
+    let limit = a.cfg.disconnected_ns + a.cfg.failed_ns
+    if a.cfg.failed_ns != 0 && (quiet >= limit || now >= p.consent + limit) {
+        if quiet >= limit { a.set_state(.Disconnected) }
+        a.give_up()
+        a.set_state(.Failed)
+        return
+    }
+    a.set_state(if a.cfg.disconnected_ns != 0 && quiet >= a.cfg.disconnected_ns { .Disconnected } else { .Connected })
+    if p.ping_at > now { return }
+    let next = p
+    // ±20% jitter, so that thousands of calls do not send checks at once (RFC 7675 §5.1).
+    let span = a.cfg.keepalive_ns / 5
+    next.ping_at = now + a.cfg.keepalive_ns - span + a.dice.number() % (2 * span + 1)
+    a.path = .Some(next)
+    a.ping(k, false, now)
+}
+
+/// Sends a check of the pair; `use` nominates the pair with it.
+priv fn IceAgent.ping(mut a: IceAgent, k: u64, use: bool, now: u64) {
+    // fork: the next attempt is due later even when nothing can be sent now. A deadline left in the past would wake the
+    // driver again and again at the same moment.
+    a.pairs[k].at = now + a.cfg.check_ns
+    if a.checks.len() >= ICE_MAX_CHECKS { return }
+    a.pairs[k].tries += 1
+    if !a.sendable(k) { return }
+    let p = a.pairs[k]
+    let l = a.locals[p.local]
+    let id = a.dice.id()
+    let raw = std.bytes.Bytes.with_capacity(160)
+    stun_begin(mut raw, .Request, STUN_BINDING, id)
+    stun_put(mut raw, AT_USERNAME, "${a.remote_ufrag}:${a.ufrag}")
+    stun_put_u64(mut raw, if a.controlling { AT_CONTROLLING } else { AT_CONTROLLED }, a.tie)
+    // The priority the peer will give our address if it sees it for the first time.
+    let kind: u32 = if l.base is .Tcp { .. } { 83 } else { 110 }
+    stun_put_u32(mut raw, AT_PRIORITY, (kind << 24) | (l.priority & 0x00ff_ffff))
+    if use { stun_put(mut raw, AT_USE_CANDIDATE, []) }
+    stun_seal(mut raw, a.remote_pwd)
+    a.checks.push(IceCheck { id, pair: k, sent: now, use, controlling: a.controlling })
+    if !(p.state is .Succeeded) { a.pairs[k].state = .InProgress }
+    a.send_on(p.local, a.remotes[p.remote].addr, move raw)
+}
+
+/// Sends a control packet from a local candidate.
+priv fn IceAgent.send_on(mut a: IceAgent, local: u64, to: std.sys.SocketAddr, move raw: std.bytes.Bytes) {
+    match a.locals[local].base {
+        .Gone => ()
+        .Udp { sock } => a.queue.push_back(.Send { route: .Datagram { sock, to }, bytes: raw })
+        .Relay { turn } => {
+            let out = std.bytes.Bytes.with_capacity(raw.len() + 40)
+            if a.turns[turn].wrap(to, raw.view_of(), mut out) { a.queue.push_back(.Send { route: a.turns[turn].route, bytes: out }) }
+        }
+        .Tcp { conn } => {
+            let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+            out.push_u16_be(raw.len().to_u16())
+            out.push_bytes(raw.view_of())
+            a.queue.push_back(.Send { route: .Stream { conn }, bytes: out })
+        }
+    }
+}
+
+/// Computes when `tick` is needed next.
+priv fn IceAgent.plan(mut a: IceAgent) {
+    let at = ICE_NEVER
+    for t in a.turns { wake(mut at, t.next_at()) }
+    for p in a.probes { if !p.done { wake(mut at, p.at) } }
+    let limit = a.cfg.disconnected_ns + a.cfg.failed_ns
+    if a.path is .Some(p) && p.pair.is_some() {
+        wake(mut at, p.ping_at)
+        if a.cfg.disconnected_ns != 0 && a.state is .Connected { wake(mut at, p.heard + a.cfg.disconnected_ns) }
+        if a.cfg.failed_ns != 0 { wake(mut at, std.num.min(p.heard, p.consent) + limit) }
+    } else if a.state is .Checking {
+        if a.cfg.failed_ns != 0 { wake(mut at, a.since + limit) }
+        if a.nominee is .Some(k) { wake(mut at, a.pairs[k].at) } else if a.remote_ufrag != "" {
+            for k in 0..a.pairs.len() { if a.pairs[k].state is .InProgress && a.sendable(k) { wake(mut at, a.pairs[k].at) } }
+            if a.next_pair().is_some() { wake(mut at, a.pace_at) }
+            if a.controlling && a.best({ p => p.state is .Succeeded }) is .Some(k) { wake(mut at, a.patience(k)) }
+        }
+    }
+    a.timer = at
+}

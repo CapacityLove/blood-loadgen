@@ -1,0 +1,65 @@
+/// Неравномерный выбор и неудобные строки: частоты против теории и отказы.
+namespace loadgen
+
+fn counts_of(sums: Vec<f64>, draws: u64) -> Vec<u64> {
+    let out = Vec.filled(sums.len(), 0u64)
+    let rng = Pcg.new(7, 9)
+    for _ in 0..draws { out[skewed_index(sums, rng.float64())] += 1 }
+    out
+}
+
+test "skew: a million zipf choices follow the theory" {
+    let sums = zipf_sums(1000, 1.0)
+    let seen = counts_of(sums, 1000000)
+    for k in 0..20u64 {
+        let want = 1000000.0 * weight_at(sums, k) / sums[999]
+        assert std.f64.abs(seen[k].to_f64() - want) / want < 0.05
+    }
+    assert std.f64.abs(top_share(sums) - 2.9289682 / 7.4854708) < 1e-6
+}
+
+test "skew: a zero weight never comes up, a bad one names its row" {
+    let s = Skew.Weight { field: "w" }
+    let sums = s.sums([0.0, 3.0, 0.0, 1.0, 0.0])?
+    let seen = counts_of(sums, 40000)
+    assert seen[0] + seen[2] + seen[4] == 0 && seen[1] > 29000 && seen[1] < 31000
+    let cases: Vec<(Vec<f64>, u64)> = [([1.0, -1.0], 2), ([0.0], 0), ([row_weight(Val.num(1.0), "w")], 1)]
+    for (items, at) in cases {
+        let bad: u64 = 99
+        try { let _ = s.sums(items)? } catch { BadWeight { row } => bad = row }
+        assert bad == at
+    }
+}
+
+test "skew: numbers keep to their limits" {
+    let rng = Pcg.new(3, 4)
+    let sum = 0.0
+    for _ in 0..20000u64 {
+        let x = Spread.Normal { mean: 50.0, dev: 10.0 }.draw(0.0, 100.0, mut rng)
+        assert x >= 0.0 && x <= 100.0 && std.f64.floor(x) == x
+        sum += x
+    }
+    assert std.f64.abs(sum / 20000.0 - 50.0) < 0.5
+    // Среднее далеко за границей: пробы кончаются, берётся граница.
+    assert Spread.Normal { mean: 1000.0, dev: 1.0 }.draw(0.0, 100.0, mut rng) == 100.0
+    let far = 0.0
+    for _ in 0..20000u64 { far += Spread.Exponential { mean: 20.0 }.draw(10.0, 1000.0, mut rng) }
+    assert std.f64.abs(far / 20000.0 - 20.0) < 0.5
+}
+
+test "skew: rows of a table, and what is refused" {
+    assert rows_engine("\"order\":\"random\",\"skew\":{\"zipf\":1},\"count\":5").starts_with("[")
+    for (def, why) in [
+        ("\"order\":\"sequential\",\"skew\":{\"zipf\":1}", "need order random"), ("\"order\":\"random\",\"skew\":{\"zipf\":3}", "0.5 to 2"),
+        ("\"order\":\"random\",\"weight\":\"id\"", "row 1 of"), ("\"order\":\"random\",\"weight\":\"id\",\"skew\":{\"zipf\":1}", "not both"),
+        ("\"order\":\"random\",\"weight\":\"id\",\"groupBy\":\"o\"", "groupBy"),
+    ] { assert rows_engine(def).contains(why) }
+}
+
+test "naughty: the sets cover the whole list and it has no doubles" {
+    let list = naughty_strings()
+    let total: u64 = 0
+    for (_, n) in NAUGHTY_SETS { total += n }
+    assert total == list.len() && list.len() >= 200
+    for i in 0..list.len() { for k in 0..i { assert list[i] != list[k] } }
+}

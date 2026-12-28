@@ -1,0 +1,975 @@
+/// Склейка сводок частей одного прогона: те же правила, что в `src/merge.ts` сервиса, над JSON. У каждого поля сводки одно
+/// правило в [[merge_rule]]; поле без правила в итог не идёт и называется в `unknown`. Счётчики и гистограммы
+/// складываются, перцентили читаются из суммы гистограмм; нет её — берётся худшая часть.
+namespace loadgen
+
+const MERGE_NAMES: u64 = 64
+/// Обрывов меньше — их длительность не показатель.
+const MERGE_BROKEN_MIN: f64 = 5.0
+/// Фазы запроса, у которых есть гистограммы.
+const TIMED_PHASES: [str; 5] = ["blocked", "dial", "send", "wait", "receive"]
+
+@derive(Copy, std.Eq, std.Show)
+enum MergeTable {
+    Run, Measured, Excluded, Stage, StageStep, StepReplies, Operation, Workflow, Stream, Websocket, Move, Media, MediaVideo, Tracks, Voice,
+    Delivery, Counters, Timing, Generator, Otlp, Failure, CacheRow, Background, Node, Gather, Throttle, Spot, Proxy, Group, Quarter, ErrorRow, Check, Burst, Budget, RequestRate, Stop, UserSetup, UserTeardown, Adjacent, Parallel, Wire, WireTime, Cause, Auxiliary, AuxiliaryTimes, Data, Helper, Capture, Store, Mcp, Users, Unmeasured, Grpc, GrpcBytes, GrpcStream, Ports, Handshakes, Certificate,
+    Resources, Network, Room, Traffic, Connections, AddressRow, Link, LinkAddress, More, Phases, Scope, Limit, Pool, NamedSessions, Repeats, Compression, SocketIo, Usage, Reconnect,
+}
+
+@derive(Copy, std.Eq, std.Show)
+enum MergeRule {
+    First, Last, Sum,
+    /// Сумма, только если счётчик прислали все части: неполный занизил бы итог.
+    SumAll,
+    Max, Min,
+    /// Есть хоть у одной.
+    Any,
+    /// Значение, если оно у всех одно.
+    Uniform,
+    /// Среднее с весом из другого поля.
+    Weighted { by: MergeWeight }
+    /// Счётчики по имени, не больше `limit`: редкие — в `other`.
+    Counts { limit: u64 }
+    /// Имена без повторов, порядок первой части.
+    Union { limit: u64 }
+    /// Поэлементно.
+    SumEach, MaxEach,
+    Nested { table: MergeTable }
+    /// Строки с одним ключом — вместе, в порядке появления.
+    Rows { key: MergeKey, table: MergeTable }
+    Named { table: MergeTable }
+    /// Перцентили: из гистограммы соседнего поля `…_hist`, а нет её — худшая часть.
+    Quantiles, Worst, Histogram,
+    /// Гистограмма без своих перцентилей: `requests` — есть ли что мерить.
+    Intended,
+    /// Сумма всех гистограмм, какие есть.
+    HistogramAny,
+    /// Правило одного поля.
+    Own,
+    /// Ставит сервис или сама склейка.
+    Skip,
+    Unknown,
+}
+
+@derive(Copy, std.Eq, std.Show)
+enum MergeWeight { Requests, Seconds, Participants, Packets }
+
+@derive(Copy, std.Eq, std.Show)
+enum MergeKey { Scope, Operation, Id, Workflow, Quarter, Code, Name, Node, Group, Input, Purpose, Target, Host, Cap, Spot, Proxy }
+
+fn merge_rule(t: MergeTable, key: str) -> MergeRule {
+    match t {
+        .Run => match key {
+            "schema" | "precision" | "rps_actual" | "latency_ms" | "timing_ms" | "timing_hist" | "addresses" | "dns" | "failures" | "cache_hits" | "timeline" | "timeline_series"
+                | "exemplars" | "iterations" | "labels" | "custom" | "server_timing" | "hops" | "unmeasured_steps" | "output_misses" | "naughty" | "expression_failures" | "step_logs" | "warnings" | "reduced" | "engine" | "started_at" | "ended_at" | "slo_stop" | "slo_warned" | "scenario_stop" | "auxiliary" | "judged_checks" | "detail" | "samples" => .Own
+            "pause_factor" | "environment" | "preview" | "data_skew" | "variables" | "dns_select" | "seed" | "overrides" | "target_stop" | "generator_stop" | "search" | "attribution" | "setup" | "setups" | "workflows_dropped" | "control" | "setup_reused" | "scenario_stop" => .First
+            "parallel_run" => .Any
+            "teardown" | "teardowns" => .Last
+            "requests" | "unsent_dispatch" | "unsent_slot" | "new_conns" | "bytes_in" | "background_iterations" | "room_members_max" | "slo_skipped_windows" | "server_timing_invalid" | "iterations_cut" => .Sum
+            "planned" | "business_operations" => .SumAll
+            // Части шли на одной сборке: версия у всех одна.
+            "duration_s" | "timing_version" => .Max
+            "tls_connections" => .Own
+            "tls_handshakes" => .Nested { table: .Handshakes }
+            "certificates" => .Rows { key: .Host, table: .Certificate }
+            "failed_rate" | "response_check_passed" => .Weighted { by: .Requests }
+            "latency_hist" => .Histogram
+            "err_latency_hist" => .HistogramAny
+            "ports" => .Nested { table: .Ports }
+            "response_memory" => .Nested { table: .Room }
+            "resent" | "client_retry" | "captured" => .Nested { table: .Counters }
+            "families" => .Nested { table: .Counters }
+            "resources" | "browser_cache" | "preflights" => .Nested { table: .Resources }
+            "traffic" => .Nested { table: .Traffic }
+            "connections" => .Nested { table: .Connections }
+            "pools" => .Rows { key: .Target, table: .Pool }
+            "generator_errors" => .Rows { key: .Code, table: .ErrorRow }
+            "proxies" => .Rows { key: .Proxy, table: .Proxy }
+            "statuses" => .Counts { limit: MAX_STATUSES }
+            "stages" => .Rows { key: .Id, table: .Stage }
+            "operations" => .Rows { key: .Operation, table: .Operation }
+            "stop" => .Nested { table: .Stop }
+            "iteration_budget" => .Nested { table: .Budget }
+            "request_rate" => .Nested { table: .RequestRate }
+            "stream" => .Nested { table: .Stream }
+            "websocket" => .Nested { table: .Websocket }
+            "media" => .Nested { table: .Media }
+            "voice" => .Nested { table: .Voice }
+            "flow_nodes" => .Rows { key: .Node, table: .Node }
+            "target_addresses" => .Rows { key: .Spot, table: .Spot }
+            "throttle" => .Rows { key: .Cap, table: .Throttle }
+            "gathers" => .Rows { key: .Node, table: .Gather }
+            "groups" => .Rows { key: .Group, table: .Group }
+            "soak_quarters" => .Rows { key: .Quarter, table: .Quarter }
+            "workflows" => .Rows { key: .Workflow, table: .Workflow }
+            "background" => .Rows { key: .Workflow, table: .Background }
+            "data" => .Rows { key: .Input, table: .Data }
+            "helpers" => .Rows { key: .Name, table: .Helper }
+            "captures" => .Rows { key: .Name, table: .Capture }
+            "stores" => .Rows { key: .Name, table: .Store }
+            "deliveries" => .Rows { key: .Name, table: .Delivery }
+            "generator" => .Nested { table: .Generator }
+            "capabilities_used" => .Union { limit: MERGE_NAMES }
+            "otlp" => .Nested { table: .Otlp }
+            "otlp_by_receiver" => .Rows { key: .Name, table: .Otlp }
+            "measured" => .Nested { table: .Measured }
+            "part" | "parts" | "regions" | "noise" | "generator_abort" | "previous" => .Skip
+            _ => .Unknown
+        }
+        .Measured => match key {
+            "seconds" => .Max
+            "requests" => .Sum
+            "failed_rate" => .Weighted { by: .Requests }
+            "rps_actual" | "latency_ms" => .Own
+            "latency_hist" => .Histogram
+            "operations" => .Rows { key: .Operation, table: .Operation }
+            "workflows" => .Rows { key: .Workflow, table: .Workflow }
+            "excluded" => .Nested { table: .Excluded }
+            _ => .Unknown
+        }
+        .Handshakes => match key { "full" | "resumed" => .Sum, "full_ms" | "resumed_ms" => .Worst, _ => .Unknown }
+        .Certificate => match key {
+            "host" | "subject" | "names" | "names_more" | "issuer" | "not_after" | "chain_len" | "unverified" => .First
+            "days_left" => .Min
+            _ => .Unknown
+        }
+        .Ports => match key { "in_use_max" | "limit" => .Max, _ => .Unknown }
+        .Excluded => match key { "stages" => .Union { limit: MERGE_NAMES }, "seconds" => .Max, "requests" => .Sum, _ => .Unknown }
+        .Stage => match key {
+            "id" | "duration_s" | "start_rps" | "target_rps" | "workflow" | "start_s" | "manual" | "measure" | "adaptive_hold" | "shape" | "peak_rps" | "users_start" | "users_end" => .First
+            "users_avg" => .Sum
+            "burst" => .Nested { table: .Burst }
+            "requests" | "business_operations" | "new_conns" | "bytes_in" | "iterations_cut" => .Sum
+            "failed_rate" => .Weighted { by: .Requests }
+            "latency_ms" => .Quantiles
+            "latency_hist" => .Histogram
+            "err_latency_hist" => .HistogramAny
+            "timing_ms" | "timing_hist" | "checks" | "judged_checks" | "time_share" => .Own
+            "share" | "unsent_part_lost" => .Skip
+            "planned" | "unsent_dispatch" | "unsent_slot" | "rate_capped" => .SumAll
+            "outcomes" => .Nested { table: .Counters }
+            "traffic" => .Nested { table: .Traffic }
+            "connections" => .Nested { table: .Connections }
+            "dispatch_delay_p99_ms" | "slot_wait_p99_ms" | "lateness_ms" | "seconds" | "invalid_seconds" => .Max
+            "unreliable" => .Any
+            "steps" => .Rows { key: .Operation, table: .StageStep }
+            "groups" => .Rows { key: .Group, table: .Group }
+            "causes" => .Rows { key: .Code, table: .Cause }
+            "scopes" => .Rows { key: .Scope, table: .Scope }
+            "stream" => .Nested { table: .Stream }
+            "websocket" => .Nested { table: .Websocket }
+            "media" => .Nested { table: .Media }
+            "voice" => .Nested { table: .Voice }
+            _ => .Unknown
+        }
+        .StageStep => match key {
+            "operation" => .First
+            "requests" | "failed" | "bytes_in" => .Sum
+            "transport" | "websocket" => .Own
+            "traffic" => .Nested { table: .Traffic }
+            "latency_ms" => .Quantiles
+            "latency_hist" => .Histogram
+            "intended_hist" => .Intended
+            "stream" => .Nested { table: .Stream }
+            "voice" => .Nested { table: .Voice }
+            "grpc" => .Nested { table: .Grpc }
+            _ => .Unknown
+        }
+        .StepReplies => match key { "reply_hist" => .HistogramAny, "answer_unanswered" => .Sum, _ => .Unknown }
+        .Operation => match key {
+            "operation" | "method" | "path" | "measure" => .First
+            "requests" | "new_conns" | "bytes_in" => .Sum
+            "outputs_max_bytes" => .Max
+            "latency_ms" => .Quantiles
+            "latency_hist" => .Histogram
+            "intended_hist" => .Intended
+            "err_latency_hist" => .HistogramAny
+            "timing_ms" | "timing_hist" => .Own
+            "resent" | "client_retry" | "redirects" | "graphql" => .Nested { table: .Counters }
+            "mcp" => .Nested { table: .Mcp }
+            "bytes_decoded" | "decode_partial" | "aborted" => .Sum
+            "encodings" => .Counts { limit: MAX_ENCODINGS }
+            "http_versions" => .Counts { limit: 2 }
+            "network" => .Nested { table: .Network }
+            "traffic" => .Nested { table: .Traffic }
+            "wire" => .Nested { table: .Wire }
+            "stream" => .Nested { table: .Stream }
+            "voice" => .Nested { table: .Voice }
+            "checks" => .Rows { key: .Name, table: .Check }
+            "grpc" => .Nested { table: .Grpc }
+            "connection" => .Nested { table: .Link }
+            _ => .Unknown
+        }
+        .Wire => match key {
+            "sent" | "received" | "bytes_out" | "bytes_in" | "opened" => .Sum
+            "codes" => .Counts { limit: WIRE_MAX_CODES }
+            "counts" => .Counts { limit: std.u64.MAX }
+            "commands" => .Named { table: .WireTime }
+            _ => .Unknown
+        }
+        // Гистограмм у команд нет: худшая часть.
+        .Mcp => match key {
+            "results" | "tool_errors" | "notifications" | "json" | "sse" | "sessions" | "sessions_lost" | "resumed" => .Sum
+            "errors" => .Counts { limit: 16 }
+            "first_notification_ms" => .Nested { table: .WireTime }
+            _ => .Unknown
+        }
+        .WireTime => match key { "med" | "p95" => .Max, _ => .Unknown }
+        .Workflow => match key {
+            "workflow" | "started_at_s" | "not_started" => .First
+            "iterations" | "users_lost" | "pace_missed" => .Sum
+            "duration_ms" | "completed_ms" => .Quantiles
+            "duration_hist" | "completed_hist" => .Histogram
+            "outcomes" => .Nested { table: .Counters }
+            "failed_at" => .Own
+            "user_setup" => .Nested { table: .UserSetup }
+            "user_teardown" => .Nested { table: .UserTeardown }
+            "users" => .Nested { table: .Users }
+            _ => .Unknown
+        }
+        .UserSetup => match key {
+            "all_lost" => .Any
+            "runs" | "failed" | "users_lost" | "renewed" | "requests" | "failed_requests" => .Sum
+            "duration_ms" => .Quantiles
+            "duration_hist" => .Histogram
+            "failed_at" => .Own
+            _ => .Unknown
+        }
+        .UserTeardown => match key { "runs" | "failed" | "missed" => .Sum, _ => .Unknown }
+        .Stream => match key {
+            "requests" | "events" | "output_tokens" | "input_tokens" | "tool_calls" | "no_first_event" | "no_first_text" | "no_first_tool" | "itl_gaps" | "no_tpot"
+                | "cost_micros" | "priced_streams" | "no_cost" | "reconnects" | "reconnect_failed" | "http1_streams" | "http2_streams" | "buffered_streams" | "reply_unanswered" => .Sum
+            "first_event_ms" | "first_text_ms" | "first_tool_ms" | "tpot_ms" | "reply_ms" => .Quantiles
+            "first_event_hist" | "first_text_hist" | "first_tool_hist" | "tpot_hist" | "reply_hist" => .Histogram
+            "itl_ms" => .Worst
+            "finish" => .Counts { limit: MAX_STATUSES }
+            "endings" | "tally" => .Counts { limit: std.u64.MAX }
+            "duration_ms" | "broken_duration_ms" => .Own
+            "requested_transport" | "hold_ms" => .Uniform
+            "broken_duration_hist" => .HistogramAny
+            "usage" => .Nested { table: .Usage }
+            "moves" => .Named { table: .Move }
+            "named" => .Nested { table: .NamedSessions }
+            _ => .Unknown
+        }
+        .Websocket => match key {
+            // "max_bytes", "avg_bytes", "delayed" — у .Own.
+            "send_queue" => .Own
+            "sessions" | "dropped" | "messages" | "undecoded" | "binary" | "answer_skipped" | "answer_unanswered" => .Sum
+            "connect_ms" => .Worst
+            "reply_ms" => .Quantiles
+            "reply_hist" => .Histogram
+            "session_ms" => .Own
+            "endings" | "tally" => .Counts { limit: std.u64.MAX }
+            "moves" => .Named { table: .Move }
+            "ping_lost" => .Sum
+            "ping_ms" => .Quantiles
+            "ping_hist" => .Histogram
+            "closed" => .Counts { limit: MAX_CLOSE_CODES }
+            "named" => .Nested { table: .NamedSessions }
+            "repeats" => .Nested { table: .Repeats }
+            "compression" => .Nested { table: .Compression }
+            "socketio" => .Nested { table: .SocketIo }
+            "reconnect" => .Nested { table: .Reconnect }
+            _ => .Unknown
+        }
+        .Usage => match key {
+            "cache_read" | "cache_write" | "cache_input" | "cache_known" | "cache_hits" | "reasoning" | "reasoning_output" | "reasoning_known" => .Sum
+            "input_len" | "output_len" | "first_event_hit_ms" | "first_event_miss_ms" => .Quantiles
+            "input_len_hist" | "output_len_hist" | "first_event_hit_hist" | "first_event_miss_hist" => .Histogram
+            _ => .Unknown
+        }
+        .SocketIo => match key { "emitted" | "events" | "acks" | "ack_missing" => .Sum, _ => .Unknown }
+        .Compression => match key { "negotiated" | "refused" | "sent_raw" | "sent_wire" | "received_wire" | "received_raw" => .Sum, _ => .Unknown }
+        .Reconnect => match key {
+            "drops" | "attempts" | "restored" | "gave_up" => .Sum
+            "connect_ms" => .Worst
+            "downtime_ms" => .Quantiles
+            "downtime_hist" => .Histogram
+            _ => .Unknown
+        }
+        .Repeats => match key { "rounds" | "late" | "unmet" => .Sum, _ => .Unknown }
+        .NamedSessions => match key {
+            "opened" | "dropped_idle" | "forgotten" | "lookback_hits" | "lookback_evicted" => .Sum
+            _ => .Unknown
+        }
+        .Move => match key { "step" => .First, "sent" | "replies" | "unanswered" => .Sum, "reply_ms" => .Quantiles, "reply_hist" => .Histogram, _ => .Unknown }
+        .Media => match key {
+            "step" => .First
+            "participants" | "cancelled" | "packets" => .Sum
+            "connect_ms" | "first_ms" => .Worst
+            "loss" => .Weighted { by: .Packets }
+            "jitter_ms" | "rtt_ms" => .Max
+            "in_kbps" | "out_kbps" => .Weighted { by: .Participants }
+            "tracks" => .Nested { table: .Tracks }
+            "video" => .Own
+            "failed" => .Counts { limit: std.u64.MAX }
+            _ => .Unknown
+        }
+        .MediaVideo => match key { "packets" => .Sum, "loss" => .Weighted { by: .Packets }, "in_kbps" => .Own, _ => .Unknown }
+        .Tracks => match key { "expected" | "received" => .Sum, _ => .Unknown }
+        .Voice => match key {
+            "clip_set" => .First
+            "turns" | "completed" | "no_audio" | "timeout" => .Sum
+            "turn_ms" => .Quantiles
+            "turn_hist" => .Histogram
+            "agent_speech_ms" => .Worst
+            "failed" => .Counts { limit: std.u64.MAX }
+            _ => .Unknown
+        }
+        // Одни счётчики: повторы, исходы, экспорт, переходы, образцы.
+        .GrpcStream => match key {
+            "sent" | "received" | "undecoded" | "answer_skipped" | "answer_unanswered" => .Sum
+            "first_message_ms" | "message_ms" | "gap_ms" | "stream_ms" | "reply_ms" => .Quantiles
+            "first_message_hist" | "message_hist" | "gap_hist" | "stream_hist" | "reply_hist" => .Histogram
+            "endings" | "tally" => .Counts { limit: std.u64.MAX }
+            "moves" => .Named { table: .Move }
+            "repeats" => .Nested { table: .Repeats }
+            "send_queue" => .Own
+            _ => .Unknown
+        }
+        .GrpcBytes => match key { "sent" | "received" | "received_unpacked" => .Sum, _ => .Unknown }
+        .Grpc => match key { "codes" => .Counts { limit: std.u64.MAX }, "deadline_client" | "deadline_server" => .Sum, "bytes" => .Nested { table: .GrpcBytes }, "stream" => .Nested { table: .GrpcStream }, "reasons" => .Counts { limit: MAX_GRPC_REASONS }, _ => .Unknown }
+        .Resources => match key { "loaded" | "sent" | "cached" | "refused" => .Sum, "skipped" => .Nested { table: .Resources }, "foreign" | "filtered" | "over_limit" | "hits" | "revalidated" | "stored" | "evicted" => .Sum, _ => .Unknown }
+        .Counters => match key {
+            "stale" | "refused" | "expect" | "attempts" | "retried" | "recovered" | "exhausted" | "completed" | "failed" | "interrupted" | "skipped" | "helper_failed" | "points" | "spans" | "seconds"
+                | "responses" | "hops" | "requests" | "dropped" | "bytes" | "v4" | "v6" | "errors" | "partial" => .Sum
+            _ => .Unknown
+        }
+        .Timing => match key { "dns" | "connect" | "tls" => .Worst, "blocked" | "dial" | "send" | "wait" | "receive" => .Own, _ => .Unknown }
+        .Generator => match key {
+            "lag_p99_ms" | "sched_p99_max_ms" | "cpu_pct_max" | "thread_pct_max" | "rss_max_mb" | "invalid_seconds" | "cpus" | "memory_mb" | "throttled_ms_max" | "throttled_seconds" => .Max
+            _ => .Unknown
+        }
+        .Otlp => match key { "exported" | "dropped" => .Nested { table: .Counters }, "name" | "last_error" | "temporality" | "check" => .First, "series_dropped" | "kept_traces" | "trace_buffer_dropped" => .Sum, "disabled_at_s" => .Min, _ => .Unknown }
+        .Failure => match key {
+            "operation" | "method" | "path" => .First
+            "requests" | "failed" => .Sum
+            "reasons" => .Counts { limit: MAX_REASONS }
+            "transport" | "output_limit" | "texts" | "texts_other" => .Own
+            _ => .Unknown
+        }
+        .CacheRow => match key { "operation" | "method" | "path" => .First, "requests" | "hits" => .Sum, "sources" => .Counts { limit: MAX_BACKGROUND }, _ => .Unknown }
+        .Background => match key {
+            "workflow" => .First
+            "iterations" | "requests" => .Sum
+            "failed_rate" => .Weighted { by: .Requests }
+            "latency_ms" => .Worst
+            _ => .Unknown
+        }
+        .Node => match key { "workflow" | "step" | "allowed" => .First, "skipped" | "retried" | "recovered" | "passes" | "limit" | "pace_missed" | "missed" | "executed" | "simulated" | "simulated_failed" => .Sum, _ => .Unknown }
+        .Spot => match key { "target" | "url" => .First, "iterations" | "requests" | "failed" => .Sum, "latency_ms" => .Worst, _ => .Unknown }
+        .Throttle => match key { "scope" => .First, "waited" | "throttled" | "queue_max" => .Sum, "wait_ms" => .Worst, _ => .Unknown }
+        .Gather => match key { "workflow" | "step" => .First, "full" | "partial" => .Sum, "size_min" => .Min, "size_max" | "spread_ms" => .Max, "wait_ms" => .Worst, _ => .Unknown }
+        .Group => match key {
+            "workflow" | "path" => .First
+            "runs" | "failed" | "refused" | "cut" => .Sum
+            "duration_ms" | "response_ms" => .Quantiles
+            "duration_hist" | "response_hist" => .Histogram
+            "failed_duration_ms" => .Worst
+            _ => .Unknown
+        }
+        .Quarter => match key {
+            "quarter" => .First
+            "requests" => .Sum
+            "failed_rate" => .Weighted { by: .Requests }
+            "latency_ms" => .Quantiles
+            "latency_hist" => .Histogram
+            _ => .Unknown
+        }
+        .ErrorRow => match key { "code" => .First, "count" => .Sum, "first_s" => .Min, "sample" => .First, _ => .Unknown }
+        .Proxy => match key { "proxy" => .First, "requests" | "failed" => .Sum, _ => .Unknown }
+        .Check => match key { "operation" | "name" | "severity" => .First, "passed" | "failed" | "skipped" | "not_run" | "blamed" => .Sum, _ => .Unknown }
+        .Burst => match key { "size" => .First, "count" | "spread_ms" => .Max, "unsent_slot" => .Sum, _ => .Unknown }
+        .Stop => match key { "by" => .First, "grace_ms" => .Max, "finished" | "cut" => .Sum, _ => .Unknown }
+        .RequestRate => match key { "target" => .First, "actual" | "retries" => .Sum, _ => .Unknown }
+        .Budget => match key { "planned" | "started" | "finished" | "cut" | "not_started" => .Sum, _ => .Unknown }
+        .Cause => match key { "code" => .First, "seconds" => .Max, "worst" => .Max, _ => .Unknown }
+        // Гистограмм у служебных строк нет: квантили — худшей машины.
+        .Auxiliary => match key {
+            "purpose" | "operation" => .First
+            "requests" | "failed" | "bytes_in" => .Sum
+            "duration" => .Nested { table: .AuxiliaryTimes }
+            "reasons" => .Counts { limit: MAX_REASONS }
+            _ => .Unknown
+        }
+        .AuxiliaryTimes => match key { "p50" | "p95" | "p99" => .Max, _ => .Unknown }
+        .Helper => match key { "name" => .First, "requests" | "failed" => .Sum, "latency_ms" | "wait_ms" => .Quantiles, "latency_hist" | "wait_hist" => .Histogram, "busy_share" => .Max, _ => .Unknown }
+        .Capture => match key { "name" | "format" | "error" => .First, "rows" | "bytes" | "dropped" => .Sum, _ => .Unknown }
+        // Ждущие у каждой машины свои: `max` — самая полная, остальное складывается.
+        .Delivery => match key { "name" => .First, "sent" | "delivered" | "lost" | "late" | "duplicates" | "foreign" | "evicted" | "duplicate_keys" | "pending" => .Sum, "latency_ms" => .Quantiles, "latency_hist" => .Histogram, _ => .Unknown }
+        .Store => match key {
+            "name" | "kind" => .First
+            "max" => .Max
+            "wait_ms" => .Quantiles
+            "wait_hist" => .Histogram
+            "put" | "seeded" | "taken" | "returned" | "dropped" | "left" | "hits" | "misses" | "waited_out" | "waiting" => .Sum
+            _ => .Unknown
+        }
+        .Data => match key {
+            "workflow" | "input" => .First
+            "rows" | "exhausted_at_s" => .Max
+            "used" | "left" => .Own
+            "rounds" | "skipped" => .Sum
+            _ => .Unknown
+        }
+        .Users => match key { "mode" => .Own, "keep" => .First, "started" | "returned" => .Sum, "state_bytes_max" => .Max, _ => .Unknown }
+        .Unmeasured => match key { "step" | "workflow" => .First, "requests" | "failed" => .Sum, "reasons" => .Counts { limit: MAX_UNMEASURED_REASONS }, _ => .Unknown }
+        .Room => match key { "limit" | "peak" | "paused_ms" => .Max, "paused_reads" => .Sum, _ => .Unknown }
+        .Network => match key { "delay_ms" => .Worst, "profiles" => .Counts { limit: 16 }, _ => .Unknown }
+        .Traffic => match key { "body_in" | "body_out" | "wire_in" | "wire_out" | "overhead_in" | "overhead_out" | "media_in" | "media_out" => .Sum, _ => .Unknown }
+        .Connections => match key {
+            // У прогона уточняется по ряду: секунды частей общие.
+            "open_max" | "opened" | "closed_local" | "closed_idle" | "closed_age" | "stream_waited" | "goaway" | "closed_remote" | "reset" | "refused" | "timeout" | "reused_requests" | "tls_full" | "tls_resumed" | "dns" | "dns_failed" => .Sum
+            "tls_ms" | "dns_ms" => .Worst
+            "by_address" => .Own
+            _ => .Unknown
+        }
+        .AddressRow => match key { "address" | "host" => .First, "opened" | "refused" | "reset" | "requests" => .Sum, "p95_ms" => .Max, _ => .Unknown }
+        .Link => match key { "tls" => .Counts { limit: MAX_CONNECTION_ROWS }, "addresses" => .Own, _ => .Unknown }
+        .LinkAddress => match key { "address" => .First, "requests" | "failed" => .Sum, "p95_ms" => .Max, _ => .Unknown }
+        .Pool => match key { "target" => .First, "size" | "open_max" | "taken" | "waited" | "wait_ms" | "wait_timeouts" => .Sum, _ => .Unknown }
+        .More => match key { "status" => .SumEach, "reasons" => .Counts { limit: PART_REASONS }, "phases" => .Nested { table: .Phases }, "bytes_in" | "bytes_out" => .Sum, _ => .Unknown }
+        .Phases => match key { "connect" | "wait" | "receive" => .MaxEach, _ => .Unknown }
+        .Scope => match key { "condition" | "workflow" | "operation" | "group" | "labels" => .First, "requests" | "failed" | "unsent_slot" => .Sum, "limits" => .Own, _ => .Unknown }
+        .Limit => match key {
+            "metric" | "stat" => .First
+            "n" | "sum" | "so_far" | "missed" | "left_out" => .Sum
+            "min" => .Min
+            "max" | "last_at_s" => .Max
+            "last" | "value_hist" => .Own
+            _ => .Unknown
+        }
+        // Соседние по времени точки одной машины.
+        .Adjacent => match key {
+            "t_s" => .First
+            "seconds" | "sent" | "failed" | "invalid_seconds" | "tx_total" | "moves_sent" | "messages" => .Sum
+            "rps" | "med_ms" | "p99_ms" | "latency_hist" => .Own
+            "in_flight" | "dispatch_delay_p99_ms" | "slot_wait_p99_ms" | "rooms" | "players" | "reply_p95_ms" | "mqtt_open" | "open_conns" => .Max
+            "more" => .Nested { table: .More }
+            "in_flight_avg" => .Weighted { by: .Seconds }
+            "tx" | "op_sent" | "op_failed" | "check_failed" | "metric_n" | "metric_sum" => .SumEach
+            "op_p95_ms" | "move_p95_ms" => .MaxEach
+            _ => .Unknown
+        }
+        // Одна секунда разных машин.
+        .Parallel => match key {
+            "seconds" | "invalid_seconds" => .Max
+            "in_flight" | "in_flight_avg" | "rooms" | "players" | "mqtt_open" | "open_conns" => .Sum
+            _ => merge_rule(.Adjacent, key)
+        }
+    }
+}
+
+/// Поля без правила, `таблица.поле`: движок научился новому, а склейка ещё нет.
+struct Merger { unknown: Vec<str> = [] }
+
+// --- Чтение JSON.
+
+fn num_at(v: Val, key: str) -> Option<f64> { if v.field(key) is .Some(x) { x.as_num() } else { .None } }
+fn num_or0(v: Val, key: str) -> f64 { num_at(v, key) ?? 0.0 }
+fn row_text(v: Val, key: str) -> str { if v.field(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+fn nums_of(rows: [Val], key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in rows { if num_at(r, key) is .Some(x) { out.push(x) } }
+    out
+}
+/// Значения поля у частей, где оно есть.
+fn values_of(rows: [Val], key: str) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for r in rows { if r.field(key) is .Some(x) && !x.is_absent() { out.push(x.to_owned()) } }
+    out
+}
+/// Списки поля подряд, части — по порядку.
+fn joined_rows(lists: [Val]) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for l in lists { if l is .List { items } { for x in items { out.push(x.clone()) } } }
+    out
+}
+fn list_or_none(move items: Vec<Val>) -> Option<Val> { if items.len() == 0 { .None } else { .Some(Val.List { items: move items }) } }
+fn sum_of(xs: Vec<f64>) -> f64 { xs.fold(0.0) { a, b => a + b } }
+/// Наибольшее; пусто — 0.
+fn max_of(xs: Vec<f64>) -> f64 { if xs.len() == 0 { 0.0 } else { xs.fold(xs[0]) { a, b => if b > a { b } else { a } } } }
+priv fn num_or_none(xs: Vec<f64>, x: f64) -> Option<Val> { if xs.len() == 0 { .None } else { .Some(Val.num(x)) } }
+
+/// Группы строк с одним ключом в порядке появления.
+fn grouped_by(move rows: Vec<Val>, key: (Val) -> str) -> Vec<Vec<Val>> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Vec<Val>> = []
+    for r in move rows {
+        let k = key(r)
+        if at.get_view_str(k) is .Some(i) { let n = i.clone(); out[n].push(r); continue }
+        at.insert(k, out.len())
+        out.push([r])
+    }
+    out
+}
+
+fn MergeKey.of(k: MergeKey, row: Val) -> str {
+    match k {
+        .Operation => row_text(row, "operation"), .Id => row_text(row, "id"), .Target => row_text(row, "target"), .Workflow => row_text(row, "workflow"), .Quarter => row_text(row, "quarter"),
+        .Code => row_text(row, "code"), .Name => row_text(row, "name"), .Node => "${row_text(row, "workflow")} ${row_text(row, "step")}",
+        .Group => "${row_text(row, "workflow")}\n${row_text(row, "path")}", .Input => "${row_text(row, "workflow")} ${row_text(row, "input")}",
+        .Host => row_text(row, "host"), .Proxy => row_text(row, "proxy"), .Cap => row_text(row, "scope"), .Spot => "${row_text(row, "target")} ${row_text(row, "url")}",
+        .Scope => "${row_text(row, "condition")}\n${row_text(row, "workflow")}\n${row_text(row, "operation")}",
+        .Purpose => "${row_text(row, "purpose")} ${row_text(row, "operation")}",
+    }
+}
+
+fn MergeWeight.of(w: MergeWeight, row: Val) -> f64 {
+    match w {
+        .Requests => num_or0(row, "requests"), .Seconds => num_or0(row, "seconds"), .Participants => num_or0(row, "participants"),
+        // Ожидавшиеся пакеты: пришедшие и потерянные.
+        .Packets => { let kept = 1.0 - num_or0(row, "loss"); num_or0(row, "packets") / if kept == 0.0 { 1.0 } else { kept } },
+    }
+}
+
+/// Среднее по строкам, где значение есть; без веса — 0.
+priv fn weighted_mean(rows: [Val], value: (Val) -> Option<f64>, weight: (Val) -> f64) -> Option<f64> {
+    let (all, known, sum): (f64, bool, f64) = (0.0, false, 0.0)
+    for r in rows {
+        let .Some(x) = value(r) else { continue }
+        known = true
+        all += weight(r)
+        sum += x * weight(r)
+    }
+    if !known { .None } else if all == 0.0 { .Some(0.0) } else { .Some(sum / all) }
+}
+
+// --- Гистограммы.
+
+fn hist_of(v: Val) -> Option<Hist> {
+    let .Some(counts) = v.field("counts") else { return .None }
+    let .List { items } = counts else { return .None }
+    let out = Hist { scale: num_or0(v, "scale").to_i64(), offset: num_or0(v, "offset").to_i64(), counts: Vec.with_capacity(items.len()), zero: nonzero(num_or0(v, "zero").to_u64()) }
+    for x in items { out.counts.push((x.as_num() ?? 0.0).to_u64()) }
+    .Some(out)
+}
+
+fn hist_val(h: Hist) -> Val {
+    let o = Obj.new()
+    o.set("scale", Val.num(h.scale.to_f64()))
+    o.set("offset", Val.num(h.offset.to_f64()))
+    o.set("counts", Val.List { items: h.counts.map { n => Val.num(n.to_f64()) } })
+    if h.zero is .Some(z) { o.set("zero", Val.num(z.to_f64())) }
+    Val.object(move o)
+}
+
+/// Сумма при наименьшем масштабе; пустые корзины по краям опущены.
+pub fn add_hists(all: Vec<Hist>) -> Option<Hist> {
+    if all.len() == 0 { return .None }
+    let scale = all[0].scale
+    let zero: u64 = 0
+    for h in all { scale = std.num.min(scale, h.scale); zero += h.zero ?? 0 }
+    let range: Option<(i64, i64)> = .None
+    for h in all {
+        for k in 0..h.counts.len() {
+            if h.counts[k] == 0 { continue }
+            let i = (h.offset + k.to_i64()) >> (h.scale - scale)
+            range = .Some(if range is .Some(r) { (std.num.min(r.0, i), std.num.max(r.1, i)) } else { (i, i) })
+        }
+    }
+    let .Some(r) = range else { return .Some(Hist { scale, zero: nonzero(zero) }) }
+    let out = Hist { scale, offset: r.0, counts: Vec.filled((r.1 - r.0 + 1).to_u64(), 0), zero: nonzero(zero) }
+    for h in all {
+        for k in 0..h.counts.len() { if h.counts[k] > 0 { out.counts[(((h.offset + k.to_i64()) >> (h.scale - scale)) - r.0).to_u64()] += h.counts[k] } }
+    }
+    .Some(out)
+}
+
+/// Перцентиль в мс: внутри корзины время берётся по логарифмической шкале, как в отчёте сервиса. `None` у пустой.
+pub fn Hist.report_quantile(h: Hist, q: f64) -> Option<f64> {
+    let all = h.total()
+    if all == 0 { return .None }
+    let rank = std.num.clamp(std.f64.ceil(q * all.to_f64()).to_u64(), 1, all)
+    let seen = h.zero ?? 0
+    if seen >= rank { return .Some(0.0) }
+    for i in 0..h.counts.len() {
+        let n = h.counts[i]
+        if seen + n >= rank {
+            let at = (h.offset + i.to_i64()).to_f64() + ((rank - seen).to_f64() - 0.5) / n.to_f64()
+            return .Some(std.f64.exp2(at / (1i64 << h.scale).to_f64()) / 1000.0)
+        }
+        seen += n
+    }
+    .None
+}
+
+/// Сумма гистограмм `hist` строк; `None` — замеров нет или у части с замерами гистограммы нет.
+priv fn merged_hist(rows: [Val], hist: (Val) -> Option<Val>, measured: (Val) -> bool) -> Option<Hist> {
+    let all: Vec<Hist> = []
+    for r in rows {
+        let h: Option<Hist> = if hist(r) is .Some(v) { hist_of(v) } else { .None }
+        if h is .Some(x) { all.push(x) } else if measured(r) { return .None }
+    }
+    add_hists(all)
+}
+
+/// В тройке перцентилей есть ненулевой.
+priv fn measured_triple(v: Option<view Val>) -> bool {
+    if v is .Some(x) && x is .Obj { value } { value.vals.any { n => (n.as_num() ?? 0.0) > 0.0 } } else { false }
+}
+
+priv fn quantile_named(name: str) -> Option<f64> { match name { "p10" => .Some(0.1), "med" => .Some(0.5), "p90" => .Some(0.9), "p95" => .Some(0.95), "p99" => .Some(0.99), _ => .None } }
+
+/// Перцентили с именами первой строки: из гистограммы, а без неё — наибольшие.
+priv fn quantiles_of(triples: Vec<Val>, h: Option<Hist>) -> Option<Val> {
+    if triples.len() == 0 { return .None }
+    let out = Obj.new()
+    let .Some(names) = triples[0].as_obj() else { return .None }
+    for name in names.keys {
+        let worst = max_of(triples.map { t => num_or0(t, name) })
+        let read: Option<f64> = if h is .Some(x) && quantile_named(name) is .Some(q) { x.report_quantile(q) } else { .None }
+        out.set(name.clone(), Val.num(read ?? worst))
+    }
+    .Some(Val.object(move out))
+}
+
+/// Длины в токенах — без `_ms`.
+priv fn hist_name(ms: str) -> str { if ms.ends_with("_len") { "${ms}_hist" } else { "${ms[0..ms.len() - "_ms".len()]}_hist" } }
+priv fn ms_name(hist: str) -> str { let own = hist[0..hist.len() - "_hist".len()]; if own.ends_with("_len") { own.clone() } else { "${own}_ms" } }
+/// Сумма гистограмм поля `name` (`…_hist`); мерили ли — видно по перцентилям рядом.
+priv fn timed_hist(rows: [Val], name: str) -> Option<Hist> {
+    let ms = ms_name(name)
+    merged_hist(rows, { r => r.field(name).map { move v => v.to_owned() } }, { r => measured_triple(r.field(ms)) })
+}
+
+// --- Правила.
+
+/// Строки частей в одну.
+fn Merger.rows(mut m: Merger, t: MergeTable, rows: [Val]) -> Val {
+    let keys: Vec<str> = []
+    for r in rows { if r is .Obj { value } { for k in value.keys { if !keys.contains(k) { keys.push(k.clone()) } } } }
+    // Части с парой обрывов шлют одну гистограмму: перцентили появляются у суммы.
+    if t == .Stream && keys.contains("broken_duration_hist") && !keys.contains("broken_duration_ms") { keys.push("broken_duration_ms") }
+    if t == .Failure && keys.contains("texts") && !keys.contains("texts_other") { keys.push("texts_other") }
+    let out = Obj.new()
+    for k in keys {
+        if m.value(t, k, rows) is .Some(v) { out.keys.push(k.clone()); out.vals.push(v) }
+    }
+    Val.object(move out)
+}
+
+priv fn Merger.value(mut m: Merger, t: MergeTable, key: str, rows: [Val]) -> Option<Val> {
+    let rule = merge_rule(t, key)
+    let values = values_of(rows, key)
+    match rule {
+        .Skip => .None
+        .Unknown => {
+            let name = "$t.$key"
+            if !m.unknown.contains(name) { m.unknown.push(name) }
+            .None
+        }
+        .First => if values.len() == 0 { .None } else { .Some(values[0].clone()) }
+        .Last => values.get_cloned(values.len().saturating_sub(1))
+        .Sum => { let xs = nums_of(rows, key); num_or_none(xs, sum_of(xs)) }
+        .SumAll => { let xs = nums_of(rows, key); if xs.len() < rows.len() { .None } else { num_or_none(xs, sum_of(xs)) } }
+        .Max => { let xs = nums_of(rows, key); if xs.len() == 0 { .None } else { .Some(Val.num(max_of(xs))) } }
+        .Min => { let xs = nums_of(rows, key); if xs.len() == 0 { .None } else { .Some(Val.num(0.0 - max_of(xs.map { x => 0.0 - x }))) } }
+        .Any => if values.len() == 0 { .None } else { .Some(Val.boolean(values.any { v => v.truthy() })) }
+        .Uniform => if values.len() > 0 && values.all({ v => v.equal(values[0]) }) { .Some(values[0].clone()) } else { .None }
+        .Weighted { by } => weighted_mean(rows, { r => num_at(r, key) }, { r => by.of(r) }).map { move x => Val.num(x) }
+        .Counts { limit } => merged_counts(values, limit)
+        .Union { limit } => {
+            let out: Vec<Val> = []
+            for x in joined_rows(values) { if out.len() < limit && !out.any({ y => y.equal(x) }) { out.push(x.clone()) } }
+            if values.len() == 0 { .None } else { .Some(Val.List { items: move out }) }
+        }
+        .SumEach => merged_each(values, false)
+        .MaxEach => merged_each(values, true)
+        .Nested { table } => if values.len() == 0 { .None } else { .Some(m.rows(table, values)) }
+        .Rows { key: by, table } => {
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => by.of(r) }) { out.push(m.rows(table, g)) }
+            list_or_none(move out)
+        }
+        .Named { table } => {
+            let names: Vec<str> = []
+            for v in values { if v is .Obj { value } { for k in value.keys { if !names.contains(k) { names.push(k.clone()) } } } }
+            let out = Obj.new()
+            for n in names { out.set(n, m.rows(table, values_of(values, n))) }
+            if out.len() == 0 { .None } else { .Some(Val.object(move out)) }
+        }
+        .Quantiles => quantiles_of(values, timed_hist(rows, hist_name(key)))
+        .Worst => quantiles_of(values, .None)
+        .Histogram => timed_hist(rows, key).map { move h => hist_val(h) }
+        .Intended => merged_hist(rows, { r => r.field(key).map { move v => v.to_owned() } }, { r => num_or0(r, "requests") > 0.0 }).map { move h => hist_val(h) }
+        .HistogramAny => {
+            let all: Vec<Hist> = []
+            for v in values { if hist_of(v) is .Some(h) { all.push(h) } }
+            add_hists(all).map { move h => hist_val(h) }
+        }
+        .Own => m.own(t, key, move values, rows)
+    }
+}
+
+/// Счётчики по имени; ключей больше `limit` — редкие уходят в `other`.
+fn merged_counts(values: Vec<Val>, limit: u64) -> Option<Val> {
+    if values.len() == 0 { return .None }
+    let all: Map<str, u64> = Map.new()
+    for v in values { if v is .Obj { value } { for i in 0..value.len() { bump(mut all, value.keys[i], (value.vals[i].as_num() ?? 0.0).to_u64()) } } }
+    .Some(counts_val(merged_top(all, limit)))
+}
+
+/// Как `cap_counts`, но прежний `other` частей не спорит с именами за место.
+priv fn merged_top(all: Map<str, u64>, limit: u64) -> Map<str, u64> {
+    if all.len() <= limit { return sorted_map(all) }
+    let named = all.clone()
+    let rest = named.remove("other") ?? 0
+    let rows = named.entries()
+    rows.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let out: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { bump(mut out, if i + 1 < limit { rows[i].0 } else { "other" }, rows[i].1) }
+    if rest > 0 || !out.contains("other") { bump(mut out, "other", rest) }
+    sorted_map(out)
+}
+
+priv fn counts_val(m: Map<str, u64>) -> Val {
+    let o = Obj.new()
+    for e in m.entries() { o.keys.push(e.0.clone()); o.vals.push(Val.num(e.1.to_f64())) }
+    Val.object(move o)
+}
+
+/// Ряды поэлементно: длина — у первого.
+priv fn merged_each(values: Vec<Val>, highest: bool) -> Option<Val> {
+    if values.len() == 0 { return .None }
+    let n = if values[0] is .List { items } { items.len() } else { 0 }
+    let out: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = 0.0
+        for v in values {
+            let y = if v is .List { items } && i < items.len() { items[i].as_num() ?? 0.0 } else { 0.0 }
+            x = if !highest { x + y } else if y > x { y } else { x }
+        }
+        out.push(Val.num(x))
+    }
+    .Some(Val.List { items: move out })
+}
+
+priv fn Merger.own(mut m: Merger, t: MergeTable, key: str, move values: Vec<Val>, rows: [Val]) -> Option<Val> {
+    match key {
+        "timing_ms" => { return merged_timing(values, rows) }
+        "timing_hist" => {
+            let out = Obj.new()
+            for part in TIMED_PHASES { if phase_hist(rows, part) is .Some(h) { out.set(part, hist_val(h)) } }
+            return if out.len() == 0 { .None } else { .Some(Val.object(move out)) }
+        }
+        "transport" => return merged_transport(joined_rows(values))
+        "rps_actual" => {
+            let seconds = max_of(nums_of(rows, if t == .Run { "duration_s" } else { "seconds" }))
+            return .Some(Val.num(per_second(sum_of(nums_of(rows, "requests")), seconds)))
+        }
+        "latency_ms" => return merged_latency(values, rows)
+        "time_share" => {
+            let own: Vec<TimeShareRow> = []
+            for v in joined_rows(values) { if (try std.json.decode<TimeShareRow>(v.json())) is .Ok(r) { own.push(r) } }
+            let out: Vec<Val> = []
+            let names: Vec<str> = []
+            for r in own { if !names.contains(r.condition) { names.push(r.condition.clone()) } }
+            for name in names { if (try parse_val(go_json(merged_time_share(own.filter { r => r.condition == name })))) is .Ok(v) { out.push(v) } }
+            return list_or_none(move out)
+        }
+        // Пара «операция, имя»; пусто в обоих — все проверки.
+        "judged_checks" => {
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => "${row_text(r, "operation")}\n${row_text(r, "name")}" }) { out.push(m.rows(.Check, g)) }
+            return list_or_none(move out)
+        }
+        _ => ()
+    }
+    match t {
+        .Run => m.own_run(key, move values, rows)
+        .Stage => {
+            // `checks`: пара «операция, имя»; лишними выпадают строки без провалов.
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => "${row_text(r, "operation")}\n${row_text(r, "name")}" }) { out.push(m.rows(.Check, g)) }
+            if out.len() > CHECK_STAGE_ROWS_MAX {
+                sort_down(mut out, { r => num_or0(r, "failed") })
+                out.truncate(CHECK_STAGE_ROWS_MAX)
+            }
+            list_or_none(move out)
+        }
+        // Часть с нагрузкой без ответов сокета делает шаг неизмеренным: по остальным его не судят.
+        .StageStep => {
+            if values.len() == 0 || rows.any({ r => num_or0(r, "requests") > 0.0 && r.field("websocket") is .None }) { return .None }
+            let few = values.map { v => {
+                let o = Obj.new()
+                for k in ["reply_hist", "answer_unanswered"] { if v.field(k) is .Some(x) { o.set(k, x.to_owned()) } }
+                Val.object(move o)
+            } }
+            .Some(m.rows(.StepReplies, few))
+        }
+        .Workflow | .UserSetup => merged_failed_at(joined_rows(values))
+        // Пределы условия — по месту: один и тот же может быть назван дважды, снизу и сверху.
+        .Scope => {
+            let out: Vec<Val> = []
+            let n: u64 = 0
+            for v in values { if v is .List { items } { n = std.num.max(n, items.len()) } }
+            for i in 0..n {
+                let same: Vec<Val> = []
+                for v in values { if v is .List { items } && i < items.len() { same.push(items[i].clone()) } }
+                out.push(m.rows(.Limit, same))
+            }
+            list_or_none(move out)
+        }
+        .Limit if key == "last" => {
+            let best: u64 = 0
+            for i in 1..rows.len() { if rows[i].field(key) is .Some(_) && (rows[best].field(key) is .None || num_or0(rows[i], "last_at_s") > num_or0(rows[best], "last_at_s")) { best = i } }
+            rows[best].field(key).map { move v => v.to_owned() }
+        }
+        .Limit => merged_hist(rows, { r => r.field(key).map { move v => v.to_owned() } }, { r => num_or0(r, "n") > num_or0(r, "missed") }).map { move h => hist_val(h) }
+        .Connections => m.address_rows(joined_rows(values))
+        .Link => m.link_rows(joined_rows(values))
+        // Машины берут разные строки, пока таблица не пошла по кругу.
+        .Data => {
+            let (size, used) = (max_of(nums_of(rows, "rows")), sum_of(nums_of(rows, "used")))
+            .Some(Val.num(if key == "used" { std.f64.min(used, size) } else { std.f64.max(0.0, size - used) }))
+        }
+        .Users => .Some(Val.str(if values.any({ v => v.as_str() == .Some("persistent") }) { "persistent" } else { "new" }))
+        .Websocket | .GrpcStream if key == "send_queue" => {
+            if values.len() == 0 { return .None }
+            let o = Obj.new()
+            o.set("max_bytes", Val.num(max_of(nums_of(values, "max_bytes"))))
+            let avg = weighted_mean(rows, { r => .Some(if r.field(key) is .Some(v) { num_or0(v, "avg_bytes") } else { 0.0 }) }, { r => if r.field("send_queue") is .Some(_) { num_or0(r, if r.field("sessions") is .Some(_) { "sessions" } else { "sent" }) } else { 0.0 } })
+            o.set("avg_bytes", Val.num(std.f64.floor((avg ?? 0.0) + 0.5)))
+            o.set("delayed", Val.num(sum_of(nums_of(values, "delayed"))))
+            .Some(Val.object(move o))
+        }
+        .Stream | .Websocket => {
+            if key == "broken_duration_ms" {
+                let broken = sum_of(nums_of(values_of(rows, "endings"), "broken"))
+                let all: Vec<Hist> = []
+                for v in values_of(rows, "broken_duration_hist") { if hist_of(v) is .Some(h) { all.push(h) } }
+                let sum = add_hists(all)
+                if sum is .None || broken < MERGE_BROKEN_MIN { return .None }
+                let names = Obj.new()
+                for n in ["p10", "med", "p90"] { names.set(n, Val.num(0.0)) }
+                return quantiles_of([Val.object(move names)], sum)
+            }
+            // `duration_ms` и `session_ms`: перцентили худшей части, среднее — по числу потоков или сессий.
+            let .Some(worst) = quantiles_of(values, .None) else { return .None }
+            let .Obj { value: o } = move worst else { return .None }
+            let count = if t == .Stream { "requests" } else { "sessions" }
+            let avg = weighted_mean(rows, { r => if r.field(key) is .Some(v) { num_at(v, "avg") } else { .None } }, { r => num_or0(r, count) })
+            o.set("avg", Val.num(avg ?? 0.0))
+            .Some(Val.object(move o))
+        }
+        .Media => {
+            // Битрейт видео — средний по всем участникам: у части без видео он нулевой.
+            if values.len() == 0 { return .None }
+            let .Obj { value: o } = m.rows(.MediaVideo, values) else { return .None }
+            let kbps = weighted_mean(rows, { r => .Some(if r.field("video") is .Some(v) { num_or0(v, "in_kbps") } else { 0.0 }) }, { r => num_or0(r, "participants") })
+            o.set("in_kbps", Val.num(kbps ?? 0.0))
+            .Some(Val.object(move o))
+        }
+        .Failure if key == "texts" => typed_list(merged_texts(typed_rows<FailureText>(joined_rows(values))).0)
+        .Failure if key == "texts_other" => {
+            let lists: Vec<Val> = []
+            for r in rows { if r.field("texts") is .Some(x) { lists.push(x.to_owned()) } }
+            let n = sum_of(nums_of(rows, "texts_other")) + merged_texts(typed_rows<FailureText>(joined_rows(lists))).1.to_f64()
+            if n > 0.0 { .Some(Val.num(n)) } else { .None }
+        }
+        .Failure => {
+            let best: Option<Val> = .None
+            for v in values { if best is .None || (best is .Some(b) && num_or0(v, "bytes") > num_or0(b, "bytes")) { best = .Some(v.clone()) } }
+            best
+        }
+        .Adjacent | .Parallel => {
+            if key == "rps" {
+                let seconds = nums_of(rows, "seconds")
+                return .Some(Val.num(per_second(sum_of(nums_of(rows, "sent")), if t == .Parallel { max_of(seconds) } else { sum_of(seconds) })))
+            }
+            let h = merged_hist(rows, { r => r.field("latency_hist").map { move v => v.to_owned() } }, { r => num_or0(r, "sent") > 0.0 })
+            if key == "latency_hist" { return h.map { move x => hist_val(x) } }
+            let read: Option<f64> = if h is .Some(x) { x.report_quantile(if key == "med_ms" { 0.5 } else { 0.99 }) } else { .None }
+            .Some(Val.num(read ?? max_of(nums_of(rows, key))))
+        }
+        _ => .None
+    }
+}
+
+/// По убыванию, равные — в прежнем порядке.
+fn sort_down(mut rows: Vec<Val>, by: (Val) -> f64) {
+    rows.sort_by { (a: Val, b: Val) -> Ordering => { let (x, y) = (by(a), by(b)); if x > y { .Less } else if x < y { .Greater } else { .Equal } } }
+}
+
+priv fn per_second(n: f64, seconds: f64) -> f64 { if seconds > 0.0 { n / seconds } else { 0.0 } }
+
+priv fn phase_hist(rows: [Val], part: str) -> Option<Hist> {
+    merged_hist(rows, { r => if r.field("timing_hist") is .Some(h) { h.field(part).map { move v => v.to_owned() } } else { .None } },
+        { r => if r.field("timing_ms") is .Some(x) { measured_triple(x.field(part)) } else { false } })
+}
+
+/// Фазы запроса: dial, wait и receive — из гистограмм, у остальных их нет.
+priv fn merged_timing(values: Vec<Val>, rows: [Val]) -> Option<Val> {
+    if values.len() == 0 { return .None }
+    let out = Obj.new()
+    for part in ["blocked", "dns", "connect", "tls", "dial", "send", "wait", "receive"] {
+        let h: Option<Hist> = if TIMED_PHASES.any({ x => x == part }) { phase_hist(rows, part) } else { .None }
+        if quantiles_of(values_of(values, part), h) is .Some(v) { out.set(part, v) }
+    }
+    .Some(Val.object(move out))
+}
+
+/// Время ответа прогона: среднее — по числу запросов, крайние — среди частей, где запросы были. У строк с перцентилями
+/// без среднего — обычное правило.
+priv fn merged_latency(values: Vec<Val>, rows: [Val]) -> Option<Val> {
+    let .Some(all) = quantiles_of(values, timed_hist(rows, "latency_hist")) else { return .None }
+    let .Obj { value: o } = move all else { return .None }
+    let (low, high): (Option<f64>, f64) = (.None, 0.0)
+    for r in rows {
+        if num_or0(r, "requests") == 0.0 { continue }
+        let .Some(l) = r.field("latency_ms") else { continue }
+        let x = num_or0(l, "min")
+        low = .Some(if low is .Some(y) && y < x { y } else { x })
+        if num_or0(l, "max") > high { high = num_or0(l, "max") }
+    }
+    let avg = weighted_mean(rows, { r => if r.field("latency_ms") is .Some(l) { num_at(l, "avg") } else { .None } }, { r => num_or0(r, "requests") })
+    o.set("avg", Val.num(avg ?? 0.0))
+    o.set("min", Val.num(low ?? 0.0))
+    o.set("max", Val.num(high))
+    .Some(Val.object(move o))
+}
+
+/// Сбои сети: по коду, этапу и стороне; `sample` — у части, что названа раньше.
+priv fn merged_transport(move rows: Vec<Val>) -> Option<Val> {
+    let out: Vec<Val> = []
+    for g in grouped_by(move rows, { r => "${row_text(r, "code")} ${row_text(r, "phase")} ${row_text(r, "side")}" }) {
+        let .Obj { value: o } = g[0].clone() else { continue }
+        o.set("count", Val.num(sum_of(nums_of(g, "count"))))
+        out.push(Val.object(move o))
+    }
+    sort_down(mut out, { r => num_or0(r, "count") })
+    out.truncate(MAX_TRANSPORT)
+    list_or_none(move out)
+}
+
+/// Провалы по шагам: частые выше, сверх предела — в `other`, она последняя.
+priv fn merged_failed_at(move items: Vec<Val>) -> Option<Val> {
+    let other = 0.0
+    let rows: Vec<Val> = []
+    for g in grouped_by(move items, { r => row_text(r, "step") }) {
+        let n = sum_of(nums_of(g, "count"))
+        if row_text(g[0], "step") == "other" { other += n; continue }
+        // Причина — если она у всех частей одна.
+        let o = Obj.new()
+        o.set("step", Val.str(row_text(g[0], "step")))
+        o.set("count", Val.num(n))
+        let code = row_text(g[0], "code")
+        if code != "" && g.all({ r => row_text(r, "code") == code }) { o.set("code", Val.str(code)) }
+        rows.push(Val.object(move o))
+    }
+    rows.sort_by { (a: Val, b: Val) -> Ordering => {
+        let (x, y) = (num_or0(a, "count"), num_or0(b, "count"))
+        if x > y { .Less } else if x < y { .Greater } else { row_text(a, "step").cmp(row_text(b, "step")) }
+    } }
+    for i in MAX_FAILED_AT..std.num.max(rows.len(), MAX_FAILED_AT) { other += num_or0(rows[i], "count") }
+    rows.truncate(MAX_FAILED_AT)
+    if other > 0.0 {
+        let o = Obj.new()
+        o.set("step", Val.str("other"))
+        o.set("count", Val.num(other))
+        rows.push(Val.object(move o))
+    }
+    list_or_none(move rows)
+}

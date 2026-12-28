@@ -1,0 +1,370 @@
+/// `coordinate`: прогон на своих машинах без облака. Координатор нагрузки не даёт: принимает машины, назначает старт,
+/// раздаёт решения ведущей и склеивает сводки. Сервер — в своём потоке, время и сигналы — в главном.
+namespace loadgen
+
+const JOIN_WAIT_MS: u64 = 180_000
+const JOIN_WAIT_MAX_MS: u64 = 1_800_000
+/// Частей у прогона: как у сервиса (`MAX_PARTS`, `shared/run-limits.ts`).
+pub const OWN_PARTS_MAX: u64 = 50
+const HOST_TICK_NS: u64 = 100_000_000
+/// Дольше сводку в памяти не держат.
+const HOLD_MAX_MS: u64 = 3_600_000
+const JOIN_BODY_MAX: u64 = 65_536
+const FRAME_BODY_MAX: u64 = 1 << 20
+const ANSWER_MS: u64 = 5_000
+
+const COORDINATE_USAGE: str = "usage: capacitylab-engine coordinate --plan FILE --summary FILE --parts N --listen ADDR:PORT --code-file FILE|- [--weights a,b,c] [--join-timeout D] [--identity FILE] [--run-id ID] [--fail-on-slo] [--on-part-lost stop|continue] [--control SOCKET] [--stop-grace 0s–120s] [--send-secrets FILE] [--hold-result D] [--plaintext]"
+const KEY_USAGE: str = "usage: capacitylab-engine coordinate-key --identity FILE --code-file FILE"
+const TRUST_NOTE: str = "the channel uses a TLS library that has not been audited; see --help trust"
+pub const TRUST_HELP: str = """
+The code names the coordinator by the SHA-256 of its certificate and carries the secret of the run: a machine sends nothing
+until the certificate matches, and the coordinator tells nothing without the secret. Both live for one run.
+
+The TLS library of this engine has not been audited, so nothing rests on it alone:
+- the secrets of the targets do not travel: every machine reads its own (--secrets);
+- every machine decides itself where it may send load (--allow-target);
+- the coordinator listens only on the address you name and only while the run lasts.
+
+The strict setup: listen on 127.0.0.1 and bring the machines in through OpenSSH (ssh -R), WireGuard or IPsec.
+--plaintext is allowed on a loopback address; elsewhere --plaintext=trusted-network is required, and whoever intercepts such a
+channel becomes the coordinator.
+"""
+
+@derive(Copy)
+priv struct HostClock { wall_ms: i64, at: u64 }
+
+/// Настенные часы читаются один раз: их перевод посреди прогона ничего не сдвигает.
+priv fn HostClock.ms(c: HostClock) -> i64 needs { std.sys.Clock } { c.wall_ms + ((std.sys.Clock.now() - c.at) / 1_000_000).to_i64() }
+
+priv layer PartDoor(host: std.sync.Shared<std.sync.Mutex<Host>>, clock: HostClock): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/join", 1u32, .Buffer { max_bytes: .Some(JOIN_BODY_MAX) })?
+        b.add_with_plan(.Get, "/part/{n}/job", 2u32, .Discard)?
+        b.add_with_plan(.Post, "/part/{n}/bucket", 3u32, .Buffer { max_bytes: .Some(FRAME_BODY_MAX) })?
+        b.add_with_plan(.Put, "/part/{n}/result", 4u32, .Buffer { max_bytes: .Some(SUMMARY_MAX_BYTES) })?
+        b.add_with_plan(.Get, "/result", 6u32, .Discard)?
+        b.add_with_plan(.Put, "/part/{n}/debug", 5u32, .Buffer { max_bytes: .Some(FRAME_BODY_MAX) })?
+    }
+
+    /// Тело чужого запроса не читается.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.route_id == 1u32 || req.route_id == http.NO_ROUTE { return .Proceed }
+        let result = req.route_id == 6u32
+        let part = if result { 0 } else { std.num.parse_u64(req.param(0) ?? "") ?? 0xffff_ffff }
+        let token = req.bearer() ?? ""
+        let known = host.with_mutex { mut h => if result { h.reads_result(token) } else { h.knows(part, token) } }
+        if known { .Proceed } else { .Reply(host_reply(host_refusal(401, "unauthorized", "unknown part or token"))) }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
+        let now = clock.ms()
+        let part = if req.route_id == 6u32 { 0 } else { std.num.parse_u64(req.param(0) ?? "") ?? 0 }
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let route = req.route_id
+        let (code, reason) = (req.header("x-capacitylab-exit-code") ?? "", req.header("x-capacitylab-error") ?? "")
+        let answer = host.with_mutex { mut h =>
+            match route {
+                1u32 => h.join(body, now)
+                2u32 => h.job(part)
+                3u32 => h.hear(part, body, now)
+                4u32 => h.submit(part, body, code, reason, now)
+                6u32 => h.hand_result(now)
+                // Образцы провалов остаются на своей машине.
+                _ => HostAnswer { body: "{\"ok\":true}" }
+            }
+        }
+        .Reply(host_reply(answer))
+    }
+}
+
+priv fn host_reply(a: HostAnswer) -> http.Response { http.Response.text(a.status, a.body.clone()).with_content_type("application/json") }
+
+pub fn write_key(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let f = Flags.read(args, ["identity", "code-file"], [])?
+        let k = new_key()?
+        write_code(f.need("identity")?, k.file(), "identity")?
+        write_code(f.need("code-file")?, "${k.code(false)}\n", "code-file")?
+        std.sys.Stdio.eprintln("coordinate-key: the key is in ${f.one("identity")}, the code for the machines is in ${f.one("code-file")}; both are for one run")
+        OFFLINE_OK
+    } catch { e => {
+        std.sys.Stdio.eprintln("coordinate-key: ${e.detail}\n$KEY_USAGE")
+        OFFLINE_USAGE
+    } }
+}
+
+priv fn new_key() -> CoordinatorKey needs { std.sys.Random, std.sys.Clock } fails { UsageError } {
+    let random = std.sys.Random.bytes(KEY_RANDOM) catch { _ => fail UsageError { detail: "the system gives no random bytes" } }
+    if random.len() != KEY_RANDOM { fail UsageError { detail: "the system gives no random bytes" } }
+    CoordinatorKey.generate(random, std.sys.Clock.wall().ns / 1_000_000_000)
+}
+
+priv fn write_code(path: str, text: str, what: str) needs { std.sys.Fs } fails { UsageError } {
+    let why = write_private(path, text, what)
+    if why != "" { fail UsageError { detail: why["run: ".len()..].clone() } }
+}
+
+fn weights_of(text: str, parts: u64) -> Vec<u64> fails { UsageError } {
+    let out: Vec<u64> = []
+    if text == "" { return Vec.filled(parts, 1u64) }
+    for x in text.split(",") {
+        let w = std.num.parse_u64(x.trim()) ?? 0
+        if w < 1 || w > 100 { fail UsageError { detail: "--weights must be whole numbers from 1 to 100" } }
+        out.push(w)
+    }
+    if out.len() != parts { fail UsageError { detail: "--weights names ${out.len()} machines, --parts $parts" } }
+    out
+}
+
+/// Наибольшая сумма частот всех сценариев, ит/с × 1000.
+pub fn RunInfo.peak_milli(info: RunInfo) -> u64 {
+    let top: u64 = 0
+    for a in info.scenarios {
+        for x in a.phases {
+            // Сумма растёт только на границах фаз: начало этой фазы и миг до её конца.
+            for at in [x.starts_after_s.to_f64(), (x.starts_after_s + x.duration_s).to_f64() - 1e-6] {
+                let sum = 0.0
+                for b in info.scenarios {
+                    for p in b.phases {
+                        let from = p.starts_after_s.to_f64()
+                        if at < from || at >= from + p.duration_s.to_f64() { continue }
+                        sum += p.start_rate_milli.to_f64() + (p.rate_milli.to_f64() - p.start_rate_milli.to_f64()) * (at - from) / p.duration_s.to_f64()
+                    }
+                }
+                top = std.num.max(top, std.f64.floor(sum + 0.5).to_u64())
+            }
+        }
+    }
+    top
+}
+
+/// Почему план не делится между машинами.
+pub fn RunInfo.undivided(info: RunInfo) -> Option<str> {
+    if info.search is .Some(s) && s.rooms { return .Some("a search of rooms runs on one machine only") }
+    if info.plan.workflows.find_index({ w => w.after is .Some(_) }) is .Some(i) { return .Some("workflow ${info.plan.workflows[i].id}: after works on one machine only") }
+    .None
+}
+
+/// Нагрузка плана с доработкой итераций, мс.
+pub fn Plan.load_ms(p: Plan) -> i64 {
+    let (last, drain): (u64, u64) = (0, 0)
+    for w in p.workflows {
+        for x in w.phases { last = std.num.max(last, x.starts_after_s + x.duration_s) }
+        drain = std.num.max(drain, w.drain_seconds)
+    }
+    ((last + drain) * 1000).to_i64()
+}
+
+pub fn coordinate(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    if args.contains("--help") { std.sys.Stdio.eprintln(if args.contains("trust") { TRUST_HELP } else { COORDINATE_USAGE }); return OFFLINE_OK }
+    try { coordinated_run(args)? } catch { e => {
+        std.sys.Stdio.eprintln("coordinate: ${e.detail}")
+        OFFLINE_USAGE
+    } }
+}
+
+priv fn coordinated_run(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { UsageError } {
+    let f = Flags.read(args, ["plan", "summary", "run-id", "parts", "weights", "listen", "code-file", "identity", "join-timeout", "send-secrets", "on-part-lost", "control", "stop-grace", "hold-result"], ["plaintext", "fail-on-slo"]) catch { e => fail UsageError { detail: "${e.detail}\n$COORDINATE_USAGE" } }
+    if f.rest.len() > 0 { fail UsageError { detail: "unexpected ${quoted(f.rest[0])}\n$COORDINATE_USAGE" } }
+    let code_file = f.need("code-file")?
+    let listen = f.need("listen")?
+    let parts = f.count("parts", 0, 1, OWN_PARTS_MAX)?
+    if parts == 0 { fail UsageError { detail: "--parts is required" } }
+    let weights = weights_of(f.one("weights"), parts)?
+    let wait = f.duration_ms("join-timeout", JOIN_WAIT_MS, JOIN_WAIT_MAX_MS)?
+    let hold = f.duration_ms("hold-result", 0, HOLD_MAX_MS)?
+    let grace = f.stop_grace(STOP_GRACE_MS.to_u64())?
+    let addr = std.sys.SocketAddr.parse(listen) catch { _ => fail UsageError { detail: "--listen must be an address and a port, such as 10.0.0.5:7443" } }
+    let plain = f.has("plaintext")
+    if plain && !loopback(addr.ip()) && f.one("plaintext") != "trusted-network" {
+        fail UsageError { detail: "--plaintext on $listen: anyone on this network could become the coordinator; if you trust it, write --plaintext=trusted-network" }
+    }
+    let cfg = OfflineConfig { plan_path: f.need("plan")?, summary_path: f.need("summary")?, run_id: f.one("run-id"), fail_on_slo: f.has("fail-on-slo") }
+    let ready = cfg.prepare()?
+    // Флаг сильнее плана.
+    if f.one("on-part-lost") != "" { ready.job.plan = with_field(ready.job.plan, "onPartLost", .Str { value: f.one("on-part-lost") }) }
+    let conditions = if cfg.fail_on_slo { plan_conditions(ready.job.plan) } else { [] }
+    // План судит тот же код, что поведёт нагрузку: негодный узнают до того, как созовут машины.
+    // Копия: план с данными уйдёт частям.
+    let own = ready.job.clone()
+    let data = DataTables.take(mut own) catch { e => fail UsageError { detail: e.detail } }
+    let info = RunInfo.prepare(own, "", data, true) catch { e => fail UsageError { detail: e.detail } }
+    if info.plan.start_wait_s > 0 { fail UsageError { detail: "coordinate: $START_NEEDS_SERVICE" } }
+    if info.segment.partial() { fail UsageError { detail: "plan: executionSegment is already set: the coordinator divides the run itself" } }
+    if info.undivided() is .Some(why) { fail UsageError { detail: "plan: $why" } }
+    if (info.plan.without_users(weights) catch { e => fail UsageError { detail: e.detail } }) is .Some(why) { fail UsageError { detail: "plan: $why" } }
+    if info.plan.debug is .Some(_) { fail UsageError { detail: "plan: a debug run is one pass on one machine: use `run`" } }
+    if f.one("control") != "" && info.steer_refusal() != "" { fail UsageError { detail: "control: this run cannot be controlled: ${info.steer_refusal()}" } }
+    let sent: Map<str, str> = Map.new()
+    if f.one("send-secrets") != "" {
+        if plain { fail UsageError { detail: "--send-secrets does not go with --plaintext: the values would be readable on the network" } }
+        let (own, open) = read_secrets(f.one("send-secrets"))?
+        sent = own
+        if open != "" { std.sys.Stdio.eprintln("coordinator: warning: $open") }
+        std.sys.Stdio.eprintln("coordinator: warning: --send-secrets entrusts the values to a TLS library that has not been audited; a file on every machine is safer")
+    }
+    let needed = plan_names(ready.job.plan, "requiredSecretEnv").filter { x => !sent.contains(x) }.map { x => x.clone() }
+    let key = if f.one("identity") == "" { new_key()? } else { CoordinatorKey.read(std.sys.Fs.read_text(f.one("identity")) catch { _ => fail UsageError { detail: "identity: cannot read ${f.one("identity")}" } })? }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail UsageError { detail: "the system gives no random bytes" } }
+    let clock = HostClock { wall_ms: std.sys.Clock.wall().ns / 1_000_000, at: std.sys.Clock.now() }
+    let host = Host.new(HostConfig {
+        run_id: ready.job.run_id.clone(), plan: ready.job.plan.clone(), able: plan_names(ready.job.plan, "requires"), needed: needed, sent, weights, join_ms: wait.to_i64(), ready_ms: info.plan.ready.fold(0) { (n: u64, x: PlanReady) -> u64 => n + x.timeout_ms }.to_i64(), load_ms: info.plan.load_ms(),
+        peak_milli: info.peak_milli(), engine: engine_name(), secret: key.secret.clone(), seed, boot: boot_id(), plaintext: plain, stop_grace_ms: grace.to_i64(),
+        // Полку нужной длины судят по всей заданной частоте.
+        keep_going: info.plan.keep_going && info.plan.adaptive_hold is .None,
+    }, clock.ms())
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 }) catch { e => fail UsageError { detail: "listen $listen: $e" } }
+    let port = std.sys.Net.local_port(listener) ?? addr.port()
+    let code = key.code(plain)
+    let said: Result<(), UsageError> = if code_file == "-" { std.sys.Stdio.write_out("$code\n") ?? (); .Ok(()) } else { try { .Ok(write_code(code_file, "$code\n", "code-file")?) } catch { e => .Err(e) } }
+    if said is .Err(e) { std.sys.Net.close_quiet(move listener); fail UsageError { detail: e.detail.clone() } }
+    std.sys.Stdio.eprintln("coordinator: listening on ${std.sys.SocketAddr.from_ip(addr.ip(), port)}, 0 of $parts parts")
+    if code_file != "-" { std.sys.Stdio.eprintln("coordinator: the code is in $code_file: give it to the $parts machines, it is valid for this run only") }
+    if plain { std.sys.Stdio.eprintln("coordinator: warning: the channel is not encrypted: whoever intercepts it becomes the coordinator") } else { std.sys.Stdio.eprintln("coordinator: $TRUST_NOTE") }
+    let shared = std.sync.Shared.new_mutex<Host>(move host)
+    // До потоков: они наследуют маску.
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { _ => {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex<Host>(move shared)
+        fail UsageError { detail: "cannot watch signals" }
+    } }
+    let door = ControlDoor.open(f.one("control")) catch { e => {
+        std.sys.Signals.close(move signals) ?? ()
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex<Host>(move shared)
+        fail UsageError { detail: "control: ${e.detail}" }
+    } }
+    let served = serve_parts(move listener, addr, parts, key, plain, shared, clock, door, info, HeldResult { hold_ms: hold.to_i64(), path: cfg.summary_path.clone() })
+    door.close()
+    std.sys.Signals.close(move signals) ?? ()
+    let end = shared.with_mutex { mut h => h.finish() }
+    std.sync.Shared.release_mutex<Host>(move shared)
+    if !served { return OFFLINE_ABORTED }
+    for w in end.log { std.sys.Stdio.eprintln("coordinator: $w") }
+    if end.refused { return if end.outcome == .Stopped { EXIT_INTERRUPTED } else if end.reason == EXPORT_UNAVAILABLE { EXIT_NO_RESULT } else { OFFLINE_USAGE } }
+    let last = cfg.finish(ready.job.run_id, end.summary, end.outcome, end.reason, conditions)
+    if last.log != "" { std.sys.Stdio.eprintln(last.log) }
+    std.sys.Stdio.write_out("${last.line}\n") ?? ()
+    if last.code == OFFLINE_OK && end.outcome == .Stopped { EXIT_INTERRUPTED } else { last.code }
+}
+
+/// Список имён под ключом плана.
+fn plan_names(plan: Val, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if plan.field(key) is .Some(.List { items }) { for x in items { if x.as_str() is .Some(s) { out.push(s.to_owned()) } } }
+    out
+}
+
+priv fn loopback(ip: std.sys.IpAddr) -> bool {
+    match ip { std.sys.IpAddr.V4(v) => v.bits() >> 24 == 127, std.sys.IpAddr.V6(v) => v.hi == 0 && v.lo == 1 }
+}
+
+pub fn engine_name() -> str { "blood $ENGINE_VERSION${if ENGINE_COMMIT == "" { "" } else { " $ENGINE_COMMIT" }}" }
+
+/// Одинаков у процессов одной машины, контейнеров в том числе; само значение не передаётся.
+pub fn boot_id() -> str needs { std.sys.Fs } {
+    let id = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch { _ => return "" }
+    b64url(std.crypto.sha256(std.bytes.of_str("capacitylab:${id.trim()}"))[..])
+}
+
+/// Держит сервер, пока прогон не закончится; `false` — сервер отказал или человек прервал второй раз.
+priv fn serve_parts(move listener: std.os.Fd, addr: std.sys.SocketAddr, parts: u64, key: CoordinatorKey, plain: bool, host: std.sync.Shared<std.sync.Mutex<Host>>, clock: HostClock, door: ControlDoor, info: RunInfo, held: HeldResult) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    let (server, control) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: if addr.ip() is std.sys.IpAddr.V4(v) { v.bits() } else { 0 }, port: addr.port() }, http.ServerConfig {
+        config: http.Config { max_body: FRAME_BODY_MAX, idle_ms: ANSWER_MS, read_progress_ms: ANSWER_MS, write_ms: ANSWER_MS * 6 },
+        max_conns: 4 * parts + 16, handshake_timeout_ms: ANSWER_MS, drain_ms: 500,
+    })
+    let ok = scope {
+        let watch = fork { watch_parts(control, host, clock, door, info, held) }
+        let ran = run_door(move server, key, plain, host, clock)
+        std.tasks.Task.join_ok(move watch) && ran
+    }
+    control.release()
+    ok
+}
+
+priv fn steer_parts(command: ControlCommand, host: std.sync.Shared<std.sync.Mutex<Host>>, clock: HostClock, info: RunInfo) -> str needs { std.sys.Clock } {
+    let (_, bad) = info.check_control(command)
+    if bad != "" { return door_said(0, bad) }
+    let now = clock.ms()
+    let (at_s, why) = host.with_mutex { mut h => h.control(command, now) }
+    door_said(at_s, why)
+}
+
+/// `--hold-result`: где сводку забрать можно только у живого координатора, он ждёт с ней после конца прогона.
+priv struct HeldResult { hold_ms: i64, path: str }
+
+/// Кладёт сводку в файл, журнал и под выдачу; ответ — до какого времени ждать, ноль — ждать незачем.
+priv fn HeldResult.offer(r: HeldResult, host: std.sync.Shared<std.sync.Mutex<Host>>, now: i64) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+    if r.hold_ms == 0 { return 0 }
+    let (text, refused) = host.with_mutex { mut h =>
+        let end = h.finish()
+        // Кода выхода забирающий не увидит: обрыв скажет сама сводка.
+        if end.outcome == .Aborted && end.summary != "" && !end.refused {
+            let told = with_field(parse_val(end.summary) ?? Val.Undefined, "generator_abort", parse_val("{\"exit_code\":1,\"reason\":${go_json(short_text(end.reason, 200))}}") ?? Val.Undefined).json()
+            if told.len() <= SUMMARY_MAX_BYTES { end.summary = told }
+        }
+        h.result = .Some(end.summary.clone())
+        (end.summary, end.refused)
+    }
+    if text == "" || refused { return 0 }
+    // Сначала туда, где её найдут и без координатора: файл и строка журнала.
+    std.sys.Fs.write_atomic(r.path, text) catch { e => std.sys.Stdio.eprintln("coordinator: ${r.path}: cannot write (${e.kind})") }
+    std.sys.Stdio.write_out("$text\n") ?? ()
+    std.sys.Stdio.eprintln("coordinator: the run is over; the summary waits ${r.hold_ms / 1000} s for GET /result")
+    now + r.hold_ms
+}
+
+/// Время, сигналы и журнал координатора, пока сервер жив; `false` — человек прервал второй раз.
+priv fn watch_parts(control: http.ServerHandle, host: std.sync.Shared<std.sync.Mutex<Host>>, clock: HostClock, door: ControlDoor, info: RunInfo, held: HeldResult) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Signals } {
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { _ => { control.shutdown(); return false } }
+    let good = true
+    while !control.wait_timeout(0) {
+        let got: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(HOST_TICK_NS)) catch { _ => .None }
+        door.poll({ command => steer_parts(command, host, clock, info) })
+        let now = clock.ms()
+        let again = false
+        let (lines, over) = host.with_mutex { mut h =>
+            if got is .Some(_) { again = h.stopped; if !again { h.stop(now) } }
+            let over = h.tick(now)
+            (std.mem.replace<Vec<str>>(mut h.log, []), over)
+        }
+        for l in lines { std.sys.Stdio.eprintln("coordinator: $l") }
+        if again || over {
+            let until = if over && !again { held.offer(host, clock.ms()) } else { 0 }
+            while clock.ms() < until && !host.with_mutex({ mut h => h.handed(clock.ms()) }) {
+                let more: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(HOST_TICK_NS)) catch { _ => .None }
+                if more is .Some(_) { break }
+            }
+            control.shutdown()
+            good = !again
+            break
+        }
+    }
+    std.sys.Signals.close(move signals) ?? ()
+    good
+}
+
+priv fn run_door(move server: http.BoundServer, key: CoordinatorKey, plain: bool, host: std.sync.Shared<std.sync.Mutex<Host>>, clock: HostClock) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if plain {
+        return provide { PartDoor(host, clock), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let ran: Option<()> = try server.run()
+            door_closed(ran is .Some(_))
+        }
+    }
+    let identity = tls.ServerIdentity { chain: [key.cert.clone()], key: tls.ServerKey.p256(key.key) catch { _ => { server.close(); return door_closed(false) } } }
+    let secure = tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) }) catch { _ => { server.close(); return door_closed(false) } }
+    provide { PartDoor(host, clock), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let ran: Option<()> = try server.run_tls(move secure)
+        door_closed(ran is .Some(_))
+    }
+}
+
+priv fn door_closed(good: bool) -> bool needs { std.sys.Stdio } {
+    if !good { std.sys.Stdio.eprintln("coordinator: the server failed") }
+    good
+}

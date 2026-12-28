@@ -1,0 +1,168 @@
+/// RTCP: parsing compound packets and writing SDES, BYE, PLI (RFC 3550, 6; RFC 4585; RFC 5104).
+namespace rtp
+
+/// Reception report block: how the peer receives track `ssrc`.
+@derive(Copy, Eq)
+pub struct RtcpBlock {
+    pub ssrc: u32
+    /// Fraction lost since the previous report, in 1/256.
+    pub fraction: u8
+    /// Total lost; can be negative when there are duplicates.
+    pub lost: i32
+    pub highest: u32
+    pub jitter: u32
+    pub lsr: u32
+    pub dlsr: u32
+}
+
+/// One message of a compound packet. SDES, APP, XR and unknown types are skipped.
+@derive(Copy, Eq)
+pub enum RtcpItem {
+    SenderReport { ssrc: u32, ntp: u64, ts: u32, packets: u32, octets: u32 }
+    Report { from: u32, block: RtcpBlock }
+    Bye { ssrc: u32 }
+    /// Key frame request for track `media`.
+    Pli { media: u32 }
+    Fir { media: u32 }
+    /// Packet `seq` is missing, plus those of the next sixteen whose bits are set in `more`.
+    Nack { media: u32, seq: u16, more: u16 }
+    /// The peer's bandwidth estimate, bit/s.
+    Remb { bps: u64 }
+    /// transport-cc feedback: the first sequence number and how many numbers it covers.
+    Twcc { base: u16, count: u16 }
+}
+
+/// Tells RTCP from RTP on a shared port (RFC 5761, 4).
+pub fn rtp_is_rtcp(d: [u8]) -> bool { d.len >= 2 && d[1] >= 192 && d[1] <= 223 }
+
+/// Parses a compound packet (or a single one, RFC 5506) and appends its messages to `out`. An error in any part fails the
+/// whole packet and leaves `out` unchanged.
+pub fn rtcp_parse(d: [u8], mut out: Vec<RtcpItem>) fails { RtpMalformed } {
+    let had = out.len()
+    try { rtcp_walk(d, mut out)? } catch {
+        RtpMalformed {} => {
+            out.truncate(had)
+            fail RtpMalformed {}
+        }
+    }
+}
+
+priv fn rtcp_walk(d: [u8], mut out: Vec<RtcpItem>) fails { RtpMalformed } {
+    if d.len == 0 { fail RtpMalformed {} }
+    let at: u64 = 0
+    while at < d.len {
+        if d.len - at < 4 || d[at] >> 6 != 2 { fail RtpMalformed {} }
+        let size = 4 * (std.bytes.load_u16_be(d, at + 2).to_u64() + 1)
+        if size > d.len - at { fail RtpMalformed {} }
+        let end = at + size
+        let body = end
+        if d[at] & 0x20 != 0 {
+            let pad = d[end - 1].to_u64()
+            if pad == 0 || pad > size - 4 { fail RtpMalformed {} }
+            body = end - pad
+        }
+        rtcp_one(d[at..body], mut out)?
+        at = end
+    }
+}
+
+/// One packet without padding, at least four bytes long.
+priv fn rtcp_one(p: [u8], mut out: Vec<RtcpItem>) fails { RtpMalformed } requires p.len >= 4 {
+    let count = (p[0] & 31).to_u64()
+    match p[1] {
+        200 => {
+            if p.len < 28 + 24 * count { fail RtpMalformed {} }
+            out.push(.SenderReport { ssrc: std.bytes.load_u32_be(p, 4), ntp: std.bytes.load_u64_be(p, 8), ts: std.bytes.load_u32_be(p, 16),
+                packets: std.bytes.load_u32_be(p, 20), octets: std.bytes.load_u32_be(p, 24) })
+            rtcp_blocks(p, 28, count, mut out)
+        }
+        201 => {
+            if p.len < 8 + 24 * count { fail RtpMalformed {} }
+            rtcp_blocks(p, 8, count, mut out)
+        }
+        203 => {
+            if p.len < 4 + 4 * count { fail RtpMalformed {} }
+            for i in 0..count { out.push(.Bye { ssrc: std.bytes.load_u32_be(p, 4 + 4 * i) }) }
+        }
+        205 | 206 => {
+            if p.len < 12 { fail RtpMalformed {} }
+            rtcp_feedback(p, count, std.bytes.load_u32_be(p, 8), mut out)?
+        }
+        _ => ()
+    }
+}
+
+priv fn rtcp_blocks(p: [u8], from: u64, count: u64, mut out: Vec<RtcpItem>) requires p.len >= from + 24 * count && p.len >= 8 {
+    for i in 0..count {
+        let at = from + 24 * i
+        let lost = (std.bytes.load_u24_be(p, at + 5) << 8).to_i32() >> 8
+        out.push(.Report { from: std.bytes.load_u32_be(p, 4), block: RtcpBlock { ssrc: std.bytes.load_u32_be(p, at), fraction: p[at + 4],
+            lost, highest: std.bytes.load_u32_be(p, at + 8), jitter: std.bytes.load_u32_be(p, at + 12),
+            lsr: std.bytes.load_u32_be(p, at + 16), dlsr: std.bytes.load_u32_be(p, at + 20) } })
+    }
+}
+
+/// RFC 4585 feedback: `kind` is the FMT, the useful part starts at byte 12.
+priv fn rtcp_feedback(p: [u8], kind: u64, media: u32, mut out: Vec<RtcpItem>) fails { RtpMalformed } requires p.len >= 12 {
+    let transport = p[1] == 205
+    if transport && kind == 1 {
+        if p.len < 16 || p.len % 4 != 0 { fail RtpMalformed {} }
+        let at: u64 = 12
+        while at < p.len {
+            out.push(.Nack { media, seq: std.bytes.load_u16_be(p, at), more: std.bytes.load_u16_be(p, at + 2) })
+            at += 4
+        }
+    } else if transport && kind == 15 {
+        if p.len < 20 { fail RtpMalformed {} }
+        out.push(.Twcc { base: std.bytes.load_u16_be(p, 12), count: std.bytes.load_u16_be(p, 14) })
+    } else if !transport && kind == 1 {
+        out.push(.Pli { media })
+    } else if !transport && kind == 4 {
+        if p.len < 20 || (p.len - 12) % 8 != 0 { fail RtpMalformed {} }
+        let at: u64 = 12
+        while at < p.len {
+            out.push(.Fir { media: std.bytes.load_u32_be(p, at) })
+            at += 8
+        }
+    } else if !transport && kind == 15 && p.len >= 20 && std.bytes.load_u32_be(p, 12) == 0x52454D42 {
+        if p.len < 20 + 4 * p[16].to_u64() { fail RtpMalformed {} }
+        let bits = std.bytes.load_u24_be(p, 17)
+        let exp = (bits >> 18).to_u64()
+        let mantissa = (bits & 0x3ffff).to_u64()
+        out.push(.Remb { bps: if mantissa == 0 || exp <= mantissa.leading_zeros() { mantissa << exp } else { std.u64.MAX } })
+    }
+}
+
+/// Wall-clock time (ns since 1970) in NTP format for [[RtpSender.report]].
+pub fn rtcp_ntp(unix_ns: u64) -> u64 {
+    let seconds = unix_ns / 1000000000 + 2208988800
+    (seconds & 0xffffffff) << 32 | (unix_ns % 1000000000 << 32) / 1000000000
+}
+
+/// Appends an SDES with the participant's name.
+pub fn rtcp_write_sdes(ssrc: u32, cname: str, mut out: std.bytes.Bytes) requires cname.len() <= 255 {
+    let at = out.len()
+    out.push_u32_be(0x81CA0000)
+    out.push_u32_be(ssrc)
+    out.push_byte(1)
+    out.push_byte(cname.len().to_u8())
+    out.push_str(cname)
+    out.push_byte(0)
+    while (out.len() - at) & 3 != 0 { out.push_byte(0) }
+    out.put_u16_be(at + 2, ((out.len() - at) / 4 - 1).to_u16())
+}
+
+/// Appends a goodbye from all listed SSRCs.
+pub fn rtcp_write_bye(ssrcs: [u32], mut out: std.bytes.Bytes) requires ssrcs.len <= 31 {
+    out.push_byte(0x80 | ssrcs.len.to_u8())
+    out.push_byte(203)
+    out.push_u16_be(ssrcs.len.to_u16())
+    for s in ssrcs { out.push_u32_be(s) }
+}
+
+/// Appends a key frame request for track `media`.
+pub fn rtcp_write_pli(from: u32, media: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(0x81CE0002)
+    out.push_u32_be(from)
+    out.push_u32_be(media)
+}

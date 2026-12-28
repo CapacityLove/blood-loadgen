@@ -1,0 +1,164 @@
+namespace loadgen
+
+/// Автомат без сети: байты по кускам `step`, время — по 1 мс на кусок.
+priv struct SocketRun { sent: Vec<u8> = [], half: bool = false, closed: bool = false, results: Vec<WireResult> = [] }
+
+priv fn SocketRun.take(mut r: SocketRun, move out: Vec<WireAct>) {
+    for a in move out {
+        match move a {
+            .Write { bytes } => r.sent.push_bytes(bytes.view_of())
+            .HalfClose => r.half = true
+            .Done { result, .. } => r.results.push(move result)
+            .Close { .. } => r.closed = true
+            _ => ()
+        }
+    }
+}
+
+priv fn spec_of(text: str) -> SocketSpec fails { BadPlan } { SocketSpec.parse(parse_val(text) catch { _ => Val.Undefined })? }
+
+priv fn socket_run(spec: str, items: str, answer: [u8], step: u64, eof: bool) -> SocketRun fails { BadPlan } {
+    let s = SocketLine {}
+    let r = SocketRun {}
+    let out: Vec<WireAct> = []
+    let now: u64 = 1_000_000_000
+    s.begin(spec_of(spec)?, 1, parse_val(items) catch { _ => Val.Undefined }, now, mut out)
+    r.take(std.mem.take(mut out))
+    let i: u64 = 0
+    while i < answer.len() {
+        now += 1_000_000
+        s.receive(answer[i..std.num.min(answer.len(), i + step)], now, mut out)
+        r.take(std.mem.take(mut out))
+        i += step
+    }
+    if eof {
+        s.closed(now, mut out)
+        r.take(std.mem.take(mut out))
+    }
+    while r.results.len() == 0 {
+        let at = s.wake_at() ?? break
+        s.wake(at, mut out)
+        r.take(std.mem.take(mut out))
+    }
+    r
+}
+
+const ASK: str = "[{\"send\":\"PING\\r\\n\"},{\"expect\":{\"any\":true},\"timeoutMs\":100}]"
+const LINES: str = "{\"framing\":{\"kind\":\"until\",\"mark\":\"\\r\\n\"}}"
+
+test "socket: a line may come in any pieces" {
+    let answer = std.bytes.of_str("+PONG\r\n")
+    for step in 1..answer.len() + 1 {
+        let r = socket_run(LINES, ASK, answer.view_of(), step, false)?
+        std.test.assert_eq("sent", std.text.from_utf8_lossy(r.sent), "PING\r\n")
+        std.test.assert_eq("reason", r.results[0].reason, "")
+        std.test.assert_eq("body", r.results[0].body.js_string(), "+PONG")
+        assert r.results[0].sent == 1 && r.results[0].received == 1 && r.results[0].bytes_out == 6 && r.results[0].bytes_in == 7
+        assert r.results[0].ended == 1_000_000_000 + (answer.len() + step - 1) / step * 1_000_000
+        assert !r.closed
+    }
+}
+
+test "socket: length framing cuts binary messages" {
+    let spec = "{\"framing\":{\"kind\":\"length\",\"bytes\":2,\"includesHeader\":true}}"
+    let want = "[{\"send\":{\"hex\":\"00 04 de ad\"}},{\"expect\":{\"hex\":\"beef\"},\"timeoutMs\":100}]"
+    let answer: Vec<u8> = [0, 3, 1, 0, 4, 0xbe, 0xef]
+    for step in 1..answer.len() + 1 {
+        let r = socket_run(spec, want, answer.view_of(), step, false)?
+        assert r.sent == [0, 4, 0xde, 0xad]
+        std.test.assert_eq("reason", r.results[0].reason, "")
+        // Первое сообщение не подошло и осталось в списке.
+        assert r.results[0].received == 2
+        std.test.assert_eq("messages", r.results[0].messages.json(), "[\"\\u0001\",{\"hex\":\"beef\"}]")
+    }
+    let little = socket_run("{\"framing\":{\"kind\":\"length\",\"bytes\":4,\"little\":true}}", ASK, std.bytes.of_str("\u{2}\u{0}\u{0}\u{0}ok"), 1, false)?
+    std.test.assert_eq("little", little.results[0].body.js_string(), "ok")
+}
+
+test "socket: a length smaller than its header ends the connection" {
+    let r = socket_run("{\"framing\":{\"kind\":\"length\",\"bytes\":2,\"includesHeader\":true}}", ASK, [0, 1, 7], 1, false)?
+    std.test.assert_eq("reason", r.results[0].reason, WIRE_PROTOCOL)
+    assert r.closed
+}
+
+test "socket: a huge length fails at once" {
+    let answer: Vec<u8> = [0x7f, 0xff, 0xff, 0xff]
+    let r = socket_run("{\"framing\":{\"kind\":\"length\",\"bytes\":4}}", ASK, answer.view_of(), 1, false)?
+    std.test.assert_eq("reason", r.results[0].reason, WIRE_TOO_LARGE)
+    assert r.closed
+}
+
+test "socket: silence measures up to the last byte" {
+    let r = socket_run("{\"framing\":{\"kind\":\"silence\",\"ms\":50}}", ASK, std.bytes.of_str("abc"), 1, false)?
+    std.test.assert_eq("body", r.results[0].body.js_string(), "abc")
+    assert r.results[0].ended == 1_003_000_000
+}
+
+test "socket: the end of the connection is the end of the message" {
+    let items = "[{\"send\":\"x\"},{\"close\":\"write\"},{\"expect\":{\"any\":true},\"timeoutMs\":100}]"
+    let r = socket_run("{\"framing\":{\"kind\":\"close\"}}", items, std.bytes.of_str("whole"), 2, true)?
+    assert r.half && r.closed
+    std.test.assert_eq("reason", r.results[0].reason, "")
+    std.test.assert_eq("body", r.results[0].body.js_string(), "whole")
+    let cut = socket_run(LINES, ASK, std.bytes.of_str("half"), 1, true)?
+    std.test.assert_eq("cut", cut.results[0].reason, WIRE_CLOSED)
+    let late = socket_run(LINES, ASK, [], 1, false)?
+    std.test.assert_eq("late", late.results[0].reason, WIRE_TIMEOUT)
+    assert late.closed
+}
+
+test "socket: a code decides whether the answer is a failure" {
+    let spec = "{\"framing\":{\"kind\":\"until\",\"mark\":\"\\n\"},\"failWhen\":{\"left\":\"st=\",\"right\":\";\",\"allowed\":true,\"codes\":[\"00\"]}}"
+    let good = socket_run(spec, ASK, std.bytes.of_str("st=00;\n"), 1, false)?
+    std.test.assert_eq("good", good.results[0].reason, "")
+    let bad = socket_run(spec, ASK, std.bytes.of_str("st=51;\n"), 1, false)?
+    std.test.assert_eq("bad", bad.results[0].reason, WIRE_PROTOCOL)
+    std.test.assert_eq("code", std.text.join(bad.results[0].codes, ","), "51")
+    assert !bad.closed
+}
+
+test "between: the right mark is looked for after the left one" {
+    std.test.assert_eq("both", between_of("a]x[b]c", "[", "]") ?? "-", "b")
+    std.test.assert_eq("empty", between_of("[]", "[", "]") ?? "-", "")
+    std.test.assert_eq("left", between_of("k=v", "k=", "") ?? "-", "v")
+    std.test.assert_eq("right", between_of("k=v", "", "=") ?? "-", "k")
+    assert between_of("[b", "[", "]") is .None
+    assert between_of("К=v", "к=", "") is .None
+}
+
+test "wire: an address needs a port and nothing else" {
+    let a = WireAddr.parse("tls://DB.test:6380") ?? WireAddr { scheme: "", host: "", port: 0 }
+    assert a.host == "db.test" && a.port == 6380 && a.secure()
+    let six = WireAddr.parse("tcp://[::1]:7") ?? WireAddr { scheme: "", host: "", port: 0 }
+    std.test.assert_eq("v6", six.host, "[::1]")
+    for bad in ["tcp://h", "tcp://h:0", "tcp://h:70000", "tcp://u:p@h:1", "tcp://h:1/x", "http://h:1", "tcp://:1"] { assert WireAddr.parse(bad) is .None }
+    assert wire_share(5, 0, 2) == 3 && wire_share(5, 1, 2) == 2
+}
+
+test "redis: replies survive any split and errors keep only their first word" {
+    let all = std.bytes.of_str("*4\r\n$$3\r\na\r\n\r\n:-7\r\n$$-1\r\n%1\r\n+k\r\n#t\r\n")
+    for cut in 0..all.len() { assert redis_parse(all[0..cut]) is .Ok(.None) }
+    let .Ok(.Some(r)) = redis_parse(all) else { assert false; return }
+    let .List { items } = r.value else { assert false; return }
+    assert items[0].js_string() == "a\r\n" && items[1].as_num() == .Some(-7.0) && items[2] is .Null && r.next == all.len()
+    assert resolve_pointer(items[3], "/k") is .Some(k) && k.as_bool() == .Some(true)
+    let .Ok(.Some(e)) = redis_parse(std.bytes.of_str("-WRONGTYPE key holds secret\r\n")) else { assert false; return }
+    for (text, fine) in [("9223372036854775807", true), ("-9223372036854775808", true), ("9223372036854775808", false), ("-9223372036854775809", false), ("0", true), ("-0", true)] {
+        let read = redis_parse(std.bytes.of_str(":$text\r\n")) is .Ok(.Some(_))
+        assert read == fine
+    }
+    assert e.error == "WRONGTYPE" && redis_code(std.bytes.of_str("some text")) == "ERR"
+    assert redis_parse(std.bytes.of_str("$$2000000\r\n")) is .Err(true) && redis_parse(std.bytes.of_str("?\r\n")) is .Err(false)
+}
+
+test "socket: a long line in small pieces is searched once" {
+    let line = std.bytes.of_str("${"x\r".repeat(400_000)}\r\n")
+    provide { std.sys.Host } {
+        let from = std.sys.Clock.now()
+        let r = socket_run(LINES, ASK, line, 256, false)?
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        std.sys.Stdio.eprintln("socket: ${line.len()} bytes, $took ms")
+        assert r.results[0].reason == "" && r.results[0].received == 1
+        assert took < 300
+    }
+}

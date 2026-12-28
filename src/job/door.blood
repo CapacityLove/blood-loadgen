@@ -1,0 +1,117 @@
+/// Сокет `run --control`: команды на ходу для прогона на этой машине. Запрос и ответ — по строке JSON.
+namespace loadgen
+
+const DOOR_PAUSE_MS: i64 = 20
+/// Сколько ждать строку от клиента и ответ нагрузки.
+const DOOR_WAIT_NS: u64 = 3_000_000_000
+const DOOR_READ_NS: u64 = 500_000_000
+const DOOR_LINE_MAX: u64 = 4096
+const CONTROL_USAGE: str = "usage: capacitylab-engine control SOCKET rate N [--over 30s] | pause | resume | hold | next"
+
+pub struct ControlDoor { priv path: str, priv listener: Vec<std.os.Fd> }
+
+/// Открывает сокет с правами 0600; пустой путь — двери нет.
+pub fn ControlDoor.open(path: str) -> ControlDoor needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { UsageError } {
+    if path == "" { return ControlDoor { path: "", listener: [] } }
+    if (try std.sys.Fs.stat(path)) is .Ok(_) { fail UsageError { detail: "$path already exists" } }
+    let fd = std.sys.Unix.listen_with_mode(path, 8, 0o600) catch { e => fail UsageError { detail: "cannot open $path: ${e.kind}" } }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true))
+    ControlDoor { path: path.clone(), listener: [move fd] }
+}
+
+priv fn door_pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(DOOR_PAUSE_MS)) }
+
+/// Отвечает на команды, пока `over` — 0.
+pub fn ControlDoor.serve(d: ControlDoor, desk: RunDesk, over: std.sync.Atomic<u64>) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if d.listener.len() == 0 { return }
+    while over.load(.Acquire) == 0 { if !answer_door(d.listener[0], { command => ask_load(command, desk, over) }) { door_pause() } }
+}
+
+/// Отвечает одному клиенту; `false` — никого нет.
+priv fn answer_door(listener: std.os.Fd, act: |ControlCommand| -> str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let came = (try std.sys.Unix.accept(listener))
+    let .Ok(fd) = move came else { return false }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true))
+    let v = parse_val(read_door_line(fd)) catch { _ => Val.Undefined }
+    let answer = if ControlCommand.of_val(v) is .Some(command) { act(command) } else { "{\"error\":\"do is one of rate, pause, resume, hold, next\"}" }
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str("$answer\n")))
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+fn door_said(at_s: u64, why: str) -> str { if why == "" { "{\"applies_at_s\":$at_s}" } else { "{\"error\":${go_json(why)}}" } }
+
+/// Координатор обслуживает сокет сам, между своими делами.
+pub fn ControlDoor.poll(d: ControlDoor, act: |ControlCommand| -> str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if d.listener.len() > 0 { let _more = answer_door(d.listener[0], act) }
+}
+
+pub fn ControlDoor.close(move d: ControlDoor) needs { std.sys.Net, std.sys.Fs } {
+    let ControlDoor { path, listener } = move d
+    for fd in move listener { std.sys.Net.close_quiet(move fd) }
+    if path != "" { let _ = (try std.sys.Fs.remove(path)) }
+}
+
+/// Строка до перевода; срок вышел или она длиннее предела — что успело прийти.
+priv fn read_door_line(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + DOOR_READ_NS
+    while std.sys.Clock.now() < until && buf.len() < DOOR_LINE_MAX {
+        match (try std.sys.Net.recv_upto(fd, mut buf, DOOR_LINE_MAX)) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => if e.kind is .WouldBlock { door_pause() } else { break }
+        }
+        if buf.view_of().any({ x => x == 10 }) { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of()).trim()
+}
+
+priv fn ask_load(command: ControlCommand, desk: RunDesk, over: std.sync.Atomic<u64>) -> str needs { std.sys.Clock } {
+    let id = command.id.clone()
+    let _ = desk.orders.send(.Control { command: command.clone(), at: .None })
+    let until = std.sys.Clock.now() + DOOR_WAIT_NS
+    while std.sys.Clock.now() < until && over.load(.Acquire) == 0 {
+        while desk.reports.try_recv() is .Ok(x) {
+            if x is .Controlled { id: whose, at_s, why } && whose == id {
+                return door_said(at_s, why)
+            }
+        }
+        door_pause()
+    }
+    "{\"error\":\"the run is over or busy\"}"
+}
+
+priv fn door_usage(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); OFFLINE_USAGE }
+
+/// `control SOCKET …`: одна команда; ответ — строка JSON.
+pub fn control_command(args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2 { return door_usage(CONTROL_USAGE) }
+    let what = ControlDo.of(args[1]) ?? return door_usage(CONTROL_USAGE)
+    let words = args[2..].to_vec()
+    let body = "{\"do\":${go_json(args[1])}"
+    if what == .Rate {
+        if words.len() == 0 { return door_usage(CONTROL_USAGE) }
+        let n = std.num.parse_f64(words[0]) catch { _ => return door_usage("control: rate must be a number") }
+        body.push(",\"rate\":${js_number(n)}")
+        words.drop_front(1)
+        if words.len() > 0 {
+            let f = Flags.read(words, ["over"], []) catch { e => return door_usage("control: ${e.detail}") }
+            let ms = f.duration_ms("over", 0, 86_400_000) catch { e => return door_usage("control: ${e.detail}") }
+            if ms % 1000 > 0 { return door_usage("control: --over is a whole number of seconds") }
+            body.push(",\"over\":${ms / 1000}")
+        }
+    } else if words.len() > 0 { return door_usage(CONTROL_USAGE) }
+    let id = ""
+    for b in std.sys.Random.bytes(8) ?? [] { id.push("$b.") }
+    body.push(",\"id\":\"$id\"}\n")
+    let fd = std.sys.Unix.connect(args[0]) catch { e => return door_usage("control: cannot reach ${args[0]}: ${e.kind}") }
+    let sent = (try std.sys.Net.send(fd, std.bytes.of_str(body)))
+    let answer = std.bytes.Bytes.new()
+    if sent is .Ok(_) { while (try std.sys.Net.recv(fd, mut answer)) is .Ok(n) && n > 0 {} }
+    std.sys.Net.close_quiet(move fd)
+    let line = std.text.from_utf8_lossy(answer.view_of()).trim()
+    if line == "" { return door_usage("control: the run did not answer") }
+    let _ = (try std.sys.Stdio.write_out("$line\n"))
+    if line.starts_with("{\"error\"") { OFFLINE_ABORTED } else { OFFLINE_OK }
+}

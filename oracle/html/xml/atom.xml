@@ -1,0 +1,2 @@
+<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="en"><title type="text"> News  of
+ the day </title><link href="/a" rel="self"/><link href="/b"/><entry id="e1"><title>One</title><link href="/1?a=1&amp;b=2"/></entry><entry id="e2"><title>Two</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Hi <b>there</b></p></div></content></entry></feed>

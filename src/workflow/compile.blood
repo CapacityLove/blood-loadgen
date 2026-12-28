@@ -1,0 +1,1003 @@
+/// Разбор программы плана: раскладка слотов, выражения, условия, шаги и узлы.
+namespace loadgen
+
+/// Чья это программа: имя для ошибок и засева, цель и ступень по умолчанию.
+pub struct ProgramSite { pub id: str, pub deployment_id: str, pub phase: str, pub user: Option<UserPlan> = .None, pub no_user: bool = false, pub cookies: Val = Val.Undefined, pub cache: CacheMode = CacheMode.Off }
+
+const MAX_PROGRAM_DEPTH: u64 = 32
+const MAX_GATHER_USERS: u64 = 25_000
+const NO_LIMITS: Limits = Limits {
+    max_requests: 0, max_transitions: 0, max_depth: 0, max_concurrency: 0,
+    max_duration_seconds: 0.0, max_value_bytes: 65536, max_data_bytes: 0,
+}
+
+priv struct Compiler {
+    ws_specs: Vec<WsSpec>,
+    grpc_specs: Vec<GrpcStreamSpec> = [],
+    mcp_specs: Vec<McpSpec> = [],
+    /// Шаги на открытых сессиях: имя, номер сценария и место в плане.
+    joins: Vec<(str, Option<SessionSpec>, str)> = [],
+    stream_specs: Vec<StreamSpec>,
+    voice_specs: Vec<VoiceSpec>,
+    wire_specs: Vec<WireSpec> = [],
+    gathers: Vec<GatherPoint> = [],
+    requests: u64 = 0,
+    clips: Vec<VoiceClip>,
+    /// Номер workflow по id.
+    wf_ids: Vec<str>,
+    /// Блоки всех workflow; в программе они идут после `wf_ids`.
+    blocks: Vec<FlowWorkflow>,
+    leaf_limits: Map<str, u64>,
+    banks: Vec<str> = [],
+}
+
+pub fn compile_program(e: Engine, plan: Plan, site: ProgramSite, pr: PlanProgram, declared: Option<SetupNames>) -> Program fails { BadPlan } {
+    let c = Compiler { ws_specs: [], stream_specs: [], voice_specs: [], clips: [], wf_ids: [], blocks: [], leaf_limits: Map.new() }
+    let wfs: Vec<FlowWorkflow> = []
+    let limits = NO_LIMITS
+    let entry: u64 = 0
+    let layouts: Vec<Layout> = []
+    if pr.program is .Some(s) {
+        limits = s.limits
+        for step in pr.steps { c.leaf_limits.insert(step.step_id.clone(), step.max_executions) }
+        if limits.max_depth < 1 || limits.max_depth > MAX_PROGRAM_DEPTH || limits.max_concurrency < 1 {
+            fail BadPlan { detail: "${site.id}: limits maxDepth ${limits.max_depth} (1..$MAX_PROGRAM_DEPTH) and maxConcurrency ${limits.max_concurrency} (>= 1)" }
+        }
+        c.wf_ids = sorted_names(s.workflows)
+        entry = c.wf_index(s.entry) ?? fail BadPlan { detail: "${site.id}: no entry workflow ${quoted(s.entry)}" }
+        layouts = structured_layouts(c, site.id, s)?
+        for l in mut layouts { l.know_user(site); l.stores = e.stores.clone(); l.deliveries = e.deliveries.map { x => x.name.clone() }; l.captures = e.save_files.map { x => x.name.clone() }; l.place = e.options.place.clone(); l.scenario = pr.name.clone() }
+        for i in 0..c.wf_ids.len() { layouts[i].workflow = c.wf_ids[i].clone() }
+        for i in 0..c.wf_ids.len() {
+            let .Some(def) = s.workflows.get_view_str(c.wf_ids[i]) else { continue }
+            wfs.push(c.compile_workflow(e, plan, site.id, c.wf_ids[i].clone(), def, s, mut layouts[i], declared)?)
+        }
+        wfs.append_move(std.mem.take(mut c.blocks))
+    } else {
+        layouts = [Layout { place: e.options.place.clone(), scenario: pr.name.clone(), workflow: pr.id.clone() }]
+        layouts[0].know_user(site)
+        layouts[0].stores = e.stores.clone()
+        layouts[0].deliveries = e.deliveries.map { x => x.name.clone() }
+        layouts[0].captures = e.save_files.map { x => x.name.clone() }
+        wfs.push(c.compile_simple(e, plan, site.id, pr, mut layouts[0], declared)?)
+    }
+    c.join_sessions()?
+    let initial: Vec<CookieSet> = if site.cookies.field("initial") is .Some(list) { cookie_sets(e, mut layouts[entry], ExprSite { at_where: "${site.id} cookies.initial", workflow: pr.program is .Some(_), current: .None, step: "", place: "cookies" }, list, 32)? } else { [] }
+    let p = Program {
+        banks: move c.banks, initial: move initial,
+        id: site.id.clone(), deployment_id: site.deployment_id.clone(), default_phase: site.phase.clone(),
+        structured: pr.program is .Some(_), guarded: wfs.any({ w => w.nodes.any({ n => n.optional() }) }), secret_inputs: has_secret_inputs(pr), limits, entry, wfs: move wfs,
+        reads_body: false, reads_request: false, reads_headers: false, reads_length: false, follows: false, leaf_limits: move c.leaf_limits,
+        ws_specs: move c.ws_specs, grpc_specs: move c.grpc_specs, mcp_specs: move c.mcp_specs, stream_specs: move c.stream_specs,
+        voice_specs: move c.voice_specs, wire_specs: move c.wire_specs, gathers: move c.gathers, requests: c.requests, clips: move c.clips, user: if site.user is .Some(u) { [u.clone()] } else { [] },
+    }
+    if pr.output_limits is .Some(o) {
+        p.output_max = o.one
+        p.outputs_max = o.all
+        p.sizes = true
+    }
+    for w in p.wfs {
+        for i in 0..w.inputs.len() {
+            if w.inputs[i] is .Some(g) && g.kind is .Counter { plan } && plan.quota() is .Some(n) { p.quota = .Some(std.num.min(p.quota ?? n, n)) }
+            if w.inputs[i] is .Some(g) && g.kind is .Rows { plan } && plan.usage(w.input_names[i]) is .Some(u) { p.rows.push(u) }
+            if w.inputs[i] is .Some(g) && g.kind is .Rows { plan } && plan.sums.len() > 0 { p.skewed.push((w.input_names[i].clone(), plan.rows, top_share(plan.sums))) }
+            if w.inputs[i] is .Some(g) && g.kind is .Naughty { .. } { p.naughty = true }
+        }
+    }
+    for l in layouts {
+        p.reads_body = p.reads_body || l.reads_body
+        p.reads_request = p.reads_request || l.reads_request
+        p.reads_headers = p.reads_headers || l.reads_headers
+        p.reads_length = p.reads_length || l.reads_length
+        p.sums |= l.sums
+        p.follows = p.follows || l.follows
+        p.links = p.links || l.links
+        p.reads_moment = p.reads_moment || l.reads_moment
+    }
+    p.cache = site.cache
+    p.reads_answers = p.reads_body
+    for w in p.wfs {
+        for n in w.nodes {
+            let .Some(r) = n.request else { continue }
+            if r.cache != .Use && p.cache == .Off { fail BadPlan { detail: "${site.id} step ${r.id}: http.cache needs `cache` of the workflow" } }
+            p.reads_answers = p.reads_answers || r.reads_body || e.ops[r.op].reads_body || r.error_text is .Some(_)
+        }
+    }
+    p
+}
+
+priv fn Layout.know_user(mut l: Layout, site: ProgramSite) {
+    l.no_user = site.no_user
+    if site.user is .Some(u) { l.keeps_user = true; l.user_names = u.names.clone() }
+}
+
+priv fn Compiler.wf_index(c: Compiler, id: str) -> Option<u64> {
+    for i in 0..c.wf_ids.len() { if c.wf_ids[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn has_secret_inputs(pr: PlanProgram) -> bool {
+    if secret_among(pr.inputs) { return true }
+    if pr.program is .Some(s) { for w in s.workflows.values_view() { if secret_among(w.inputs) { return true } } }
+    false
+}
+priv fn secret_among(inputs: Val) -> bool {
+    let .Some(o) = inputs.as_obj() else { return false }
+    for v in o.vals { if field_str(v, "kind") == "secret" { return true } }
+    false
+}
+
+/// Раскладки всех workflow — до разбора выражений: ссылки идут и вперёд, и в другие workflow.
+priv fn structured_layouts(c: Compiler, at_where: str, s: Structured) -> Vec<Layout> fails { BadPlan } {
+    let out: Vec<Layout> = []
+    let args: Vec<Vec<str>> = [[] for _ in c.wf_ids]
+    for id in c.wf_ids {
+        let .Some(w) = s.workflows.get_view_str(id) else { continue }
+        c.add_step_args(at_where, w.steps, mut args)?
+    }
+    for i in 0..c.wf_ids.len() {
+        let .Some(w) = s.workflows.get_view_str(c.wf_ids[i]) else { continue }
+        let l = Layout {}
+        l.add_inputs(w.inputs)
+        if w.input_schema.field("properties") is .Some(props) { for k in obj_keys(props) { l.add_input(k) } }
+        args[i].sort()
+        for k in args[i] { l.add_input(k) }
+        add_steps(s, "$at_where workflow ${c.wf_ids[i]}", w.steps, mut l)?
+        out.push(move l)
+    }
+    out
+}
+
+/// Входы и выходы списка шагов вместе с его блоками: раскладка у владельца одна.
+priv fn add_steps(s: Structured, at_where: str, steps: Vec<Node>, mut l: Layout) fails { BadPlan } {
+    for n in steps {
+        let id = n.id()
+        l.steps.push(id.to_owned())
+        if n.controls.repetition.kind == "foreach" {
+            l.add_input(n.controls.repetition.input)
+            l.add_output(id, "items")
+        }
+        if n.controls.repetition.index_input != "" { l.add_input(n.controls.repetition.index_input) }
+        for k in n.controls.repetition.collect { l.add_output(id, k) }
+        if n.kind == "request" {
+            let .Some(r) = n.request else { fail BadPlan { detail: "$at_where: request step without request" } }
+            for k in obj_keys(r.outputs) { l.add_output(id, k) }
+        }
+        if n.kind == "call" || n.simulate is .Some(_) {
+            for k in obj_keys(n.outputs) { l.add_output(id, k) }
+            add_called(s, n.workflow_id, mut l)
+        }
+        for k in obj_keys(n.set) { l.add_output(id, k) }
+        l.add_effect_outputs(id, n.effects)
+        if n.request is .Some(r) { l.add_effect_outputs(id, r.effects) }
+        for a in n.controls.on_success { if a.target.kind == "workflow" { add_called(s, a.target.workflow_id, mut l) } }
+        for a in n.controls.on_failure { if a.target.kind == "workflow" { add_called(s, a.target.workflow_id, mut l) } }
+        add_steps(s, at_where, n.steps, mut l)?
+    }
+}
+
+priv fn Compiler.add_step_args(c: Compiler, at_where: str, steps: Vec<Node>, mut args: Vec<Vec<str>>) fails { BadPlan } {
+    for n in steps {
+        if n.kind == "call" { c.add_args(at_where, n.workflow_id, n.arguments, mut args)? }
+        for a in n.controls.on_success { if a.target.kind == "workflow" { c.add_args(at_where, a.target.workflow_id, a.target.arguments, mut args)? } }
+        for a in n.controls.on_failure { if a.target.kind == "workflow" { c.add_args(at_where, a.target.workflow_id, a.target.arguments, mut args)? } }
+        c.add_step_args(at_where, n.steps, mut args)?
+    }
+}
+
+/// Аргументы, с которыми workflow вызывают, — тоже его входы.
+priv fn Compiler.add_args(c: Compiler, at_where: str, target: str, arguments: Val, mut args: Vec<Vec<str>>) fails { BadPlan } {
+    let i = c.wf_index(target) ?? fail BadPlan { detail: "$at_where: call of unknown workflow ${quoted(target)}" }
+    for k in obj_keys(arguments) { if !args[i].contains(k) { args[i].push(k.clone()) } }
+}
+
+priv fn add_called(s: Structured, id: str, mut l: Layout) {
+    if s.workflows.get_view_str(id) is .Some(w) { for k in obj_keys(w.outputs) { l.add_called(id, k) } }
+}
+
+priv fn Compiler.compile_simple(mut c: Compiler, e: Engine, plan: Plan, at_where: str, pr: PlanProgram, mut l: Layout, declared: Option<SetupNames>) -> FlowWorkflow fails { BadPlan } {
+    let patterns = check_schema_patterns(at_where, pr.input_schema) catch { BadInputSchema { detail } => fail BadPlan { detail } }
+    l.add_inputs(pr.inputs)
+    for s in pr.steps { for k in obj_keys(s.outputs) { l.add_output(s.step_id, k) }; l.add_effect_outputs(s.step_id, s.effects) }
+    let nodes: Vec<FlowNode> = []
+    for s in pr.steps {
+        let site = ExprSite { at_where: "$at_where step ${s.step_id}", workflow: false, current: .None, step: s.step_id.clone() }
+        let n = FlowNode.empty(s.step_id, .Request)
+        n.request = .Some(c.compile_step(e, plan, s, s.step_id, mut l, site)?)
+        n.slots = output_slots(l, s.step_id, obj_keys(s.outputs))
+        n.asks = std.mem.take(mut l.touched)
+        nodes.push(move n)
+    }
+    let inputs = compile_inputs(e, plan, at_where, pr.inputs, pr.input_schema, mut l, declared, false)?
+    for n in mut nodes { n.settle_stores(inputs, l.input_deps) }
+    FlowWorkflow {
+        id: "", root: 0, block: false, visit_size: nodes.len(), input_names: l.inputs.keys(), out_size: l.outputs.len(), deferred: [false for _ in inputs], step_inputs: step_inputs(inputs), inputs: move inputs,
+        schema: pr.input_schema.clone(), patterns: move patterns, nodes: move nodes, outputs: [], controlled: false, called: [],
+    }
+}
+
+priv fn FlowNode.empty(id: str, kind: NodeKind) -> FlowNode {
+    FlowNode {
+        id: id.clone(), visit_at: 0, kind, request: .None, branches: [], rotate: false, callee: 0, args: [], outputs: [], seconds: 0.0, pause: .None, criteria: [], when: [], when_each: false, on_error: .End, affects_outcome: true, retry_times: 0, retry_delay: 0, retry_reset: false, retry_on: [], foreach: .None, repeat: .None,
+        before_seconds: 0.0, after_seconds: 0.0, max_visits: 0, on_success: [], on_failure: [], dependencies: [], slots: [],
+    }
+}
+
+priv fn output_slots(l: Layout, step: str, names: Vec<str>) -> Vec<(str, u64)> {
+    [(k.clone(), l.output(step, k) ?? 0) for k in names]
+}
+
+priv fn Compiler.compile_workflow(mut c: Compiler, e: Engine, plan: Plan, program: str, id: str, def: StructuredWorkflow, s: Structured, mut l: Layout, declared: Option<SetupNames>) -> FlowWorkflow fails { BadPlan } {
+    let base = "$program workflow $id"
+    let patterns = check_schema_patterns(base, def.input_schema) catch { BadInputSchema { detail } => fail BadPlan { detail } }
+    let inputs = compile_inputs(e, plan, base, def.inputs, def.input_schema, mut l, declared, true)?
+    let owner = BlockOwner { block: .None, wf: c.wf_index(id) ?? 0, id: id.clone(), base: base.clone(), seen: [], loops: [] }
+    let list = c.compile_nodes(e, plan, s, mut owner, def.steps, 1, false, mut l)?
+    if l.stores.len() > 0 {
+        for n in mut list.nodes { n.settle_stores(inputs, l.input_deps) }
+        for b in mut c.blocks { if b.root == owner.wf { for n in mut b.nodes { n.settle_stores(inputs, l.input_deps) } } }
+    }
+    let outputs = named_exprs(mut l, ExprSite { at_where: "$base outputs", workflow: true, current: .None, step: id.clone() }, def.outputs)?
+    let called: Vec<(u64, str, u64)> = []
+    for i in 0..c.wf_ids.len() {
+        let .Some(w) = s.workflows.get_view_str(c.wf_ids[i]) else { continue }
+        for k in obj_keys(w.outputs) { if l.called(c.wf_ids[i], k) is .Some(slot) { called.push((i, k.clone(), slot)) } }
+    }
+    let deferred = deferred_inputs(inputs)
+    let schema = def.input_schema.clone()
+    if deferred.contains(true) && schema.field("required") is .Some(.List { items }) {
+        let kept: Vec<Val> = []
+        for x in items {
+            let waits = false
+            for i in 0..deferred.len() { waits = waits || (deferred[i] && x.as_str() is .Some(n) && n == l.inputs.keys_view()[i]) }
+            if !waits { kept.push(x.clone()) }
+        }
+        set_pointer_in(mut schema, "/required", Val.List { items: move kept }) ?? fail BadPlan { detail: "workflow ${quoted(id)}: input schema" }
+    }
+    FlowWorkflow {
+        id: id.clone(), root: owner.wf, block: false, visit_size: owner.seen.len(), input_names: l.inputs.keys(), out_size: l.outputs.len(), deferred: move deferred, step_inputs: step_inputs(inputs), inputs: move inputs,
+        schema: move schema, patterns: move patterns, nodes: move list.nodes, outputs: move outputs, controlled: list.controlled, called: move called,
+    }
+}
+
+/// После такого узла его выходов может не быть, а итерация идёт дальше.
+priv fn FlowNode.optional(n: FlowNode) -> bool { n.when.len() > 0 || n.on_error != .End || n.repeat is .Some(_) || n.retry_times > 0 || n.kind is .Background { .. } }
+
+/// Владелец списка шагов, пока собираются его узлы.
+/// `loops` — охватывающие циклы, ближний последним: имя и счётчик заходов; `block` — счётчик ближайшего блока.
+priv struct BlockOwner { block: Option<u64>, wf: u64, id: str, base: str, seen: Vec<str>, loops: Vec<(str, u64)>, background: bool = false }
+priv struct NodeList { nodes: Vec<FlowNode>, controlled: bool, shuffled: bool = false }
+
+/// Предел заходов узла за один проход охватывающего списка.
+priv fn Controls.visits(c: Controls) -> u64 { std.u64.saturating_mul(c.max_visits * (1 + c.block_retry.times), if c.repetition.kind == "once" { 1 } else { c.repetition.max_items }) }
+
+priv fn Compiler.add_block(mut c: Compiler, owner: BlockOwner, move list: NodeList) -> u64 {
+    c.blocks.push(FlowWorkflow {
+        id: owner.id.clone(), root: owner.wf, block: true, visit_size: 0, input_names: [], out_size: 0, inputs: [], schema: Val.Undefined,
+        patterns: SchemaPatterns.new(), deferred: [], nodes: move list.nodes, outputs: [], controlled: list.controlled, shuffled: list.shuffled, called: [],
+    })
+    c.wf_ids.len() + c.blocks.len() - 1
+}
+
+const STEP_SET_MAX: u64 = 32
+
+/// Порядок решает жребий: ни зависимостей, ни переходов к шагу внутри быть не может.
+priv fn NodeList.shuffle(mut l: NodeList, site: ExprSite, steps: Vec<Node>) fails { BadPlan } {
+    for n in steps {
+        if n.controls.schedule.steps.len() > 0 { fail site.bad("a shuffled block takes no dependsOn inside") }
+        if n.controls.on_success.any({ a => a.target.kind == "step" }) || n.controls.on_failure.any({ a => a.target.kind == "step" }) { fail site.bad("a shuffled block takes no goto inside") }
+    }
+    for i in 0..l.nodes.len() { l.nodes[i].dependencies = [] }
+    l.shuffled = true
+    l.controlled = false
+}
+
+/// Узлы одного списка; `times` — сколько раз список пройдут охватывающие циклы, `inside` — список принадлежит блоку.
+priv fn Compiler.compile_nodes(mut c: Compiler, e: Engine, plan: Plan, s: Structured, mut owner: BlockOwner, steps: Vec<Node>, times: u64, inside: bool, mut l: Layout) -> NodeList fails { BadPlan } {
+    let nodes: Vec<FlowNode> = []
+    let controlled = false
+    let ids = [n.id().to_owned() for n in steps]
+    for i in 0..steps.len() {
+        let n = steps[i]
+        let site = ExprSite { at_where: "${owner.base} step ${ids[i]}", workflow: true, current: .None, step: ids[i].clone(), place: "condition" }
+        if owner.seen.contains(ids[i]) { fail BadPlan { detail: "${site.at_where}: step ids are unique across the workflow and its blocks" } }
+        let out = FlowNode.empty(ids[i], .Wait)
+        out.visit_at = owner.seen.len()
+        owner.seen.push(ids[i].clone())
+        out.seconds = n.seconds
+        if n.pause is .Some(w) { out.pause = .Some(pause_spec(mut l, site, w.min_ms, w.max_ms, w.shape)?) }
+        // Шаги внутри блока забирают свои ссылки сами.
+        out.asks = std.mem.take(mut l.touched)
+        if n.kind == "request" {
+            out.kind = .Request
+            if n.request is .Some(r) {
+                out.request = .Some(c.compile_step(e, plan, r, leaf_id(owner.id, ids[i]), mut l, site)?)
+                out.slots = output_slots(l, ids[i], obj_keys(r.outputs))
+            }
+        } else if n.kind == "call" {
+            out.kind = .Call
+            out.callee = c.wf_index(n.workflow_id) ?? 0
+            out.args = named_exprs(mut l, site, n.arguments)?
+            site.current = .Some(if s.workflows.get_view_str(n.workflow_id) is .Some(w) { obj_keys(w.outputs) } else { [] })
+            out.outputs = named_exprs(mut l, site, n.outputs)?
+            out.slots = output_slots(l, ids[i], obj_keys(n.outputs))
+        } else if n.kind == "block" {
+            if n.steps.len() == 0 { fail BadPlan { detail: "${site.at_where}: a block needs steps" } }
+            let loops = n.controls.repetition.kind != "once"
+            if loops { owner.loops.push((ids[i].clone(), out.visit_at)) }
+            let around = owner.block
+            owner.block = .Some(out.visit_at)
+            let inner = c.compile_nodes(e, plan, s, mut owner, n.steps, std.u64.saturating_mul(n.controls.visits(), times), true, mut l)?
+            if loops { owner.loops.truncate(owner.loops.len() - 1) }
+            owner.block = around
+            if n.controls.shuffle { inner.shuffle(site, n.steps)? }
+            out.kind = .Block { wf: c.add_block(owner, move inner) }
+        } else if n.kind == "choose" {
+            let sum: u64 = 0
+            for w in n.weights { sum = std.u64.saturating_add(sum, w) }
+            if sum == 0 { fail BadPlan { detail: "${site.at_where}: the weights add up to nothing" } }
+            if n.pick != "random" && n.pick != "rotate" && n.pick != "cycle" { fail site.bad("unknown pick ${quoted(n.pick)}") }
+            out.kind = .Choose
+            out.rotate = n.pick == "rotate"
+            out.cycle = n.pick == "cycle"
+            if n.scope != "" && n.scope != "run" && n.scope != "user" { fail site.bad("unknown scope ${quoted(n.scope)}") }
+            out.by_user = n.scope == "user"
+            let loops = n.controls.repetition.kind != "once"
+            if loops { owner.loops.push((ids[i].clone(), out.visit_at)) }
+            let around = owner.block
+            owner.block = .Some(out.visit_at)
+            for b in 0..n.steps.len() {
+                let inner = c.compile_nodes(e, plan, s, mut owner, n.steps[b].steps, std.u64.saturating_mul(n.controls.visits(), times), true, mut l)?
+                out.branches.push(FlowBranch { name: n.steps[b].step_id.clone(), weight: n.weights[b], wf: c.add_block(owner, move inner) })
+            }
+            if loops { owner.loops.truncate(owner.loops.len() - 1) }
+            owner.block = around
+        } else if n.kind == "background" {
+            out.kind = c.compile_background(e, plan, s, mut owner, n, out.visit_at, site, mut l)?
+        } else if n.kind == "stop-background" {
+            let at = owner.seen.index_of(n.target) ?? fail site.bad("no background ${quoted(n.target)} before it")
+            out.kind = .StopBackground { visit_at: at }
+        } else if n.kind == "set" {
+            if obj_keys(n.set).len() == 0 { fail site.bad("a set step needs values") }
+            out.kind = .Set
+        } else if n.kind == "gather" {
+            if owner.background { fail site.bad("a background has no gather inside") }
+            if (n.users != 0 && (n.users < 2 || n.users > MAX_GATHER_USERS)) || n.timeout_ms < 1000 || n.timeout_ms > 600_000 { fail site.bad("a gather needs users of 2 to $MAX_GATHER_USERS or all, and timeoutMs of 1000 to 600000") }
+            out.kind = .Gather { point: c.gathers.len() }
+            c.gathers.push(GatherPoint { workflow: owner.id.clone(), step: ids[i].clone(), users: n.users, timeout: n.timeout_ms * 1_000_000 })
+        } else if n.kind != "wait" {
+            out.kind = .Unknown
+        } else if n.simulate is .Some(_) {
+            out.simulate = n.simulate
+            out.outputs = named_exprs(mut l, site, n.outputs)?
+            out.slots = output_slots(l, ids[i], obj_keys(n.outputs))
+        }
+        if n.set.as_obj() is .Some(o) {
+            if o.len() > STEP_SET_MAX { fail site.bad("at most $STEP_SET_MAX set values") }
+            for k in 0..o.len() {
+                let slot = l.output(ids[i], o.keys[k]) ?? 0
+                if out.slots.any(|x| x.0 == o.keys[k]) { fail site.bad("${quoted(o.keys[k])} is an output and a set value") }
+                out.sets.push((o.keys[k].clone(), slot, Expr.compile(mut l, site.placed(ids[i], "set:${o.keys[k]}"), o.vals[k])?))
+            }
+            for x in out.sets { out.slots.push((x.0.clone(), x.1)) }
+        }
+        out.criteria = compile_criteria(mut l, site, n.success_criteria)?
+        out.criteria_text = [criterion_text(k) for k in n.success_criteria]
+        out.effects = compile_effects(mut l, site, n.effects)?
+        site.current = .None
+        out.asks.append_move(std.mem.take(mut l.touched))
+        out.on_success = c.compile_actions(mut l, site, ids, owner.loops, n.controls.on_success)?
+        out.on_failure = c.compile_actions(mut l, site, ids, owner.loops, n.controls.on_failure)?
+        out.asks_acts = std.mem.take(mut l.touched)
+        controlled = controlled || out.on_success.len() > 0 || out.on_failure.len() > 0
+        if inside {
+            for a in n.controls.on_success { if a.target.kind == "workflow" && a.kind != "end" { fail BadPlan { detail: "${site.at_where}: a block cannot leave the workflow" } } }
+            for a in n.controls.on_failure { if a.target.kind == "workflow" && a.kind != "end" { fail BadPlan { detail: "${site.at_where}: a block cannot leave the workflow" } } }
+        }
+        out.when = compile_criteria(mut l, site, n.controls.when)?
+        out.when_each = n.controls.when_each
+        if out.when_each && (n.kind != "block" || out.when.len() == 0) { fail site.bad("whenEach belongs to a block with when") }
+        out.on_error = match n.controls.on_error {
+            "" | "end" => .End
+            "continue" => .Continue
+            "leave" => .Leave { visit_at: owner.block ?? fail site.bad("onError leave needs a block around the step") }
+            "end-user" => .EndUser
+            other => fail site.bad("unknown onError ${quoted(other)}")
+        }
+        out.affects_outcome = n.controls.affects_outcome
+        out.group = n.controls.group.clone()
+        out.verdict_fails = n.controls.fail_when.len() > 0
+        if n.controls.success_when.len() > 0 || out.verdict_fails {
+            if n.controls.group == "" || (n.controls.success_when.len() > 0 && out.verdict_fails) { fail site.bad("successWhen or failWhen goes with a group, one of the two") }
+            out.verdict = if out.verdict_fails { compile_criteria(mut l, site, n.controls.fail_when)? } else { compile_criteria(mut l, site, n.controls.success_when)? }
+        }
+        if n.controls.shuffle && n.kind != "block" { fail site.bad("shuffle belongs to a block") }
+        if (n.controls.limit is .Some(_) || n.controls.every is .Some(_)) && n.kind == "background" { fail site.bad("a background takes no limit or every") }
+        out.limit = n.controls.limit
+        out.every = n.controls.every
+        if n.controls.block_retry.times > 0 && n.kind != "block" { fail site.bad("blockRetry belongs to a block") }
+        out.retry_times = n.controls.block_retry.times
+        out.retry_delay = n.controls.block_retry.delay_ms * 1_000_000
+        out.retry_reset = n.controls.block_retry.reset
+        out.retry_on = [x.clone() for x in n.controls.block_retry.on]
+        let rep = n.controls.repetition
+        if rep.kind == "foreach" {
+            out.foreach = .Some(Foreach {
+                from: Expr.compile(mut l, site, rep.from)?, input: l.inputs.lookup_str(rep.input) ?? 0, max_items: rep.max_items,
+                index: if rep.index_input == "" { .None } else { l.inputs.lookup_str(rep.index_input) },
+                concurrency: rep.concurrency, offset: rep.offset, end: rep.end, goes_on: rep.on_item_error == "continue",
+            })
+            if l.output(ids[i], "items") is .Some(slot) { out.slots.retain(|x| x.0 != "items"); out.slots.push(("items", slot)) }
+        }
+        out.repeat = compile_repeat(mut l, site, n)?
+        out.asks_first = std.mem.take(mut l.touched)
+        out.max_visits = std.u64.saturating_mul(n.controls.visits(), times)
+        out.before_seconds = n.controls.before_seconds
+        out.after_seconds = n.controls.after_seconds
+        out.pace_min_ms = n.controls.pace_min_ms
+        out.pace_max_ms = n.controls.pace_max_ms
+        if out.pace_min_ms > out.pace_max_ms { fail site.bad("paceMinMs is above paceMaxMs") }
+        if out.pace_max_ms > 0 && rep.kind != "" && rep.kind != "once" { fail site.bad("the pace of a loop belongs to its repetition") }
+        if n.controls.schedule.kind == "dependencies" {
+            for d in n.controls.schedule.steps {
+                out.dependencies.push(ids.index_of(d) ?? fail BadPlan { detail: "${site.at_where}: depends on unknown step ${quoted(d)}" })
+            }
+        } else if i > 0 {
+            out.dependencies.push(i - 1)
+        }
+        nodes.push(move out)
+    }
+    NodeList { nodes: move nodes, controlled }
+}
+
+/// Спутник: его шаги — блок, из которого не выйти в циклы вокруг.
+priv fn Compiler.compile_background(mut c: Compiler, e: Engine, plan: Plan, s: Structured, mut owner: BlockOwner, n: Node, visit_at: u64, site: ExprSite, mut l: Layout) -> NodeKind fails { BadPlan } {
+    if n.steps.len() == 0 { fail site.bad("a background needs steps") }
+    if n.every_ms < BACKGROUND_MIN_EVERY_MS || n.every_ms > BACKGROUND_MAX_EVERY_MS { fail site.bad("everyMs is $BACKGROUND_MIN_EVERY_MS to $BACKGROUND_MAX_EVERY_MS") }
+    if owner.background { fail site.bad("a background has no background inside") }
+    let k = n.controls
+    if k.repetition.kind != "once" || k.block_retry.times > 0 || k.group != "" { fail site.bad("a background takes no loop, blockRetry or group") }
+    if k.on_error != "" && k.on_error != "end" && k.on_error != "continue" { fail site.bad("a background takes onError end or continue") }
+    let loops = std.mem.take(mut owner.loops)
+    let around = owner.block
+    owner.block = .Some(visit_at)
+    owner.background = true
+    let inner = c.compile_nodes(e, plan, s, mut owner, n.steps, 1, true, mut l)?
+    owner.background = false
+    owner.block = around
+    owner.loops = move loops
+    .Background { wf: c.add_block(owner, move inner), every: n.every_ms * 1_000_000, after: n.after_ms * 1_000_000, max_times: n.max_times }
+}
+
+/// Цикл узла; `None` — узел без цикла или с foreach.
+priv fn compile_repeat(mut l: Layout, site: ExprSite, n: Node) -> Option<Repeat> fails { BadPlan } {
+    let r = n.controls.repetition
+    let kind: RepeatKind = match r.kind {
+        "times" => .Times { times: r.times, from: if r.times_from.is_absent() { .None } else { .Some(Expr.compile(mut l, site, r.times_from)?) } }
+        "while" => {
+            if r.condition.len() == 0 { fail site.bad("a while loop needs a condition") }
+            .While { condition: compile_criteria(mut l, site, r.condition)?, after: r.test_at == "after", fail_on_limit: r.on_limit != "continue" }
+        }
+        "during" => .During { cut: r.cut }
+        _ => return .None
+    }
+    if r.pace_min_ms > r.pace_max_ms { fail site.bad("paceMinMs is above paceMaxMs") }
+    let collect: Vec<Collect> = []
+    for k in r.collect {
+        let found: Vec<u64> = []
+        output_sources(l, n, k, mut found)
+        if found.len() != 1 { fail site.bad("collect ${quoted(k)}: ${found.len()} steps inside declare this output, exactly one must") }
+        collect.push(Collect { name: k.clone(), from: found[0], to: l.output(n.id(), k) ?? 0 })
+    }
+    .Some(Repeat {
+        kind: move kind, max_items: r.max_items, lasts: seconds_ns(if r.kind == "during" { r.seconds } else { r.max_seconds }),
+        index: if r.index_input == "" { .None } else { l.inputs.lookup_str(r.index_input) }, pace_min_ms: r.pace_min_ms, pace_max_ms: r.pace_max_ms, collect: move collect,
+    })
+}
+
+/// Слоты выхода `name` у самого узла и у шагов внутри него.
+priv fn output_sources(l: Layout, n: Node, name: str, mut found: Vec<u64>) {
+    let own = n.kind == "request" && n.request is .Some(r) && obj_keys(r.outputs).contains(name)
+    if own || obj_keys(n.set).contains(name) || ((n.kind == "call" || n.simulate is .Some(_)) && obj_keys(n.outputs).contains(name)) { found.push(l.output(n.id(), name) ?? 0) }
+    for x in n.steps { output_sources(l, x, name, mut found) }
+}
+
+priv fn named_exprs(mut l: Layout, site: ExprSite, raw: Val) -> Vec<(str, Expr)> fails { BadPlan } {
+    let .Some(o) = raw.as_obj() else { return [] }
+    let out: Vec<(str, Expr)> = []
+    for i in 0..o.len() { out.push((o.keys[i].clone(), Expr.compile(mut l, site.placed(site.step, o.keys[i]), o.vals[i])?)) }
+    out
+}
+
+priv fn compile_criteria(mut l: Layout, site: ExprSite, list: Vec<Criterion>) -> Vec<FlowCriterion> fails { BadPlan } {
+    let out: Vec<FlowCriterion> = []
+    for c in list {
+        if c.kind == "expression" { out.push(compile_tokens(mut l, site, c.tokens)?); continue }
+        if c.kind == "jmespath" {
+            out.push(.Jmes { ctx: Expr.compile(mut l, site, Val.str(c.context))?, query: Jmes.of(c.condition, site.at_where)? })
+            continue
+        }
+        if c.kind != "jsonpath" {
+            out.push(.Simple { left: Expr.compile(mut l, site, Val.str(c.left))?, op: c.op.clone(), right: c.right.clone() })
+            continue
+        }
+        let ctx = Expr.compile(mut l, site, Val.str(c.context))?
+        if !c.condition.contains("{$$") {
+            let query = JsonPath.compile(c.condition) catch { BadPath { .. } => {
+                out.push(.Path { ctx: move ctx, query: .None })
+                continue
+            } }
+            if query.invalid_regexps.len() > 0 { fail BadPlan { detail: regex_error(site.at_where, query.invalid_regexps[0]) } }
+            out.push(.Path { ctx: move ctx, query: .Some(move query) })
+            continue
+        }
+        let text = Expr.compile(mut l, site, Val.str(c.condition))?
+        if move text is .Template { parts, tail, .. } { out.push(.PathTemplate { ctx: move ctx, parts: move parts, tail: move tail }) }
+    }
+    out
+}
+
+pub fn compile_criterion(mut l: Layout, site: ExprSite, c: Criterion) -> FlowCriterion fails { BadPlan } {
+    let list = compile_criteria(mut l, site, [c.clone()])?
+    list.try_remove(0) ?? fail site.bad("a condition cannot be read")
+}
+
+/// Токены условия в обратной польской записи — в дерево; части вычисляются по нужде, слева направо.
+priv fn compile_tokens(mut l: Layout, site: ExprSite, tokens: Vec<Token>) -> FlowCriterion fails { BadPlan } {
+    let nodes: Vec<CondNode> = []
+    let stack: Vec<u64> = []
+    let bad = false
+    for t in tokens {
+        if t.kind == "literal" { nodes.push(.Literal { value: t.value.clone() }) }
+        else if t.kind == "reference" { nodes.push(.Value { of: Expr.compile(mut l, site, Val.str(t.expression))? }) }
+        else if t.kind != "operator" || stack.len() < (if t.op == "!" { 1 } else { 2 }) { bad = true }
+        else {
+            let right = stack.pop() ?? 0
+            if t.op == "!" { nodes.push(.Not { of: right }) }
+            else {
+                let left = stack.pop() ?? 0
+                if t.op == "&&" || t.op == "||" { nodes.push(.Logic { and: t.op == "&&", left, right }) }
+                else { nodes.push(.Compare { op: t.op.clone(), left, right }) }
+            }
+        }
+        if !bad { stack.push(nodes.len() - 1) }
+    }
+    .Tree { nodes: move nodes, root: if bad || stack.len() != 1 { .None } else { .Some(stack[0]) } }
+}
+
+priv fn Compiler.compile_actions(c: Compiler, mut l: Layout, site: ExprSite, ids: Vec<str>, loops: Vec<(str, u64)>, list: Vec<Action>) -> Vec<FlowAct> fails { BadPlan } {
+    let out: Vec<FlowAct> = []
+    for a in list {
+        let criteria = compile_criteria(mut l, site, a.criteria)?
+        let leaves_loop = a.kind == "break" || a.kind == "continue"
+        let target: ActTarget = match a.target.kind {
+            _ if leaves_loop => {
+                let found: ActTarget = .Unknown
+                for x in loops { if x.0 == a.target.step_id { found = .Loop { visit_at: x.1 } } }
+                if found == .Unknown { fail site.bad("${a.name}: ${quoted(a.target.step_id)} is not a loop around this step") }
+                found
+            }
+            "self" => .Same
+            "workflow" => .Workflow { wf: c.wf_index(a.target.workflow_id) ?? 0 }
+            "step" => .Step { node: ids.index_of(a.target.step_id) ?? fail BadPlan { detail: "${site.at_where}: ${a.name} leads to unknown step ${quoted(a.target.step_id)}" } }
+            _ => .Unknown
+        }
+        out.push(FlowAct {
+            kind: match a.kind { "end" => .End, "goto" => .Goto, "retry" => .Retry, "break" => .Break, "continue" => .Continue, "stop" => .Stop, _ => .Unknown },
+            name: a.name.clone(), target,
+            args: if a.target.kind == "workflow" { named_exprs(mut l, site, a.target.arguments)? } else { [] },
+            criteria: move criteria, retry_limit: a.retry_limit, retry_after_seconds: a.retry_after_seconds,
+            stop: if a.stop is .Some(s) {
+                .Some(FlowStop { mode: StopMode.of(s.mode), after: s.after, inconclusive: s.verdict == "inconclusive", reason: Expr.compile(mut l, site, s.reason)? })
+            } else { .None },
+        })
+    }
+    out
+}
+
+/// Входы, чьи генераторы читают выход шага сами или через другой такой вход.
+priv fn deferred_inputs(inputs: Vec<Option<InputGen>>) -> Vec<bool> {
+    let first = [false for _ in inputs]
+    for i in step_inputs(inputs) { first[i] = true }
+    for i in 0..inputs.len() { if inputs[i] is .Some(g) && g.kind is .Store { .. } { first[i] = true } }
+    grow_inputs(inputs, first, true)
+}
+
+/// `first` и все, кто их читает; `steps` — и те, кто читает выходы шагов.
+fn grow_inputs(inputs: Vec<Option<InputGen>>, move first: Vec<bool>, steps: bool) -> Vec<bool> {
+    let out = move first
+    let grown = true
+    while grown {
+        grown = false
+        for i in 0..inputs.len() {
+            let .Some(g) = inputs[i] else { continue }
+            if out[i] { continue }
+            let waits = false
+            if g.kind is .Pick { from, .. } { waits = waits_for_step(from, out, steps) }
+            if g.kind is .Totp { plan } { waits = waits_for_step(plan.secret, out, steps) || plan.counter.any(|x| waits_for_step(x, out, steps)) }
+            if g.kind is .Choice { plan } { waits = plan.from.any(|x| waits_for_step(x, out, steps)) }
+            if g.kind is .Join { parts } { for p in parts { waits = waits || waits_for_step(p, out, steps) } }
+            if waits { out[i] = true; grown = true }
+        }
+    }
+    out
+}
+priv fn waits_for_step(e: Expr, deferred: Vec<bool>, steps: bool) -> bool { (steps && e is .Output { .. }) || (e is .Input { slot, .. } && deferred[slot]) }
+
+priv fn input_num(v: Val, key: str) -> Option<f64> { if v.field(key) is .Some(x) { x.as_num() } else { .None } }
+
+/// Генераторы по слотам; их ссылки проверяются, когда раскладка уже полная.
+priv fn compile_inputs(e: Engine, plan: Plan, at_where: str, inputs: Val, schema: Val, mut l: Layout, declared: Option<SetupNames>, workflow: bool) -> Vec<Option<InputGen>> fails { BadPlan } {
+    let out: Vec<Option<InputGen>> = []
+    for name in l.inputs.keys() {
+        let .Some(def) = inputs.field(name) else { out.push(.None); l.input_deps.push([]); continue }
+        l.touched = []
+        let site = ExprSite { at_where: "$at_where input $name", workflow, current: .None }
+        let from = field_str(def, "from")
+        let kind: GenKind = match field_str(def, "kind") {
+            "iteration" => .Iteration
+            "user" => .User
+            "userIteration" => .UserIteration
+            "uuid" => .Uuid
+            "random" if def.field("digits") is .Some(_) || def.field("as") is .Some(_) => {
+                if def.field("distribution") is .Some(_) { fail bad_rows(site.at_where, "distribution gives whole numbers: drop digits and as") }
+                .Decimal { plan: DecimalPlan.of(site.at_where, def)? }
+            }
+            "string" => .Chars { plan: StringPlan.of(site.at_where, def)? }
+            "bytes" => .Bytes { size: row_num(site.at_where, def, "size", BYTES_MAX)? ?? fail bad_rows(site.at_where, "bytes needs size"), encoding: field_str(def, "encoding") }
+            "fake" => .Fake { plan: FakePlan.of(site.at_where, name, e.options.load_run_id, def)? }
+            "totp" => .Totp { plan: TotpPlan.of(site.at_where, def, site, mut l)? }
+            "pkce" => .Pkce
+            "choice" => .Choice { plan: ChoicePlan.of(site.at_where, def, site, mut l)? }
+            "random" => .Random {
+                min: input_num(def, "min") ?? 0.0, max: input_num(def, "max") ?? 0.0,
+                pad: if input_num(def, "pad") is .Some(p) { .Some(p.to_u64()) } else { .None },
+                spread: Spread.of(site.at_where, def, input_num(def, "min") ?? 0.0, input_num(def, "max") ?? 0.0)?,
+            }
+            "date" => .Date { from: input_num(def, "from") ?? 0.0, to: input_num(def, "to") ?? input_num(def, "from") ?? 0.0, format: field_str(def, "format") }
+            "secret" => secret_gen(e, plan, field_str(def, "name"))
+            "row" if row_extended(def) => .Rows { plan: RowPlan.of(e, site.at_where, def, name, l.no_user)? }
+            "row" => .Row { data: field_str(def, "data"), sequential: field_str(def, "order") == "sequential" }
+            "counter" => .Counter { plan: CounterPlan.of(site.at_where, def, l.no_user)? }
+            "setup" => {
+                let ref = setup_ref(from)
+                if ref is .Some(r) {
+                    let at = field_str(def, "workflow")
+                    let key = setup_key(at, r.0)
+                    if declared is .Some(d) && !(d.by_step.get_view_str(key) is .Some(names) && names.contains(r.1)) {
+                        fail BadPlan { detail: "${site.at_where}: $from: setup${if at.is_empty() { "" } else { " $at" }} declares no output ${quoted(r.1)} of step ${quoted(r.0)}" }
+                    }
+                    .Setup { step: move key, name: r.1.clone(), pick: def.field("pick") is .Some(.Bool { value: true }) }
+                } else { .Unavailable }
+            }
+            "pick" => .Pick { from: Expr.compile(mut l, site, Val.str(from))?, skew: Skew.of(site.at_where, def)? }
+            "take" | "peek" | "size" | "get" => .Store { plan: StoreInput.of(site.at_where, def, site, mut l)? }
+            "naughty" => .Naughty { of: naughty_of(site.at_where, def)?, turns: field_str(def, "order") != "random" }
+            "template" => {
+                let parts: Vec<Expr> = []
+                if def.field("parts") is .Some(.List { items }) {
+                    for p in items {
+                        let text = if p.as_str() is .Some(t) { t.to_owned() } else { "" }
+                        parts.push(if text.starts_with("$$") { Expr.compile(mut l, site, p)? } else { .Literal { value: Val.str(text) } })
+                    }
+                }
+                .Join { parts: move parts }
+            }
+            _ => .Unavailable
+        }
+        l.input_deps.push(std.mem.take(mut l.touched))
+        out.push(.Some(InputGen { kind: move kind, schema: input_schema_of(schema, name) }))
+    }
+    if l.codes.len() > 0 { check_codes(e, at_where, l.inputs.keys(), out)? }
+    out
+}
+
+priv fn secret_gen(e: Engine, plan: Plan, name: str) -> GenKind {
+    let env = plan.input_secret_environment.lookup_str(name) ?? return .Unavailable
+    if !env.starts_with("CAPACITYLAB_SECRET_") || env.len() == 19 { return .Unavailable }
+    for i in 19..env.len() { if !std.text.is_ascii_digit(env.byte(i)) { return .Unavailable } }
+    .Secret { value: e.options.secrets.lookup_str(env) }
+}
+
+priv fn input_schema_of(schema: Val, name: str) -> Option<Val> {
+    if !(schema is .Obj { .. }) { return .None }
+    let props = schema.field("properties") ?? return .None
+    let own = props.field(name) ?? return .None
+    if own is .Obj { value } && value.len() == 0 { return .None }
+    let one = Obj.new()
+    one.set(name, own.to_owned())
+    let out = Obj.new()
+    out.set("type", Val.str("object"))
+    if schema.field("$$defs") is .Some(d) { out.set("$$defs", d.to_owned()) }
+    out.set("properties", Val.object(move one))
+    .Some(Val.object(move out))
+}
+
+priv fn Compiler.add_builtin(mut c: Compiler, name: str) {
+    for have in c.clips { if have.name == name { return } }
+    c.clips.push(builtin_clip(name))
+}
+
+/// Кадры клипа: встроенный или файл плана, Ogg Opus или WAV.
+priv fn Compiler.load_clip(mut c: Compiler, plan: Plan, name: str, at_where: str) fails { BadPlan } {
+    for have in c.clips { if have.name == name { return } }
+    if is_builtin_say(name) { c.add_builtin(name); return }
+    let .Some(file) = plan.files.get_view_str(name) else { fail BadPlan { detail: "$at_where: voice clip ${quoted(name)} is not in plan.files" } }
+    c.clips.push(clip_of_file(name, file.content_type, file.content) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } })
+}
+
+/// Ссылка голоса целиком: на тело ответа, выход шага или литерал.
+priv fn voice_value(mut l: Layout, site: ExprSite, text: str) -> VoiceText fails { BadPlan } {
+    if text.starts_with("$$response.body") { return VoiceText { parts: [("", .Answer { what: AnswerExpr.of_text(text) })], tail: "" } }
+    if text.starts_with("$$steps.") { return VoiceText { parts: [("", Expr.compile(mut l, site, Val.str(text))?)], tail: "" } }
+    VoiceText { parts: [], tail: text.clone() }
+}
+
+/// Текст со вставками `{$…}`.
+priv fn voice_template(mut l: Layout, site: ExprSite, text: str) -> VoiceText fails { BadPlan } {
+    let parts: Vec<(str, Expr)> = []
+    let at: u64 = 0
+    for m in interpolations(text) {
+        let one = voice_value(mut l, site, text[m.0 + 1..m.1 - 1].clone())?
+        // Вставка без ссылки остаётся своим текстом.
+        if one.parts.len() == 0 { parts.push((text[at..m.0].clone(), .Literal { value: Val.str(one.tail) })) }
+        for p in move one.parts { parts.push((text[at..m.0].clone(), p.1)) }
+        at = m.1
+    }
+    VoiceText { parts, tail: text[at..text.len()].clone() }
+}
+
+/// Открытых сессий на итерацию.
+const MAX_NAMED_SESSIONS: u64 = 8
+
+/// Связывает шаги с открытиями их сессий: JSON сообщений нужен открытию, если его читает хоть один шаг.
+priv fn Compiler.join_sessions(mut c: Compiler) fails { BadPlan } {
+    let names: Vec<str> = []
+    for w in c.ws_specs { if !w.named.is_empty() && !names.contains(w.named) { names.push(w.named.clone()) } }
+    let sockets = names.len()
+    for x in c.stream_specs {
+        if x.named.is_empty() { continue }
+        let at = names.find_index({ n => n == x.named })
+        if at is .Some(k) && k < sockets { fail BadPlan { detail: "plan: the session ${quoted(x.named)} is both a WebSocket and a stream" } }
+        if at is .None { names.push(x.named.clone()) }
+    }
+    if names.len() > MAX_NAMED_SESSIONS { fail BadPlan { detail: "plan: ${names.len()} named sessions, at most $MAX_NAMED_SESSIONS" } }
+    for (name, spec, place) in c.joins {
+        let at = names.find_index({ n => n == name }) ?? fail BadPlan { detail: "$place: no step opens the session ${quoted(name)}" }
+        if spec is .Some(.Socket { .. }) && at >= sockets || spec is .Some(.Stream { .. }) && at < sockets { fail BadPlan { detail: "$place: the session ${quoted(name)} was opened as another protocol" } }
+        if spec is .Some(.Socket { at: k }) && c.ws_specs[k].reads_json {
+            for i in 0..c.ws_specs.len() { if c.ws_specs[i].named == name { c.ws_specs[i].reads_json = true } }
+        }
+        if spec is .Some(.Stream { at: k }) {
+            let own = c.stream_specs[k].addresses.clone()
+            for i in 0..c.stream_specs.len() {
+                if c.stream_specs[i].named != name { continue }
+                for a in own { if !c.stream_specs[i].addresses.contains(a) { c.stream_specs[i].addresses.push(a.clone()) } }
+            }
+        }
+    }
+}
+
+/// Самая долгая пауза.
+const MAX_PAUSE_MS: u64 = 600_000
+
+/// Границы и форма паузы.
+priv fn pause_spec(mut l: Layout, site: ExprSite, min: u64, max: u64, s: PlanShape) -> PauseSpec fails { BadPlan } {
+    if min > max || max > MAX_PAUSE_MS { fail site.bad("plan: a pause must have 0 <= min <= max <= $MAX_PAUSE_MS ms") }
+    if s.kind == "value" {
+        let unit = match s.unit { "ms" => 1.0, "s" => 1000.0, other => fail site.bad("plan: unknown pause unit ${quoted(other)}") }
+        return PauseSpec { min_ms: min, max_ms: max, shape: .Uniform, value: .Some(PauseValue { from: Expr.compile(mut l, site, s.from)?, unit: unit * s.factor, default_ms: s.default_ms }) }
+    }
+    PauseSpec { min_ms: min, max_ms: max, shape: Shape.of(s) ?? fail site.bad("plan: wrong pause shape ${quoted(s.kind)}"), value: .None }
+}
+
+/// Двоичное сообщение из файла плана.
+priv fn WsScriptItem.load_file(mut m: WsScriptItem, plan: Plan, site: ExprSite) fails { BadPlan } {
+    if m.file.is_empty() { return }
+    let .Some(file) = plan.files.get_view_str(m.file) else { fail site.bad("sendBytes: file ${quoted(m.file)} is not in plan.files") }
+    m.raw = .Some(std.enc.base64_decode_vec(file.content, .Standard) catch { _ => fail site.bad("sendBytes: malformed base64") })
+}
+
+priv fn Compiler.compile_step(mut c: Compiler, e: Engine, plan: Plan, s: PlanStep, name: str, mut l: Layout, site: ExprSite) -> StepRequest fails { BadPlan } {
+    let at_where = site.at_where
+    let op: Option<u64> = .None
+    for i in 0..e.ops.len() { if e.ops[i].id == s.operation_id { op = .Some(i) } }
+    let at = op ?? fail BadPlan { detail: "$at_where: unknown operation ${quoted(s.operation_id)}" }
+    let method = e.ops[at].method
+    let checks = s.all_checks(plan.operations[at].response_checks)
+    // Хеши своего ответа — счёт этого шага, а не всей программы.
+    let sums = std.mem.replace<u8>(mut l.sums, 0)
+    let out = StepRequest {
+        id: s.step_id.clone(), name: name.clone(), op: at, operation: s.operation_id.clone(),
+        params: [], url: .None, parts: step_parts(mut l, site.placed(name, "parts"), s.parts)?, replacements: [], criteria: [], outputs: [], checks: e.ops[at].step_checks(checks, e.schemas, e.redactor, mut l, site.placed(name, "check"), s.checks.len() > 0)?, reads_body: checks.any(|c| check_reads_body(c)),
+        timeout: (s.timeout_milliseconds ?? 0) * 1_000_000, http: e.step_host(s.http)?, cookies: CookieRules.of(e, mut l, site.placed(name, "cookies"), s.cookies, mut c.banks)?,
+        max_executions: c.leaf_limits.lookup_str(name) ?? 0,
+        websocket: .None, stream: .None, voice: .None, stream_hold: s.stream_hold_ms * 1_000_000, refs: [], seats: s.seats.clone(), client: s.client.clone(), measure: s.measure.clone(), server_timing: s.server_timing, before: .None, after: .None, protobuf: if s.grpc is .Some(g) { if g.codec.is_empty() { .Some(g.message.clone()) } else { .None } } else { s.protobuf.clone() },
+        grpc: if s.grpc is .Some(g) { .Some(GrpcSpec.of(g) ?? fail site.bad("plan: wrong gRPC status code or deadline")) } else { .None },
+        auth: Auth.compile(e, mut l, site.placed(name, "auth"), s.auth)?, sign: SignSpec.of(e, mut l, site.placed(name, "sign"), s.sign, e.ops[at].body_kind, s.http.pack != .Plain)?, capture: s.capture, trace: RequestTrace.of(mut l, site.placed(name, "trace"), s.trace)?, error_text: s.error_text.clone(),
+    }
+    // Срок вызова идёт вместо обычного; меньший срок шага главнее.
+    if s.grpc is .Some(g) { out.timeout = std.num.min(if out.timeout > 0 { out.timeout } else { std.u64.MAX }, g.deadline_ms * 1_000_000) }
+    if out.protobuf is .Some(x) {
+        let .Some(schema) = e.protobufs.get_view_str(x.schema) else { fail site.bad("no protobuf schema ${quoted(x.schema)} in the plan") }
+        for name in [x.request.clone(), x.response.clone()] { if !name.is_empty() && !schema.has(name) { fail site.bad("$name is not a message of the protobuf schema ${quoted(x.schema)}") } }
+    }
+    if !s.url.is_absent() {
+        if !s.websocket.is_absent() || s.parameters.any(|q| q.in_ == "path" || q.in_ == "query" || q.in_ == "querystring") { fail site.bad("http.url replaces the whole address: no path or query parameters, no WebSocket") }
+        l.follows = true
+        out.url = .Some(Expr.compile(mut l, site.placed(name, "url"), s.url)?)
+    }
+    if !s.form.is_absent() || !s.follow.is_absent() {
+        if !s.form.is_absent() && !s.follow.is_absent() || !s.url.is_absent() { fail site.bad("http.form, http.follow and http.url are three ways to name one address") }
+        if !s.websocket.is_absent() || s.replacements.len() > 0 || s.parameters.any(|q| q.in_ == "path" || q.in_ == "query" || q.in_ == "querystring") { fail site.bad("http.form and http.follow make the whole request: no path or query parameters, no body, no WebSocket") }
+        l.follows = true
+        if !s.form.is_absent() { out.form = .Some(StepForm.of(mut l, site.placed(name, "form"), s.form)?) } else { out.follow = .Some(StepFollow.of(mut l, site.placed(name, "follow"), s.follow)?) }
+    }
+    out.cache = match s.cache { "bypass" => .Bypass, "clear" => .Clear, _ => .Use }
+    if !s.resources.is_absent() {
+        if !s.websocket.is_absent() || s.grpc is .Some(_) || !s.http.host.is_empty() { fail site.bad("http.resources loads what an HTML page names: not for WebSocket, gRPC or a step with http.host") }
+        l.follows = true
+        out.reads_body = true
+        out.resources = .Some(StepResources.of(s.resources, site)?)
+    }
+    let ws = WsSpec.parse(s.websocket, plan.protobuf, s.session) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+    if move ws is .Some(spec) {
+        spec.step = s.step_id.clone()
+        for r in spec.references() { out.refs.push((r.clone(), Expr.compile(mut l, site, Val.str(r))?)) }
+        out.websocket = .Some(c.ws_specs.len())
+        spec.place_soft(e.ops[at])
+        for i in 0..spec.messages.len() { spec.messages[i].load_file(plan, site)? }
+        for i in 0..spec.hellos.len() { spec.hellos[i].load_file(plan, site)? }
+        if spec.media is .Some(m) {
+            if m.publish != "none" { c.add_builtin(m.publish) }
+            if m.camera { c.add_builtin("camera") }
+        }
+        c.ws_specs.push(move spec)
+    }
+    // Не то, что обещал кодек, — провал шага, даже когда ответ больше никому не нужен.
+    if s.grpc is .Some(g) && (g.codec == "json" || g.codec == "text") { out.reads_body = true }
+    if s.grpc is .Some(g) && g.kind != "unary" && out.grpc is .Some(call) && out.protobuf is .Some(want) && e.protobufs.get_view_str(want.schema) is .Some(schema) {
+        let spec = GrpcStreamSpec.parse(g.whole, call, want, schema) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+        spec.talk.step = s.step_id.clone()
+        spec.talk.place_soft(e.ops[at])
+        for r in spec.references() { out.refs.push((r.clone(), Expr.compile(mut l, site, Val.str(r))?)) }
+        out.grpc_stream = .Some(c.grpc_specs.len())
+        c.grpc_specs.push(move spec)
+    }
+    let mcp = McpSpec.parse(s.mcp) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+    if move mcp is .Some(spec) {
+        if !method.eq_ignore_ascii_case("POST") || e.ops[at].body_kind != "json" { fail site.bad("mcp: every message is a POST with a JSON body") }
+        // Сессия пишет тела сама: сжатое или подписанное тело шага к ним не относится.
+        if out.http.pack != .Plain { fail site.bad("mcp: requestCompression does not work with the messages of a session") }
+        if out.sign is .Some(_) || out.auth is .Aws { .. } { fail site.bad("mcp: a signature covers one body, and the session sends several") }
+        out.mcp = .Some(c.mcp_specs.len())
+        c.mcp_specs.push(move spec)
+    }
+    let stream = StreamSpec.parse(s.stream, s.stream_config, s.session) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+    if move stream is .Some(spec) {
+        spec.step = s.step_id.clone()
+        let get = method.eq_ignore_ascii_case("GET")
+        if spec.reconnect is .Some(r) {
+            if !get { fail site.bad("reconnect is only allowed on GET SSE steps") }
+            if r.on_eof && s.stream_hold_ms == 0 && s.session is .None && spec.commands.len() == 0 { fail site.bad("reconnect.on cannot include eof without hold") }
+        }
+        if s.session is .Some(_) && s.stream_hold_ms > 0 { fail site.bad("a session between steps has no hold: the steps decide how long it lives") }
+        if spec.commands.len() > 0 {
+            if s.stream_hold_ms > 0 { fail site.bad("commands cannot be combined with top-level hold") }
+            if !get && !method.eq_ignore_ascii_case("POST") { fail site.bad("commands is only allowed on GET or POST streaming steps") }
+        }
+        for r in spec.references() { out.refs.push((r.clone(), Expr.compile(mut l, site, Val.str(r))?)) }
+        out.stream = .Some(c.stream_specs.len())
+        c.stream_specs.push(move spec)
+    }
+    if s.session is .Some(n) {
+        let own = out.session()
+        if (n.op == "close") == (own is .Some(_)) || own is .Some(.Grpc { .. }) { fail site.bad("session: open and use are WebSocket or stream steps, close has neither block") }
+        if n.op != "open" {
+            out.joins = .Some(n.name.clone())
+            c.joins.push((n.name.clone(), own, at_where.clone()))
+        }
+    }
+    let voice = VoiceSpec.parse(s.voice) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+    if move voice is .Some(spec) {
+        for t in spec.turns { if t.kind == .Say && t.clip != "" { c.load_clip(plan, t.clip, at_where)? } }
+        let ice_get = if spec.ice is .Some(ice) { ice.get.clone() } else { "" }
+        out.reads_body = true
+        out.voice = .Some(StepVoice {
+            spec: c.voice_specs.len(), token: voice_value(mut l, site, spec.token)?, url: voice_value(mut l, site, spec.url)?,
+            signaling: voice_template(mut l, site, spec.signaling)?, ice_get: voice_template(mut l, site, ice_get)?,
+        })
+        c.voice_specs.push(move spec)
+    }
+    out.decode = decode_rules(s.decode, e.protobufs) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+    if out.decode.len() > 0 {
+        if out.session() is .Some(_) || !s.wire.is_absent() { fail site.bad("decode: the step reads messages, not a body") }
+        out.reads_body = true
+    }
+    c.requests += 1
+    if !s.wire.is_absent() {
+        let spec = WireSpec.parse(s.step_id, s.wire, e.endpoints, e.ops[at].deployment_id) catch { BadPlan { detail } => fail BadPlan { detail: "$at_where: $detail" } }
+        out.wire = .Some(c.wire_specs.len())
+        c.wire_specs.push(move spec)
+    }
+    if s.client is .Some(client) {
+        if client.pause is .Some(p) {
+            for side in [("before", p.before_min_ms, p.before_max_ms), ("after", p.after_min_ms, p.after_max_ms)] {
+                if side.1 < 0 || side.1 > side.2 || side.2 > 600000 {
+                    fail site.bad("plan: client.pause.${side.0} must have 0 <= min <= max <= 600000 ms")
+                }
+            }
+            if !p.before_shape.kind.is_empty() { out.before = .Some(pause_spec(mut l, site, p.before_min_ms.to_u64(), p.before_max_ms.to_u64(), p.before_shape)?) }
+            if !p.after_shape.kind.is_empty() { out.after = .Some(pause_spec(mut l, site, p.after_min_ms.to_u64(), p.after_max_ms.to_u64(), p.after_shape)?) }
+        }
+        if client.retry is .Some(r) {
+            if out.websocket is .Some(_) || out.stream is .Some(_) || out.grpc_stream is .Some(_) || out.mcp is .Some(_) { fail site.bad("engine_feature: client behavior is not supported on stream/WebSocket steps") }
+            let why = retry_policy_error(r)
+            if !why.is_empty() { fail site.bad("plan: client.retry.$why") }
+        }
+    }
+    let clock = l.reads_clock
+    l.reads_clock = false
+    l.reads_codes = []
+    for p in s.parameters {
+        let place: ParamPlace = match p.in_ {
+            "path" => .Path
+            "query" => .Query
+            "querystring" => .QueryString
+            "header" => .Header
+            "cookie" => .Cookie
+            _ => .Unknown
+        }
+        out.params.push(StepParam { place, name: p.name.clone(), value: Expr.compile(mut l, site.placed(name, "${p.in_}:${p.name}"), p.value)?, reserved: p.in_ == "header" && e.reserved_header(p.name), query: p.query })
+    }
+    for r in s.replacements {
+        let at = site.placed(name, "body:${r.target}")
+        at.deep = true
+        out.replacements.push(StepReplacement {
+            target: r.target.clone(), value: body_value_expr(mut l, at, r.value)?, when_empty: r.when_empty,
+            mode: match r.mode { "add" => ReplaceMode.Add, "remove" => ReplaceMode.Remove, _ => ReplaceMode.Replace },
+        })
+    }
+    out.codes = std.mem.replace<Vec<u64>>(mut l.reads_codes, [])
+    out.fresh = l.reads_clock || out.codes.len() > 0
+    l.reads_clock = l.reads_clock || clock
+    for k in s.success_criteria {
+        let left = Val.str(k.left)
+        out.criteria.push(StepCriterion { text: criterion_text(k), left: Expr.compile_answer(mut l, site.placed(name, "successCriteria"), left)?, op: k.op.clone(), right: k.right.clone() })
+        out.reads_body = out.reads_body || answer_reads_body(left)
+    }
+    if s.outputs.as_obj() is .Some(o) {
+        for i in 0..o.len() {
+            let place = "$at_where output ${o.keys[i]}"
+            let (optional, fallback) = output_rules(o.vals[i], place)?
+            let transform = transforms_of(o.vals[i], place)?
+            let raw = output_source(o.vals[i])
+            let operation = field_str(raw, "operation")
+            if !operation.is_empty() && !e.ops.any(|x| x.id == operation) { fail site.bad("output ${o.keys[i]} names operation ${quoted(operation)}, which the plan does not have") }
+            if PageOutput.of(raw, place)? is .Some(page) {
+                out.reads_body = true
+                l.follows = true
+                out.outputs.push(StepOutput { name: o.keys[i].clone(), value: .Literal { value: Val.Undefined }, optional, fallback, transform, page: .Some(page) })
+                continue
+            }
+            let seen = site.placed(name, "output:${o.keys[i]}")
+            seen.at_where = place.clone()
+            if site.workflow { out.outputs.push(StepOutput { name: o.keys[i].clone(), value: Expr.compile(mut l, seen, raw)?, optional, fallback, transform }); continue }
+            let value = Expr.compile_answer(mut l, seen, raw)?
+            if value is .Select { from, .. } && from[0] is .Reject | .Literal { .. } {
+                fail site.bad("output ${o.keys[i]} reads ${quoted(field_str(raw, "context"))}, not the response")
+            }
+            out.reads_body = out.reads_body || answer_reads_body(raw)
+            out.outputs.push(StepOutput { name: o.keys[i].clone(), value: move value, optional, fallback, transform })
+        }
+    }
+    out.effects = compile_effects(mut l, site, s.effects)?
+    out.message = compile_message(mut l, site.placed(name, "log"), s.log)?
+    out.labels = compile_labels(mut l, site.placed(name, "labels"), s.labels, plan)?
+    let after = site.placed(name, "record")
+    after.answer = true
+    out.records = compile_records(mut l, after, s.record, plan)?
+    out.metadata = compile_metadata(mut l, after, s.metadata)?
+    out.sums = std.mem.replace<u8>(mut l.sums, sums)
+    out
+}

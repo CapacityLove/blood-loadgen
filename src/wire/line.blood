@@ -1,0 +1,188 @@
+/// Одно соединение любого протокола: общие слова автоматов и раздача по видам. Ввода-вывода здесь нет: байты и время
+/// входят, действия [[WireAct]] выходят.
+namespace loadgen
+
+pub enum WireAct {
+    Write { bytes: Vec<u8> }
+    /// Больше писать не будем, читаем дальше.
+    HalfClose
+    /// Вход кончился: соединение берёт шаги.
+    Ready
+    /// Войти не удалось: ждавшие шаги проваливаются с этой причиной и кодом.
+    Refused { reason: str, code: str }
+    Done { job: u64, result: WireResult }
+    /// Столько соединений протокола открылось или закрылось.
+    Gauge { delta: i64 }
+    /// Соединение больше не годится.
+    Close { polite: bool }
+    /// Дальше — TLS на том же соединении.
+    StartTls
+    /// Эти байты уйдут новым соединением: они отменяют запрос на этом.
+    CancelQuery { bytes: Vec<u8> }
+    /// Получатель доставки подписан; его соединение приняло сообщение.
+    Listening
+    Heard { payload: Vec<u8>, props: Val }
+    /// Ответ на запрос `corr` общего соединения с брокером.
+    Reply { corr: u32, body: Vec<u8> }
+}
+
+@derive(Copy, Eq)
+pub enum LinePhase { Dialing, Login, Ready, Over }
+
+/// Шаг, который ждёт соединения или идёт на нём.
+pub struct WireJob {
+    pub key: u64,
+    /// Итерация и запрос в ней.
+    pub iter: u64,
+    pub call: u64,
+    pub spec: u64,
+    pub input: Val,
+    pub asked: u64,
+    /// Предел шага от начала записи, нс; 0 — его нет.
+    pub limit: u64 = 0,
+    /// Срок начатого шага.
+    pub deadline: u64 = 0,
+    pub started: bool = false,
+    /// Имя, под которым итерация оставит за собой соединение пула.
+    pub hold: str = "",
+}
+
+pub struct WireLine {
+    pub gen: u32 = 0,
+    pub used: bool = false,
+    pub endpoint: u64 = 0,
+    /// Имя у итерации `iter`; `iter` 0 — соединение пула.
+    pub name: str = "",
+    pub iter: u64 = 0,
+    /// Взято из пула и вернётся туда, хотя им и владеет итерация.
+    pub pooled: bool = false,
+    /// Соединение пользователя: остаётся с ним между итерациями.
+    pub by_user: bool = false,
+    /// Простоявшее проверяется: оборвётся — шаги возьмут другое.
+    pub probing: bool = false,
+    /// Соединение нужно только для этих байтов.
+    pub cancel: Vec<u8> = [],
+    /// Соединение слушает эту доставку.
+    pub listener: Option<u64> = .None,
+    pub listening: bool = false,
+    pub net: Option<u64> = .None,
+    pub phase: LinePhase = .Dialing,
+    pub opened_at: u64 = 0,
+    /// Случайные байты соединения hex: из них маски и имя клиента.
+    pub nonce: str = "",
+    pub idle_from: u64 = 0,
+    pub alarm_at: u64 = 0,
+    /// Время соединения ещё не досталось ни одному шагу.
+    pub fresh: bool = true,
+    pub timing: NetTiming = NetTiming {},
+    pub fault: Option<NetError> = .None,
+    pub jobs: Vec<WireJob> = [],
+    /// Ноль или один автомат протокола.
+    socket: Vec<SocketLine> = [],
+    redis: Vec<RedisLine> = [],
+    pub mqtt: Vec<MqttLine> = [],
+    pub pg: Vec<PgLine> = [],
+    pub kafka: Vec<KafkaLine> = [],
+}
+
+/// Место этого соединения — в общем пуле точки.
+pub fn WireLine.of_pool(l: WireLine) -> bool { l.pooled || l.iter == 0 }
+/// Готово, но занято своим делом: шагов не берёт.
+pub fn WireLine.held(l: WireLine) -> bool { l.pg.len() > 0 && l.pg[0].held() }
+
+/// Протокол ведёт несколько шагов одного соединения сразу.
+pub fn WireLine.shared(l: WireLine) -> bool { l.mqtt.len() > 0 }
+
+pub fn WireLine.busy(l: WireLine) -> bool { l.jobs.any(|j| j.started) }
+
+/// Байты можно слать.
+pub fn WireLine.opened(mut l: WireLine, ep: WireEndpoint, _now: u64, mut out: Vec<WireAct>) {
+    match ep.kind {
+        .Socket => {
+            l.socket = [SocketLine {}]
+            out.push(.Ready)
+        }
+        // У датаграмм соединения нет: их ведёт UdpHub.
+        .Udp => ()
+        .Redis => {
+            l.redis = [RedisLine {}]
+            l.redis[0].opened(ep, mut out)
+        }
+        .Mqtt => {
+            l.mqtt = [MqttLine.new(l.opened_at, l.nonce)]
+            l.mqtt[0].opened(ep, mut out)
+        }
+        // Второй раз — после TLS.
+        .Sql => {
+            if l.pg.len() == 0 { l.pg = [PgLine.new(l.nonce, l.cancel)] }
+            l.pg[0].opened(ep, mut out)
+        }
+        .Kafka => {
+            l.kafka = [KafkaLine.new(l.nonce)]
+            l.kafka[0].opened(ep, mut out)
+        }
+    }
+}
+
+pub fn WireLine.begin(mut l: WireLine, ep: WireEndpoint, spec: WireSpec, limit: u64, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    match spec.what {
+        .Socket { spec: s } => l.socket[0].begin(s, job, input, now, mut out)
+        // Записи Kafka раздаёт по соединениям KafkaHub.
+        .Udp { .. } | .Kafka { .. } => ()
+        .Redis { one } => l.redis[0].begin(one, job, input, now, mut out)
+        .Mqtt { spec: s } => l.mqtt[0].begin(ep, s, job, input, now, limit, mut out)
+        .Sql { spec: s } => l.pg[0].begin(s, job, input, now, mut out)
+    }
+}
+
+pub fn WireLine.receive(mut l: WireLine, bytes: [u8], now: u64, mut out: Vec<WireAct>) {
+    if l.socket.len() > 0 { l.socket[0].receive(bytes, now, mut out) }
+    if l.redis.len() > 0 { l.redis[0].receive(bytes, now, mut out) }
+    if l.mqtt.len() > 0 { l.mqtt[0].receive(bytes, now, mut out) }
+    if l.pg.len() > 0 { l.pg[0].receive(bytes, now, mut out) }
+    if l.kafka.len() > 0 { l.kafka[0].receive(bytes, mut out) }
+}
+
+/// Срок шага вышел: автомат кончает его и решает, годится ли соединение дальше.
+pub fn WireLine.expire(mut l: WireLine, job: u64, now: u64, mut out: Vec<WireAct>) {
+    if l.socket.len() > 0 { l.socket[0].expire(now, mut out) }
+    if l.redis.len() > 0 { l.redis[0].expire(now, mut out) }
+    if l.mqtt.len() > 0 { l.mqtt[0].expire(job, now, mut out) }
+    if l.pg.len() > 0 { l.pg[0].expire(now, mut out) }
+}
+
+/// Собеседник закрыл соединение; шаги, что шли на нём, кончаются действием `Done`.
+pub fn WireLine.closed(mut l: WireLine, now: u64, mut out: Vec<WireAct>) {
+    if l.socket.len() > 0 { l.socket[0].closed(now, mut out) }
+    if l.redis.len() > 0 { l.redis[0].closed(now, mut out) }
+    if l.mqtt.len() > 0 { l.mqtt[0].closed(now, mut out) }
+    if l.pg.len() > 0 { l.pg[0].closed(now, mut out) }
+}
+
+pub fn WireLine.wake(mut l: WireLine, now: u64, mut out: Vec<WireAct>) {
+    if l.socket.len() > 0 { l.socket[0].wake(now, mut out) }
+    if l.mqtt.len() > 0 { l.mqtt[0].wake(now, mut out) }
+    if l.pg.len() > 0 { l.pg[0].wake(now, mut out) }
+}
+
+pub fn WireLine.wake_at(l: WireLine) -> Option<u64> {
+    if l.socket.len() > 0 { return l.socket[0].wake_at() }
+    if l.mqtt.len() > 0 { return l.mqtt[0].wake_at() }
+    if l.pg.len() > 0 { return l.pg[0].wake_at() }
+    .None
+}
+
+/// Прощальные байты перед закрытием по своей воле.
+pub fn WireLine.farewell(mut l: WireLine) -> Vec<u8> { if l.mqtt.len() > 0 { l.mqtt[0].farewell() } else if l.pg.len() > 0 { l.pg[0].farewell() } else { [] } }
+/// Соединение, которое живёт между шагами, оборвалось без нас: следующий шаг должен об этом узнать.
+pub fn WireLine.lost(l: WireLine) -> bool { l.mqtt.len() > 0 && l.mqtt[0].lost }
+/// Соединение переживает итерацию вместе с пользователем.
+pub fn WireLine.kept(l: WireLine) -> bool {
+    if l.by_user { return l.pooled && l.phase == .Ready && l.jobs.len() == 0 && !l.held() && !l.pg[0].in_transaction() }
+    l.mqtt.len() > 0 && l.mqtt[0].kept && l.phase == .Ready
+}
+/// Посчитанные ключи входа — общие у соединений потока: на время входа они здесь.
+pub fn WireLine.swap_known(mut l: WireLine, mut known: Map<str, Vec<u8>>) {
+    if l.pg.len() > 0 { std.mem.swap(mut l.pg[0].known, mut known) }
+    if l.kafka.len() > 0 { std.mem.swap(mut l.kafka[0].known, mut known) }
+}

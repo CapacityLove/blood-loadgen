@@ -1,0 +1,94 @@
+/// Отбор трасс по порогам: span итерации ждут, пока какой-нибудь её запрос не окажется медленным или упавшим. Тогда
+/// уходит всё накопленное, а дальше каждый span сразу; иначе с концом итерации накопленное забывается.
+namespace loadgen
+
+const KEEP_ITERATION: u64 = 64
+/// Span и байт на машину; потоки делят их поровну.
+const KEEP_SPANS: u64 = 16_384
+const KEEP_BYTES: u64 = 5 * 1024 * 1024
+/// Запись в списке.
+const KEEP_OVERHEAD: u64 = 64
+
+/// Пороги, ns; 0 — не задан.
+@derive(Copy, std.Eq)
+pub struct TraceLimits { pub total: u64 = 0, pub ttfb: u64 = 0, pub connect: u64 = 0, pub tls: u64 = 0 }
+
+pub fn TraceLimits.any(l: TraceLimits) -> bool { l.total > 0 || l.ttfb > 0 || l.connect > 0 || l.tls > 0 }
+
+pub fn TraceLimits.over(l: TraceLimits, r: OtlpRequest) -> bool {
+    (l.total > 0 && r.duration > l.total) || (l.ttfb > 0 && r.ttfb > l.ttfb) || (l.connect > 0 && r.connect > l.connect) || (l.tls > 0 && r.tls > l.tls)
+}
+
+/// Куда идёт span запроса: никуда, сразу, сразу вместе с накопленным, в буфер.
+@derive(Copy, std.Eq, std.Show)
+pub enum SpanFate { Never, Now, Hot, Wait }
+
+priv struct HeldSpan { to: u64, body: Vec<u8> }
+
+/// Ждущие span итерации; `hot` — биты приёмников, для которых она уже перешла порог.
+@derive(std.Default)
+pub struct HeldTrace { pub hot: u64 = 0, priv spans: Vec<HeldSpan> = [] }
+
+/// Сколько ждёт у всех итераций потока.
+pub struct SpanKeep { pub threads: u64 = 1, pub spans: u64 = 0, pub bytes: u64 = 0 }
+
+/// `false` — места нет. `to` — биты приёмников.
+pub fn SpanKeep.hold(mut k: SpanKeep, mut t: HeldTrace, to: u64, body: Vec<u8>) -> bool {
+    let size = held_size(body.len())
+    if t.spans.len() >= KEEP_ITERATION || k.spans >= KEEP_SPANS / k.threads || k.bytes + size > KEEP_BYTES / k.threads { return false }
+    k.spans += 1
+    k.bytes += size
+    // Копия без запаса ёмкости.
+    t.spans.push(HeldSpan { to, body: body.view_of().to_vec() })
+    true
+}
+
+/// Накопленное для приёмника `n`; ненужное больше никому уходит из буфера.
+pub fn SpanKeep.take(mut k: SpanKeep, mut t: HeldTrace, n: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let left: Vec<HeldSpan> = []
+    for s in move std.mem.take(mut t.spans) {
+        if s.to >> n & 1 == 1 { out.push(s.body.clone()) }
+        let to = s.to & ~(1u64 << n)
+        if to == 0 { k.gone(s.body.len()) } else { left.push(HeldSpan { to, body: s.body.clone() }) }
+    }
+    t.spans = move left
+    out
+}
+
+pub fn SpanKeep.forget(mut k: SpanKeep, mut t: HeldTrace) {
+    for s in t.spans { k.gone(s.body.len()) }
+    t.spans = []
+    t.hot = 0
+}
+
+priv fn SpanKeep.gone(mut k: SpanKeep, len: u64) { k.spans -= 1; k.bytes -= held_size(len) }
+
+/// Сколько тело занимает в куче: она выдаёт куски степенями двойки.
+priv fn held_size(len: u64) -> u64 {
+    let n: u64 = 64
+    while n < len { n *= 2 }
+    n + KEEP_OVERHEAD
+}
+
+/// Отбирает ли приёмник трассы по порогам.
+pub fn OtlpExporter.keeps(e: OtlpExporter) -> bool { e.live && !e.closed && e.config.traces && e.config.limits.any() }
+
+/// Учитывает ответ в метриках и решает судьбу его span; `hot` — итерация уже перешла порог.
+pub fn OtlpExporter.judge(mut e: OtlpExporter, r: OtlpRequest, hot: bool) -> SpanFate {
+    if !e.live || e.closed { return .Never }
+    let fate: SpanFate = if hot || e.picks(r.trace) { .Now } else if e.config.limits.over(r) { .Hot } else if !r.failed { .Wait } else if e.error_place(r) { .Hot } else { .Never }
+    if e.config.metrics && !e.store.request(r, fate == .Now || fate == .Hot) { e.refuse_row() }
+    fate
+}
+
+/// Накопленное перешедшей порог итерации: всё или ничего.
+pub fn OtlpExporter.keep_trace(mut e: OtlpExporter, spans: Vec<Vec<u8>>) { if e.push_bodies(spans) { e.kept += 1 } }
+
+/// `false` — очередь полна, все посчитаны отброшенными.
+pub fn OtlpExporter.push_bodies(mut e: OtlpExporter, spans: Vec<Vec<u8>>) -> bool {
+    if !e.config.traces { return false }
+    if !e.live || e.closed || e.spans.len() + spans.len() > OTLP_SPAN_QUEUE { e.dropped.spans += spans.len(); return false }
+    for s in spans { e.spans.push(s.clone()) }
+    true
+}

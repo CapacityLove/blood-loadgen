@@ -1,0 +1,151 @@
+/// Повторы и условия в теле запроса: `{$repeat, value}` и `{$if, value}`.
+namespace loadgen
+
+const BODY_REPEATS_MAX: u64 = 1000
+const BODY_LEVELS_MAX: u64 = 3
+const BODY_BUILT_MAX_BYTES: u64 = 65536
+
+/// `count` — от и до; без него повторов столько, сколько в списке `items`. С `join` получается строка.
+pub struct BodyRepeat { pub count: Option<(u64, u64)>, pub items: Vec<Expr>, pub value: Vec<Expr>, pub join: Option<str> }
+
+/// Узел — объект ровно с этими ключами: любой другой с `$` в имени остаётся данными.
+priv fn body_node(v: Val) -> str {
+    let .Obj { value } = v else { return "" }
+    let n = value.keys.len()
+    if !value.keys.contains("value") { return "" }
+    if n == 2 && value.keys.contains("$$if") { return "if" }
+    if value.keys.contains("$$repeat") && (n == 2 || n == 3 && value.keys.contains("join")) { return "repeat" }
+    ""
+}
+
+/// `None` — узлов нет, значение обычное.
+pub fn built_body(mut l: Layout, site: ExprSite, v: Val) -> Option<Expr> fails { BadPlan } {
+    if !has_body_node(v) { return .None }
+    let out = body_expr(mut l, site, v, 0)?
+    .Some(.Built { from: [move out] })
+}
+
+pub fn body_value_expr(mut l: Layout, site: ExprSite, v: Val) -> Expr fails { BadPlan } {
+    if built_body(mut l, site, v)? is .Some(x) { x } else { Expr.compile(mut l, site, v)? }
+}
+
+priv fn has_body_node(v: Val) -> bool {
+    match v {
+        .List { items } => items.any(|x| has_body_node(x))
+        .Obj { value } => !is_selection(v) && (body_node(v) != "" || value.vals.any(|x| has_body_node(x)))
+        _ => false
+    }
+}
+
+priv fn body_expr(mut l: Layout, site: ExprSite, v: Val, level: u64) -> Expr fails { BadPlan } {
+    match v {
+        .List { items } => .List { items: [body_expr(mut l, site, x, level)? for x in items] }
+        .Obj { value } => match if is_selection(v) { "value" } else { body_node(v) } {
+            "value" => Expr.compile(mut l, site, v)?
+            "if" => .When { on: [Expr.compile(mut l, site, v.field("$$if") ?? Val.Undefined)?], value: [body_expr(mut l, site, v.field("value") ?? Val.Undefined, level)?] }
+            "repeat" => .Repeat { what: body_repeat(mut l, site, v, level)? }
+            _ => .Object { keys: value.keys.clone(), items: [body_expr(mut l, site, x, level)? for x in value.vals] }
+        }
+        _ => Expr.compile(mut l, site, v)?
+    }
+}
+
+priv fn body_repeat(mut l: Layout, site: ExprSite, v: Val, level: u64) -> BodyRepeat fails { BadPlan } {
+    if level == BODY_LEVELS_MAX { fail site.bad("$$repeat nests at most $BODY_LEVELS_MAX levels") }
+    let spec = v.field("$$repeat") ?? Val.Undefined
+    for key in obj_keys(spec) { if key != "count" && key != "from" && key != "of" { fail site.bad("$$repeat: unknown field ${quoted(key)}") } }
+    let count: Option<(u64, u64)> = .None
+    if spec.field("count") is .Some(n) {
+        let least = repeat_bound(site, if n is .Obj { .. } { n.field("min") ?? Val.Undefined } else { n })?
+        let most = repeat_bound(site, if n is .Obj { .. } { n.field("max") ?? Val.Undefined } else { n })?
+        if least > most { fail site.bad("$$repeat.count: min is more than max") }
+        count = .Some((least, most))
+    }
+    let list = spec.field(if count is .Some(_) { "from" } else { "of" })
+    if (count is .Some(_)) == (spec.field("of") is .Some(_)) { fail site.bad("$$repeat takes count or of") }
+    let items: Vec<Expr> = if list is .Some(x) { [Expr.compile(mut l, site, x)?] } else { [] }
+    let outer = l.in_repeat
+    l.in_repeat = true
+    let value = body_expr(mut l, site, v.field("value") ?? Val.Undefined, level + 1)?
+    l.in_repeat = outer
+    BodyRepeat { count, items: move items, value: [move value], join: if v.field("join") is .Some(s) { .Some(s.js_string()) } else { .None } }
+}
+
+priv fn repeat_bound(site: ExprSite, v: Val) -> u64 fails { BadPlan } {
+    if v is .Num { value } && value >= 0.0 && value <= BODY_REPEATS_MAX.to_f64() && value == std.f64.floor(value) { return value.to_u64() }
+    fail site.bad("$$repeat.count is 0..$BODY_REPEATS_MAX or {min, max}")
+}
+
+/// `$item`, `$item#/…` и `$loop.index` внутри повтора.
+pub fn repeat_ref(l: Layout, text: str) -> Option<Expr> {
+    if !l.in_repeat { return .None }
+    if text == "$$loop.index" { return .Some(.ItemIndex) }
+    if text == "$$item" { return .Some(.Item { at: "" }) }
+    if text.starts_with("$$item#/") && pointer_valid(text[6..text.len()]) { return .Some(.Item { at: text[6..text.len()].clone() }) }
+    .None
+}
+
+/// Готовое значение тела; `None` — узел `$if` убрал его целиком.
+pub fn Flow.built(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest, x: Expr) -> Option<Val> fails { Fault } {
+    let left = BODY_BUILT_MAX_BYTES
+    f.items = []
+    let out = f.body_value(e, p, frame, r, x, mut left)?
+    f.items = []
+    out
+}
+
+priv fn Flow.body_value(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest, x: Expr, mut left: u64) -> Option<Val> fails { Fault } {
+    match x {
+        .When { on, value } => {
+            let v = f.eval(e, p, frame, on[0]) catch { Fault { kind, code } => {
+                if code != "input_unavailable" && code != "output_unavailable" { fail Fault { kind, code } }
+                Val.Undefined
+            } }
+            if !v.truthy() || v is .List { items } && items.len() == 0 { return .None }
+            f.body_value(e, p, frame, r, value[0], mut left)?
+        }
+        .Repeat { what } => {
+            let list: Vec<Val> = []
+            for from in what.items {
+                let v = f.eval(e, p, frame, from)?
+                let .Some(found) = v.as_list() else { fail f.fn_fail(r.name, "body", "$$repeat", "body_template") }
+                list = found.to_vec()
+            }
+            let times = if what.count is .Some(n) { if n.0 == n.1 { n.0 } else { n.0 + f.draw((n.1 - n.0 + 1).to_f64()).to_u64() } } else { list.len() }
+            if times > BODY_REPEATS_MAX || (times > 0 && what.items.len() > 0 && list.len() == 0) { fail f.fn_fail(r.name, "body", "$$repeat", "body_template") }
+            let out: Vec<Val> = []
+            for i in 0..times {
+                f.items.push((if list.len() > 0 { list[i % list.len()].clone() } else { Val.Undefined }, i))
+                if f.body_value(e, p, frame, r, what.value[0], mut left)? is .Some(v) { out.push(move v) }
+                let _ = f.items.pop() ?? (Val.Undefined, 0)
+            }
+            .Some(if what.join is .Some(sep) { Val.Str { value: std.text.join([parameter_text(v)? for v in out], sep) } } else { Val.List { items: move out } })
+        }
+        .Built { from } => f.body_value(e, p, frame, r, from[0], mut left)?
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in items { if f.body_value(e, p, frame, r, i, mut left)? is .Some(v) { out.push(move v) } }
+            .Some(Val.List { items: move out })
+        }
+        .Object { keys, items } => {
+            let out = Obj.new()
+            for i in 0..keys.len() { if f.body_value(e, p, frame, r, items[i], mut left)? is .Some(v) { out.set(keys[i], move v) } }
+            .Some(Val.object(move out))
+        }
+        _ => {
+            let v = f.eval(e, p, frame, x)?
+            let n = v.byte_len() ?? fail f.fn_fail(r.name, "body", "$$item", "absent")
+            if n > left { fail f.fn_fail(r.name, "body", "$$repeat", "body_too_large") }
+            left -= n
+            .Some(move v)
+        }
+    }
+}
+
+/// Текстовое тело из строк и узлов: всё подряд.
+pub fn body_text_of(v: Val) -> str fails { Fault } {
+    let .Some(list) = v.as_list() else { return parameter_text(v)? }
+    let out = ""
+    for x in list { out.push(body_text_of(x)?) }
+    out
+}

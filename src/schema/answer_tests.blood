@@ -1,0 +1,96 @@
+namespace loadgen
+
+fn schema_of(text: str) -> AnswerSchema fails { BadPlan, BadJson } {
+    let table = Obj.new()
+    table.set("s", parse_val(text)?)
+    let all = answer_schemas(Val.object(move table))?
+    all[0].clone()
+}
+
+fn raw_field(v: Val, key: str) -> Val { if v.field(key) is .Some(x) { x.to_owned() } else { Val.Undefined } }
+
+/// `путь: правило — ждали, пришло`, `ok` или `spent`.
+fn breach_of(schema: str, body: str) -> str fails { BadPlan, BadJson } {
+    let w = SchemaWalk {}
+    let ok = schema_check(schema_of(schema)?, parse_val(body)?, mut w)
+    if w.spent { return "spent" }
+    if ok { return "ok" }
+    let .Some(b) = w.breach else { return "no breach" }
+    "${b.path}: ${b.rule} — ${b.expected.json()}, ${b.actual.json()}"
+}
+
+test "answer schema: JSON-Schema-Test-Suite 2020-12" {
+    provide { std.sys.Host } {
+        let corpus = parse_val(std.sys.Fs.read_text("testdata/golden/json-schema-suite.json")?)?
+        let .Some(.List { items: cases }) = corpus.field("cases") else { assert false; return }
+        let wrong: Vec<str> = []
+        let n: u64 = 0
+        for c in cases {
+            let table = Obj.new()
+            table.set("s", raw_field(c, "schema"))
+            let made = answer_schemas(Val.object(move table)) catch { BadPlan { detail } => { wrong.push("${text_of(c, "file")} ${text_of(c, "description")}: $detail"); continue } }
+            let .Some(.List { items: tests }) = c.field("tests") else { assert false; return }
+            for t in tests {
+                n += 1
+                let w = SchemaWalk {}
+                let got = schema_check(made[0], raw_field(t, "data"), mut w)
+                let want = t.field("valid") is .Some(v) && v.truthy()
+                if got != want || w.spent || got != (w.breach is .None) { wrong.push("${text_of(c, "file")} ${text_of(c, "description")} / ${text_of(t, "description")}: $got") }
+            }
+        }
+        std.sys.Stdio.eprintln("answer schema: ${cases.len()} schemas, $n values")
+        for x in wrong { std.sys.Stdio.eprintln(x) }
+        assert wrong.len() == 0
+        assert n > 800
+    }
+}
+
+test "answer schema: the first breach and its place" {
+    let list = "{\"type\":\"object\",\"required\":[\"items\"],\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/item\"}}},\"additionalProperties\":false,\"$$defs\":{\"item\":{\"type\":\"object\",\"properties\":{\"price\":{\"type\":\"number\",\"minimum\":0},\"a/b\":false}}}}"
+    assert breach_of(list, "{\"items\":[{\"price\":1},{\"price\":2},{},{\"price\":\"9\"},{\"price\":\"8\"}]}")? == "/items/3/price: type — \"number\", \"9\""
+    assert breach_of(list, "{\"items\":[{\"price\":-1}]}")? == "/items/0/price: minimum — 0, -1"
+    assert breach_of(list, "{\"items\":[{\"a/b\":1}]}")? == "/items/0/a~1b: properties — false, 1"
+    assert breach_of(list, "{}")? == ": required — \"items\", {}"
+    assert breach_of(list, "{\"items\":[],\"more\":1}")? == "/more: additionalProperties — false, 1"
+    // Провал ветки сам по себе не нарушение.
+    assert breach_of("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"number\",\"maximum\":3}]}", "4")? == ": anyOf — \"one of 2 schemas\", 4"
+    assert breach_of("{\"oneOf\":[{\"minimum\":1},{\"minimum\":2}]}", "4")? == ": oneOf — \"one schema, 2 fit\", 4"
+    assert breach_of("{\"anyOf\":[{\"type\":\"string\"},{}],\"properties\":{\"a\":{\"type\":\"null\"}}}", "{\"a\":1}")? == "/a: type — \"null\", 1"
+}
+
+test "answer schema: loops, depth and the budget end the check" {
+    assert breach_of("{\"$$ref\":\"#\"}", "1")? == "spent"
+    assert breach_of("{\"not\":{\"$$ref\":\"#\"}}", "1")? == "spent"
+    assert breach_of("{\"anyOf\":[{\"$$ref\":\"#\"},{\"$$ref\":\"#\"}]}", "1")? == "spent"
+    let tree = "{\"properties\":{\"next\":{\"$$ref\":\"#\"}}}"
+    let deep = "1"
+    for _ in 0..64 { deep = "{\"next\":$deep}" }
+    assert breach_of(tree, deep)? == "ok"
+    assert breach_of(tree, "{\"next\":$deep}")? == "spent"
+    let many = std.text.join(["{\"n\":$i}" for i in 0..700], ",")
+    assert breach_of("{\"uniqueItems\":true}", "[$many]")? == "spent"
+    let plain = std.text.join(["$i" for i in 0..5000], ",")
+    assert breach_of("{\"uniqueItems\":true}", "[$plain]")? == "ok"
+    assert breach_of("{\"uniqueItems\":true}", "[$plain,7]")? == ": uniqueItems — true, [$plain,7]"
+}
+
+fn refused_schema(text: str) -> str { let _ = schema_of(text) catch { BadPlan { detail } => return detail.clone(), BadJson { .. } => return "json" }; "" }
+
+test "answer schema: an unknown word refuses the plan" {
+    let at = refused_schema("{\"properties\":{\"tags\":{\"contains\":{\"type\":\"string\"}}}}")
+    assert at == "plan: schema \"s\" at \"/properties/tags/contains\": \"contains\" is not checked by the generator"
+    for bad in ["{\"$$ref\":\"#/$$defs/none\"}", "{\"$$ref\":\"https://a.test/x\"}", "{\"minimum\":\"1\"}", "{\"pattern\":\"(?=a)\"}", "{\"items\":[{}]}", "3"] {
+        assert refused_schema(bad) != ""
+    }
+    assert refused_schema("{\"x-own\":1,\"example\":{\"contains\":1},\"properties\":{\"contains\":{\"format\":\"email\"}}}") == ""
+}
+
+fn case(status: str, content_type: str, schema: str) -> SchemaCase { SchemaCase { status: status.clone(), content_type: content_type.clone(), schema: schema.clone() } }
+
+test "answer schema: the case of a status and a type" {
+    let cases: Vec<SchemaCase> = [case("default", "*/*", "e"), case("2XX", "application/*", "ok"), case("201", "application/json", "new"), case("204", "", "")]
+    for want in [(200u64, "application/json", 1u64), (201, "application/json", 2), (500, "text/plain", 0), (404, "application/problem+json", 0)] {
+        assert schema_case(cases, want.0, want.1) == .Some(want.2)
+    }
+    assert schema_case(cases, 201, "text/html") is .None && schema_case(cases, 204, "application/json") is .None && schema_case(cases, 200, "text/html") is .None
+}

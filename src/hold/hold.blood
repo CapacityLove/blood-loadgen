@@ -1,0 +1,1040 @@
+/// Ступень нужной длины: полка (постоянная частота) идёт не дольше своей длительности в плане (hold.max) и закрывается
+/// раньше, как только вердикт определён. Первые 5 с — переход, в вердикт не входят. Раз в секунду:
+///   fail по SLO — сразу, и прогон останавливается; pass — с hold.min, при минимуме ответов и трёх согласных окнах;
+///   «не довёз» и «нестабильна» — с hold.min; к hold.max pass без стабильности — «нестабильна».
+/// План без adaptiveHold даёт `Hold` без полок: все методы ничего не делают.
+namespace loadgen
+
+/// Секунды приходят с дрожью таймера: без люфта окно ждало бы лишнюю секунду из-за микросекунд.
+const TICK_SLACK: u64 = 50_000_000
+
+const HOLD_TRANSITION: u64 = 5 * SECOND_NS
+const HOLD_WINDOW: u64 = 5 * SECOND_NS
+const HOLD_WINDOW_MIN: u64 = 50
+/// Переход и три окна: короче полка стабильной не станет и идёт по расписанию.
+const HOLD_SHORTEST_S: u64 = 20
+
+const HOLD_PASS: str = "pass"
+const HOLD_FAIL: str = "fail"
+const HOLD_NOT_DELIVERED: str = "not_delivered"
+const HOLD_UNSTABLE: str = "unstable"
+const HOLD_MAX: str = "hold_max"
+const HOLD_STOPPED: str = "stopped"
+
+/// Кто судит полки прогона.
+@derive(Copy, std.Eq, std.Show)
+pub enum HoldRole {
+    /// Один поток на весь прогон: судит и закрывает сам.
+    Alone,
+    /// Ведущий: судит по замерам всех, а закрывает команда с общим для всех моментом ([[Hold.cut]]).
+    Leads,
+    /// Остальные потоки и части: отдают замеры и исполняют команды.
+    Follow,
+}
+
+/// События одной секунды полки; `late` — тики с задержкой отправки больше 5 мс.
+@derive(Copy)
+/// `own` — запросы, не ушедшие из-за самой машины.
+struct HoldCounts { late: u64 = 0, sent: u64 = 0, answered: u64 = 0, own: SelfSecond = SelfSecond {} }
+
+/// Замеры одной или нескольких секунд: по шагам, прочих шагов вместе и по строкам условий.
+priv struct HoldCells { steps: Vec<HoldStep> = [], rest: HoldStep = HoldStep {}, scopes: Vec<ScopeCell> = [] }
+
+priv fn HoldCells.add(mut to: HoldCells, steps: Vec<HoldStep>, rest: HoldStep, scopes: Vec<ScopeCell>) {
+    while to.steps.len() < steps.len() { to.steps.push(HoldStep {}) }
+    for j in 0..steps.len() { to.steps[j].add(steps[j]) }
+    to.rest.add(rest)
+    merge_scope_cells(mut to.scopes, scopes)
+}
+
+struct HoldStage {
+    index: u64,
+    id: str,
+    rate: f64,
+    max: u64,
+    /// Первый тик; `None` — тиков ещё не было.
+    start: Option<u64> = .None,
+    /// Пусто — открыта.
+    end: str = "",
+    /// Границу уже поставила команда.
+    cut: bool = false,
+    /// Замеры идущей секунды; ниже, с `total`, — всё, что уже рассужено.
+    now: StageEvidence = StageEvidence {},
+    scopes: Vec<ScopeCell> = [],
+    any_answer: bool = false,
+    /// Наибольшее опоздание этой машины в недостоверных секундах, мс.
+    own_lateness: f64 = 0.0,
+    total: HoldStep = HoldStep {},
+    steps: Vec<HoldStep>,
+    /// По шагу: открытый поток без первого события → момент отправки.
+    pending: Vec<Map<u64, u64>>,
+    /// По шагу: момент отправки → ходов WebSocket без ответа.
+    waiting: Vec<Map<u64, u64>>,
+    next_stream: u64 = 1,
+    planned: u64 = 0,
+    unsent_dispatch: u64 = 0,
+    unsent_slot: u64 = 0,
+    started: u64 = 0,
+    lost: u64 = 0,
+    /// По секунде от начала; прочитанная секунда обнуляется.
+    counts: Vec<HoldCounts> = [],
+    answered: bool = false,
+    /// Самоконтроль секунд после перехода.
+    seconds: Vec<SelfSecond> = [],
+    /// Замеры по шагам за последние из них и за все прежние, где генератор успевал.
+    recent: Vec<HoldCells> = [],
+    good: HoldCells = HoldCells {},
+    win: Histogram = Histogram {},
+    win_from: u64 = HOLD_TRANSITION,
+    win_in_flight: f64 = 0.0,
+    win_ticks: u64 = 0,
+    windows: Vec<HoldWindow> = [],
+    ring: Vec<HoldSecond> = [],
+    buildup: Option<QueueBuildup> = .None,
+    unstable_reason: str = "",
+}
+
+/// Столько секунд подряд ведущая ждёт отставшую машину, потом судит без неё: иначе постоянное опоздание одной держало бы
+/// ступень до срока.
+const SHORT_SECONDS_MAX: u64 = 3
+
+pub struct Hold {
+    /// Старт нагрузки: ставит раннер до первого тика.
+    pub run_start: u64 = 0,
+    /// p99 задержки отправки прошлой секунды прогона.
+    priv dispatch_before: f64 = 0.0,
+    /// План с полками.
+    pub on: bool = false,
+    pub role: HoldRole = .Alone,
+    /// Ступени ведёт [[SearchHold]]: провал полки прогон не останавливает.
+    pub searching: bool = false,
+    /// Границы ставит координатор нескольких машин.
+    coordinated: bool = false,
+    /// Секунд подряд, в которых замеров какой-то машины нет: её кадр опоздал.
+    short: u64 = 0,
+    /// Решение рассуженной секунды ведущего.
+    pub order: StageOrder = StageOrder {},
+    /// Провал полки, на которой прогон остановится на общей границе.
+    pub failing: Option<SloStop> = .None,
+    min: u64 = 0,
+    conds: Vec<StopCondition> = [],
+    scopes: ScopePlan = ScopePlan {},
+    keys: CheckKeys = CheckKeys {},
+    min_answers: u64 = 0,
+    /// Пол полосы p95 окон, мкс: 1% самого жёсткого порога, не меньше 1 мс.
+    floor: f64 = 1000.0,
+    /// Наибольший порог первого события, текста, инструмента и ответа: раньше него pass ничего не доказывает.
+    max_first_bound: u64 = 0,
+    has_stream: bool = false,
+    has_websocket: bool = false,
+    has_grpc_stream: bool = false,
+    has_stream_reply: bool = false,
+    /// Самый жёсткий общий SLO времени ответа; `max_ms` 0 — нет.
+    slo_percentile: u64 = 0,
+    slo_latency_ms: f64 = 0.0,
+    max_pause_s: f64 = 0.0,
+    /// По шагу.
+    names: Vec<str> = [],
+    stream_steps: Vec<bool> = [],
+    stream_reply_steps: Vec<bool> = [],
+    ws_steps: Vec<bool> = [],
+    series: Vec<u64> = [],
+    /// По индексу ступени прогона — место в `stages`.
+    slot: Vec<Option<u64>> = [],
+    stages: Vec<HoldStage> = [],
+    pub failed: Option<SloStop> = .None,
+    /// По шагу: в кадре части нужна своя строка — шаг судит SLO с `operations` или показывает ход.
+    pub own_row: Vec<bool> = [],
+    live: Vec<LiveStage> = [],
+}
+
+pub struct HoldOptions {
+    pub stages: Vec<SummaryStage>,
+    /// Операции с ответами на команды потока, по id workflow (`Program.stream_reply_ops` движка сценариев).
+    pub stream_reply_ops: Map<str, Vec<str>> = Map.new(),
+    /// Эта машина несёт только часть плана.
+    pub partial: bool = false,
+    pub coordinated: bool = false,
+    pub role: HoldRole = .Alone,
+    /// Имена меток по операциям и свои метрики: их читают условия.
+    pub labels: Vec<Vec<str>> = [],
+    pub metrics: Vec<MetricSpec> = [],
+    /// Проверки по операциям плана.
+    pub checks: Vec<Vec<CheckName>> = [],
+}
+
+/// Полки плана, которые закрываются по вердикту: у всех нагрузочных workflow фаза с этим id — постоянная частота не
+/// короче перехода и трёх окон.
+pub fn Hold.new(p: Plan, slo: Option<StopConditions>, o: HoldOptions) -> Hold fails { BadPlan } {
+    let .Some(ah) = p.adaptive_hold else { return Hold {} }
+    if o.partial && !o.coordinated && o.role == .Alone { fail BadPlan { detail: "engine_feature: adaptiveHold runs from one region only" } }
+    let h = Hold { on: true, role: o.role, min: ah.min_seconds * SECOND_NS, coordinated: o.coordinated, series: series_steps_of(p) }
+    if slo is .Some(s) {
+        h.keys = CheckKeys.new(s.conditions, o.checks)
+        // Штуки и частоту судит ступень целиком и счёт прогона, а не полка по ходу.
+        for c in s.conditions {
+            let kept = StopCondition { limits: c.limits.filter { l => !(l.stat is "count" | "sum" | "rate") }, ..c.clone() }
+            if kept.bounds.len() > 0 || kept.error_ratio > 0.0 || kept.limits.len() > 0 { h.conds.push(kept) }
+        }
+    }
+    h.read_conditions()
+    let flat = flat_holds(p)?
+    let index: Map<str, u64> = Map.new()
+    for i in 0..p.operations.len() {
+        index.insert(p.operations[i].id.clone(), i)
+        h.names.push(p.operations[i].id.clone())
+    }
+    let n = h.names.len()
+    h.scopes = ScopePlan.new(h.conds, h.names, if o.labels.len() == n { o.labels.clone() } else { Vec.from_fn(n) { _i => Vec<str>.new() } }, o.metrics)
+    h.stream_steps = Vec.filled(n, false)
+    h.stream_reply_steps = Vec.filled(n, false)
+    h.ws_steps = Vec.filled(n, false)
+    for w in p.workflows { if w.role != "background" { h.read_workflow(w, index, o.stream_reply_ops.lookup(w.id) ?? []) } }
+    for j in 0..n {
+        let name = h.names[j].clone()
+        let judged = h.conds.any { c => c.operations is .Some(ops) && ops.contains(name) }
+        h.own_row.push(j == 0 || h.stream_steps[j] || h.ws_steps[j] || h.series.contains(j) || judged)
+    }
+    for i in 0..o.stages.len() {
+        let st = o.stages[i]
+        if !flat.contains(st.id) {
+            h.slot.push(.None)
+            continue
+        }
+        h.slot.push(.Some(h.stages.len()))
+        h.stages.push(HoldStage {
+            index: i, id: st.id.clone(), rate: st.target_rps, max: st.duration,
+            steps: Vec.from_fn(n) { _i => HoldStep {} },
+            pending: Vec.from_fn(n) { _i => Map.new<u64, u64>() },
+            waiting: Vec.from_fn(n) { _i => Map.new<u64, u64>() },
+        })
+    }
+    h
+}
+
+/// Id фаз, которые полки у всех нагрузочных workflow; разогрев идёт ровно свою длину.
+priv fn flat_holds(p: Plan) -> std.Set<str> fails { BadPlan } {
+    let flat: std.Set<str> = std.Set.new()
+    let other: std.Set<str> = std.Set.new()
+    for w in p.workflows {
+        if w.role == "background" { continue }
+        if w.arrivals.kind != "open" {
+            fail BadPlan { detail: "engine_feature: adaptiveHold needs open arrivals, workflow ${w.id} has \"${w.arrivals.kind}\"" }
+        }
+        for ph in w.phases {
+            let ok = ph.start_rate_milli == ph.rate_milli && ph.rate_milli > 0 && ph.duration_s >= HOLD_SHORTEST_S && ph.measure
+            if ok { flat.insert(ph.id.clone()) } else { other.insert(ph.id.clone()) }
+        }
+    }
+    for id in other.items_view() { flat.remove(id) }
+    for w in p.workflows {
+        if w.role == "background" { continue }
+        for id in flat.items_view() {
+            if !w.phases.any({ ph => ph.id == id }) {
+                fail BadPlan { detail: "plan: adaptiveHold: hold $id is not a phase of every load workflow" }
+            }
+        }
+    }
+    flat
+}
+
+priv fn Hold.read_conditions(mut h: Hold) {
+    let tightest = std.f64.INFINITY
+    for c in h.conds {
+        if !c.narrow() && c.operations is .None && c.bound(.Latency) is .Some(b) && (h.slo_percentile == 0 || b.max_ms < h.slo_latency_ms) {
+            h.slo_percentile = b.percentile
+            h.slo_latency_ms = b.max_ms
+        }
+        for l in c.limits { if (try l.compile()) is .Ok(x) && x.lateness() && x.caps() { tightest = std.f64.min(tightest, if x.op == .Between { x.high } else { x.value }) } }
+        for b in c.bounds {
+            tightest = std.f64.min(tightest, b.max_ms)
+            if b.metric is .FirstEvent | .FirstText | .FirstTool | .Reply { h.max_first_bound = std.num.max(h.max_first_bound, b.limit()) }
+        }
+    }
+    h.min_answers = min_answers(h.conds)
+    if std.f64.is_finite(tightest) { h.floor = std.f64.max(1000.0, 0.01 * tightest * 1000.0) }
+}
+
+/// Какие шаги нагрузочного workflow — потоки и сессии и сколько длятся его паузы.
+priv fn Hold.read_workflow(mut h: Hold, w: Workflow, index: Map<str, u64>, reply_ops: Vec<str>) {
+    let pause = 0.0
+    if w.program.program is .Some(prog) {
+        for sw in prog.workflows.values_view() {
+            for n in sw.steps {
+                pause += n.controls.before_seconds + n.controls.after_seconds
+                if n.request is .Some(r) && !r.websocket.is_absent() { h.has_websocket = true }
+            }
+        }
+    }
+    for st in w.program.steps {
+        if st.client is .Some(c) && c.pause is .Some(cp) { pause += (cp.before_max_ms + cp.after_max_ms).to_f64() / 1000.0 }
+        // Ответы на сообщения потока gRPC судят так же, как у сокета.
+        let ws = !st.websocket.is_absent() || st.grpc is .Some(g) && g.whole.field("messages") is .Some(_)
+        if st.grpc is .Some(g) && g.kind != "unary" { h.has_grpc_stream = true }
+        if ws { h.has_websocket = true }
+        let .Some(i) = index.lookup(st.operation_id) else { continue }
+        if ws { h.ws_steps[i] = true }
+        if st.stream == "" { continue }
+        h.stream_steps[i] = true
+        h.has_stream = true
+        if reply_ops.contains(st.operation_id) {
+            h.stream_reply_steps[i] = true
+            h.has_stream_reply = true
+        }
+    }
+    h.max_pause_s = std.f64.max(h.max_pause_s, pause)
+}
+
+/// Есть ли полка у ступени прогона `stage`: разгон прямо перед ней окна SLO не судят (`Collector.set_hold_ramp`).
+pub fn Hold.holds(h: Hold, stage: u64) -> bool { h.slot.get_cloned(stage) is .Some(.Some(_)) }
+/// Есть ли условие SLO: без него поиску ёмкости нечем судить.
+pub fn Hold.judges(h: Hold) -> bool { h.conds.len() > 0 }
+
+/// Место начатой открытой полки.
+fn Hold.open(h: Hold, stage: u64) -> Option<u64> {
+    if h.slot.get_cloned(stage) is .Some(.Some(i)) && h.stages[i].end == "" && h.stages[i].start is .Some(_) { return .Some(i) }
+    .None
+}
+
+/// Место открытой полки, если момент `at` в ней после перехода.
+priv fn Hold.judged(h: Hold, stage: u64, at: u64) -> Option<u64> {
+    let .Some(i) = h.open(stage) else { return .None }
+    if h.stages[i].since(at) >= HOLD_TRANSITION { .Some(i) } else { .None }
+}
+
+/// То же для события шага `step`.
+priv fn Hold.judged_step(h: Hold, stage: u64, step: u64, at: u64) -> Option<u64> {
+    if step < h.names.len() { h.judged(stage, at) } else { .None }
+}
+
+/// Место открытой полки для события шага `step`.
+priv fn Hold.open_step(h: Hold, stage: u64, step: u64) -> Option<u64> {
+    if step < h.names.len() { h.open(stage) } else { .None }
+}
+
+/// Сколько прошло от начала полки до `at`; раньше начала — 0.
+priv fn HoldStage.since(s: HoldStage, at: u64) -> u64 { at.saturating_sub(s.start ?? at) }
+
+priv fn HoldStage.count_at(mut s: HoldStage, at: u64) -> u64 {
+    let sec = s.since(at) / SECOND_NS
+    while s.counts.len() <= sec { s.counts.push(HoldCounts {}) }
+    sec
+}
+
+/// Тик с плановым моментом `at` открывает полку, если она ещё не начата.
+priv fn Hold.begin_stage(mut h: Hold, stage: u64, at: u64) {
+    if h.slot.get_cloned(stage) is .Some(.Some(i)) && h.stages[i].start is .None && h.stages[i].end == "" { h.stages[i].start = .Some(at) }
+}
+
+/// Отправленный тик ступени; `delay` — задержка отправки.
+pub fn Hold.tick(mut h: Hold, stage: u64, intended: u64, delay: u64) {
+    h.begin_stage(stage, intended)
+    let .Some(i) = h.judged(stage, intended) else { return }
+    h.stages[i].now.planned += 1
+    h.stages[i].now.started += 1
+    if delay.to_f64() / 1e6 > INVALID_SECOND_MS {
+        let sec = h.stages[i].count_at(intended)
+        h.stages[i].counts[sec].late += 1
+    }
+}
+
+/// `n` тиков ступени без отправки: не было слота (`no_slot`) или опоздал диспетчер.
+pub fn Hold.unsent(mut h: Hold, stage: u64, at: u64, no_slot: bool, n: u64) {
+    h.begin_stage(stage, at)
+    let .Some(i) = h.judged(stage, at) else { return }
+    h.stages[i].now.planned += n
+    if no_slot { h.stages[i].now.unsent_slot += n } else { h.stages[i].now.unsent_dispatch += n }
+}
+
+/// Итерация оборвалась: не довезена.
+pub fn Hold.lost(mut h: Hold, stage: u64, intended: u64) {
+    if h.judged(stage, intended) is .Some(i) { h.stages[i].now.lost += 1 }
+}
+
+/// Итерация или проход группы из итерации, начатой в `intended`.
+pub fn Hold.pass(mut h: Hold, stage: u64, intended: u64, x: ScopePass) {
+    if h.scopes.idle() { return }
+    if h.judged(stage, intended) is .Some(i) { h.scopes.pass(mut h.stages[i].now.scopes, 0, x) }
+}
+
+/// Старты сценария с плановым моментом `at`: см. [[Collector.record_slots]].
+pub fn Hold.slots(mut h: Hold, stage: u64, workflow: str, sent: u64, wait: u64, lost: u64, at: u64) {
+    if h.scopes.idle() { return }
+    if h.judged(stage, at) is .Some(i) { h.scopes.slots(mut h.stages[i].now.scopes, 0, workflow, sent, wait, lost, at) }
+}
+
+/// Замер метрики шага; `window` — ещё и в окно стабильности.
+priv fn HoldStage.put(mut s: HoldStage, step: u64, m: Metric, ns: u64, window: bool) {
+    let v = HistValue.of_ns(ns)
+    s.now.reach(step)
+    s.now.steps[step].samples.by[m.index()].hist.put(v)
+    if window { s.now.win.put(v) }
+}
+
+priv fn HoldStage.miss(mut s: HoldStage, step: u64, m: Metric) {
+    s.now.reach(step)
+    s.now.steps[step].samples.miss(m, 1)
+}
+
+/// Старт потока: номер для [[Hold.first_event]] и [[Hold.stream_end]]; 0 — полка его не судит.
+pub fn Hold.stream_start(mut h: Hold, stage: u64, step: u64, sent: u64) -> u64 {
+    let .Some(i) = h.judged_step(stage, step, sent) else { return 0 }
+    let id = h.stages[i].next_stream
+    h.stages[i].next_stream += 1
+    h.stages[i].pending[step].insert(id, sent)
+    id
+}
+
+/// Первое событие потока `id` через `d` после отправки.
+pub fn Hold.first_event(mut h: Hold, stage: u64, step: u64, id: u64, d: u64) {
+    let .Some(i) = h.open_step(stage, step) else { return }
+    if h.stages[i].pending[step].remove(id) is .Some(_) { h.stages[i].put(step, .FirstEvent, d, true) }
+}
+
+/// Первый текст (`FirstText`) или вызов инструмента (`FirstTool`) потока с ненулевым номером.
+pub fn Hold.first_output(mut h: Hold, m: Metric, stage: u64, step: u64, d: u64) {
+    if h.open_step(stage, step) is .Some(i) { h.stages[i].put(step, m, d, false) }
+}
+
+/// Ответ на команду потока, отправленного в `sent`; `None` — ответа не дождались.
+pub fn Hold.stream_reply(mut h: Hold, stage: u64, step: u64, sent: u64, d: Option<u64>) {
+    let .Some(i) = h.judged_step(stage, step, sent) else { return }
+    if d is .Some(ns) { h.stages[i].put(step, .Reply, ns, true) } else { h.stages[i].miss(step, .Reply) }
+}
+
+/// Поток кончился; без первого события и не отменой (`aborted`) — нарушение.
+pub fn Hold.stream_end(mut h: Hold, stage: u64, step: u64, id: u64, has_first: bool, aborted: bool) {
+    let .Some(i) = h.open_step(stage, step) else { return }
+    let waited = h.stages[i].pending[step].remove(id) is .Some(_)
+    if waited && !has_first && !aborted { h.stages[i].miss(step, .FirstEvent) }
+}
+
+/// Ход WebSocket отправлен и ждёт ответа.
+pub fn Hold.ws_sent(mut h: Hold, stage: u64, step: u64, sent: u64) {
+    let .Some(i) = h.judged_step(stage, step, sent) else { return }
+    let n = h.stages[i].waiting[step].lookup(sent) ?? 0
+    h.stages[i].waiting[step].insert(sent, n + 1)
+}
+
+/// Снимает ход с ожидания; ход вне учёта [[Hold.ws_sent]] не считается.
+priv fn Hold.ws_done(mut h: Hold, stage: u64, step: u64, sent: u64) -> Option<u64> {
+    let .Some(i) = h.open_step(stage, step) else { return .None }
+    let .Some(n) = h.stages[i].waiting[step].remove(sent) else { return .None }
+    if n > 1 { h.stages[i].waiting[step].insert(sent, n - 1) }
+    .Some(i)
+}
+
+/// Ответ на ход, отправленный в `sent`, через `d`.
+pub fn Hold.ws_reply(mut h: Hold, stage: u64, step: u64, sent: u64, d: u64) {
+    let .Some(i) = h.ws_done(stage, step, sent) else { return }
+    let v = HistValue.of_ns(d)
+    h.stages[i].now.reach(step)
+    h.stages[i].now.steps[step].ws_reply.hist.put(v)
+    h.stages[i].now.win.put(v)
+}
+
+/// Ход остался без ответа в срок.
+pub fn Hold.ws_unanswered(mut h: Hold, stage: u64, step: u64, sent: u64) {
+    let .Some(i) = h.ws_done(stage, step, sent) else { return }
+    h.stages[i].now.reach(step)
+    h.stages[i].now.steps[step].ws_reply.missed += 1
+}
+
+/// Ход брошен вместе с сессией: не нарушение.
+pub fn Hold.ws_abandoned(mut h: Hold, stage: u64, step: u64, sent: u64) { let _ = h.ws_done(stage, step, sent) }
+
+/// Законченный запрос, отправленный в `sent`: судится, если отправлен после перехода своей полки.
+pub fn Hold.record(mut h: Hold, r: SummaryRequest, sent: u64) {
+    let .Some(i) = h.judged_step(r.stage, r.step, sent) else { return }
+    // Потоки и сессии с ответами кормят окно по ходу: первым событием и ответами.
+    let window = r.stream is .None && !(r.ws is .Some(ws) && ws.replies.len() > 0) && !(r.grpc_stream is .Some(g) && g.talk.replies.len() > 0)
+    h.stages[i].put(r.step, .Latency, r.actual, window)
+    h.stages[i].now.steps[r.step].requests += 1
+    if r.failed { h.stages[i].now.steps[r.step].failed += 1 }
+    h.keys.count(mut h.stages[i].now.steps[r.step].checks, r.step, r.checks)
+    if r.stream is .Some(st) {
+        if st.part != .Used { h.stages[i].now.steps[r.step].stream_requests += 1 }
+        if st.has_tpot { h.stages[i].put(r.step, .Tpot, st.tpot, false) }
+        if st.no_tpot { h.stages[i].miss(r.step, .Tpot) }
+    }
+    if r.voice is .Some(v) {
+        h.stages[i].now.steps[r.step].voice_turns += v.turns
+        for ms in v.turn_ms { h.stages[i].now.steps[r.step].samples.by[Metric.Turn.index()].hist.record_us(ms * 1000.0) }
+        h.stages[i].now.steps[r.step].samples.miss(.Turn, v.no_audio + v.timeout)
+    }
+    if r.step == 0 { h.stages[i].now.steps[0].intended.record_ns(r.intended) }
+    if !h.scopes.idle() { h.scopes.request(mut h.stages[i].now.scopes, 0, r) }
+}
+
+/// Запрос нагрузочного workflow отправлен.
+pub fn Hold.request_sent(mut h: Hold, stage: u64, at: u64) {
+    let .Some(i) = h.judged(stage, at) else { return }
+    let sec = h.stages[i].count_at(at)
+    h.stages[i].counts[sec].sent += 1
+}
+
+/// Запрос нагрузочного workflow отвечен.
+pub fn Hold.request_answered(mut h: Hold, stage: u64, at: u64) {
+    let .Some(i) = h.judged(stage, at) else { return }
+    let sec = h.stages[i].count_at(at)
+    h.stages[i].counts[sec].answered += 1
+    h.stages[i].any_answer = true
+}
+
+/// Запрос не ушёл: у генератора кончились файлы, порты или память. Цель на него не отвечала.
+pub fn Hold.own_fault(mut h: Hold, stage: u64, code: FaultCode, at: u64) {
+    let .Some(i) = h.judged(stage, at) else { return }
+    let sec = h.stages[i].count_at(at)
+    h.stages[i].counts[sec].answered += 1
+    match code {
+        .GeneratorFiles => h.stages[i].counts[sec].own.files += 1
+        .GeneratorPorts => h.stages[i].counts[sec].own.ports += 1
+        .ProxyUnreachable | .ProxyAuth | .ProxyRefused => h.stages[i].counts[sec].own.proxy += 1
+        .Throttled => ()
+        _ => h.stages[i].counts[sec].own.buffers += 1
+    }
+}
+
+/// Самоконтроль прошедшей секунды: p99 планировщика и задержки отправки, итераций в полёте сейчас и в среднем, запросов
+/// в полёте.
+@derive(Copy)
+pub struct HoldSelf {
+    pub sched_p99_ms: f64 = 0.0,
+    pub dispatch_p99_ms: f64 = 0.0,
+    pub in_flight: u64 = 0,
+    pub in_flight_avg: f64 = 0.0,
+    pub busy: u64 = 0,
+    pub own: SelfSecond = SelfSecond {},
+}
+
+/// Забирает замеры, накопленные полкой к моменту `now`; `waits` — и сколько ждут открытые потоки и ходы.
+priv fn HoldStage.drain(mut s: HoldStage, now: u64, run_start: u64, waits: bool) -> StageEvidence {
+    let e = std.mem.replace<StageEvidence>(mut s.now, StageEvidence {})
+    e.id = s.id.clone()
+    e.begin_ms = (s.start ?? now).saturating_sub(run_start) / 1_000_000
+    e.any_answer = s.any_answer
+    s.any_answer = false
+    if !waits { return e }
+    for j in 0..s.steps.len() {
+        if s.pending[j].len() == 0 && s.waiting[j].len() == 0 { continue }
+        e.reach(j)
+        for sent in s.pending[j].values_view() { e.steps[j].first_wait.record_ns(now.saturating_sub(sent)) }
+        let sent = s.waiting[j].keys_view()
+        let n = s.waiting[j].values_view()
+        for k in 0..sent.len() { for _ in 0..n[k] { e.steps[j].reply_wait.record_ns(now.saturating_sub(sent[k])) } }
+    }
+    e
+}
+
+/// Счёт секунд, которые кончились к `past`, — со всех ещё не прочитанных: после простоя их несколько сразу, а опоздавший
+/// тик записан в свою плановую секунду. Полка, начатая вместе с секундой прогона, живёт на волосок меньше целого числа секунд.
+fn HoldStage.take_counts(mut s: HoldStage, past: u64) -> HoldCounts {
+    let out = HoldCounts {}
+    let end = (past + TICK_SLACK) / SECOND_NS
+    for sec in HOLD_TRANSITION / SECOND_NS..std.num.min(end, s.counts.len()) {
+        let c = std.mem.replace<HoldCounts>(mut s.counts[sec], HoldCounts {})
+        out.late += c.late
+        out.sent += c.sent
+        out.answered += c.answered
+        out.own.merge(c.own)
+    }
+    out
+}
+
+/// Замеры открытых полок за секунду `k` прогона, которая кончилась в `now`.
+pub fn Hold.collect(mut h: Hold, k: u64, now: u64, me: HoldSelf) -> Evidence {
+    let out = Evidence { k, in_flight: me.in_flight, in_flight_avg: me.in_flight_avg, busy: me.busy }
+    let waits = h.max_first_bound > 0
+    // Насколько позже срока читают секунду: процесс стоял, а тиков, которые это покажут, ещё не было.
+    let behind = now.saturating_sub(h.run_start + (k + 1) * SECOND_NS).to_f64() / 1e6
+    for i in 0..h.stages.len() {
+        let past = h.stages[i].since(now)
+        if h.stages[i].end != "" || h.stages[i].start is .None || past > h.stages[i].max + HOLD_TRANSITION { continue }
+        let e = h.stages[i].drain(now, h.run_start, waits)
+        // Секунда ступени, которая уже кончилась: у частей, начавших её не с начала секунды прогона, она своя.
+        if past + TICK_SLACK >= SECOND_NS + HOLD_TRANSITION {
+            let c = h.stages[i].take_counts(past)
+            e.post = true
+            e.sent = c.sent
+            e.answered = c.answered
+            e.own = me.own
+            e.own.merge(c.own)
+            // Опоздание генератора — как у сводки: медленный цикл без позднего старта никому не помешал.
+            let late = c.late >= 2 || (c.late > 0 && me.sched_p99_ms > INVALID_SECOND_MS)
+            // Ступень началась посреди секунды прогона: её секунда лежит на двух, и тики могли опоздать в прошлой.
+            let apart = (h.stages[i].start ?? now).saturating_sub(h.run_start) % SECOND_NS > TICK_SLACK
+            if late { e.lateness_ms = std.f64.max(me.sched_p99_ms, if apart { std.f64.max(me.dispatch_p99_ms, h.dispatch_before) } else { me.dispatch_p99_ms }) }
+            if behind >= STALL_MS {
+                e.lateness_ms = std.f64.max(e.lateness_ms, behind)
+                e.behind = true
+            }
+            e.invalid = late || e.behind || c.own.files + c.own.ports + c.own.buffers + c.own.proxy > 0
+        }
+        out.stages.push(move e)
+    }
+    h.dispatch_before = me.dispatch_p99_ms
+    out
+}
+
+/// Опоздание своей машины — для её сводки.
+pub fn Hold.note_own(mut h: Hold, e: Evidence) {
+    for x in e.stages {
+        let id = x.id.clone()
+        if x.invalid && h.stages.find_index({ s => s.id == id }) is .Some(i) { h.stages[i].own_lateness = std.f64.max(h.stages[i].own_lateness, x.lateness_ms) }
+    }
+}
+
+/// Замеры последней секунды — отдельно: годна ли она, видно не сразу, опоздание портит и прежние.
+priv fn HoldStage.keep(mut s: HoldStage, e: StageEvidence) {
+    let last = HoldCells {}
+    last.add(e.steps, e.rest, e.scopes)
+    s.recent.push(move last)
+    if s.recent.len() <= RECENT_SECONDS { return }
+    let first = s.seconds.len() - s.recent.len()
+    let .Some(old) = s.recent.try_remove(0) else { return }
+    if s.good_second(s.overload().bad, first) { s.good.add(old.steps, old.rest, old.scopes) }
+}
+
+/// Секунда годна, и ответы на накопившееся в простое пришли не в ней.
+priv fn HoldStage.good_second(s: HoldStage, bad: Vec<bool>, i: u64) -> bool { !bad[i] && (i == 0 || !bad[i - 1]) }
+
+/// Вердикт полки, где генератор опаздывал: решают годные секунды, а когда их мало — прежнее правило с `lateness_ms`.
+priv fn Hold.settle(h: Hold, s: HoldStage, own: Overload, post: f64, v: StageVerdict, excused: bool) -> StageVerdict {
+    if v.not_delivered is .None && !excused { return v.clone() }
+    let good = h.good_seconds(s, own, post)
+    if good.fail is .Some(x) { return x.clone() }
+    if excused || (v.outcome == .Fail && good.enough) { return StageVerdict { outcome: .NotDelivered, not_delivered: v.not_delivered.clone() } }
+    v.clone()
+}
+
+/// Что о цели говорят секунды, где генератор успевал: хватает ли в них ответов и провал ли без остальных.
+priv struct GoodSeconds { enough: bool = false, fail: Option<StageVerdict> = .None }
+
+priv fn Hold.good_seconds(h: Hold, s: HoldStage, own: Overload, post: f64) -> GoodSeconds {
+    if own.seconds() == 0 || !own.causes.all({ c => c.is_late_start() }) { return GoodSeconds {} }
+    let sum = HoldCells {}
+    sum.add(s.good.steps, s.good.rest, s.good.scopes)
+    let first = s.seconds.len() - s.recent.len()
+    for i in 0..s.recent.len() {
+        let x = s.recent[i]
+        if s.good_second(own.bad, first + i) { sum.add(x.steps, x.rest, x.scopes) }
+    }
+    while sum.steps.len() < s.steps.len() { sum.steps.push(HoldStep {}) }
+    let total = HoldStep {}
+    total.add(sum.rest)
+    for x in sum.steps { total.add(x) }
+    let st = StageSummary { scopes: h.scope_rows(sum.scopes), ..h.stage_summary(s, sum.steps, total, own, post, 0, 0, false) }
+    let conditions = judge_conditions(st, latency_only(h.conds), 0.0, 0, ScopeJudge { elapsed: post, slot: false, late: true })
+    let enough = total.answers() >= h.min_answers
+    GoodSeconds { enough, fail: if conditions.any({ c => c.fails() }) { .Some(StageVerdict { outcome: .Fail, conditions }) } else { .None } }
+}
+
+/// Прибавляет замеры секунды к полке; `in_flight_avg` — у всего прогона.
+priv fn HoldStage.absorb(mut s: HoldStage, e: StageEvidence, in_flight_avg: f64) {
+    s.total.first_wait = Histogram {}
+    s.total.reply_wait = Histogram {}
+    for j in 0..s.steps.len() {
+        s.steps[j].first_wait = Histogram {}
+        s.steps[j].reply_wait = Histogram {}
+    }
+    for j in 0..e.steps.len() {
+        if e.steps[j].is_empty() { continue }
+        s.total.add(e.steps[j])
+        if j < s.steps.len() { s.steps[j].add(e.steps[j]) }
+    }
+    s.total.add(e.rest)
+    merge_scope_cells(mut s.scopes, e.scopes)
+    s.planned += e.planned
+    s.unsent_dispatch += e.unsent_dispatch
+    s.unsent_slot += e.unsent_slot
+    s.started += e.started
+    s.lost += e.lost
+    s.win.merge(e.win)
+    s.answered = s.answered || e.any_answer
+    if e.post {
+        // Опоздание стартов — о простое до них, позднее чтение — о простое после.
+        let start = if e.behind { s.seconds.len() } else { 0 }
+        add_second(mut s.seconds, SelfSecond { late_ms: e.lateness_ms, ..e.own }, start)
+        s.keep(e)
+        if s.ring.len() == 10 { s.ring.drop_front(1) }
+        s.ring.push(HoldSecond { sent: e.sent.to_f64(), answered: e.answered.to_f64(), in_flight_avg, invalid: e.invalid })
+    }
+}
+
+/// Закрывает окно стабильности, если в нём хватает времени и ответов.
+priv fn HoldStage.close_window(mut s: HoldStage, e: u64, in_flight: u64) {
+    s.win_in_flight += in_flight.to_f64()
+    s.win_ticks += 1
+    if s.win.count < HOLD_WINDOW_MIN || e + TICK_SLACK - s.win_from < HOLD_WINDOW { return }
+    s.windows.push(HoldWindow {
+        p95: s.win.quantile(0.95), rps: s.win.count.to_f64() / ns_to_s(e - s.win_from), in_flight_avg: s.win_in_flight / s.win_ticks.to_f64(),
+    })
+    s.drop_window(e)
+}
+
+priv fn HoldStage.drop_window(mut s: HoldStage, e: u64) {
+    s.win = Histogram {}
+    s.win_from = e
+    s.win_in_flight = 0.0
+    s.win_ticks = 0
+}
+
+/// Решения по открытым полкам за секунду, кончившуюся в `now`, по замерам всего прогона `all`. `halted` — прогон уже
+/// остановлен: первая причина остаётся. Один поток получает всё эффектами, ведущий границы отдаёт в `order`.
+pub fn Hold.judge(mut h: Hold, now: u64, all: Evidence, halted: bool) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    h.short = if all.missing > 0 { h.short + 1 } else { 0 }
+    let waits = h.waits_for_part()
+    if h.short == SHORT_SECONDS_MAX + 1 { out.push(.Log { line: "engine: figures of ${all.missing} machine${if all.missing == 1 { "" } else { "s" }} have been late for ${h.short} s: stages are judged without them" }) }
+    for i in 0..h.stages.len() {
+        if h.stages[i].end != "" { continue }
+        let id = h.stages[i].id.clone()
+        if all.stages.find_index({ x => x.id == id }) is .Some(k) {
+            // Своих тиков могло ещё не быть.
+            if h.stages[i].start is .None { h.stages[i].start = .Some(h.run_start + all.stages[k].begin_ms * 1_000_000) }
+            h.stages[i].absorb(all.stages[k], all.in_flight_avg)
+        }
+        if h.stages[i].start is .None { continue }
+        let e = h.stages[i].since(now)
+        if e >= h.stages[i].max {
+            // Полка дошла до hold.max: фаза кончилась сама.
+            let (end, v) = h.final(i)
+            h.close(i, end, .Some(v), now)
+            if h.searching {
+                h.ask_cut(i)
+                out.push(.StageEnded { index: h.stages[i].index, end, verdict: v, at: now })
+            }
+            continue
+        }
+        if e < HOLD_TRANSITION { continue }
+        // Без кадра одной из машин ступень не закрывают, а окно начинают заново: провал частоты в нём — не цели.
+        if waits { h.stages[i].drop_window(e); continue }
+        h.stages[i].close_window(e, all.in_flight)
+        h.stages[i].buildup = queue_buildup(h.stages[i].id, h.stages[i].windows, h.floor)
+        let v = h.verdict(i, e, false)
+        let end = h.decide(i, e, v)
+        if end == "" { continue }
+        h.close(i, end, .Some(v.outcome), now)
+        h.ask_cut(i)
+        if h.role == .Alone { out.push(.CutStage { index: h.stages[i].index, end: now.saturating_sub(h.run_start) }) }
+        out.push(.Log { line: "engine: stage $id closed at ${whole(ns_to_s(e))} s: $end" })
+        if end == HOLD_FAIL && !h.searching {
+            let stop = slo_stop_of(id, v.conditions)
+            if h.role == .Leads {
+                // Нагрузка кончится у всех на общей границе.
+                h.failing = .Some(stop)
+                h.order.last = true
+            } else if !halted {
+                h.failed = .Some(stop)
+                out.push(.Halt { reason: "slo_stop" })
+            }
+            return out
+        }
+        if end == HOLD_UNSTABLE && !h.searching {
+            out.push(.SkipSloStage { index: h.stages[i].index })
+            if h.role == .Leads { h.order.last = true } else { out.push(.StopGraceful) }
+        }
+        if h.role == .Alone { out.push(.CutPhase { id, at: now }) }
+        if h.searching { out.push(.StageEnded { index: h.stages[i].index, end, verdict: v.outcome, at: now }) }
+    }
+    out
+}
+
+/// Секунда неполная, и отставшую машину ещё ждут.
+pub fn Hold.waits_for_part(h: Hold) -> bool { h.short > 0 && h.short <= SHORT_SECONDS_MAX }
+
+/// Ведущий просит всех закрыть полку, которую уже рассудил.
+fn Hold.ask_cut(mut h: Hold, i: u64) {
+    if h.role != .Leads { return }
+    h.order.cut = h.stages[i].id.clone()
+    h.order.end = h.stages[i].end.clone()
+}
+
+pub fn Hold.take_order(mut h: Hold) -> StageOrder { std.mem.replace<StageOrder>(mut h.order, StageOrder {}) }
+
+priv fn slo_stop_of(id: str, conditions: Vec<ConditionVerdict>) -> SloStop {
+    let breached: Vec<str> = []
+    for c in conditions {
+        if c.fails() && c.why != "" { breached.push("${c.label}: ${c.why}") } else if c.fails() { breached.push("${c.label}: ${c.good} of ${c.n} within the bound, target ${js_number(c.target * 100.0)}%") }
+    }
+    SloStop { stage_id: id.clone(), breached }
+}
+
+/// Чем закрыть полку сейчас; пусто — идёт дальше.
+priv fn Hold.decide(mut h: Hold, i: u64, e: u64, v: StageVerdict) -> str {
+    // Сразу проваливает только SLO: без SLO итерации в полёте ещё не ответили.
+    // Пока нет ни одной секунды самоконтроля, о простое самого генератора ещё не знают: провал ждёт её.
+    if v.fails_early() && h.stages[i].seconds.len() > 0 { return HOLD_FAIL }
+    if e < h.min { return "" }
+    // Порог ошибок по умолчанию меняет вердикт, а не ход прогона: полку раньше срока закрывает только поиск.
+    if h.searching && v.outcome == .Fail && v.conditions.len() > 0 { return HOLD_FAIL }
+    if v.outcome == .NotDelivered { return HOLD_NOT_DELIVERED }
+    let pass_min = if h.max_first_bound > 0 { HOLD_TRANSITION + h.max_first_bound } else { 0 }
+    if e >= pass_min && v.outcome == .Pass && h.stages[i].total.answers() >= h.min_answers && h.steady(i, e) { return HOLD_PASS }
+    if h.conds.len() == 0 { return "" }
+    let s = h.stages[i]
+    let reason = if queue_runaway(s.windows, h.floor / 1000.0) {
+        "queue_runaway"
+    } else if h.slo_latency_ms > 0.0 && live_thrashing(s.ring, ThrashOptions {
+        hold_min_s: ns_to_s(h.min), max_pause_s: h.max_pause_s, slo_latency_s: h.slo_latency_ms / 1000.0,
+        long_lived: h.has_stream || h.has_websocket || h.has_grpc_stream, elapsed_s: ns_to_s(e), has_answer: s.answered,
+    }) {
+        "live_thrashing"
+    } else {
+        return ""
+    }
+    h.stages[i].unstable_reason = reason
+    HOLD_UNSTABLE
+}
+
+priv fn HoldStep.answers(x: HoldStep) -> u64 {
+    let n = std.num.max(x.requests, x.ws_reply.total())
+    for m in [Metric.FirstEvent, .Tpot, .Reply] { n = std.num.max(n, x.samples.by[m.index()].total()) }
+    n
+}
+
+/// Замеры неполной секунды — перед решением вне её конца.
+fn Hold.absorb_rest(mut h: Hold, i: u64, now: u64) {
+    let e = h.stages[i].drain(now, h.run_start, h.max_first_bound > 0)
+    h.stages[i].absorb(e, 0.0)
+}
+
+/// Место полки `id`.
+priv fn Hold.find(h: Hold, id: str) -> Option<u64> { h.stages.find_index { s => s.id == id } }
+
+/// Номер ступени прогона у полки `id`.
+pub fn Hold.stage_of(h: Hold, id: str) -> Option<u64> { if h.find(id) is .Some(i) { .Some(h.stages[i].index) } else { .None } }
+
+/// Команда: граница полки `id` — момент `at`, один у всех; исход — `end`. `last` — нагрузка на ней кончается: следующая
+/// фаза не начнётся.
+pub fn Hold.cut(mut h: Hold, id: str, at: u64, end: str, last: bool) -> Vec<HoldEffect> {
+    let .Some(i) = h.find(id) else { return [] }
+    if h.stages[i].cut { return [] }
+    h.stages[i].cut = true
+    // Ни одного тика на этой части: ступень всё равно была.
+    if h.stages[i].start is .None { h.stages[i].start = .Some(at) }
+    if h.stages[i].end == "" { h.stages[i].end = end.clone() }
+    let out: Vec<HoldEffect> = [.CutStage { index: h.stages[i].index, end: at.saturating_sub(h.run_start) }]
+    if !last { out.push(.CutPhase { id: id.clone(), at }) }
+    if h.coordinated { out.push(.Log { line: "engine: stage $id closed by coordinator at ${whole(ns_to_s(h.stages[i].since(at)))} s: $end" }) }
+    out
+}
+
+/// Конец полки `id` по расписанию; `None` — здесь она ещё не начиналась.
+pub fn Hold.phase_end(h: Hold, id: str) -> Option<u64> {
+    let i = h.find(id) ?? return .None
+    let start = h.stages[i].start ?? return .None
+    // `start` — первый тик, а фазы начинаются на целых секундах нагрузки: тик следующей может прийти раньше start + max.
+    .Some(h.run_start + (start.saturating_sub(h.run_start) + SECOND_NS / 2) / SECOND_NS * SECOND_NS + h.stages[i].max)
+}
+
+/// Исход полки, дошедшей до hold.max: pass без стабильности — «нестабильна».
+priv fn Hold.final(h: Hold, i: u64) -> (str, VerdictOutcome) {
+    let e = h.stages[i].max
+    let v = h.verdict(i, e, false).outcome;
+    (if v == .Pass && !h.steady(i, e) { HOLD_UNSTABLE } else { HOLD_MAX }, v)
+}
+
+/// Конец нагрузки: открытая полка дошла до конца плана (`complete`) или прогон остановлен раньше.
+pub fn Hold.finish(mut h: Hold, complete: bool, now: u64) {
+    if h.role == .Follow { return }
+    for i in 0..h.stages.len() {
+        if h.stages[i].end != "" || h.stages[i].start is .None { continue }
+        if h.role == .Alone { h.absorb_rest(i, now) }
+        h.stages[i].end = if complete { h.final(i).0 } else { HOLD_STOPPED }
+    }
+}
+
+/// Pass устойчив: окна согласны, и его выдержит то, что ещё не просрочено, но ждёт дольше 99% ответивших своего шага.
+/// Так зависание видно до своего порога.
+priv fn Hold.steady(h: Hold, i: u64, e: u64) -> bool {
+    if !windows_stable(h.stages[i].windows, h.floor) { return false }
+    h.max_first_bound == 0 || !(h.has_stream || h.has_websocket) || h.verdict(i, e, true).outcome == .Pass
+}
+
+/// Вердикт полки за `e` от начала. Открытые потоки и ходы, ждущие дольше порога, — уже нарушения; при `slow` — и те,
+/// что ждут дольше p99 своего шага.
+priv fn Hold.verdict(h: Hold, i: u64, e: u64, slow: bool) -> StageVerdict {
+    let s = h.stages[i]
+    let post = ns_to_s(e.saturating_sub(HOLD_TRANSITION)) - ns_to_s(HOLD_TRANSITION.saturating_sub(e))
+    let firsts: Vec<u64> = []
+    let replies: Vec<u64> = []
+    for c in h.conds {
+        if c.narrow() { continue }
+        let (first, reply) = open_limits(c)
+        if first > 0 && !firsts.contains(first) { firsts.push(first) }
+        if reply > 0 && !replies.contains(reply) { replies.push(reply) }
+    }
+    let own = s.overload()
+    let invalid = own.seconds().to_f64()
+    if firsts.len() <= 1 && replies.len() <= 1 {
+        let st = h.stage_summary(s, s.steps, s.total, own, post, firsts.get_cloned(0) ?? 0, replies.get_cloned(0) ?? 0, slow)
+        let opt = VerdictOptions { elapsed: .Some(post), invalid_seconds: invalid, conditions: h.conds.clone() }
+        let v = stage_verdict(st, opt)
+        return h.settle(s, own, post, v, v.excused(st, opt))
+    }
+    // Пороги разные: каждое условие судится со своими просроченными.
+    let conditions: Vec<ConditionVerdict> = []
+    let undelivered: Option<Undelivered> = .None
+    let failed = false
+    // Провалы, которые простой генератора не объясняет.
+    let proven = false
+    let excused = false
+    for c in h.conds {
+        let (first, reply) = open_limits(c)
+        let st = h.stage_summary(s, s.steps, s.total, own, post, first, reply, slow)
+        let opt = VerdictOptions { elapsed: .Some(post), invalid_seconds: invalid, conditions: [c.clone()] }
+        let sub = judge_stage(st, opt)
+        if sub.outcome == .Fail { if sub.excused(st, opt) { excused = true } else { proven = true } }
+        if sub.not_delivered is .Some(nd) {
+            undelivered = .Some(nd)
+            if sub.outcome == .Fail { failed = true }
+        }
+        for x in sub.conditions { conditions.push(x.clone()) }
+    }
+    if undelivered is .Some(_) {
+        let v = if failed { StageVerdict { outcome: .Fail, conditions, not_delivered: undelivered } } else { StageVerdict { outcome: .NotDelivered, conditions: [], not_delivered: undelivered } }
+        return h.settle(s, own, post, v, false)
+    }
+    if excused && !proven { return h.settle(s, own, post, StageVerdict { outcome: .Fail }, true) }
+    conclude_stage(h.stage_summary(s, s.steps, s.total, own, post, 0, 0, slow), conditions, h.conds)
+}
+
+/// Пороги условия для первого события и ответа, нс; 0 — нет.
+priv fn open_limits(c: StopCondition) -> (u64, u64) {
+    let first = if c.bound(.FirstEvent) is .Some(b) { b.limit() } else { 0 }
+    let reply = if c.bound(.Reply) is .Some(b) { b.limit() } else { 0 };
+    (first, reply)
+}
+
+/// Сколько ждут дольше `bound` (0 — не судим); у `slow` порог опускается до p99 ответивших.
+priv fn overdue(wait: Histogram, bound: u64, slow: bool, answered: Histogram) -> u64 {
+    if bound == 0 || wait.count == 0 { return 0 }
+    // Никто не ответил — медленным считается любой ждущий.
+    let us = bound.to_f64() / 1000.0
+    wait.above(if slow { std.f64.min(us, answered.quantile(0.99)) } else { us })
+}
+
+priv fn Hold.scope_rows(h: Hold, cells: Vec<ScopeCell>) -> Vec<ScopeSummary> {
+    if h.scopes.idle() { return [] }
+    let so_far: Vec<Vec<f64>> = []
+    h.scopes.summary(cells, 0, mut so_far, HOLD_SCALE)
+}
+
+priv fn Hold.stage_summary(h: Hold, s: HoldStage, steps_of: [HoldStep], total: HoldStep, own: Overload, post: f64, first: u64, reply: u64, slow: bool) -> StageSummary {
+    let steps: Vec<StageStep> = []
+    let late_firsts: u64 = 0
+    let late_replies: u64 = 0
+    for j in 0..steps_of.len() {
+        let x = steps_of[j]
+        let late_first = overdue(x.first_wait, first, slow, x.samples.by[Metric.FirstEvent.index()].hist)
+        let late_reply = overdue(x.reply_wait, reply, slow, x.ws_reply.hist)
+        late_firsts += late_first
+        late_replies += late_reply
+        if x.requests == 0 && !h.stream_steps[j] && !h.ws_steps[j] { continue }
+        steps.push(StageStep {
+            operation: h.names[j].clone(), requests: x.requests, failed: x.failed,
+            latency_hist: x.samples.by[Metric.Latency.index()].hist.encode(HOLD_SCALE),
+            intended_hist: if j == 0 { x.intended.encode(HOLD_SCALE) } else { .None },
+            websocket: if h.ws_steps[j] {
+                .Some(StepReplies { reply_hist: x.ws_reply.hist.encode(HOLD_SCALE), answer_unanswered: .Some(x.ws_reply.missed + late_reply) })
+            } else { .None },
+            stream: if h.stream_steps[j] { .Some(x.stream(late_first, h.stream_reply_steps[j])) } else { .None },
+            voice: x.voice(),
+        })
+    }
+    StageSummary {
+        duration_s: post, start_rps: s.rate, target_rps: s.rate, requests: total.requests,
+        business_operations: s.started.saturating_sub(s.lost), failed_rate: ratio(total.failed, total.requests),
+        latency_hist: total.samples.by[Metric.Latency.index()].hist.encode(HOLD_SCALE),
+        planned: .Some(s.planned), unsent_dispatch: .Some(s.unsent_dispatch), unsent_slot: .Some(s.unsent_slot),
+        lateness_ms: own.lateness(), causes: own.causes.clone(), steps,
+        websocket: if h.has_websocket {
+            .Some(WebsocketSummary { reply_hist: total.ws_reply.hist.encode(HOLD_SCALE), answer_unanswered: .Some(total.ws_reply.missed + late_replies) })
+        } else { .None },
+        stream: if h.has_stream { .Some(total.stream(late_firsts, h.has_stream_reply)) } else { .None },
+        voice: total.voice(),
+        scopes: h.scope_rows(s.scopes),
+        judged_checks: h.keys.rows(h.conds, total.checks, h.names, Vec.from_fn(steps_of.len()) { j => steps_of[j].checks.clone() }),
+    }
+}
+
+const HOLD_SCALE: i64 = 7
+/// Сколько последних секунд ждут, пока станет ясно, годны ли они.
+const RECENT_SECONDS: u64 = 15
+
+fn HoldStage.overload(s: HoldStage) -> Overload {
+    overload(s.seconds, StageStarts { planned: s.planned, sent: s.started, unsent_dispatch: s.unsent_dispatch, unsent_slot: s.unsent_slot })
+}
+
+/// Блок `voice` для вердикта: `no_audio` несёт все ходы без ответа; `None` — голосовых ходов не было.
+priv fn HoldStep.voice(x: HoldStep) -> Option<VoiceSummary> {
+    if x.voice_turns == 0 { return .None }
+    let turn = x.samples.by[Metric.Turn.index()]
+    .Some(VoiceSummary { turns: x.voice_turns, no_audio: turn.missed, turn_hist: turn.hist.encode(HOLD_SCALE) })
+}
+
+/// Блок `stream` для вердикта; `late` — открытые потоки, просрочившие первое событие.
+priv fn HoldStep.stream(x: HoldStep, late: u64, replies: bool) -> StreamSummary {
+    let first = x.samples.by[Metric.FirstEvent.index()]
+    let text = x.samples.by[Metric.FirstText.index()]
+    let tool = x.samples.by[Metric.FirstTool.index()]
+    let tpot = x.samples.by[Metric.Tpot.index()]
+    let reply = x.samples.by[Metric.Reply.index()]
+    StreamSummary {
+        requests: x.stream_requests,
+        first_event_hist: first.hist.encode(HOLD_SCALE), no_first_event: .Some(first.missed + late),
+        first_text_hist: text.hist.encode(HOLD_SCALE), no_first_text: .Some(x.stream_requests.saturating_sub(text.total())),
+        first_tool_hist: tool.hist.encode(HOLD_SCALE), no_first_tool: .Some(x.stream_requests.saturating_sub(tool.total())),
+        tpot_hist: tpot.hist.encode(HOLD_SCALE), no_tpot: .Some(tpot.missed),
+        reply_hist: if replies { reply.hist.encode(HOLD_SCALE) } else { .None },
+        reply_unanswered: if replies { .Some(reply.missed) } else { .None },
+    }
+}
+
+/// Полка закрыта: её строка для снимка. `v` — `None`, если закрыл её target_stop, а не вердикт.
+fn Hold.close(mut h: Hold, i: u64, end: str, v: Option<VerdictOutcome>, now: u64) {
+    h.stages[i].end = end.clone()
+    let s = h.stages[i]
+    let first = s.total.samples.by[Metric.FirstEvent.index()].hist
+    let steps: Vec<Vec<f64>> = []
+    for j in h.series {
+        let x = s.steps[j]
+        steps.push([x.requests.to_f64(), x.failed.to_f64(), live_ms(x.samples.by[Metric.Latency.index()].hist, 0.95)])
+    }
+    h.live.push(LiveStage {
+        id: s.id.clone(), start_s: whole_ms((s.start ?? now).saturating_sub(h.run_start)), duration_s: whole_ms(std.num.min(s.since(now), s.max)),
+        rps: s.rate, requests: s.total.requests, failed: s.total.failed, p95_ms: live_ms(s.total.samples.by[Metric.Latency.index()].hist, 0.95),
+        first_event_p95_ms: if first.count > 0 { .Some(live_ms(first, 0.95)) } else { .None },
+        verdict: if v is .Some(o) { verdict_text(o) } else { "" }, end: end.clone(), steps,
+    })
+}
+
+/// Секунды, миллисекунды отброшены вниз.
+priv fn whole_ms(ns: u64) -> f64 { (ns / 1_000_000).to_f64() / 1000.0 }
+
+/// Последние закрытые полки для снимка.
+pub fn Hold.live_stages(h: Hold) -> Vec<LiveStage> { recent_stages(h.live) }
+
+/// Сигнал ползущей очереди открытой полки.
+pub fn Hold.queue_buildup(h: Hold) -> Option<QueueBuildup> {
+    for s in h.stages { if s.end == "" && s.buildup is .Some(_) { return s.buildup.clone() } }
+    .None
+}
+
+/// Пишет итог полок в ступени сводки. Повторный вызов даёт то же.
+pub fn Hold.apply(h: Hold, mut s: Summary) {
+    // Прогон остановил fail полки: остановка — на ней, что бы ни нашли окна SLO.
+    if h.failed is .Some(_) { s.slo_stop = h.failed.clone() }
+    for x in h.stages {
+        if (x.end == "" && h.role != .Follow) || x.index >= s.stages.len() { continue }
+        // Опоздание — без перехода и своё: у каждой машины оно в её сводке.
+        // Полка уже рассудила, чья вина: у проваленной генератор ни при чём, у недовезённой столько он мог добавить.
+        s.stages[x.index].lateness_ms = if x.own_lateness <= 0.0 { .None } else if x.end == HOLD_FAIL { .Some(0.0) } else if x.end == HOLD_NOT_DELIVERED { .Some(could_add_ms(x.own_lateness)) } else { .Some(x.own_lateness) }
+        // Исход полки несёт сводка ведущей части.
+        if h.role == .Follow { continue }
+        s.stages[x.index].adaptive_hold = .Some(StageHold {
+            end: x.end.clone(), min_s: ns_to_s(std.num.min(h.min, x.max)), max_s: ns_to_s(x.max), unstable_reason: x.unstable_reason.clone(),
+        })
+    }
+}

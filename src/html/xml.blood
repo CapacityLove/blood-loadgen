@@ -1,0 +1,268 @@
+/// Строгий разбор XML 1.0 с пространствами имён в то же дерево, что у HTML. DTD не читается вовсе: ни сущностей, ни
+/// внешних файлов.
+namespace loadgen
+
+@derive(Copy, Eq, std.Show)
+pub enum XmlRefusal { Broken, Doctype, Large }
+
+priv struct XmlScope { prefix: str, space: u32, depth: u64 }
+
+priv struct XmlReader { page: HtmlPage, at: u64 = 0, open: Vec<u32> = [], scopes: Vec<XmlScope> = [], rooted: bool = false }
+
+priv struct XmlBad { why: XmlRefusal }
+
+/// Похоже ли на XML: по типу ответа, а без него — по объявлению в начале.
+pub fn looks_xml(content_type: str, text: str) -> bool {
+    if content_type.is_empty() { return text.trim_start().starts_with("<?xml") }
+    let kind = (if find_at(content_type, ";", 0) is .Some(cut) { content_type[0..cut].clone() } else { content_type.clone() }).trim().ascii_lower_str()
+    kind.ends_with("/xml") || kind.ends_with("+xml")
+}
+
+pub fn HtmlPage.parse_xml(text: str) -> HtmlPage fails { XmlRefusal } {
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let r = XmlReader { page: HtmlPage { text: move body, xml: true } }
+    r.scopes.push(XmlScope { prefix: "xml", space: r.page.space_of("http://www.w3.org/XML/1998/namespace"), depth: 0 })
+    r.read() catch { XmlBad { why } => fail why }
+    r.page.number()
+    std.mem.replace<HtmlPage>(mut r.page, HtmlPage { text: "" })
+}
+
+/// Строка, на которой разбор остановился, и её место в тексте.
+pub fn xml_stopped(text: str) -> (u64, u64) {
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let r = XmlReader { page: HtmlPage { text: move body, xml: true } }
+    r.scopes.push(XmlScope { prefix: "xml", space: r.page.space_of("http://www.w3.org/XML/1998/namespace"), depth: 0 })
+    r.read() catch { XmlBad { .. } => {} }
+    let line: u64 = 1
+    for i in 0..std.num.min(r.at, r.page.text.len()) { if r.page.text.byte(i) == '\n' { line += 1 } }
+    (line, r.at)
+}
+
+fn HtmlPage.space_of(mut p: HtmlPage, uri: str) -> u32 {
+    for i in 0..p.spaces.len() { if p.spaces[i] == uri { return i.to_u32() } }
+    p.spaces.push(uri.clone())
+    (p.spaces.len() - 1).to_u32()
+}
+
+priv fn broken() -> XmlBad { XmlBad { why: .Broken } }
+
+priv fn XmlReader.looking(r: XmlReader, what: str) -> bool { r.page.text.matches_at(r.at, what) }
+
+priv fn XmlReader.until(mut r: XmlReader, what: str) -> u64 fails { XmlBad } {
+    let end = find_at(r.page.text, what, r.at) ?? fail broken()
+    r.at = end + what.len()
+    end
+}
+
+priv fn XmlReader.space(mut r: XmlReader) -> bool {
+    let from = r.at
+    while r.at < r.page.text.len() && xml_space(r.page.text.byte(r.at)) { r.at += 1 }
+    r.at > from
+}
+
+fn xml_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Имя вида `a` или `a:b`: где кончается.
+priv fn XmlReader.name(mut r: XmlReader) -> (u64, u64) fails { XmlBad } {
+    let from = r.at
+    let colons: u64 = 0
+    let first = true
+    while r.at < r.page.text.len() {
+        let c = r.page.text.byte(r.at)
+        if c == ':' {
+            if first { fail broken() }
+            colons += 1
+            first = true
+            r.at += 1
+            continue
+        }
+        let head = std.text.is_ascii_alpha(c) || c == '_' || c >= 0x80
+        if !head && (first || !(std.text.is_ascii_digit(c) || c == '-' || c == '.')) { break }
+        first = false
+        r.at += 1
+    }
+    if first || colons > 1 { fail broken() }
+    (from, r.at)
+}
+
+priv fn XmlReader.read(mut r: XmlReader) fails { XmlBad } {
+    if r.looking("<?xml") && r.page.text.len() > 5 && xml_space(r.page.text.byte(5)) { let _ = r.until("?>")? }
+    while r.at < r.page.text.len() {
+        if r.page.nodes.len() > HTML_NODES_MAX { fail XmlBad { why: .Large } }
+        if r.page.text.byte(r.at) != '<' {
+            let from = r.at
+            r.at = find_at(r.page.text, "<", from) ?? r.page.text.len()
+            r.characters(from, r.at, NODE_TEXT)?
+            continue
+        }
+        if r.looking("<!--") {
+            r.at += 4
+            let end = r.until("--")?
+            let _ = end
+            if !r.looking(">") { fail broken() }
+            r.at += 1
+        } else if r.looking("<![CDATA[") {
+            if r.open.len() == 0 { fail broken() }
+            r.at += 9
+            let from = r.at
+            let end = r.until("]]>")?
+            r.characters(from, end, NODE_CDATA)?
+        } else if r.looking("<!DOCTYPE") { fail XmlBad { why: .Doctype } } else if r.looking("<?") {
+            r.at += 2
+            let name = r.name()?
+            if r.page.text[name.0..name.1].eq_ignore_ascii_case("xml") { fail broken() }
+            let _ = r.until("?>")?
+        } else if r.looking("</") { r.close()? } else { r.element()? }
+    }
+    if r.open.len() > 0 || !r.rooted { fail broken() }
+}
+
+priv fn XmlReader.characters(mut r: XmlReader, from: u64, to: u64, kind: u8) fails { XmlBad } {
+    if r.open.len() == 0 {
+        for i in from..to { if !xml_space(r.page.text.byte(i)) { fail broken() } }
+        return
+    }
+    if from == to { return }
+    if kind == NODE_TEXT && r.page.text[from..to].contains("]]>") { fail broken() }
+    r.check_text(from, to, kind == NODE_TEXT)?
+    let _ = r.add(HtmlNode { kind, tag: .Other, parent: 0, from: from.to_u32(), to: to.to_u32() })
+}
+
+/// Символы, которых в XML нет, и неизвестные сущности.
+priv fn XmlReader.check_text(r: XmlReader, from: u64, to: u64, entities: bool) fails { XmlBad } {
+    let i = from
+    while i < to {
+        let c = r.page.text.byte(i)
+        if c < 0x20 && !xml_space(c) { fail broken() }
+        i += 1
+        if c != '&' || !entities { continue }
+        let end = find_at(r.page.text, ";", i) ?? fail broken()
+        if end >= to || xml_entity(r.page.text[i..end].clone()) is .None { fail broken() }
+        i = end + 1
+    }
+}
+
+priv fn xml_entity(name: str) -> Option<u32> {
+    match name { "lt" => return .Some('<'), "gt" => return .Some('>'), "amp" => return .Some('&'), "quot" => return .Some('"'), "apos" => return .Some('\''), _ => {} }
+    let code = if name.starts_with("#x") { std.num.parse_u64_radix(name[2..], 16) ?? return .None } else if name.starts_with("#") { std.num.parse_u64_radix(name[1..], 10) ?? return .None } else { return .None }
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || code == 0xfffe || code == 0xffff || (code < 0x20 && code != 9 && code != 10 && code != 13) { .None } else { .Some(code.to_u32()) }
+}
+
+/// Текст XML: сущности раскрыты, переводы строк — `\n`, в атрибуте — пробелы.
+fn xml_text(s: str, attribute: bool) -> str {
+    let lines = s.replace("\r\n", "\n").replace("\r", "\n")
+    let plain = if attribute { lines.replace("\n", " ").replace("\t", " ") } else { lines }
+    if find_at(plain, "&", 0) is .None { return plain.clone() }
+    let out = ""
+    let from: u64 = 0
+    while find_at(plain, "&", from) is .Some(at) {
+        out.push(plain[from..at])
+        let end = find_at(plain, ";", at) ?? break
+        out.push_scalar(xml_entity(plain[at + 1..end].clone()) ?? 0xfffd)
+        from = end + 1
+    }
+    out.push(plain[from..])
+    out
+}
+
+priv fn XmlReader.add(mut r: XmlReader, node: HtmlNode) -> u32 {
+    let id = r.page.nodes.len().to_u32()
+    let one = node
+    one.parent = NO_NODE
+    if r.open.len() > 0 {
+        one.parent = r.open[r.open.len() - 1]
+        let up = one.parent.to_u64()
+        one.prev = r.page.nodes[up].last
+        if one.prev == NO_NODE { r.page.nodes[up].first = id } else { r.page.nodes[one.prev.to_u64()].next = id }
+        r.page.nodes[up].last = id
+    }
+    r.page.nodes.push(one)
+    id
+}
+
+/// Пространство имени: у атрибута без префикса его нет.
+priv fn XmlReader.space_at(r: XmlReader, from: u64, to: u64, attribute: bool) -> u32 fails { XmlBad } {
+    let name = r.page.text[from..to].clone()
+    let cut = find_at(name, ":", 0)
+    if attribute && cut is .None { return 0 }
+    let prefix = if cut is .Some(at) { name[0..at].clone() } else { "" }
+    let i = r.scopes.len()
+    while i > 0 {
+        i -= 1
+        if r.scopes[i].prefix == prefix { return r.scopes[i].space }
+    }
+    if prefix.is_empty() { 0 } else { fail broken() }
+}
+
+priv fn XmlReader.element(mut r: XmlReader) fails { XmlBad } {
+    if r.open.len() == 0 && r.rooted { fail broken() }
+    if r.open.len() >= HTML_DEPTH_MAX { fail XmlBad { why: .Large } }
+    r.at += 1
+    let name = r.name()?
+    let first = r.page.attrs.len()
+    let closed = false
+    while true {
+        let gap = r.space()
+        if r.looking(">") { r.at += 1; break }
+        if r.looking("/>") { r.at += 2; closed = true; break }
+        if !gap { fail broken() }
+        let key = r.name()?
+        let _ = r.space()
+        if !r.looking("=") { fail broken() }
+        r.at += 1
+        let _ = r.space()
+        let quote = if r.looking("\"") { "\"" } else if r.looking("'") { "'" } else { fail broken() }
+        r.at += 1
+        let from = r.at
+        let to = r.until(quote)?
+        if r.page.text[from..to].contains("<") { fail broken() }
+        r.check_text(from, to, true)?
+        r.page.attrs.push(HtmlAttr { name: key.0.to_u32(), name_to: key.1.to_u32(), from: from.to_u32(), to: to.to_u32() })
+    }
+    let depth = r.open.len() + 1
+    for i in first..r.page.attrs.len() {
+        let a = r.page.attrs[i]
+        let key = r.page.text[a.name.to_u64()..a.name_to.to_u64()].clone()
+        if key != "xmlns" && !key.starts_with("xmlns:") { continue }
+        let uri = xml_text(r.page.text[a.from.to_u64()..a.to.to_u64()].clone(), true)
+        let prefix = if key == "xmlns" { "" } else { key[6..].clone() }
+        if (uri.is_empty() && !prefix.is_empty()) || prefix == "xmlns" || (prefix == "xml") != (uri == "http://www.w3.org/XML/1998/namespace") { fail broken() }
+        r.scopes.push(XmlScope { prefix, space: r.page.space_of(uri), depth })
+    }
+    for i in first..r.page.attrs.len() {
+        let a = r.page.attrs[i]
+        let key = r.page.text[a.name.to_u64()..a.name_to.to_u64()].clone()
+        let space = if key.starts_with("xmlns") && (key.len() == 5 || key.byte(5) == ':') { 0 } else { r.space_at(a.name.to_u64(), a.name_to.to_u64(), true)? }
+        r.page.attrs[i].space = space
+        // Повтор — это одно имя или разные префиксы одного адреса.
+        for k in first..i {
+            let b = r.page.attrs[k]
+            let other = r.page.text[b.name.to_u64()..b.name_to.to_u64()].clone()
+            if other == key || (space != 0 && b.space == space && local_name(other) == local_name(key)) { fail broken() }
+        }
+    }
+    let space = r.space_at(name.0, name.1, false)?
+    let id = r.add(HtmlNode { kind: NODE_ELEMENT, tag: .Other, parent: 0, from: name.0.to_u32(), to: name.1.to_u32(), attrs: first.to_u32(), attr_count: (r.page.attrs.len() - first).to_u32(), space, close: r.at.to_u32() })
+    r.rooted = true
+    r.open.push(id)
+    if closed { r.leave() }
+}
+
+fn local_name(name: str) -> str { if find_at(name, ":", 0) is .Some(at) { name[at + 1..].clone() } else { name.clone() } }
+
+priv fn XmlReader.leave(mut r: XmlReader) {
+    let id = r.open.try_pop() ?? return
+    r.page.nodes[id.to_u64()].close = r.at.to_u32()
+    while r.scopes.len() > 0 && r.scopes[r.scopes.len() - 1].depth > r.open.len() { let _ = r.scopes.try_pop() }
+}
+
+priv fn XmlReader.close(mut r: XmlReader) fails { XmlBad } {
+    r.at += 2
+    let name = r.name()?
+    let _ = r.space()
+    if !r.looking(">") || r.open.len() == 0 { fail broken() }
+    r.at += 1
+    let node = r.page.nodes[r.open[r.open.len() - 1].to_u64()]
+    if r.page.text[node.from.to_u64()..node.to.to_u64()] != r.page.text[name.0..name.1] { fail broken() }
+    r.leave()
+}

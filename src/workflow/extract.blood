@@ -1,0 +1,135 @@
+/// Извлечение значений из ответа: регулярное выражение RE2 по байтам и необязательные выходы.
+namespace loadgen
+
+/// Пределы селектора `regex`, номера группы и значения `default`.
+const REGEX_SELECTOR_CHARS: u64 = 1024
+const REGEX_GROUP_MAX: u64 = 99
+const DEFAULT_MAX_BYTES: u64 = 4096
+const REGEX_FLAGS: str = "ism"
+
+/// Поиск первого совпадения: `probe` — быстрый автомат, что есть ли оно и где; `groups` — границы групп от этого места.
+pub struct TextRegex { probe: regex.Matcher, groups: regex.Pike, group: u64, take: RegexTake = .Group }
+
+/// Что берётся от совпадения: одна группа, объект со всеми или текст по образцу `$1-$name`.
+pub enum RegexTake { Group, All { names: Vec<str> }, Template { parts: Vec<(str, Option<u64>)> } }
+
+/// Выход шага. `optional` — его может не быть, `fallback` — чем его заменить, если значения нет.
+pub struct StepOutput { pub name: str, pub value: Expr, pub optional: bool = false, pub fallback: Option<Val> = .None, pub transform: Vec<Transform> = [], pub page: Option<PageOutput> = .None }
+
+/// Значения не нашлось, а шаг это допускает; `defaulted` — взято `default`.
+@derive(Eq, std.Show)
+pub struct OutputMiss { pub output: str, pub defaulted: bool }
+
+priv fn bad_regex(at_where: str, text: str) -> BadPlan { BadPlan { detail: "${regex_error(at_where, text)}${if re2_trouble(text) is .Some(n) { " (near character $n)" } else { "" }}" } }
+
+/// Селектор `{type: regex, selector, group?, flags?}`.
+pub fn TextRegex.of(v: Val, at_where: str) -> TextRegex fails { BadPlan } {
+    let text = field_str(v, "selector")
+    let flags = field_str(v, "flags")
+    if char_count(text) > REGEX_SELECTOR_CHARS { fail BadPlan { detail: "$at_where: a regex selector takes at most $REGEX_SELECTOR_CHARS characters" } }
+    for i in 0..flags.len() {
+        if !one_of(flags.byte(i), REGEX_FLAGS) || (i > 0 && flags[0..i].contains(flags[i..i + 1])) { fail BadPlan { detail: "$at_where: regex flags are a set of i, s and m" } }
+    }
+    let r = re2_groups(if flags.is_empty() { text } else { "(?$flags:$text)" }) ?? fail bad_regex(at_where, text)
+    let group: u64 = if r.names.len() > 1 { 1 } else { 0 }
+    if v.field("group") is .Some(g) {
+        let found: Option<u64> = if g.as_str() is .Some(name) {
+            find_name(r.names, name)
+        } else if g.as_num() is .Some(n) && n >= 0.0 && n <= REGEX_GROUP_MAX.to_f64() && n == std.f64.floor(n) { .Some(n.to_u64()) } else { .None }
+        group = found ?? fail BadPlan { detail: "$at_where: the regex has no group ${g.json()}" }
+        if group >= r.names.len() || (g is .Str { .. } && group == 0) { fail BadPlan { detail: "$at_where: the regex has no group ${g.json()}" } }
+    }
+    let take: RegexTake = .Group
+    if v.field("groups") is .Some(g) {
+        if g.as_str() != .Some("object") || r.names.len() < 2 { fail BadPlan { detail: "$at_where: groups is \"object\", for a regex that has groups" } }
+        take = .All { names: r.names.clone() }
+    }
+    if v.field("template") is .Some(t) {
+        let put = t.as_str() ?? fail BadPlan { detail: "$at_where: template is a text" }
+        if char_count(put) > REGEX_SELECTOR_CHARS { fail BadPlan { detail: "$at_where: a template takes at most $REGEX_SELECTOR_CHARS characters" } }
+        take = .Template { parts: replacement_of(put, r.names, at_where, "template")? }
+    }
+    let asked: u64 = 0
+    for name in ["group", "groups", "template"] { if v.field(name) is .Some(_) { asked += 1 } }
+    if asked > 1 { fail BadPlan { detail: "$at_where: group, groups and template exclude one another" } }
+    TextRegex { take: move take, probe: re2_compile(if flags.is_empty() { text } else { "(?$flags:$text)" }) ?? fail bad_regex(at_where, text), groups: r.pike, group }
+}
+
+pub fn find_name(names: Vec<str>, name: str) -> Option<u64> { for i in 1..names.len() { if names[i] == name { return .Some(i) } }; .None }
+
+/// Группа первого совпадения; `None` — совпадения нет или группа в него не вошла.
+/// Байты не в UTF-8 читаются, как в Go, знаками замены.
+pub fn TextRegex.find(r: TextRegex, t: [u8]) -> Option<str> {
+    if std.bytes.is_valid_utf8(t) { return r.find_text(t) }
+    let text = std.text.from_utf8_lossy(t)
+    r.find_text(std.bytes.of_str(text))
+}
+
+priv fn TextRegex.find_text(r: TextRegex, t: [u8]) -> Option<str> {
+    let at = regex.find_bytes(r.probe, t) ?? return .None
+    if r.group == 0 { return .Some(std.text.from_utf8_lossy(t[at.lo..at.hi])) }
+    let work = r.groups.work()
+    let found = regex.captures_bytes(r.groups, mut work, t, at.lo) ?? return .None
+    let g = found.get(r.group) ?? return .None
+    .Some(std.text.from_utf8_lossy(t[g.lo..g.hi]))
+}
+
+/// Взятое от совпадения, которое начинается в `lo`; `None` — группа, нужная образцу, в него не вошла.
+fn TextRegex.taken(r: TextRegex, t: [u8], lo: u64) -> Option<Val> {
+    let work = r.groups.work()
+    let found = regex.captures_bytes(r.groups, mut work, t, lo) ?? return .None
+    match r.take {
+        .Group => {
+            let g = found.get(r.group) ?? return .None
+            .Some(Val.str(std.text.from_utf8_lossy(t[g.lo..g.hi])))
+        }
+        .All { names } => {
+            let out = Obj.new()
+            for i in 1..names.len() {
+                let v = if found.get(i) is .Some(g) { Val.str(std.text.from_utf8_lossy(t[g.lo..g.hi])) } else { Val.Null }
+                if !names[i].is_empty() { out.set(names[i], v.clone()) }
+                out.set("$i", move v)
+            }
+            .Some(Val.object(move out))
+        }
+        .Template { parts } => {
+            let out = ""
+            for q in parts {
+                out.push(q.0)
+                if q.1 is .Some(i) {
+                    let g = found.get(i) ?? return .None
+                    out.push(std.text.from_utf8_lossy(t[g.lo..g.hi]))
+                }
+            }
+            .Some(Val.str(out))
+        }
+    }
+}
+
+/// Первое совпадение так, как просит селектор.
+pub fn TextRegex.first(r: TextRegex, text: str) -> Val { r.first_of(std.bytes.of_str(text)) }
+
+pub fn TextRegex.first_of(r: TextRegex, t: [u8]) -> Val {
+    if r.take is .Group { return if r.find(t) is .Some(v) { Val.str(v) } else { Val.Undefined } }
+    if !std.bytes.is_valid_utf8(t) { return r.first(std.text.from_utf8_lossy(t)) }
+    let at = regex.find_bytes(r.probe, t) ?? return Val.Undefined
+    r.taken(t, at.lo) ?? Val.Undefined
+}
+
+/// Поля `default` и `required` выхода; `value` — то, что под ними.
+pub fn output_rules(raw: Val, at_where: str) -> (bool, Option<Val>) fails { BadPlan } {
+    if !(raw is .Obj { .. }) { return (false, .None) }
+    let fallback: Option<Val> = if raw.field("default") is .Some(d) { .Some(d.to_owned()) } else { .None }
+    let required: Option<bool> = if raw.field("required") is .Some(x) { if x is .Bool { value } { .Some(value) } else { fail BadPlan { detail: "$at_where: required is true or false" } } } else { .None }
+    if fallback is .Some(d) {
+        if required == .Some(true) { fail BadPlan { detail: "$at_where: an output with a default is never required" } }
+        if (d.byte_len() ?? 0) > DEFAULT_MAX_BYTES { fail BadPlan { detail: "$at_where: default takes at most $DEFAULT_MAX_BYTES bytes" } }
+    }
+    (required == .Some(false), fallback)
+}
+
+/// Что читает выход: `{context, type: value}` — это ссылка с полями выхода.
+pub fn output_source(raw: Val) -> Val {
+    if field_str(raw, "type") == "value" && raw.field("selector") is .None && raw.field("match") is .None && raw.field("operation") is .None { return if raw.field("context") is .Some(c) { c.to_owned() } else { Val.Undefined } }
+    raw.clone()
+}

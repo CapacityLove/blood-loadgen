@@ -1,0 +1,335 @@
+/// Хранилища прогона: очереди и карты, общие для сценариев одной машины. Владелец всех — главный поток: он кончает работу
+/// последним, поэтому счёт сходится всегда. Остальные потоки шлют ему письма. Здесь только автомат: письмо и время — ответы.
+namespace loadgen
+
+/// Все очереди и карты машины вместе.
+const STORES_MAX_BYTES: u64 = 67108864
+/// Сколько `onFull: wait` держит шаг, который кладёт.
+const STORE_FULL_WAIT: u64 = 5_000_000_000
+/// Потолок сна потоков, пока между ними ходят письма: сами письма цикл не будят.
+const STORE_POLL_MAX: u64 = 1_000_000
+
+@derive(Copy, Eq)
+pub enum StoreKind { Queue, Map }
+@derive(Copy, Eq)
+pub enum StoreFull { Oldest, Newest, Wait }
+
+/// `ttl` — нс, 0 — без срока.
+pub struct StoreSpec { pub name: str, pub kind: StoreKind, pub capacity: u64, pub full: StoreFull, pub ttl: u64 }
+
+/// Просьба шага или входа; значения — текстом JSON.
+pub enum StoreAsk {
+    Put { key: str, value: str }
+    Add { key: str, by: f64 }
+    Delete { key: str }
+    /// `keep` — посмотреть, не забирая.
+    Take { wait: u64, keep: bool }
+    Get { key: str, wait: u64 }
+    Any
+    Size
+    /// Шаг отправил ключ доставки `store` в момент `began`.
+    Track { key: str, began: u64, stage: u64 }
+    /// Элемент некому было отдать: он возвращается в голову.
+    Back { value: str }
+}
+
+/// `ticket` 0 — ответа не ждут.
+pub struct StoreLetter { pub store: u64, pub shard: u64, pub ticket: u64, pub ask: StoreAsk }
+
+pub enum StoreGot {
+    /// `taken` — элемент забран из очереди: если он не нужен, его надо вернуть.
+    Value { value: str, taken: bool }
+    Empty
+    Done
+    /// Отправленное не дошло: почему.
+    Refused { why: str }
+}
+
+pub struct StoreReply { pub store: u64, pub shard: u64, pub ticket: u64, pub got: StoreGot }
+
+/// Кто ждёт элемента или ключа. `key` пуст у очереди.
+priv struct StoreWaiter { shard: u64, ticket: u64, since: u64, until: u64, key: str, keep: bool }
+/// Чей элемент ждёт места.
+priv struct StorePutter { shard: u64, ticket: u64, since: u64, until: u64, value: str }
+/// `until` 0 — без срока.
+priv struct StoreCell { value: str, until: u64, seq: u64 }
+
+pub struct StoreCount {
+    pub put: u64 = 0, pub seeded: u64 = 0, pub taken: u64 = 0, pub returned: u64 = 0, pub dropped: u64 = 0, pub max: u64 = 0,
+    pub hits: u64 = 0, pub misses: u64 = 0, pub waited_out: u64 = 0,
+    /// Больше всего ждущих разом.
+    pub waiting: u64 = 0,
+    pub wait: Histogram = Histogram {},
+}
+
+priv struct Store {
+    spec: StoreSpec,
+    items: std.VecDeque<str>,
+    cells: Map<str, StoreCell>,
+    waiters: std.VecDeque<StoreWaiter>,
+    putters: std.VecDeque<StorePutter>,
+    n: StoreCount = StoreCount {},
+}
+
+pub struct Stores {
+    priv list: Vec<Store>,
+    priv bytes: u64 = 0,
+    priv seq: u64 = 0,
+    /// Ближайший срок ждущих; нет — никто не ждёт.
+    priv due: Option<u64> = .None,
+    priv closed: bool = false,
+    priv out: Vec<StoreReply> = [],
+    priv rng: Pcg,
+    /// Книги доставок: почта у них общая с хранилищами.
+    pub books: Vec<DeliveryBook> = [],
+}
+
+pub fn Stores.new(specs: Vec<StoreSpec>, seed: u64) -> Stores {
+    let list: Vec<Store> = []
+    for s in specs { list.push(Store { spec: s.clone(), items: std.VecDeque.new(), cells: Map.new(), waiters: std.VecDeque.new(), putters: std.VecDeque.new() }) }
+    Stores { list: move list, rng: Pcg.new(seed, 0x9e37_79b9_7f4a_7c15) }
+}
+
+fn Stores.replies(mut s: Stores) -> Vec<StoreReply> { std.mem.take(mut s.out) }
+fn Stores.next_due(s: Stores) -> Option<u64> {
+    let at = s.due
+    for b in s.books { if b.next_due() is .Some(t) && !(at is .Some(x) && x <= t) { at = .Some(t) } }
+    at
+}
+
+/// Ответы книг ждущим шагам — в общую почту.
+priv fn Stores.settle_books(mut s: Stores) {
+    for i in 0..s.books.len() {
+        for x in s.books[i].take_news() { s.answer(i, x.shard, x.ticket, if x.why == "" { .Done } else { .Refused { why: x.why.clone() } }) }
+    }
+}
+
+/// Получатель доставки `at` принял ключ.
+fn Stores.arrived(mut s: Stores, at: u64, key: str, now: u64) {
+    s.books[at].arrived(key, now)
+    s.settle_books()
+}
+
+/// Сколько отправленного ещё в пути.
+fn Stores.in_transit(s: Stores) -> u64 { s.books.fold(0) { n, b => n + b.waiting() } }
+
+/// Посев: место в нём не ждёт, лишнее по правилу полного хранилища.
+pub fn Stores.seed(mut s: Stores, at: u64, key: str, value: str, now: u64) {
+    s.list[at].n.seeded += 1
+    s.lay(at, 0, 0, key, value.clone(), now)
+}
+
+pub fn Stores.handle(mut s: Stores, move l: StoreLetter, now: u64) {
+    let at = l.store
+    match move l.ask {
+        .Put { key, value } => {
+            s.list[at].n.put += 1
+            s.lay(at, l.shard, l.ticket, key, move value, now)
+        }
+        .Delete { key } => {
+            if s.list[at].cells.remove(key) is .Some(old) { s.bytes -= key.len() + old.value.len() }
+            s.answer(at, l.shard, l.ticket, .Done)
+        }
+        .Add { key, by } => {
+            s.expire_key(at, key, now)
+            let was = if s.list[at].cells.get_view_str(key) is .Some(c) { std.num.parse_f64(c.value) catch { _ => 0.0 } } else { 0.0 }
+            let sum = js_number(was + by)
+            s.list[at].n.put += 1
+            s.lay(at, 0, 0, key, sum.clone(), now)
+            s.answer(at, l.shard, l.ticket, .Value { value: move sum, taken: false })
+        }
+        .Take { wait, keep } => {
+            if s.list[at].items.len() > 0 {
+                s.serve(at, StoreWaiter { shard: l.shard, ticket: l.ticket, since: now, until: now, key: "", keep }, now)
+                return
+            }
+            s.wait_or_empty(at, l.shard, l.ticket, wait, "", keep, now)
+        }
+        .Get { key, wait } => {
+            s.expire_key(at, key, now)
+            if s.list[at].cells.get_view_str(key) is .Some(c) {
+                let value = c.value.clone()
+                s.list[at].n.hits += 1
+                s.answer(at, l.shard, l.ticket, .Value { value: move value, taken: false })
+                return
+            }
+            s.wait_or_empty(at, l.shard, l.ticket, wait, key, true, now)
+        }
+        .Any => {
+            let keys = s.list[at].cells.keys()
+            for k in keys { s.expire_key(at, k, now) }
+            keys = s.list[at].cells.keys()
+            if keys.len() == 0 { s.list[at].n.misses += 1; s.answer(at, l.shard, l.ticket, .Empty); return }
+            let k = keys[(s.rng.float64() * keys.len().to_f64()).to_u64()].clone()
+            let value = if s.list[at].cells.get_view_str(k) is .Some(c) { c.value.clone() } else { "null" }
+            s.list[at].n.hits += 1
+            s.answer(at, l.shard, l.ticket, .Value { value: move value, taken: false })
+        }
+        .Size => {
+            for k in s.list[at].cells.keys() { s.expire_key(at, k, now) }
+            let n = if s.list[at].spec.kind == .Map { s.list[at].cells.len() } else { s.list[at].items.len() }
+            s.answer(at, l.shard, l.ticket, .Value { value: "$n", taken: false })
+        }
+        .Track { key, began, stage } => {
+            s.books[at].sent(key, began, stage, l.shard, l.ticket, now)
+            s.settle_books()
+        }
+        .Back { value } => {
+            s.list[at].n.taken -= 1
+            s.list[at].n.returned += 1
+            s.bytes += value.len()
+            s.list[at].items.push_front(move value)
+            s.feed(at, now)
+        }
+    }
+}
+
+/// Кладёт значение: ждущему, на свободное место или по правилу полного хранилища.
+priv fn Stores.lay(mut s: Stores, at: u64, shard: u64, ticket: u64, key: str, move value: str, now: u64) {
+    let size = key.len() + value.len()
+    let kind = s.list[at].spec.kind
+    if kind == .Map {
+        if s.list[at].cells.remove(key) is .Some(old) { s.bytes -= key.len() + old.value.len() }
+        else if s.list[at].cells.len() >= s.list[at].spec.capacity { s.evict(at) }
+        if s.bytes + size > STORES_MAX_BYTES { s.list[at].n.dropped += 1; s.answer(at, shard, ticket, .Done); return }
+        s.bytes += size
+        s.seq += 1
+        let until = if s.list[at].spec.ttl > 0 { now + s.list[at].spec.ttl } else { 0 }
+        s.list[at].cells.insert(key.clone(), StoreCell { value: move value, until, seq: s.seq })
+        s.list[at].n.max = std.num.max(s.list[at].n.max, s.list[at].cells.len())
+        s.answer(at, shard, ticket, .Done)
+        s.feed(at, now)
+        return
+    }
+    while s.is_full(at, size) && s.list[at].spec.full == .Oldest && s.list[at].items.pop_front() is .Some(old) {
+        s.bytes -= old.len()
+        s.list[at].n.dropped += 1
+    }
+    if s.is_full(at, size) {
+        if s.list[at].spec.full != .Wait || s.closed || ticket == 0 { s.list[at].n.dropped += 1; s.answer(at, shard, ticket, .Done); return }
+        s.list[at].putters.push_back(StorePutter { shard, ticket, since: now, until: now + STORE_FULL_WAIT, value: move value })
+        s.wake_at(now + STORE_FULL_WAIT)
+        return
+    }
+    s.bytes += size
+    s.list[at].items.push_back(move value)
+    s.answer(at, shard, ticket, .Done)
+    s.feed(at, now)
+    s.list[at].n.max = std.num.max(s.list[at].n.max, s.list[at].items.len())
+}
+
+priv fn Stores.is_full(s: Stores, at: u64, size: u64) -> bool { s.list[at].items.len() >= s.list[at].spec.capacity || s.bytes + size > STORES_MAX_BYTES }
+
+/// Вытесняет ключ, записанный раньше всех.
+priv fn Stores.evict(mut s: Stores, at: u64) {
+    let first = std.u64.MAX
+    let key = ""
+    for k in s.list[at].cells.keys() { if s.list[at].cells.get_view_str(k) is .Some(c) && c.seq < first { first = c.seq; key = k.clone() } }
+    if s.list[at].cells.remove(key) is .Some(old) { s.bytes -= key.len() + old.value.len(); s.list[at].n.dropped += 1 }
+}
+
+priv fn Stores.expire_key(mut s: Stores, at: u64, key: str, now: u64) {
+    let over = s.list[at].cells.get_view_str(key) is .Some(c) && c.until > 0 && c.until <= now
+    if over && s.list[at].cells.remove(key) is .Some(old) { s.bytes -= key.len() + old.value.len() }
+}
+
+/// Раздаёт появившееся ждущим по очереди, затем пускает на свободное место тех, кто кладёт.
+priv fn Stores.feed(mut s: Stores, at: u64, now: u64) {
+    if s.list[at].spec.kind == .Map {
+        for _ in 0..s.list[at].waiters.len() {
+            let .Some(w) = s.list[at].waiters.pop_front() else { break }
+            if s.list[at].cells.get_view_str(w.key) is .Some(c) {
+                let value = c.value.clone()
+                s.list[at].n.hits += 1
+                s.list[at].n.wait.record_ns(now.saturating_sub(w.since))
+                s.answer(at, w.shard, w.ticket, .Value { value: move value, taken: false })
+            } else { s.list[at].waiters.push_back(move w) }
+        }
+        return
+    }
+    while s.list[at].items.len() > 0 && s.list[at].waiters.pop_front() is .Some(w) {
+        s.list[at].n.wait.record_ns(now.saturating_sub(w.since))
+        s.serve(at, w, now)
+    }
+}
+
+/// Отдаёт голову очереди; она не пуста.
+priv fn Stores.serve(mut s: Stores, at: u64, w: StoreWaiter, now: u64) {
+    if w.keep {
+        let .Some(value) = s.list[at].items.pop_front() else { return }
+        s.list[at].items.push_front(value.clone())
+        s.answer(at, w.shard, w.ticket, .Value { value: move value, taken: false })
+        return
+    }
+    let .Some(value) = s.list[at].items.pop_front() else { return }
+    s.bytes -= value.len()
+    s.list[at].n.taken += 1
+    s.answer(at, w.shard, w.ticket, .Value { value: move value, taken: true })
+    if s.list[at].putters.pop_front() is .Some(p) {
+        if s.is_full(at, p.value.len()) { s.list[at].putters.push_front(move p); return }
+        s.list[at].n.wait.record_ns(now.saturating_sub(p.since))
+        s.bytes += p.value.len()
+        s.list[at].items.push_back(p.value.clone())
+        s.answer(at, p.shard, p.ticket, .Done)
+    }
+}
+
+priv fn Stores.wait_or_empty(mut s: Stores, at: u64, shard: u64, ticket: u64, wait: u64, key: str, keep: bool, now: u64) {
+    if wait == 0 || s.closed {
+        s.list[at].n.waited_out += 1
+        if s.list[at].spec.kind == .Map { s.list[at].n.misses += 1 }
+        s.answer(at, shard, ticket, .Empty)
+        return
+    }
+    s.list[at].waiters.push_back(StoreWaiter { shard, ticket, since: now, until: now + wait, key: key.clone(), keep })
+    s.list[at].n.waiting = std.num.max(s.list[at].n.waiting, s.list[at].waiters.len())
+    s.wake_at(now + wait)
+}
+
+priv fn Stores.wake_at(mut s: Stores, at: u64) { if !(s.due is .Some(d) && d <= at) { s.due = .Some(at) } }
+priv fn Stores.answer(mut s: Stores, at: u64, shard: u64, ticket: u64, move got: StoreGot) { if ticket > 0 { s.out.push(StoreReply { store: at, shard, ticket, got: move got }) } }
+
+/// Сроки вышли: ждущим — «пусто», а чужой элемент так и не лёг.
+pub fn Stores.tick(mut s: Stores, now: u64) {
+    if s.books.len() > 0 {
+        for b in mut s.books { b.tick(now) }
+        s.settle_books()
+    }
+    if !(s.due is .Some(d) && d <= now) { return }
+    s.due = .None
+    for at in 0..s.list.len() {
+        for _ in 0..s.list[at].waiters.len() {
+            let .Some(w) = s.list[at].waiters.pop_front() else { break }
+            if w.until > now && !s.closed { s.wake_at(w.until); s.list[at].waiters.push_back(move w); continue }
+            s.list[at].n.waited_out += 1
+            if s.list[at].spec.kind == .Map { s.list[at].n.misses += 1 }
+            s.list[at].n.wait.record_ns(now.saturating_sub(w.since))
+            s.answer(at, w.shard, w.ticket, .Empty)
+        }
+        for _ in 0..s.list[at].putters.len() {
+            let .Some(p) = s.list[at].putters.pop_front() else { break }
+            if p.until > now && !s.closed { s.wake_at(p.until); s.list[at].putters.push_back(move p); continue }
+            s.list[at].n.dropped += 1
+            s.list[at].n.wait.record_ns(now.saturating_sub(p.since))
+            s.answer(at, p.shard, p.ticket, .Done)
+        }
+    }
+}
+
+/// Прогон остановлен: ждать больше нечего.
+pub fn Stores.close(mut s: Stores, now: u64) {
+    if s.closed { return }
+    s.closed = true
+    s.due = .Some(now)
+    s.tick(now)
+}
+
+/// Строки сводки.
+pub fn Stores.rows(s: Stores) -> Vec<StoreUse> {
+    s.list.map { x =>
+        let map = x.spec.kind == .Map
+        StoreUse { name: x.spec.name.clone(), kind: if map { "map" } else { "queue" }, left: if map { x.cells.len() } else { x.items.len() }, n: x.n.clone() }
+    }
+}
+
+pub struct StoreUse { pub name: str, pub kind: str, pub left: u64, pub n: StoreCount }

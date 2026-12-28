@@ -1,0 +1,110 @@
+/// Куда на самом деле идёт соединение: подмены адреса (`hosts`) и TLS цели. Имя, `Host` и проверка сертификата остаются прежними.
+namespace loadgen
+
+pub const HOST_RULES_MAX: u64 = 32
+pub const HOST_ADDRESSES_MAX: u64 = 8
+
+/// Подмена: `match` — `имя`, `имя:порт`, `*.имя` или `*.имя:порт`.
+pub struct HostRule { pub host: str, pub port: Option<u16>, pub mask: bool, pub text: str, pub to: Vec<HostTarget> }
+/// Куда идти: адрес или имя для DNS; без порта — порт запроса.
+pub struct HostTarget { pub ip: Option<std.sys.IpAddr>, pub name: str, pub port: Option<u16> }
+
+/// Точное имя с портом сильнее имени, имя сильнее маски; маска — один уровень.
+pub fn find_route(rules: Vec<HostRule>, host: str, port: u16) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rank: u64 = 0
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.port is .Some(p) && p != port { continue }
+        let fits = if r.mask { find_at(host, ".", 0) is .Some(dot) && dot > 0 && host[dot + 1..host.len()] == r.host } else { r.host == host }
+        if !fits { continue }
+        let own: u64 = 1 + (if r.mask { 0u64 } else { 2u64 }) + (if r.port is .Some(_) { 1u64 } else { 0u64 })
+        if own > rank { rank = own; best = .Some(i) }
+    }
+    best
+}
+
+pub const CA_CERTIFICATES_MAX: u64 = 16
+pub const CA_BYTES_MAX: u64 = 65_536
+
+/// TLS одной цели: чужое имя сервера или его отсутствие в ClientHello, свои корни, сертификат клиента.
+@derive(std.Eq)
+pub struct TargetTls {
+    pub host: str, pub port: u16, pub server_name: str = "", pub hide_name: bool = false,
+    /// Корни в PEM: к системным, а при `ca_only` — вместо них.
+    pub ca: Vec<str> = [], pub ca_only: bool = false,
+    /// Цепочка в PEM; `key` и `password` в плане — имена секретов, у движка — значения.
+    pub cert: str = "", pub key: str = "", pub password: str = "",
+}
+
+/// Готовые к рукопожатию корни и сертификат цели; номер тот же, что в `Net.target_tls`.
+pub linear struct TlsProfile { pub roots: Option<std.sync.Shared<vtls.TrustStore>>, pub identity: Option<vtls.ClientIdentity> }
+
+/// Корни цели поверх общих.
+pub fn TargetTls.trust(t: TargetTls, common: vtls.TrustStore) -> Option<vtls.TrustStore> fails { BadPlan } {
+    if t.ca.len() == 0 && !t.ca_only { return .None }
+    let out = if t.ca_only { vtls.TrustStore.new() } else { common.clone() }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for text in t.ca {
+        bytes += text.len()
+        for der in vtls.cfg_chain_pem(std.bytes.of_str(text)) catch { _ => fail BadPlan { detail: "tls.ca: not a PEM certificate" } } {
+            count += 1
+            out.insert_der(der.view_of()) catch { _ => fail BadPlan { detail: "tls.ca: certificate $count cannot be a root" } }
+        }
+    }
+    if count == 0 || count > CA_CERTIFICATES_MAX || bytes > CA_BYTES_MAX { fail BadPlan { detail: "tls.ca: 1 to $CA_CERTIFICATES_MAX certificates, at most ${CA_BYTES_MAX / 1024} KiB of PEM" } }
+    .Some(out)
+}
+
+/// Сертификат клиента: пара сверена, срок проверен. Причина отказа называет поле, но не ключ.
+pub fn TargetTls.client(t: TargetTls, wall_s: i64) -> Option<vtls.ClientIdentity> fails { BadPlan } {
+    if t.cert.is_empty() { return .None }
+    let id = client_identity(std.bytes.of_str(t.cert), std.bytes.of_str(t.key), std.bytes.of_str(t.password)) catch { why => fail BadPlan { detail: "tls.client: ${why.detail}" } }
+    if identity_stale(id, wall_s) is .Some(why) { fail BadPlan { detail: "tls.client: $why" } }
+    .Some(id)
+}
+
+/// Пара PEM клиента; ключ PKCS#8, PKCS#1 или SEC1, под паролем — PKCS#8.
+pub fn client_identity(cert: [u8], key: [u8], password: [u8]) -> vtls.ClientIdentity fails { BadPlan } {
+    if !vtls.key_is_locked(key) { return vtls.ClientIdentity.from_pem(cert, key) catch { e => fail BadPlan { detail: identity_fault(e) } } }
+    if password.len == 0 { fail BadPlan { detail: "the key is encrypted and there is no password" } }
+    let plain = vtls.unlock_key_pem(key, password) catch { e => fail BadPlan { detail: match e {
+        .WrongPassword => "the password does not open the key"
+        .Unsupported => "the key is encrypted in a way the engine does not read: `openssl pkcs8 -topk8 -v2 aes-256-cbc -in key.pem -out new.pem` rewrites it"
+        .BadPem => "the key is not PEM"
+    } } }
+    defer plain.zeroize()
+    vtls.ClientIdentity.from_pem(cert, plain.view_of()) catch { e => fail BadPlan { detail: identity_fault(e) } }
+}
+
+fn identity_fault(e: vtls.ServerConfigError) -> str {
+    match e {
+        .KeyMismatch => "the key does not belong to the certificate"
+        .EncryptedKey => "the key is encrypted in the old PEM form: `openssl pkcs8 -topk8 -in key.pem -out new.pem` rewrites it"
+        .UnsupportedKey => "the key type is not supported: use RSA or ECDSA"
+        .BadChain { depth, .. } => "certificate ${depth + 1} of the chain does not fit: the client certificate comes first, then its issuers in order"
+        .ChainTooLarge => "the certificate chain is too large"
+        _ => "not a valid PEM certificate and key pair"
+    }
+}
+
+/// Срок сертификата клиента вышел или ещё не начался.
+pub fn identity_stale(id: vtls.ClientIdentity, wall_s: i64) -> Option<str> {
+    let .Ok(leaf) = (try vtls.Cert.parse(id.chain[0].view_of())) else { return .None }
+    if wall_s > leaf.not_after { return .Some("the certificate has expired") }
+    if wall_s < leaf.not_before { return .Some("the certificate is not valid yet") }
+    .None
+}
+
+/// `httpVersion` цели.
+@derive(Copy, std.Eq, std.Show)
+pub enum HttpVersion { Auto, One, Two }
+
+/// Версия HTTP одной цели; адреса без строки говорят, как шаг, который их позвал.
+pub struct TargetVersion { pub host: str, pub port: u16, pub version: HttpVersion }
+
+pub fn HostTarget.text(t: HostTarget) -> str {
+    let host = if t.ip is .Some(ip) { if ip is std.sys.IpAddr.V6(_) { "[$ip]" } else { "$ip" } } else { t.name.clone() }
+    if t.port is .Some(p) { "$host:$p" } else { host }
+}

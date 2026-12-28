@@ -1,0 +1,94 @@
+/// Случайность и логарифмы ровно как в Go: от их последнего бита зависят моменты пуассоновских тиков, поэтому
+/// `std.f64.ln` и `std.f64.expm1` (точнее, но другие) здесь не годятся.
+namespace loadgen
+
+/// `math/rand/v2.PCG` (PCG-DXSM, 128 бит состояния).
+@derive(Copy)
+pub struct Pcg {
+    priv hi: u64,
+    priv lo: u64,
+}
+
+pub fn Pcg.new(seed1: u64, seed2: u64) -> Pcg { Pcg { hi: seed1, lo: seed2 } }
+
+@overflow(wrap)
+pub fn Pcg.next_u64(mut p: Pcg) -> u64 {
+    let mul_lo: u64 = 4865540595714422341
+    let (lo, carry) = std.u64.carrying_add(p.lo * mul_lo, 1442695040888963407, false)
+    let hi = std.u64.mul_hi(p.lo, mul_lo) + p.hi * mul_lo + p.lo * 2549297995355413924 + 6364136223846793005 + (if carry { 1 } else { 0 })
+    p.lo = lo
+    p.hi = hi
+    hi = (hi ^ (hi >> 32)) * 0xda94_2042_e4dd_58b5
+    (hi ^ (hi >> 48)) * (lo | 1)
+}
+
+/// `rand.Float64`: [0, 1).
+pub fn Pcg.float64(mut p: Pcg) -> f64 { (p.next_u64() & 0x1f_ffff_ffff_ffff).to_f64() / 9007199254740992.0 }
+
+/// Засев из строк: FNV-1a 64 с нулевым байтом после каждой (`schedule.Seed`).
+pub fn schedule_seed(parts: Vec<str>) -> u64 {
+    let h = SEED_START
+    for s in parts { h = seed_part(h, s) }
+    h
+}
+
+/// То же по частям: сид итерации считают на каждый старт, и список строк ради него не собирают.
+pub const SEED_START: u64 = 0xcbf2_9ce4_8422_2325
+
+@overflow(wrap)
+pub fn seed_part(h: u64, s: str) -> u64 {
+    let h = h
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 0x100_0000_01b3 }
+    h * 0x100_0000_01b3
+}
+
+const LN2_HIGH: f64 = 6.93147180369123816490e-01
+const LN2_LOW: f64 = 1.90821492927058770002e-10
+
+/// `math.Log` нормального положительного числа.
+pub fn go_ln(x: f64) -> f64 {
+    let bits = x.to_bits()
+    let k = ((bits >> 52) & 0x7ff).to_i64() - 1022
+    let m = std.f64.from_bits((bits & 0xf_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000)
+    if m < 7.07106781186547524401e-01 {
+        k -= 1
+        m *= 2.0
+    }
+    let f = m - 1.0
+    let s = f / (2.0 + f)
+    let s2 = s * s
+    let s4 = s2 * s2
+    let t1 = s2 * (6.666666666666735130e-01 + s4 * (2.857142874366239149e-01 + s4 * (1.818357216161805012e-01 + s4 * 1.479819860511658591e-01)))
+    let t2 = s4 * (3.999999999940941908e-01 + s4 * (2.222219843214978396e-01 + s4 * 1.531383769920937332e-01))
+    let hfsq = 0.5 * f * f
+    let kf = k.to_f64()
+    kf * LN2_HIGH - ((hfsq - (s * (hfsq + (t1 + t2)) + kf * LN2_LOW)) - f)
+}
+
+/// `math.Expm1` для `x <= 0`: других аргументов у расписания нет.
+@overflow(wrap)
+pub fn go_expm1(x: f64) -> f64 requires x <= 0.0 {
+    if x <= -3.88162421113569373274e+01 { return -1.0 }
+    if x > -5.551115123125783e-17 { return x }
+    let k: i64 = 0
+    let r = x
+    let c = 0.0
+    if x < -3.46573590279972654709e-01 {
+        k = if x > -1.03972077083991796413e+00 { -1 } else { (1.44269504088896338700e+00 * x - 0.5).to_i64() }
+        let hi = x - k.to_f64() * LN2_HIGH
+        let lo = k.to_f64() * LN2_LOW
+        r = hi - lo
+        c = (hi - r) - lo
+    }
+    let hfx = 0.5 * r
+    let hxs = r * hfx
+    let r1 = 1.0 + hxs * (-3.33333333333331316428e-02 + hxs * (1.58730158725481460165e-03 + hxs * (-7.93650757867487942473e-05 +
+        hxs * (4.00821782732936239552e-06 + hxs * -2.01099218183624371326e-07))))
+    let t = 3.0 - r1 * hfx
+    let e = hxs * ((r1 - t) / (6.0 - r * t))
+    if k == 0 { return r - (r * e - hxs) }
+    e = (r * (e - c) - c) - hxs
+    if k == -1 { return 0.5 * (r - e) - 0.5 }
+    // Порядок числа уменьшается прямо в битах, как в оригинале.
+    std.f64.from_bits((1.0 - (e - r)).to_bits() + (k.to_u64() << 52)) - 1.0
+}

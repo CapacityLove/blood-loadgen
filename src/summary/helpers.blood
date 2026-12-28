@@ -1,0 +1,65 @@
+/// Помощники сценария в сводке: их запросов нет в итогах цели.
+namespace loadgen
+
+/// Занято больше такой доли мест — прогон упёрся в помощника.
+const HELPER_BUSY: f64 = 0.9
+/// Больше одной итерации из стольких сорвал помощник — нагрузка дошла не вся.
+const HELPER_FAILED_ONE_IN: u64 = 10
+
+struct HelperStat { requests: u64 = 0, failed: u64 = 0, took: Histogram = Histogram {}, wait: Histogram = Histogram {}, busy: u64 = 0, room: u64 = 0 }
+
+priv fn Collector.helper(mut c: Collector, h: u64) { while c.helpers.len() <= h { c.helpers.push(HelperStat {}) } }
+
+pub fn Collector.record_helper(mut c: Collector, h: u64, failed: bool, took: u64) {
+    c.helper(h)
+    c.helpers[h].requests += 1
+    if failed { c.helpers[h].failed += 1 }
+    c.helpers[h].took.record_ns(took)
+}
+
+pub fn Collector.record_helper_wait(mut c: Collector, h: u64, wait: u64) { c.helper(h); c.helpers[h].wait.record_ns(wait) }
+
+/// `busy` и `room` — занятые и все места, умноженные на время.
+pub fn Collector.record_helper_time(mut c: Collector, h: u64, busy: u64, room: u64) {
+    c.helper(h)
+    c.helpers[h].busy += busy
+    c.helpers[h].room += room
+}
+
+fn Collector.merge_helpers(mut c: Collector, all: Vec<HelperStat>) {
+    for h in 0..all.len() {
+        c.helper(h)
+        c.helpers[h].requests += all[h].requests
+        c.helpers[h].failed += all[h].failed
+        c.helpers[h].took.merge(all[h].took)
+        c.helpers[h].wait.merge(all[h].wait)
+        c.helpers[h].busy += all[h].busy
+        c.helpers[h].room += all[h].room
+    }
+}
+
+priv fn HelperStat.share(h: HelperStat) -> f64 { if h.room == 0 { 0.0 } else { h.busy.to_f64() / h.room.to_f64() } }
+
+fn Collector.helper_rows(c: Collector, scale: i64) -> Vec<HelperRow> {
+    let out: Vec<HelperRow> = []
+    for i in 0..c.cfg.helpers.len() {
+        if i >= c.helpers.len() { out.push(HelperRow { name: c.cfg.helpers[i].clone() }); continue }
+        let h = c.helpers[i]
+        out.push(HelperRow {
+            name: c.cfg.helpers[i].clone(), requests: h.requests, failed: h.failed, busy_share: r3(h.share()),
+            latency_ms: if h.took.count > 0 { .Some(h.took.triple()) } else { .None }, latency_hist: h.took.encode(scale),
+            wait_ms: if h.wait.count > 0 { .Some(h.wait.triple()) } else { .None }, wait_hist: h.wait.encode(scale),
+        })
+    }
+    out
+}
+
+fn Collector.helper_warnings(c: Collector) -> Vec<RunWarning> {
+    let out: Vec<RunWarning> = []
+    for i in 0..c.helpers.len() { if c.helpers[i].share() > HELPER_BUSY { out.push(RunWarning { code: "helper_busy", workflow: c.cfg.helpers[i].clone(), count: .Some((c.helpers[i].share() * 100.0).to_u64()) }) } }
+    for i in 0..c.workflows.len() {
+        let lost = c.ends[i].ends.helper_failed ?? 0
+        if lost * HELPER_FAILED_ONE_IN > c.ends[i].ends.total() { out.push(RunWarning { code: "helper_failed", workflow: c.workflows[i].clone(), count: .Some(lost) }) }
+    }
+    out
+}

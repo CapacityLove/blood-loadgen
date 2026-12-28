@@ -1,0 +1,20 @@
+namespace loadgen
+
+fn found(html: str) -> Vec<str> {
+    let page = HtmlPage.parse(html) ?? return ["not parsed"]
+    [x.0.clone() for x in page.resources("https://shop.test/a/b?x=1")]
+}
+
+test "ресурсы страницы: теги, база, варианты и повторы" {
+    assert found("<img src=/1.png><img src='1.png'><img src='/1.png#z'><img src=''><img src='data:image/png;base64,AA'>") == ["https://shop.test/1.png", "https://shop.test/a/1.png"]
+    assert found("<base href='//cdn.test/v2/'><script src=app.js></script><link rel='icon stylesheet' href='\\\\x.test\\a.css?q=\\'>") == ["https://cdn.test/v2/app.js", "https://x.test/a.css?q=%5C"]
+    assert found("<script src=/m.js type=module></script><script src=/old.js nomodule></script><script src=/d.json type='application/json'></script><link rel=canonical href=/c><link rel=preload href=/f.woff2 as=font>") == ["https://shop.test/m.js", "https://shop.test/f.woff2"]
+    assert found("<img srcset=' /s.png 1x, /l.png 2x' src=/n.png><picture><source srcset='/p.avif 480w, /q.avif'><source srcset=/r.webp><img src=/t.png></picture><video><source src=/v.mp4><source src=/v.webm></video><object data=/o.svg><img src=/no.png></object>")
+        == ["https://shop.test/s.png", "https://shop.test/p.avif", "https://shop.test/v.mp4", "https://shop.test/o.svg"]
+    assert found("<template><img src=/t.png></template><noscript><img src=/n.png></noscript><iframe src=/f></iframe><a href=/a>a</a><video preload=none src=/v.mp4></video><picture><img src='/last one.png'></picture>") == ["https://shop.test/last%20one.png"]
+}
+
+test "ресурсы страницы: маска пути и хеш в имени" {
+    for (mask, path, want) in [("*.css", "/a/b.css", true), ("/static/*", "/static/x/y.js", true), ("/static/*", "/s/static/", false), ("/a", "/a/b", false), ("/a*b*c", "/a1b2b3c", true), ("/ab*bc", "/abc", false), ("*", "/", true)] { assert path_matches(mask, path) == want }
+    for (path, want) in [("/js/app.3f2a9c1b.js", "/js/app.*.js"), ("/index-BQxKfPdZ.css", "/index-*.css"), ("/lib/bootstrap5.min.js", "/lib/bootstrap5.min.js"), ("/MainPageView.js", "/MainPageView.js"), ("/3f2a9c1b/x.js", "/3f2a9c1b/x.js"), ("/", "/"), ("/лого.png", "/лого.png")] { assert hashless(path) == want }
+}

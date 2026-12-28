@@ -1,0 +1,106 @@
+/// Отказ облачного сервиса при статусе 200: часть пачки, ошибка функции Lambda, `<Error>` в ответе S3.
+namespace loadgen
+
+const PARTIAL_REASON: str = "partial_failure:"
+/// Больше разных чисел в счёте не бывает, дальше `partial_failure:many`.
+const PARTIAL_REASONS_MAX: u64 = 8
+const S3_ERROR_REASON: str = "s3_error:"
+const S3_CODE_CHARS: u64 = 64
+
+pub enum CloudRule {
+    /// Отвергнутые — список в этом поле; нет его — отвергнутых нет.
+    Listed { at: str },
+    /// Отвергнутые — число в этом поле.
+    Counted { at: str },
+    Sns { answer: XPathPick, failed: XPathPick },
+    Lambda,
+    S3 { code: XPathPick },
+}
+
+priv fn cloud_place(space: str, path: str) -> XPathPick fails { BadPlan } {
+    let v = Obj.new()
+    v.set("selector", Val.str(path))
+    v.set("parse", Val.str("xml"))
+    if space != "" { v.set("namespaces", Val.object(Obj { keys: ["e"], vals: [Val.str(space)] })) }
+    XPathPick.of(Val.object(v), "cloud")?
+}
+
+/// Правило операции. Ответ S3 читается у `copy` (запись без тела) и у начала и конца загрузки частями; у остальных ошибка — статус.
+pub fn cloud_rule(op: Operation) -> Option<CloudRule> fails { BadPlan } {
+    let sns = "http://sns.amazonaws.com/doc/2010-03-31/"
+    match op.cloud {
+        "sqs" => .Some(.Listed { at: "Failed" })
+        "kinesis" => .Some(.Counted { at: "FailedRecordCount" })
+        "eventbridge" => .Some(.Counted { at: "FailedEntryCount" })
+        "sns" => .Some(.Sns { answer: cloud_place(sns, "/e:PublishBatchResponse")?, failed: cloud_place(sns, "/e:PublishBatchResponse/e:PublishBatchResult/e:Failed/e:member")? })
+        "lambda" => .Some(.Lambda)
+        "s3" => if op.method == "POST" || op.method == "PUT" && op.body is .None { .Some(.S3 { code: cloud_place("", "/Error/Code")? }) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn CloudRule.reads(c: CloudRule) -> bool { !(c is .Lambda) }
+
+/// Причина провала; "" — успех. Слова сервиса в отчёт не идут: там бывают данные.
+pub fn StepAnswer.cloud(mut a: StepAnswer, rule: CloudRule) -> str {
+    match rule {
+        .Lambda => if header_value(a.header, "x-amz-function-error") is .Some(_) { "function_error" } else { "" }
+        .Listed { at } => {
+            a.parse()
+            if a.bad || a.doc.as_obj() is .None { return "cloud_answer" }
+            if a.doc.field(at) is .Some(v) && v.as_list() is .Some(items) { partial_reason(items.len()) } else { "" }
+        }
+        .Counted { at } => {
+            a.parse()
+            if !a.bad && a.doc.field(at) is .Some(v) && v.as_num() is .Some(n) && n >= 0.0 { partial_reason(n.to_u64()) } else { "cloud_answer" }
+        }
+        .Sns { answer, failed } => {
+            if a.too_long() { return "cloud_answer" }
+            let at = a.build_tree(true) catch { Fault { .. } => return "cloud_answer" }
+            if !soap_has(answer, a.page[at]) { return "cloud_answer" }
+            partial_reason((failed.values(a.page[at]) catch { Fault { .. } => return "cloud_answer" }).len())
+        }
+        .S3 { code } => {
+            // Пока объект собирается, хранилище держит соединение пробелами, бывает и до объявления XML.
+            let blank: u64 = 0
+            while blank < a.body.len() && a.body[blank] <= ' ' { blank += 1 }
+            if blank == a.body.len() { return "" }
+            if blank > 0 { a.body = std.slice.to_vec(a.body[blank..]) }
+            if a.too_long() { return "cloud_answer" }
+            let at = a.build_tree(true) catch { Fault { .. } => return "cloud_answer" }
+            let codes = code.values(a.page[at]) catch { Fault { .. } => return "cloud_answer" }
+            if codes.len() == 0 { return "" }
+            let text = codes[0].as_str() ?? ""
+            let plain = !text.is_empty() && text.len() <= S3_CODE_CHARS
+            for b in std.bytes.of_str(text) { plain = plain && (is_name_byte(b) || b == '.') }
+            if plain { "$S3_ERROR_REASON$text" } else { "s3_error" }
+        }
+    }
+}
+
+priv fn partial_reason(n: u64) -> str { if n == 0 { "" } else { "$PARTIAL_REASON$n" } }
+
+/// Один кусок на все порождённые тела: байты разные, но от прогона к прогону те же.
+const MADE_BLOCK: u64 = 1_048_576
+const MADE_BODY_MAX: f64 = 104_857_600.0
+fn made_block() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u64 = 0x9E3779B97F4A7C15
+    while out.len() < MADE_BLOCK {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        for k in 0..8u64 { out.push(((x >> (k * 8)) & 255).to_u8()) }
+    }
+    out
+}
+
+/// Тело из `size` байтов: куски того же блока, своей памяти у него нет.
+pub fn NetBody.push_made(mut b: NetBody, block: u64, size: u64) {
+    let left = size
+    while left > 0 {
+        let n = std.num.min(left, MADE_BLOCK)
+        b.push_file(block, n)
+        left -= n
+    }
+}

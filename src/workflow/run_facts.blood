@@ -1,0 +1,130 @@
+/// Сведения о прогоне `$run.*` и вход-счётчик.
+namespace loadgen
+
+/// Что известно до нагрузки: имя сценария и место машины.
+pub struct RunPlace { pub id: str = "", pub site: str = "local", pub machine: u64 = 0, pub machines: u64 = 1, pub search: bool = false }
+
+@derive(Copy, Eq)
+pub enum RunFact { StartedAt, StageId, StageIndex, Elapsed, Progress, Iteration }
+
+/// Что известно при начале итерации; `stage` — номер ступени.
+pub struct RunMoment { pub started: str = "", pub stage: str = "", pub index: Option<u64> = .None, pub elapsed_ms: u64 = 0, pub progress: f64 = 0.0 }
+
+/// `$run.*`, `$workflow.id` и `$step.id`; известное заранее становится литералом.
+fn run_reference(l: Layout, site: ExprSite, text: str) -> Option<Expr> fails { BadPlan } {
+    let known: Val = match text {
+        "$$run.id" => Val.str(l.place.id)
+        "$$run.name" => Val.str(l.scenario)
+        "$$run.region" => Val.str(l.place.site)
+        "$$run.machine" => Val.num(l.place.machine.to_f64())
+        "$$run.machines" => Val.num(l.place.machines.to_f64())
+        "$$workflow.id" => Val.str(l.workflow)
+        "$$step.id" => if site.step == "" { fail site.bad("$text: there is no step here") } else { Val.str(site.step) }
+        _ => Val.Undefined
+    }
+    if !known.is_undefined() { return .Some(.Literal { value: move known }) }
+    if text == "$$run.progress" && l.place.search { fail site.bad("$text is not defined in a capacity search") }
+    match text {
+        "$$run.started_at" => .Some(.Fact { fact: .StartedAt })
+        "$$run.stage.id" => .Some(.Fact { fact: .StageId })
+        "$$run.stage.index" => .Some(.Fact { fact: .StageIndex })
+        "$$run.elapsed_ms" => .Some(.Fact { fact: .Elapsed })
+        "$$run.progress" => .Some(.Fact { fact: .Progress })
+        "$$run.iteration" => .Some(.Fact { fact: .Iteration })
+        _ => if text.starts_with("$$run.") || text.starts_with("$$workflow.") || text.starts_with("$$step.") { fail site.bad("$text: no such value") } else { .None }
+    }
+}
+
+fn Flow.fact(f: Flow, x: RunFact) -> Val {
+    match x {
+        .StartedAt => Val.str(f.start.moment.started)
+        .StageId => Val.str(f.start.moment.stage)
+        .StageIndex => if f.start.moment.index is .Some(i) { Val.num(i.to_f64()) } else { Val.Null }
+        .Elapsed => Val.num(f.start.moment.elapsed_ms.to_f64())
+        .Progress => Val.num(f.start.moment.progress)
+        .Iteration => Val.num(f.start.iteration.to_f64())
+    }
+}
+
+const COUNTER_BOUND: f64 = 1_000_000_000_000_000.0
+
+@derive(Copy, Eq)
+pub enum CounterScope { Run, User, Iteration }
+@derive(Copy, Eq)
+pub enum CounterEnd { Stop, Wrap, Fail }
+
+/// Счётчик — формула от номера итерации: общего состояния нет. `size` — сколько значений до предела.
+@derive(Copy)
+pub struct CounterPlan { pub start: i64, pub step: i64, pub size: Option<u64>, pub pad: u64, pub scope: CounterScope, pub end: CounterEnd }
+
+fn CounterPlan.of(at_where: str, def: Val, no_user: bool) -> CounterPlan fails { BadPlan } {
+    let start = counter_num(at_where, def, "start")? ?? 0
+    let step = counter_num(at_where, def, "step")? ?? 1
+    if step == 0 { fail bad_rows(at_where, "step cannot be 0") }
+    let max = counter_num(at_where, def, "max")?
+    let size: Option<u64> = .None
+    if max is .Some(m) {
+        if step < 0 || m < start { fail bad_rows(at_where, "max needs a positive step and max >= start") }
+        size = .Some(((m - start) / step + 1).to_u64())
+    }
+    let scope: CounterScope = match field_str(def, "scope") {
+        "" | "run" => .Run, "user" => .User, "iteration" => .Iteration
+        x => fail bad_rows(at_where, "scope ${quoted(x)}")
+    }
+    if scope == .User && no_user { fail bad_rows(at_where, "scope user exists only in the closed model") }
+    let end: CounterEnd = match field_str(def, "onMax") {
+        "" | "fail" => .Fail, "stop" => .Stop, "wrap" => .Wrap
+        x => fail bad_rows(at_where, "onMax ${quoted(x)}")
+    }
+    if end == .Stop && scope != .Run { fail bad_rows(at_where, "onMax stop needs scope run") }
+    let pad = counter_num(at_where, def, "pad")? ?? 0
+    if pad < 0 || pad > 20 || (pad > 0 && (start < 0 || step < 0)) { fail bad_rows(at_where, "pad must be 1 to 20 and needs numbers from 0 up") }
+    CounterPlan { start, step, size, pad: pad.to_u64(), scope, end }
+}
+
+priv fn counter_num(at_where: str, def: Val, key: str) -> Option<i64> fails { BadPlan } {
+    let .Some(v) = def.field(key) else { return .None }
+    if v.as_num() is .Some(n) && n >= 0.0 - COUNTER_BOUND && n <= COUNTER_BOUND && std.f64.floor(n) == n { return .Some(n.to_i64()) }
+    fail bad_rows(at_where, "$key must be an integer within 10^15")
+}
+
+/// Сколько итераций хватает счётчику с `onMax: stop`.
+fn CounterPlan.quota(c: CounterPlan) -> Option<u64> { if c.end == .Stop { c.size } else { .None } }
+
+/// Значение счётчика; его предел виден в `expression_failures`.
+fn Flow.count_up(mut f: Flow, c: CounterPlan, wf: u64, slot: u64, name: str) -> Val fails { Fault } {
+    c.value(f.counter_turn(c, wf, slot)) ?? {
+        let _ = f.fn_fail("", "input:$name", "counter", "counter_exhausted")
+        fail Fault { kind: .Step, code: "counter_exhausted" }
+    }
+}
+
+/// `None` — предел пройден.
+fn CounterPlan.value(c: CounterPlan, turn: u64) -> Option<Val> {
+    let at = turn
+    if c.size is .Some(n) && turn >= n {
+        if c.end != .Wrap { return .None }
+        at = turn % n
+    }
+    let x = c.start.to_f64() + c.step.to_f64() * at.to_f64()
+    if std.f64.abs(x) > 9_007_199_254_740_991.0 { return .None }
+    if c.pad == 0 { return .Some(Val.num(x)) }
+    let s = js_number(x)
+    if s.len() < c.pad { s = "${"0".repeat(c.pad - s.len())}$s" }
+    .Some(Val.Str { value: move s })
+}
+
+/// Номер, от которого считается вход `slot`: итерации, пользователя или чтения внутри итерации.
+fn Flow.counter_turn(mut f: Flow, c: CounterPlan, wf: u64, slot: u64) -> u64 {
+    match c.scope {
+        .Run => if f.start.role.is_empty() { f.start.iteration_in_instance } else { 0 }
+        .User => (f.start.user ?? (0, 0)).1
+        .Iteration => {
+            for i in 0..f.counted.len() {
+                if f.counted[i].0 == wf && f.counted[i].1 == slot { f.counted[i].2 += 1; return f.counted[i].2 }
+            }
+            f.counted.push((wf, slot, 0))
+            0
+        }
+    }
+}

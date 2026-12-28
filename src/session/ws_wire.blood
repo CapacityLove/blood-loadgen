@@ -1,0 +1,269 @@
+/// Провод WebSocket без ввода-вывода: запрос рукопожатия, проверка ответа, кадры клиента и разбор кадров сервера.
+/// `http.WsClient` не подходит: он предлагает ровно один подпротокол, рвёт сессию на чужом подпротоколе и на тексте
+/// не в UTF-8, а gorilla в движке на Go всё это принимает.
+namespace loadgen
+
+/// Входящее сообщение больше предела рвёт сессию, а не память генератора.
+pub const MAX_MESSAGE_BYTES: u64 = 1 << 20
+priv const MAX_HEAD_BYTES: u64 = 1 << 20
+
+/// Символы HTTP token (RFC 9110).
+pub fn http_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !word && !(c < 128 && "!#$$%&'*+-.^_`|~".contains(s[i..i + 1])) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Предложение сжатия (RFC 7692): память между сообщениями не держит ни одна сторона.
+pub const WS_DEFLATE_OFFER: str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
+
+/// Запрос рукопожатия; `offer` — предлагаемое расширение. `None` — среди заголовков есть те, которыми владеет рукопожатие.
+pub fn ws_handshake(host: str, target: str, key: str, subprotocol: str, headers: Vec<(str, str)>, offer: str = "") -> Option<Vec<u8>> {
+    let out = "GET $target HTTP/1.1\r\n"
+    let named = host.clone()
+    let rest = ""
+    for h in headers {
+        let name = std.text.ascii_lower_str(h.0)
+        match name {
+            "content-type" => {}
+            "host" => named = h.1.clone()
+            "sec-websocket-protocol" => if subprotocol.is_empty() { rest.push("${h.0}: ${h.1}\r\n") }
+            "upgrade" | "connection" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" => return .None
+            _ => rest.push("${h.0}: ${h.1}\r\n")
+        }
+    }
+    out.push("Host: $named\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n")
+    if !subprotocol.is_empty() { out.push("Sec-WebSocket-Protocol: $subprotocol\r\n") }
+    if !offer.is_empty() { out.push("Sec-WebSocket-Extensions: $offer\r\n") }
+    out.push(rest)
+    out.push("\r\n")
+    .Some(std.bytes.of_str(out))
+}
+
+pub struct WsHead {
+    pub status: u64,
+    pub header: Vec<(str, str)>,
+    /// Байт заголовка в буфере; дальше — кадры.
+    pub len: u64,
+}
+
+pub enum WsHeadRead { Incomplete, Bad, Ready { head: WsHead } }
+
+pub fn ws_read_head(rx: [u8]) -> WsHeadRead {
+    let end = rx_find(rx, "\r\n\r\n") ?? return if rx.len() > MAX_HEAD_BYTES { .Bad } else { .Incomplete }
+    let lines = std.text.from_utf8_lossy(rx[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    if !lines[0].starts_with("HTTP/1.") || first.len() < 2 { return .Bad }
+    let status = std.num.parse_u64(first[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .Bad }
+    let header: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch { std.NotFound { .. } => return .Bad }
+        header.push((lines[i][0..colon].clone(), lines[i][colon + 1..lines[i].len()].trim()))
+    }
+    .Ready { head: WsHead { status, header: move header, len: end + 4 } }
+}
+
+priv fn rx_find(rx: [u8], mark: str) -> Option<u64> {
+    let at: u64 = 0
+    while at + mark.len() <= rx.len() {
+        at = std.bytes.find_byte(rx, at, rx.len(), mark.byte(0))
+        if at + mark.len() > rx.len() { return .None }
+        if std.bytes.eq(rx[at..at + mark.len()], mark) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Элемент списка через запятую в каком-нибудь из заголовков `name`, без учёта регистра.
+fn has_header_token(header: Vec<(str, str)>, name: str, token: str) -> bool {
+    for h in header {
+        if !h.0.eq_ignore_ascii_case(name) { continue }
+        for part in h.1.split(",") { if part.trim().eq_ignore_ascii_case(token) { return true } }
+    }
+    false
+}
+
+/// Сервер согласился на апгрейд с нашим ключом.
+pub fn ws_upgraded(head: WsHead, key: str) -> bool {
+    if head.status != 101 || !has_header_token(head.header, "Upgrade", "websocket")
+        || !has_header_token(head.header, "Connection", "upgrade") { return false }
+    let accept = http.websocket_accept_key(key)
+    for h in head.header { if h.0.eq_ignore_ascii_case("Sec-WebSocket-Accept") { return h.1 == accept } }
+    false
+}
+
+/// Что сервер ответил на предложение сжатия.
+@derive(Copy, Eq)
+pub enum WsDeflate { Refused, Agreed, Bad }
+
+/// Сжатие с памятью между сообщениями, повторный или незнакомый параметр — `Bad`: читать такое не умеем.
+pub fn ws_deflate_answer(header: Vec<(str, str)>) -> WsDeflate {
+    let said = ""
+    for h in header {
+        if !h.0.eq_ignore_ascii_case("Sec-WebSocket-Extensions") || h.1.trim().is_empty() { continue }
+        if !said.is_empty() { return .Bad }
+        said = h.1.trim()
+    }
+    if said.is_empty() { return .Refused }
+    let parts = said.split(";")
+    if !parts[0].trim().eq_ignore_ascii_case("permessage-deflate") { return .Bad }
+    let seen: Vec<str> = []
+    for i in 1..parts.len() {
+        let one = std.text.ascii_lower_str(parts[i].trim())
+        let name = one.clone()
+        let value = ""
+        if (try one.find("=")) is .Ok(at) {
+            name = one[0..at].trim()
+            value = one[at + 1..one.len()].trim().replace("\"", "")
+        }
+        if seen.contains(name) { return .Bad }
+        let good = match name {
+            "server_no_context_takeover" | "client_no_context_takeover" => value.is_empty()
+            "server_max_window_bits" => "8 9 10 11 12 13 14 15".split(" ").any({ x => x == value })
+            // `client_max_window_bits` мы не предлагали.
+            _ => false
+        }
+        if !good { return .Bad }
+        seen.push(move name)
+    }
+    if seen.contains("server_no_context_takeover") { .Agreed } else { .Bad }
+}
+
+/// Сообщение для сжатого кадра. Сжиматель кончает поток последним блоком; тогда RFC 7692 (7.2.3.4) велит дописать ноль.
+pub fn ws_packed(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    std.compress.deflate.deflate_into(payload, mut out)
+    out.push(0)
+    out
+}
+
+/// Кадр сжатого сообщения: RSV1 у первого и единственного кадра.
+pub fn ws_packed_frame(opcode: u8, packed: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = ws_client_frame(opcode, packed, mut rng)
+    out[0] = out[0] | 0x40
+    out
+}
+
+/// Кадр клиента целиком, с маской.
+pub fn ws_client_frame(opcode: u8, payload: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    let r = rng.next()
+    let mask: [u8; 4] = [(r & 255).to_u8(), (r >> 8 & 255).to_u8(), (r >> 16 & 255).to_u8(), (r >> 24 & 255).to_u8()]
+    std.bytes.Bytes.into_vec(http.ws_encode_frame(true, opcode, payload, .Some(mask)))
+}
+
+/// Тело кадра закрытия; причина обрезается до предела управляющего кадра.
+pub fn ws_close_payload(code: u16, reason: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(code)
+    out.push_str(reason[0..reason.floor_char_boundary(std.num.min<u64>(reason.len(), 123))])
+    out
+}
+
+pub enum WsItem {
+    More
+    Message { text: bool, data: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong { data: Vec<u8> }
+    /// Код закрытия и причина словами; 0 — без кода.
+    Close { code: u16, why: str }
+    /// Нарушение протокола или предел: сессии конец, собеседнику уходит `code` с причиной.
+    Bad { code: u16, why: str }
+    /// Сжатое сообщение не распаковалось.
+    Torn
+}
+
+/// Кадры сервера из потока байтов; склеивает фрагменты.
+pub struct WsDecoder {
+    priv rx: Vec<u8> = [],
+    priv at: u64 = 0,
+    priv message: Vec<u8> = [],
+    priv text: bool = false,
+    priv open: bool = false,
+    /// Сжатие согласовано; идущее сообщение сжато.
+    pub deflate: bool = false,
+    priv packed: bool = false,
+    /// Байт сообщений на проводе.
+    pub wire: u64 = 0,
+}
+
+pub fn WsDecoder.feed(mut d: WsDecoder, bytes: [u8]) {
+    if d.at > 0 {
+        d.rx.consume(d.at)
+        d.at = 0
+    }
+    d.rx.push_bytes(bytes)
+}
+
+priv fn valid_close_code(code: u16) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1013) || (code >= 3000 && code <= 4999)
+}
+
+pub fn WsDecoder.next(mut d: WsDecoder) -> WsItem {
+    while true {
+        let have = d.rx.len() - d.at
+        if have < 2 { return .More }
+        let b0 = d.rx[d.at]
+        let b1 = d.rx[d.at + 1]
+        let fin = (b0 & 0x80) != 0
+        let opcode = b0 & 0x0f
+        let n = (b1 & 0x7f).to_u64()
+        let control = opcode >= 8
+        let squeezed = d.deflate && (opcode == 1 || opcode == 2) && (b0 & 0x40) != 0
+        let why = if (b0 & (if squeezed { 0x30u8 } else { 0x70u8 })) != 0 { "RSV set" }
+            else if opcode > 10 || (opcode > 2 && !control) { "bad opcode" }
+            else if control && n > 125 { "len > 125 for control" }
+            else if control && !fin { "FIN not set on control" }
+            else if (opcode == 1 || opcode == 2) && d.open { "data before FIN" }
+            else if opcode == 0 && !d.open { "continuation after FIN" }
+            else if (b1 & 0x80) != 0 { "bad MASK" }
+            else { "" }
+        if !why.is_empty() { return .Bad { code: 1002, why } }
+        let head: u64 = if n == 126 { 4 } else if n == 127 { 10 } else { 2 }
+        if have < head { return .More }
+        if n == 126 { n = std.bytes.load_u16_be(d.rx, d.at + 2).to_u64() }
+        else if n == 127 { n = std.bytes.load_u64_be(d.rx, d.at + 2) }
+        // Предел проверяется по заявленной длине, до прихода самого тела.
+        if !control && n > MAX_MESSAGE_BYTES - d.message.len() { return .Bad { code: 1009, why: "" } }
+        if have - head < n { return .More }
+        let from = d.at + head
+        d.at = from + n
+        let data = d.rx[from..d.at]
+        match opcode {
+            8 => {
+                if n < 2 { return .Close { code: 0, why: "" } }
+                let code = std.bytes.load_u16_be(data, 0)
+                if !valid_close_code(code) { return .Bad { code: 1002, why: "bad close code $code" } }
+                if !std.bytes.is_valid_utf8(data[2..n]) { return .Bad { code: 1002, why: "invalid utf8 payload in close frame" } }
+                return .Close { code, why: std.text.from_utf8_lossy(data[2..n]) }
+            }
+            9 => return .Ping { data: data.to_vec() }
+            10 => return .Pong { data: data.to_vec() }
+            _ => {
+                if opcode != 0 { d.text = opcode == 1; d.packed = squeezed }
+                d.message.push_bytes(data)
+                d.wire += n
+                d.open = !fin
+                if fin { return if d.packed { d.unpacked() } else { .Message { text: d.text, data: std.mem.take(mut d.message) } } }
+            }
+        }
+    }
+    .More
+}
+
+/// Конец сброшенного потока, который RFC 7692 велит вернуть, и пустой последний блок.
+const FLUSH_TAIL: [u8; 9] = [0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff]
+
+/// Распаковывает собранное сообщение; предел — на распакованное.
+priv fn WsDecoder.unpacked(mut d: WsDecoder) -> WsItem {
+    d.message.push_bytes(FLUSH_TAIL)
+    let data = std.mem.take(mut d.message)
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: MAX_MESSAGE_BYTES + 1 }
+    let done: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_prefix_into(data[..], options, std.compress.deflate.WINDOW, mut out)?) } catch { e => .Err(e) }
+    if out.len() > MAX_MESSAGE_BYTES || done is .Ok(.PrefixReached { .. }) { return .Bad { code: 1009, why: "" } }
+    // Сервер вправе кончить поток сам: байты после последнего блока — не ошибка.
+    if done is .Ok(.Complete { .. }) { .Message { text: d.text, data: move out } } else { .Torn }
+}

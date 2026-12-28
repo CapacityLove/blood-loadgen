@@ -1,0 +1,110 @@
+/// Хватит ли машины прогону: файлы, порты и память до первого пакета.
+namespace loadgen
+
+/// Сверх соединений цели: стандартные потоки, опросы и будильники потоков, DNS, телеметрия.
+const OWN_FILES: u64 = 64
+/// Закрытое соединение держит порт столько секунд (TIME_WAIT). То же число у допуска сервиса, `shared/admission.ts`.
+const PORT_HOLD_S: u64 = 60
+/// Буферы сокета и TLS одного соединения.
+const CONNECTION_MB: f64 = 0.0625
+const MEMORY_SHARE: f64 = 0.85
+/// Окна занимают память, только когда сервер их заполнил: предупреждение раньше, чем о буферах.
+const WINDOW_SHARE: f64 = 0.25
+
+@derive(std.Eq, std.Show)
+pub struct Demand {
+    /// Соединений разом: пределы итераций в полёте, у комнат — в участниках.
+    pub connections: u64 = 0,
+    /// Сокеты звонков сверх соединений: UDP на каждый адрес машины и сигналинг LiveKit. Порядок памяти они не меняют.
+    pub call_sockets: u64 = 0,
+    /// Новых соединений в секунду при `per-iteration` и `per-request`, если их не сбрасывают.
+    pub dials_s: u64 = 0,
+    /// Окно соединения HTTP/2 в байтах, если план его задал.
+    pub window: u64 = 0,
+}
+
+/// Адресов у звонка; без звонков машину не спрашивают.
+pub fn RunInfo.call_addresses(info: RunInfo) -> u64 needs { std.sys.Net, std.sys.Fs } {
+    if info.scenarios.any({ s => info.engine.scenario(s.id) is .Some(p) && p.call_sockets(1) > 0 }) { call_addresses() } else { 0 }
+}
+
+/// Сколько прогону нужно на этой машине; `info` — до деления на потоки, `addresses` — [[RunInfo.call_addresses]].
+pub fn RunInfo.demand(info: RunInfo, addresses: u64) -> Demand {
+    let d = Demand {}
+    if info.plan.http2.tuned() { d.window = info.plan.http2.connection_window.to_u64() }
+    for ep in info.engine.endpoints { d.connections += ep.pool }
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) && p.pooled(info.engine.endpoints) { continue }
+        d.connections += sc.in_flight
+        if info.engine.scenario(sc.id) is .Some(p) { d.call_sockets += sc.in_flight * p.call_sockets(addresses) }
+        // Сброшенное соединение порта не держит.
+        if sc.reset || !sc.connections.starts_with("per-") { continue }
+        let each = std.num.max(sc.room_size, 1) * (if sc.connections == "per-request" { std.num.max(sc.steps, 1) } else { 1 })
+        let top: u64 = 0
+        for p in sc.phases { top = std.num.max(top, std.num.max(p.rate_milli, p.start_rate_milli)) }
+        d.dials_s += std.f64.ceil(top.to_f64() / 1000.0 * info.segment.share() * each.to_f64()).to_u64()
+    }
+    d
+}
+
+/// Сокеты самого большого звонка итерации. У LiveKit два соединения WebRTC — приём и отправка, у SmallWebRTC одно.
+fn Program.call_sockets(p: Program, addresses: u64) -> u64 {
+    let most: u64 = 0
+    for v in p.voice_specs { most = std.num.max(most, if v.transport == .LiveKit { 1 + 2 * addresses } else { addresses }) }
+    for w in p.ws_specs { if w.media is .Some(m) { most = std.num.max(most, 1 + (if m.publish == "none" && !m.camera { 1 } else { 2 }) * addresses) } }
+    most
+}
+
+/// Почему прогон не начнётся; `soft` — предел открытых файлов процесса.
+pub fn Demand.files_refusal(d: Demand, soft: u64, container: bool) -> Option<str> {
+    let need = d.connections + d.call_sockets + OWN_FILES
+    if need <= soft { return .None }
+    let at = if container { " on the node or in the container runtime" } else { "" }
+    .Some("files_limit: the run needs $need open files, the limit is $soft. Raise it$at: `ulimit -n $need` for a shell, LimitNOFILE=$need for a systemd service (limits.conf does not apply to services)")
+}
+
+/// Оценки грубые: цель может закрывать соединения первой, а память занята не вся.
+pub fn Demand.warnings(d: Demand, m: MachineLimits, ports: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = d.dials_s * PORT_HOLD_S
+    if ports > 0 && held > ports {
+        let at = if m.source == "machine" { "" } else { " on the node" }
+        out.push("${d.dials_s} new connections/s keep about $held ports busy to one target address, and the machine has $ports: use shared connections, connections.close: reset, more target addresses, --source-addresses, or widen net.ipv4.ip_local_port_range$at")
+    }
+    let mb = d.connections.to_f64() * CONNECTION_MB
+    if m.memory_mb > 0.0 && mb >= MEMORY_SHARE * m.memory_mb {
+        out.push("${d.connections} connections take about ${std.f64.ceil(mb).to_u64()} MB, and the memory limit is ${std.f64.floor(m.memory_mb).to_u64()} MB")
+    }
+    let held_mb = (d.connections * d.window).to_f64() / 1_048_576.0
+    if m.memory_mb > 0.0 && held_mb >= WINDOW_SHARE * m.memory_mb {
+        out.push("the HTTP/2 window of ${d.window} bytes on ${d.connections} connections lets the target fill ${std.f64.ceil(held_mb).to_u64()} MB, and the memory limit is ${std.f64.floor(m.memory_mb).to_u64()} MB: lower connections.http2.connectionWindow")
+    }
+    out
+}
+
+/// Сколько портов ядро раздаёт исходящим соединениям; 0 — не узнать.
+pub fn port_range() -> u64 needs { std.sys.Fs } {
+    let ends = words(std.sys.Fs.read_text("/proc/sys/net/ipv4/ip_local_port_range") catch { _ => return 0 })
+    if ends.len() != 2 { return 0 }
+    let from = std.num.parse_u64(ends[0]) ?? return 0
+    (std.num.parse_u64(ends[1]) ?? return 0) + 1 - from
+}
+
+const RLIMIT_NOFILE: i32 = 7
+
+@derive(Copy)
+@repr(C)
+pub struct FileLimit { cur: u64, max: u64 }
+
+/// В стандартной библиотеке `setrlimit` закрыт.
+pub extern service LimitSys {
+    fn getrlimit(resource: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(resource: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+/// Поднимает мягкий предел открытых файлов до жёсткого; не вышло — останется прежний, и нехватку назовёт отказ.
+pub fn raise_files() needs { LimitSys } {
+    let now = FileLimit { cur: 0, max: 0 }
+    let _ = LimitSys.getrlimit(RLIMIT_NOFILE, mut now) catch { _ => return }
+    if now.cur < now.max { let _ = LimitSys.setrlimit(RLIMIT_NOFILE, FileLimit { cur: now.max, max: now.max }) catch { _ => return } }
+}

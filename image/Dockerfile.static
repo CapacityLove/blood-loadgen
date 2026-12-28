@@ -1,0 +1,11 @@
+# Движок одним файлом: ни оболочки, ни библиотек, ни записи на диск. Собирает и проверяет image/build.sh.
+# Папка сборки: loadgen (статический, musl, для TARGETARCH) и ca-certificates.crt.
+# TLS в движке свой и сторонней проверки не проходил: сказано в LABEL, чтобы было видно и в самом образе.
+FROM scratch
+ARG VERSION COMMIT=
+LABEL org.opencontainers.image.title="loadgen" org.opencontainers.image.version="$VERSION" org.opencontainers.image.revision="$COMMIT" \
+  org.opencontainers.image.description="CapacityLab load generator. The TLS library has not been audited by a third party."
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY loadgen /loadgen
+USER 65532:65532
+ENTRYPOINT ["/loadgen"]

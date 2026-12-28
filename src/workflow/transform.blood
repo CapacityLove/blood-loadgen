@@ -1,0 +1,379 @@
+/// Преобразования выхода шага: `transform` слева направо, после выбора совпадения и до `default`.
+namespace loadgen
+
+const TRANSFORMS_MAX: u64 = 10
+const REPLACEMENT_CHARS: u64 = 1024
+
+@derive(Copy, Eq)
+pub enum UrlPart { Absolute, Path, Query, Hash, Param }
+
+pub enum Transform {
+    Trim
+    Lower
+    Upper
+    /// Функция `$fn` с одним аргументом: номер в [[function_table]] и вид аргумента.
+    Fn { func: u64, args: str }
+    Base64
+    FirstNonempty
+    Slice { from: i64, to: Option<i64> }
+    Join { by: str }
+    /// Замена разобрана: текст и номер группы после него.
+    Replace { find: TextRegex, parts: Vec<(str, Option<u64>)> }
+    Url { part: UrlPart, name: str }
+}
+
+/// Имя преобразования → функция `$fn`, чьё это дело.
+const SAME_AS_FN: [(str, str); 8] = [
+    ("number", "number"), ("integer", "integer"), ("boolean", "boolean"), ("string", "string"), ("parse_json", "parse_json"),
+    ("url_encode", "urlencode"), ("url_decode", "urldecode"), ("base64_encode", "base64"),
+]
+
+/// Поле `transform` выхода.
+pub fn transforms_of(raw: Val, at_where: str) -> Vec<Transform> fails { BadPlan } {
+    let list = raw.field("transform") ?? return []
+    let .Some(items) = list.as_list() else { fail BadPlan { detail: "$at_where: transform is a list" } }
+    if items.len() > TRANSFORMS_MAX { fail BadPlan { detail: "$at_where: transform has at most $TRANSFORMS_MAX steps" } }
+    let out: Vec<Transform> = []
+    for i in 0..items.len() { out.push(transform_of(items[i], "$at_where transform ${i + 1}")?) }
+    out
+}
+
+priv fn transform_of(v: Val, at_where: str) -> Transform fails { BadPlan } {
+    if v.as_str() is .Some(name) {
+        match name {
+            "trim" => return .Trim
+            "lower" => return .Lower
+            "upper" => return .Upper
+            "base64_decode" => return .Base64
+            "first_nonempty" => return .FirstNonempty
+            "html_unescape" => return fn_transform("html_unescape")
+            _ => {}
+        }
+        for p in SAME_AS_FN { if p.0 == name { return fn_transform(p.1) } }
+    }
+    if v.field("slice") is .Some(s) && s.as_list() is .Some(ends) && (ends.len() == 1 || ends.len() == 2) {
+        let from = slice_end(ends[0])
+        let to: Option<i64> = if ends.len() == 2 { slice_end(ends[1]) } else { .None }
+        if from is .Some(a) && (ends.len() == 1 || to is .Some(_)) { return .Slice { from: a, to } }
+    }
+    if v.field("join") is .Some(s) && s.as_str() is .Some(by) { return .Join { by: by.to_owned() } }
+    if v.field("replace") is .Some(s) && s.as_list() is .Some(pair) && pair.len() == 2 && pair[0].as_str() is .Some(find) && pair[1].as_str() is .Some(put) {
+        if char_count(find) > REGEX_SELECTOR_CHARS || char_count(put) > REPLACEMENT_CHARS { fail BadPlan { detail: "$at_where: replace is too long" } }
+        let r = re2_groups(find) ?? fail BadPlan { detail: regex_error(at_where, find) }
+        let parts = replacement_of(put, r.names, at_where, "replace")?
+        return .Replace { find: TextRegex { probe: re2_compile(find) ?? fail BadPlan { detail: regex_error(at_where, find) }, groups: r.pike, group: 0 }, parts }
+    }
+    if v.field("url") is .Some(u) {
+        if u.field("param") is .Some(p) && p.as_str() is .Some(name) { return .Url { part: .Param, name: name.to_owned() } }
+        match if u.as_str() is .Some(s) { s.to_owned() } else { "" } {
+            "absolute" => return .Url { part: .Absolute, name: "" }
+            "path" => return .Url { part: .Path, name: "" }
+            "query" => return .Url { part: .Query, name: "" }
+            "hash" => return .Url { part: .Hash, name: "" }
+            _ => {}
+        }
+    }
+    fail BadPlan { detail: "$at_where: unknown transform ${v.json()}" }
+}
+
+priv fn fn_transform(name: str) -> Transform {
+    let table = function_table()
+    let at: u64 = 0
+    for i in 0..table.len() { if table[i].name == name { at = i } }
+    .Fn { func: at, args: table[at].args.clone() }
+}
+
+priv fn slice_end(v: Val) -> Option<i64> {
+    let n = v.as_num() ?? return .None
+    if n == std.f64.floor(n) && std.f64.abs(n) <= 1e9 { .Some(n.to_i64()) } else { .None }
+}
+
+/// `$1`, `${имя}` и `$$`; имя без скобок — самое длинное из букв, цифр и `_`, как в Go.
+fn replacement_of(put: str, names: Vec<str>, at_where: str, field: str) -> Vec<(str, Option<u64>)> fails { BadPlan } {
+    let out: Vec<(str, Option<u64>)> = []
+    let text = ""
+    let i: u64 = 0
+    while i < put.len() {
+        if put.byte(i) != '$' {
+            let from = i
+            while i < put.len() && put.byte(i) != '$' { i += 1 }
+            text.push(put[from..i])
+            continue
+        }
+        if put.matches_at(i, "$$$$") { text.push("$$"); i += 2; continue }
+        let braced = put.matches_at(i, "$${")
+        let from = i + (if braced { 2 } else { 1 })
+        let end = from
+        while end < put.len() && (std.text.is_ascii_alnum(put.byte(end)) || put.byte(end) == '_') { end += 1 }
+        let name = put[from..end].clone()
+        let number: Option<u64> = try std.num.parse_u64(name)
+        let group: Option<u64> = if number is .Some(n) && n < names.len() { .Some(n) } else { find_name(names, name) }
+        if name.is_empty() || group is .None || (braced && !put.matches_at(end, "}")) {
+            fail BadPlan { detail: "$at_where: $field has no group ${quoted(put[i..end])}; a dollar sign is written $$$$" }
+        }
+        out.push((text.clone(), group))
+        text = ""
+        i = end + (if braced { 1 } else { 0 })
+    }
+    out.push((move text, .None))
+    out
+}
+
+/// Преобразует найденное; `Undefined` — после преобразования значения нет.
+pub fn Flow.transform(f: Flow, e: Engine, p: Program, a: StepAnswer, steps: Vec<Transform>, move v: Val, mut at: u64) -> Val fails { Fault } {
+    let page: Option<PageAddress> = .None
+    for i in 0..steps.len() {
+        at = i + 1
+        if v.is_undefined() { return v }
+        if steps[i] is .Url { .. } && page is .None { page = .Some(f.page_address(e, p, a)?) }
+        let whole = steps[i] is .Join { .. } | .Slice { .. } | .FirstNonempty
+        if !whole && v is .List { items } {
+            let out: Vec<Val> = []
+            for x in items {
+                let y = steps[i].apply(e, page, x)?
+                if !y.is_undefined() { out.push(move y) }
+            }
+            v = Val.List { items: move out }
+            continue
+        }
+        let next = steps[i].apply(e, page, v)?
+        v = move next
+    }
+    v
+}
+
+priv fn bad_transform() -> Fault { plain_fault("extract_transform") }
+
+priv fn Transform.apply(t: Transform, e: Engine, page: Option<PageAddress>, v: Val) -> Val fails { Fault } {
+    match t {
+        .Fn { func, args } => {
+            let given: Vec<FnV> = [.V { value: v.clone() }]
+            if !fn_trouble(args, given).is_empty() { fail bad_transform() }
+            if fn_run(func, given) is .V { value } { value } else { fail bad_transform() }
+        }
+        .Base64 => {
+            if !(v is .Str { .. }) { fail bad_transform() }
+            let bytes = fn_base64_decode([.V { value: v.clone() }], false)
+            if bytes is .Bad { .. } { fail bad_transform() }
+            if fn_utf8([move bytes]) is .V { value } { value } else { fail bad_transform() }
+        }
+        .FirstNonempty => {
+            if !(v is .List { .. }) { return if v is .Null || (v.as_str() is .Some(s) && s.is_empty()) { Val.Undefined } else { v.clone() } }
+            if v is .List { items } { for x in items { if !(x is .Null) && !(x.as_str() is .Some(s) && s.is_empty()) { return x.clone() } } }
+            Val.Undefined
+        }
+        .Slice { from, to } => {
+            if v is .List { items } {
+                let (a, b) = slice_range(from, to, items.len())
+                return Val.List { items: [items[i].clone() for i in a..b] }
+            }
+            let s = v.as_str() ?? fail bad_transform()
+            let (a, b) = slice_range(from, to, char_count(s))
+            let out = ""
+            let i: u64 = 0
+            for c in s.chars() { if i >= a && i < b { out.push_char(c) }; i += 1 }
+            Val.str(out)
+        }
+        .Join { by } => {
+            let .List { items } = v else { fail bad_transform() }
+            let parts: Vec<str> = []
+            for x in items { if x.is_container() { fail bad_transform() }; parts.push(x.js_string()) }
+            Val.str(std.text.join(parts, by))
+        }
+        .Trim => { let s = v.as_str() ?? fail bad_transform(); Val.str(js_trim(s)) }
+        .Lower => { let s = v.as_str() ?? fail bad_transform(); Val.str(s.lower()) }
+        .Upper => { let s = v.as_str() ?? fail bad_transform(); Val.str(s.upper()) }
+        .Replace { find, parts } => { let s = v.as_str() ?? fail bad_transform(); Val.str(find.replace_all(s, parts)?) }
+        .Url { part, name } => {
+            let s = v.as_str() ?? fail bad_transform()
+            let .Some(from) = page else { return Val.Undefined }
+            from.part(e, js_trim(s), part, name)
+        }
+    }
+}
+
+/// Границы среза; отрицательное — с конца, как `slice` в JavaScript.
+priv fn slice_range(from: i64, to: Option<i64>, n: u64) -> (u64, u64) {
+    let a = slice_at(from, n)
+    let b = if to is .Some(x) { slice_at(x, n) } else { n }
+    (a, std.num.max(a, b))
+}
+
+priv fn slice_at(x: i64, n: u64) -> u64 {
+    let size = n.to_i64()
+    std.num.max(std.num.min(if x < 0 { size + x } else { x }, size), 0).to_u64()
+}
+
+/// Пробелы по краям, включая неразрывный.
+fn js_trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b { let n = space_at(s, a); if n == 0 { break }; a += n }
+    while b > a {
+        let k = b - 1
+        while k > a && !s.is_char_boundary(k) { k -= 1 }
+        if space_at(s, k) == 0 { break }
+        b = k
+    }
+    s[a..b].clone()
+}
+
+/// Байтов в пробельном знаке; 0 — знак не пробельный.
+fn space_at(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if s.matches_at(i, "\u{a0}") { return 2 }
+    for x in ["\u{feff}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{1680}"] { if s.matches_at(i, x) { return 3 } }
+    if s.matches_at(i, "\u{2000}") { return 3 }
+    if i + 2 < s.len() && c == 0xe2 && s.byte(i + 1) == 0x80 && s.byte(i + 2) >= 0x80 && s.byte(i + 2) <= 0x8a { 3 } else { 0 }
+}
+
+fn TextRegex.replace_all(r: TextRegex, s: str, parts: Vec<(str, Option<u64>)>) -> str fails { Fault } {
+    let t = std.bytes.of_str(s)
+    let out = ""
+    let from: u64 = 0
+    let simple = parts.len() == 1
+    let work = r.groups.work()
+    for m in r.spans(t, std.u64.MAX, std.u64.MAX).list {
+        out.push(s[from..m.lo])
+        from = m.hi
+        if simple { out.push(parts[0].0) } else {
+            let found = regex.captures_bytes(r.groups, mut work, t, m.lo) ?? fail bad_transform()
+            for q in parts {
+                out.push(q.0)
+                if q.1 is .Some(g) && found.get(g) is .Some(x) { out.push(s[x.lo..x.hi]) }
+            }
+        }
+        if out.len() > HTML_MAX_BYTES { fail bad_transform() }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+// --- адреса ---
+
+/// От чего считаются ссылки ответа.
+pub struct PageAddress { base: str }
+
+/// Адрес последнего ответа.
+fn Flow.page_home(f: Flow, e: Engine, p: Program) -> str fails { Fault } {
+    if f.sent_from is .Some(_) { f.sent_url.clone() } else { "${target_of(f.start.spin, e, p, e.ops[f.sent_op])?.base}${f.sent_path}" }
+}
+
+/// `<base href>` страницы HTML или адрес запроса.
+priv fn Flow.page_address(f: Flow, e: Engine, p: Program, a: StepAnswer) -> PageAddress fails { Fault } {
+    let own = f.page_home(e, p)?
+    let html = a.header.any(|h| h.0.eq_ignore_ascii_case("content-type") && h.1.lower().contains("html"))
+    if !html || a.unread { return PageAddress { base: move own } }
+    let text = a.text()?
+    let href = base_href(text) ?? return PageAddress { base: move own }
+    PageAddress { base: resolve_reference(own, js_trim(href)) }
+}
+
+pub fn PageAddress.part(from: PageAddress, e: Engine, ref: str, part: UrlPart, name: str) -> Val {
+    let u = split_uri(resolve_reference(from.base, ref))
+    // Чужому хосту запроса не будет; параметры и якорь его ссылки — просто текст: код входа приходит на адрес приложения.
+    if part is .Absolute | .Path {
+        let site = Site.origin("${u.scheme ?? ""}://${u.authority ?? ""}") ?? return Val.Undefined
+        let at = http.parse_url("${u.scheme ?? ""}://${u.authority ?? ""}") catch { _ => return Val.Undefined }
+        if !e.own_host(site.host) && !e.allow_hosts.any(|h| h.covers(Origin.of(at))) { return Val.Undefined }
+    }
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    match part {
+        .Absolute => Val.str("${u.scheme ?? ""}://${u.authority ?? ""}$path${if u.query is .Some(q) { "?$q" } else { "" }}")
+        .Path => Val.str(path)
+        .Query => if u.query is .Some(q) { Val.str(q) } else { Val.Undefined }
+        .Hash => if u.fragment is .Some(h) { Val.str(h) } else { Val.Undefined }
+        .Param => {
+            let query = u.query ?? return Val.Undefined
+            for pair in query.split("&") {
+                let cut = find_at(pair, "=", 0) ?? pair.len()
+                let raw_key = pair[0..cut].clone()
+                let key = decode_uri_component(raw_key.replace("+", " ")) ?? continue
+                if key != name { continue }
+                let raw_value = pair[std.num.min(cut + 1, pair.len())..pair.len()].clone()
+                let value = raw_value.replace("+", " ")
+                return if decode_uri_component(value) is .Some(s) { Val.str(s) } else { Val.str(value) }
+            }
+            Val.Undefined
+        }
+    }
+}
+
+/// Хост одной из целей плана.
+pub fn Engine.own_host(e: Engine, host: str) -> bool {
+    for t in e.targets.values() { if t.site.host == host { return true } }
+    false
+}
+
+/// Части ссылки по RFC 3986, приложение B; `None` — части нет, а не «пустая».
+pub struct UriParts { pub scheme: Option<str>, pub authority: Option<str>, pub path: str, pub query: Option<str>, pub fragment: Option<str> }
+
+pub fn split_uri(s: str) -> UriParts {
+    let out = UriParts { scheme: .None, authority: .None, path: "", query: .None, fragment: .None }
+    let rest = s.clone()
+    if find_at(rest, "#", 0) is .Some(i) { out.fragment = .Some(rest[i + 1..rest.len()].clone()); rest = rest[0..i].clone() }
+    if find_at(rest, "?", 0) is .Some(i) { out.query = .Some(rest[i + 1..rest.len()].clone()); rest = rest[0..i].clone() }
+    let k: u64 = 0
+    while k < rest.len() && (std.text.is_ascii_alnum(rest.byte(k)) || one_of(rest.byte(k), "+-.")) { k += 1 }
+    if k > 0 && k < rest.len() && rest.byte(k) == ':' && std.text.is_ascii_alpha(rest.byte(0)) {
+        out.scheme = .Some(rest[0..k].lower())
+        rest = rest[k + 1..rest.len()].clone()
+    }
+    if rest.starts_with("//") {
+        let end = find_at(rest, "/", 2) ?? rest.len()
+        out.authority = .Some(rest[2..end].clone())
+        rest = rest[end..rest.len()].clone()
+    }
+    out.path = move rest
+    out
+}
+
+/// Ссылка относительно `base`: RFC 3986, раздел 5.2 (строгий разбор).
+pub fn resolve_reference(base: str, ref: str) -> str {
+    let b = split_uri(base)
+    let r = split_uri(ref)
+    let scheme = r.scheme.clone()
+    let authority = r.authority.clone()
+    let query = r.query.clone()
+    let path = remove_dots(r.path)
+    if scheme is .None {
+        scheme = b.scheme.clone()
+        if authority is .None {
+            authority = b.authority.clone()
+            if r.path.is_empty() {
+                path = b.path.clone()
+                if query is .None { query = b.query.clone() }
+            } else if !r.path.starts_with("/") {
+                let dir = if b.authority is .Some(_) && b.path.is_empty() { "/" } else { b.path[0..(if (try b.path.rfind("/")) is .Ok(i) { i + 1 } else { 0 })].clone() }
+                path = remove_dots("$dir${r.path}")
+            }
+        }
+    }
+    let out = ""
+    if scheme is .Some(s) { out.push("$s:") }
+    if authority is .Some(s) { out.push("//$s") }
+    out.push(path)
+    if query is .Some(s) { out.push("?$s") }
+    if r.fragment is .Some(s) { out.push("#$s") }
+    out
+}
+
+/// RFC 3986, раздел 5.2.4.
+priv fn remove_dots(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    let rooted = path.starts_with("/")
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == "." { if last { out.push("") }; continue }
+        if parts[i] == ".." {
+            if out.len() > (if rooted { 1 } else { 0 }) { out.truncate(out.len() - 1) }
+            if last { out.push("") }
+            continue
+        }
+        out.push(parts[i].clone())
+    }
+    let text = std.text.join(out, "/")
+    if rooted && !text.starts_with("/") { "/$text" } else { text }
+}

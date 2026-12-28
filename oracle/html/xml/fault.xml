@@ -1,0 +1,1 @@
+<SOAP:Envelope xmlns:SOAP="http://schemas.xmlsoap.org/soap/envelope/"><SOAP:Body><SOAP:Fault><faultcode>SOAP:Server</faultcode><faultstring xml:lang="en">No &lt;stock&gt; left</faultstring><detail/></SOAP:Fault></SOAP:Body></SOAP:Envelope>

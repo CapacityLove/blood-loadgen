@@ -1,0 +1,788 @@
+/// Одно соединение MQTT: вход, публикации с подтверждением, подписки, ожидания и пинги. Живёт между шагами итерации.
+namespace loadgen
+
+/// Непрочитанных сообщений на соединение и их байт.
+const MQTT_KEEP: u64 = 256
+const MQTT_KEEP_BYTES: u64 = 1_048_576
+const MQTT_IDS: u64 = 65_535
+
+@derive(Copy, Eq, std.Show)
+pub enum MqttAction { Connect, Publish, Subscribe, Unsubscribe, Expect, Await, Disconnect, Abort }
+
+pub struct MqttSpec {
+    pub action: MqttAction,
+    pub v5: bool = false,
+    pub clean: bool = true,
+    /// 0 — без пингов.
+    pub keep_alive: u64 = 0,
+    /// Соединение остаётся у пользователя между его итерациями.
+    pub keep: bool = false,
+    pub qos: u8 = 0,
+    pub retain: bool = false,
+    /// Байт настроек каждого фильтра подписки: QoS и флаги MQTT 5.
+    pub filters: Vec<u8> = [],
+    pub will_qos: u8 = 0,
+    pub will_retain: bool = false,
+    pub count: u64 = 1,
+    pub later: bool = false,
+    /// Имя отложенного ожидания: у `expect` с `later` и у `await`.
+    pub name: str = "",
+}
+
+pub fn MqttSpec.parse(v: Val) -> MqttSpec fails { BadPlan } {
+    let action: MqttAction = match field_str(v, "action") {
+        "connect" => .Connect
+        "publish" => .Publish
+        "subscribe" => .Subscribe
+        "unsubscribe" => .Unsubscribe
+        "expect" => .Expect
+        "await" => .Await
+        "disconnect" => .Disconnect
+        "abort" => .Abort
+        other => fail wire_bad("mqtt: unknown action ${quoted(other)}")
+    }
+    let qos = plan_count(v, "qos")?
+    let will = plan_count(v, "willQos")?
+    if qos > 2 || will > 2 { fail wire_bad("mqtt: qos must be 0, 1 or 2") }
+    let s = MqttSpec {
+        action, v5: plan_count(v, "version")? == 5, clean: plan_bool(v, "clean", true)?, keep_alive: field_ms(v, "keepAliveMs"), keep: plan_bool(v, "keep", false)?,
+        qos: qos.to_u8(), retain: plan_bool(v, "retain", false)?,
+        will_qos: will.to_u8(), will_retain: plan_bool(v, "willRetain", false)?, later: plan_bool(v, "later", false)?, name: field_str(v, "name"),
+    }
+    if v.field("count") is .Some(_) { s.count = plan_count(v, "count")? }
+    if v.field("filters") is .Some(x) && x.as_list() is .Some(items) {
+        for q in items { s.filters.push(((q.as_num() ?? 0.0).to_u64() & 15).to_u8()) }
+    }
+    if s.keep_alive > 65_535 * SECOND { fail wire_bad("mqtt: keepAlive is at most 18h") }
+    s
+}
+
+/// Принятое сообщение.
+pub struct MqttMessage { pub topic: str, pub payload: Vec<u8>, pub qos: u8, pub retain: bool, pub props: Val = Val.Undefined }
+
+pub fn MqttMessage.value(m: MqttMessage) -> Val {
+    let out = Obj.new()
+    out.set("topic", Val.str(m.topic))
+    out.set("payload", mqtt_payload(m.payload))
+    out.set("qos", Val.num(m.qos.to_f64()))
+    out.set("retain", Val.Bool { value: m.retain })
+    if m.props is .Obj { value } && value.len() > 0 { out.set("properties", m.props.clone()) }
+    Val.object(move out)
+}
+
+/// Объект и список JSON — значением, остальное — как в `$$response.body` своего протокола.
+pub fn mqtt_payload(b: [u8]) -> Val {
+    if b.len() > 0 && (b[0] == '{' || b[0] == '[') && (try parse_val_bytes(b)) is .Ok(v) { return v.clone() }
+    wire_value(b)
+}
+
+priv struct MqttRule {
+    filter: str,
+    /// Номер подписки: общие для неё счётчики и ответы.
+    sub: u64,
+}
+
+priv struct MqttSub {
+    tallies: Vec<Tally> = [],
+    captures: Vec<Capture> = [],
+    answers: Vec<(Vec<Condition>, Val)> = [],
+}
+
+/// Обмен, который ждёт подтверждения под своим номером пакета.
+priv struct MqttFlight {
+    id: u16,
+    job: u64,
+    kind: u8,
+    /// QoS, которые просила подписка, по порядку фильтров.
+    asked: Vec<u8> = [],
+    result: WireResult,
+}
+
+priv struct MqttWaiting { job: u64, bytes: Vec<u8>, id_at: u64, qos: u8, result: WireResult }
+
+priv struct MqttExpect {
+    /// 0 — отложенное ожидание, которого ещё никто не ждёт.
+    job: u64,
+    name: str,
+    filter: str,
+    when: Vec<Condition>,
+    left: u64,
+    due: u64,
+    failed: bool = false,
+    result: WireResult,
+}
+
+@derive(Copy, Eq)
+priv enum MqttPhase { Fresh, Shaking, Asked, Up, Over }
+
+pub struct MqttLine {
+    /// Начало соединения: от него меряется вход.
+    pub born: u64 = 0,
+    pub nonce: str = "",
+    /// Шаг, которому достаётся то, что пришло между шагами: последняя подписка, до неё — вход.
+    pub stage: u64 = 0,
+    pub step: u64 = 0,
+    ws: Vec<WsWrap> = [],
+    rx: Vec<u8> = [],
+    phase: MqttPhase = .Fresh,
+    v5: bool = false,
+    keep: u64 = 0,
+    wrote: u64 = 0,
+    /// Срок ответа на пинг; 0 — не ждём.
+    pong_due: u64 = 0,
+    connect: Option<(u64, WireResult)> = .None,
+    next_id: u16 = 0,
+    window: u64 = MQTT_IDS,
+    /// Публикаций QoS 1 и 2 в полёте.
+    open: u64 = 0,
+    flights: Map<u16, MqttFlight> = Map.new(),
+    waiting: std.VecDeque<MqttWaiting> = std.VecDeque.new(),
+    rules: Vec<MqttRule> = [],
+    subs: Vec<MqttSub> = [],
+    session: SessionState = SessionState {},
+    expects: Vec<MqttExpect> = [],
+    held: std.VecDeque<MqttMessage> = std.VecDeque.new(),
+    held_bytes: u64 = 0,
+    /// Входящие QoS 2, чей PUBREL ещё не пришёл.
+    seen: Set<u16> = Set.new(),
+    answered: u64 = 0,
+    counts: Vec<(str, u64)> = [],
+    /// Соединение получателя доставки: сообщения идут книге, а не шагам.
+    listens: bool = false,
+    pub kept: bool = false,
+    pub lost: bool = false,
+}
+
+pub fn MqttLine.new(born: u64, nonce: str) -> MqttLine { MqttLine { born, nonce: nonce.clone() } }
+
+pub fn MqttLine.count(mut l: MqttLine, name: str, n: u64) {
+    for x in mut l.counts { if x.0 == name { x.1 += n; return } }
+    l.counts.push((name.clone(), n))
+}
+
+/// Счётчики, которые ещё не ушли в сводку.
+pub fn MqttLine.take_counts(mut l: MqttLine) -> Vec<(str, u64)> { std.mem.take(mut l.counts) }
+pub fn MqttLine.up(l: MqttLine) -> bool { l.phase == .Up }
+
+/// Пишет пакет; поверх WebSocket — двоичным сообщением.
+priv fn MqttLine.send(mut l: MqttLine, bytes: Vec<u8>, now: u64, mut out: Vec<WireAct>) {
+    l.wrote = now
+    out.push(.Write { bytes: if l.ws.len() > 0 { l.ws[0].wrap(bytes) } else { bytes } })
+}
+
+pub fn MqttLine.opened(mut l: MqttLine, ep: WireEndpoint, mut out: Vec<WireAct>) {
+    if ep.ws is .Some(w) {
+        l.phase = .Shaking
+        l.ws = [WsWrap.new(l.nonce)]
+        match l.ws[0].request(w, ep.addr) {
+            .Some(bytes) => out.push(.Write { bytes })
+            .None => out.push(.Refused { reason: WIRE_PROTOCOL.clone(), code: "bad_header" })
+        }
+        return
+    }
+    out.push(.Ready)
+}
+
+/// Вход получателя доставки; подписка уйдёт сразу за ним.
+pub fn MqttLine.listen(mut l: MqttLine, ep: WireEndpoint, d: DeliverySpec, now: u64, mut out: Vec<WireAct>) {
+    l.listens = true
+    l.v5 = d.v5
+    l.keep = 30 * SECOND
+    l.rules = [MqttRule { filter: d.topic.clone(), sub: d.qos.to_u64() }]
+    let spec = MqttSpec { action: .Connect, v5: d.v5, keep_alive: l.keep }
+    l.connect = .Some((0, WireResult { began: now, ended: now }))
+    l.phase = .Asked
+    l.send(l.hello(ep, spec, Val.object(Obj.new())), now, mut out)
+}
+
+/// Получатель вошёл: подписывается. Номер пакета у подписки единственный.
+priv fn MqttLine.listen_topic(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    let b: Vec<u8> = []
+    if l.v5 { b.push(0) }
+    push_text(mut b, l.rules[0].filter)
+    b.push(l.rules[0].sub.to_u8())
+    l.ask(MQTT_SUBSCRIBE, 2, b, [l.rules[0].sub.to_u8()], 0, now, mut out)
+}
+
+pub fn MqttLine.begin(mut l: MqttLine, ep: WireEndpoint, spec: MqttSpec, job: u64, input: Val, now: u64, limit: u64, mut out: Vec<WireAct>) {
+    let r = WireResult { began: now, ended: now }
+    if spec.action == .Connect {
+        if l.phase == .Up {
+            // Соединение пользователя пережило прошлую итерацию: входить заново незачем.
+            r.untimed = true
+            if !spec.keep { r.reason = WIRE_PROTOCOL.clone(); r.codes = ["already_connected"] }
+            out.push(.Done { job, result: r })
+            return
+        }
+        r.began = l.born
+        l.v5 = spec.v5
+        l.keep = spec.keep_alive
+        l.kept = spec.keep
+        let bytes = l.hello(ep, spec, input)
+        r.sent = 1
+        r.bytes_out = bytes.len()
+        l.connect = .Some((job, r))
+        l.phase = .Asked
+        l.send(bytes, now, mut out)
+        return
+    }
+    if l.phase != .Up {
+        r.reason = WIRE_PROTOCOL.clone()
+        r.codes = ["not_connected"]
+        out.push(.Done { job, result: r })
+        return
+    }
+    match spec.action {
+        .Publish => l.publish(spec, job, input, now, mut out)
+        .Subscribe => l.subscribe(spec, job, input, now, mut out)
+        .Unsubscribe => {
+            let body: Vec<u8> = []
+            if l.v5 { body.push(0) }
+            let names = mqtt_names(input.field("filters"))
+            for f in names { push_text(mut body, f) }
+            l.rules.retain(|x| !names.contains(x.filter))
+            l.ask(MQTT_UNSUBSCRIBE, 2, body, [], job, now, mut out)
+        }
+        .Expect => {
+            let when = wire_when(input.field("when")) ?? { l.reject(job, now, mut out); return }
+            let e = MqttExpect { job, name: spec.name.clone(), filter: field_str(input, "topic"), when, left: spec.count, due: now + limit, result: r }
+            if spec.later {
+                e.job = 0
+                let own = WireResult { began: now, ended: now, untimed: true, answered: true }
+                out.push(.Done { job, result: own })
+            }
+            l.expects.push(e)
+            l.look_back(now, mut out)
+        }
+        .Await => {
+            for i in 0..l.expects.len() {
+                if l.expects[i].name != spec.name || l.expects[i].job != 0 { continue }
+                l.expects[i].job = job
+                l.expects[i].result.began = now
+                l.settle(now, mut out)
+                return
+            }
+            r.reason = WIRE_PROTOCOL.clone()
+            r.codes = ["nothing_awaited"]
+            out.push(.Done { job, result: r })
+        }
+        .Disconnect => {
+            r.untimed = true
+            r.answered = true
+            out.push(.Done { job, result: r })
+            out.push(.Close { polite: true })
+        }
+        .Abort => {
+            r.untimed = true
+            r.answered = true
+            out.push(.Done { job, result: r })
+            out.push(.Close { polite: false })
+        }
+        .Connect => ()
+    }
+}
+
+priv fn MqttLine.reject(l: MqttLine, job: u64, now: u64, mut out: Vec<WireAct>) {
+    let _ = l.phase
+    out.push(.Done { job, result: WireResult { reason: "value_rejected", began: now, ended: now } })
+}
+
+/// CONNECT.
+priv fn MqttLine.hello(l: MqttLine, ep: WireEndpoint, spec: MqttSpec, input: Val) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_text(mut b, "MQTT")
+    b.push(if spec.v5 { 5 } else { 4 })
+    let user = field_str(input, "username")
+    if user == "" { user = ep.user.clone() }
+    let word = field_str(input, "password")
+    if word == "" { word = ep.password.clone() }
+    let flags: u8 = if spec.clean { 2 } else { 0 }
+    let will = input.field("will")
+    if will is .Some(_) { flags |= 4 | spec.will_qos << 3 | if spec.will_retain { 32 } else { 0 } }
+    if user != "" { flags |= 128 }
+    // В 3.1.1 пароль без имени запрещён.
+    let with_word = word != "" && (user != "" || spec.v5)
+    if with_word { flags |= 64 }
+    b.push(flags)
+    b.push_u16_be((spec.keep_alive / SECOND).to_u16())
+    if spec.v5 { b.push_bytes(mqtt_props(input.field("properties") ?? Val.Undefined)) }
+    let id = if input.field("clientId") is .Some(x) { x.js_string() } else { "cl-${l.nonce}" }
+    push_text(mut b, id)
+    if will is .Some(w) {
+        if spec.v5 { b.push_bytes(mqtt_props(w.field("properties") ?? Val.Undefined)) }
+        push_text(mut b, field_str(w, "topic"))
+        push_field(mut b, wire_bytes(w.field("payload") ?? Val.Undefined) ?? [])
+    }
+    if user != "" { push_text(mut b, user) }
+    if with_word { push_text(mut b, word) }
+    mqtt_packet(MQTT_CONNECT, 0, b)
+}
+
+priv fn MqttLine.publish(mut l: MqttLine, spec: MqttSpec, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    let topic = field_str(input, "topic")
+    let payload = wire_bytes(input.field("payload") ?? Val.Undefined) ?? []
+    if topic == "" || topic.contains("+") || topic.contains("#") || topic.len() > 65_535 || payload.len() > WIRE_MAX_MESSAGE || (input.field("payload") is .Some(p) && wire_bytes(p) is .None) {
+        l.reject(job, now, mut out)
+        return
+    }
+    let b: Vec<u8> = []
+    push_text(mut b, topic)
+    let id_at = b.len()
+    if spec.qos > 0 { b.push_u16_be(0) }
+    if l.v5 { b.push_bytes(mqtt_props(input.field("properties") ?? Val.Undefined)) }
+    b.push_bytes(payload)
+    let packet = mqtt_packet(MQTT_PUBLISH, spec.qos << 1 | if spec.retain { 1 } else { 0 }, b)
+    let at = packet.len() - b.len() + id_at
+    let r = WireResult { began: now, ended: now, sent: 1, bytes_out: packet.len(), counts: [("published_${spec.qos}", 1)] }
+    if spec.qos == 0 {
+        l.send(packet, now, mut out)
+        r.untimed = true
+        r.answered = true
+        out.push(.Done { job, result: r })
+        return
+    }
+    l.waiting.push_back(MqttWaiting { job, bytes: packet, id_at: at, qos: spec.qos, result: r })
+    l.pump(now, mut out)
+}
+
+/// Отправляет ждущие публикации, пока окно и номера есть.
+priv fn MqttLine.pump(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    while l.open < l.window && l.waiting.len() > 0 {
+        let id = l.free_id() ?? return
+        let w = l.waiting.pop_front() ?? return
+        let bytes = w.bytes.clone()
+        bytes[w.id_at] = (id >> 8).to_u8()
+        bytes[w.id_at + 1] = (id & 255).to_u8()
+        let result = w.result.clone()
+        // Ожидание окна — не время брокера.
+        result.began = now
+        l.open += 1
+        l.flights.insert(id, MqttFlight { id, job: w.job, kind: MQTT_PUBLISH, result })
+        l.send(bytes, now, mut out)
+    }
+}
+
+priv fn MqttLine.free_id(mut l: MqttLine) -> Option<u16> {
+    if l.flights.len() >= MQTT_IDS { return .None }
+    while true {
+        l.next_id = if l.next_id == 65_535 { 1 } else { l.next_id + 1 }
+        if !l.flights.contains(l.next_id) { return .Some(l.next_id) }
+    }
+    .None
+}
+
+/// Запрос с номером пакета: подписка и отписка.
+priv fn MqttLine.ask(mut l: MqttLine, kind: u8, flags: u8, body: Vec<u8>, asked: Vec<u8>, job: u64, now: u64, mut out: Vec<WireAct>) {
+    let id = l.free_id() ?? { l.reject(job, now, mut out); return }
+    let b: Vec<u8> = []
+    b.push_u16_be(id)
+    b.push_bytes(body)
+    let packet = mqtt_packet(kind, flags, b)
+    l.flights.insert(id, MqttFlight { id, job, kind, asked: asked.clone(), result: WireResult { began: now, ended: now, sent: 1, bytes_out: packet.len() } })
+    l.send(packet, now, mut out)
+}
+
+priv fn mqtt_names(v: Option<view Val>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(x) && x.as_list() is .Some(items) { for i in items { out.push(i.js_string()) } }
+    out
+}
+
+/// Условия ожидания; нет их — подходит любое сообщение темы.
+fn wire_when(v: Option<view Val>) -> Option<Vec<Condition>> {
+    let .Some(x) = v else { return .Some([]) }
+    if x.is_absent() { return .Some([]) }
+    let out: Vec<Condition> = []
+    if x.as_list() is .Some(items) {
+        for i in items { out.push(condition_of(i) catch { _ => return .None }) }
+    } else { out.push(condition_of(x) catch { _ => return .None }) }
+    .Some(out)
+}
+
+priv fn MqttLine.subscribe(mut l: MqttLine, spec: MqttSpec, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    let names = mqtt_names(input.field("filters"))
+    let sub = MqttSub {}
+    let bad = names.len() == 0 || names.len() != spec.filters.len()
+    if input.field("tally") is .Some(t) && t is .Obj { value } {
+        for i in 0..value.len() { match wire_when(.Some(value.vals[i])) { .Some(when) => sub.tallies.push(Tally { name: value.keys[i].clone(), when }), .None => bad = true } }
+    }
+    if input.field("capture") is .Some(c) && c.as_list() is .Some(items) {
+        for x in items {
+            let rule = Capture { when: wire_when(x.field("when")) ?? [] }
+            if x.field("set") is .Some(set) && set is .Obj { value } { for i in 0..value.len() { rule.set.push((value.keys[i].clone(), value.vals[i].js_string())) } }
+            sub.captures.push(rule)
+        }
+    }
+    if input.field("answer") is .Some(a) && a.as_list() is .Some(items) {
+        for x in items { match wire_when(x.field("when")) { .Some(when) => sub.answers.push((when, match x.field("publish") { .Some(p) => p.to_owned(), .None => Val.Undefined })), .None => bad = true } }
+    }
+    if bad { l.reject(job, now, mut out); return }
+    let b: Vec<u8> = []
+    if l.v5 { b.push_bytes(mqtt_props(input.field("properties") ?? Val.Undefined)) }
+    // Подписка видна с этой минуты: брокер вправе прислать сообщение раньше SUBACK.
+    l.subs.push(sub)
+    for i in 0..names.len() {
+        push_text(mut b, names[i])
+        b.push(spec.filters[i])
+        l.rules.push(MqttRule { filter: names[i].clone(), sub: l.subs.len() - 1 })
+    }
+    l.ask(MQTT_SUBSCRIBE, 2, b, spec.filters, job, now, mut out)
+}
+
+pub fn MqttLine.receive(mut l: MqttLine, bytes: [u8], now: u64, mut out: Vec<WireAct>) {
+    if l.connect is .Some(c) {
+        let r = c.1.clone()
+        r.bytes_in += bytes.len()
+        if r.first == 0 { r.first = now }
+        l.connect = .Some((c.0, r))
+    }
+    if l.ws.len() > 0 {
+        match l.ws[0].feed(bytes) {
+            .More => ()
+            .Broken => {
+                l.over(WIRE_PROTOCOL, "websocket", now, mut out)
+                return
+            }
+            .Refused { status } => {
+                out.push(.Refused { reason: WIRE_PROTOCOL.clone(), code: "http_$status" })
+                l.phase = .Over
+                return
+            }
+            .Closed => {
+                l.over(WIRE_CLOSED, "", now, mut out)
+                return
+            }
+        }
+        if l.phase == .Shaking && l.ws[0].open {
+            l.phase = .Fresh
+            out.push(.Ready)
+        }
+        let pongs = l.ws[0].take_pongs()
+        for p in pongs { out.push(.Write { bytes: p.clone() }) }
+        l.rx.push_bytes(l.ws[0].take())
+    } else { l.rx.push_bytes(bytes) }
+    let at: u64 = 0
+    while l.phase != .Over {
+        match mqtt_head(l.rx, at) {
+            .Ok(.None) => break
+            .Err(large) => {
+                l.over(if large { WIRE_TOO_LARGE } else { WIRE_PROTOCOL }, "", now, mut out)
+                return
+            }
+            .Ok(.Some(h)) => {
+                let r = MqttReader { b: l.rx[h.from..h.to].to_vec() }
+                l.packet(h, r, h.to - at, now, mut out)
+                at = h.to
+            }
+        }
+    }
+    if at > 0 { l.rx.consume(at) }
+}
+
+priv fn MqttLine.packet(mut l: MqttLine, h: MqttHead, move r: MqttReader, size: u64, now: u64, mut out: Vec<WireAct>) {
+    match h.kind {
+        2 => {
+            let _ = r.byte()
+            let code = r.byte()
+            let .Some(c) = l.connect.clone() else { l.over(WIRE_PROTOCOL, "", now, mut out); return }
+            l.connect = .None
+            let done = c.1.clone()
+            done.answered = true
+            done.received = 1
+            done.ended = now
+            if code != 0 {
+                done.codes = [mqtt_code(code, l.v5)]
+                if l.listens { l.phase = .Over; out.push(.Refused { reason: WIRE_PROTOCOL.clone(), code: mqtt_code(code, l.v5) }); return }
+                done.reason = if code == 4 || code == 5 || code == 0x86 || code == 0x87 { WIRE_AUTH.clone() } else { WIRE_PROTOCOL.clone() }
+                out.push(.Done { job: c.0, result: done })
+                l.phase = .Over
+                out.push(.Close { polite: false })
+                return
+            }
+            if l.v5 {
+                let p = r.props()
+                if p.field("receiveMaximum") is .Some(x) && x.as_num() is .Some(n) { l.window = std.num.max(n.to_u64(), 1) }
+                if p.field("serverKeepAlive") is .Some(x) && x.as_num() is .Some(n) { l.keep = n.to_u64() * SECOND }
+                done.body = p
+            }
+            l.phase = .Up
+            if l.listens { l.listen_topic(now, mut out); return }
+            out.push(.Gauge { delta: 1 })
+            out.push(.Done { job: c.0, result: done })
+        }
+        3 => l.incoming(h, move r, size, now, mut out)
+        4 | 5 | 7 | 9 | 11 => l.confirmed(h.kind, move r, size, now, mut out)
+        6 => {
+            let id = r.word()
+            let _ = l.seen.remove(id)
+            let b: Vec<u8> = []
+            b.push_u16_be(id)
+            l.send(mqtt_packet(MQTT_PUBCOMP, 0, b), now, mut out)
+        }
+        13 => l.pong_due = 0
+        14 => {
+            let code = r.byte()
+            let moved = l.v5 && r.left() > 0 && r.props().field("serverReference") is .Some(_)
+            // Новый адрес не исполняем: туда нагрузку никто не просил.
+            l.over(if moved || code == 0x9c || code == 0x9d { WIRE_ADDRESS } else { WIRE_CLOSED }, mqtt_code(code, l.v5), now, mut out)
+        }
+        _ => l.over(WIRE_PROTOCOL, "", now, mut out)
+    }
+}
+
+/// Подтверждение публикации, подписки или отписки.
+priv fn MqttLine.confirmed(mut l: MqttLine, kind: u8, move r: MqttReader, size: u64, now: u64, mut out: Vec<WireAct>) {
+    let id = r.word()
+    let f = l.flights.remove(id) ?? { l.count("stray_acks", 1); return }
+    if f.kind != (match kind { 9 => MQTT_SUBSCRIBE, 11 => MQTT_UNSUBSCRIBE, _ => MQTT_PUBLISH }) {
+        // Номер наш, а вид чужой: чему верить дальше, неизвестно.
+        l.flights.insert(id, f)
+        l.over(WIRE_PROTOCOL, "", now, mut out)
+        return
+    }
+    f.result.answered = true
+    f.result.received += 1
+    f.result.bytes_in += size
+    if f.result.first == 0 { f.result.first = now }
+    f.result.ended = now
+    if kind == 9 || kind == 11 {
+        if l.v5 { let _ = r.props() }
+        let bad = false
+        let codes = r.rest()
+        for i in 0..codes.len() {
+            if codes[i] >= 0x80 { bad = true; f.result.codes.push(mqtt_code(codes[i], l.v5)) }
+            else if i < f.asked.len() && codes[i] < f.asked[i] & 3 { f.result.codes.push("qos_downgraded") }
+        }
+        if l.listens {
+            if bad { l.phase = .Over }
+            out.push(if bad { .Refused { reason: WIRE_PROTOCOL.clone(), code: std.text.join(f.result.codes, ", ") } } else { .Listening })
+            return
+        }
+        if bad { f.result.reason = WIRE_PROTOCOL.clone() }
+        out.push(.Done { job: f.job, result: f.result })
+        return
+    }
+    let code = if l.v5 && r.left() > 0 { r.byte() } else { 0 }
+    if code >= 0x10 { f.result.codes.push(mqtt_code(code, true)) }
+    if kind == 5 && code < 0x80 {
+        let b: Vec<u8> = []
+        b.push_u16_be(id)
+        l.flights.insert(id, f)
+        l.send(mqtt_packet(MQTT_PUBREL, 2, b), now, mut out)
+        return
+    }
+    if code >= 0x80 { f.result.reason = WIRE_PROTOCOL.clone() }
+    l.open -= 1
+    out.push(.Done { job: f.job, result: f.result })
+    l.pump(now, mut out)
+}
+
+priv fn MqttLine.incoming(mut l: MqttLine, h: MqttHead, move r: MqttReader, size: u64, now: u64, mut out: Vec<WireAct>) {
+    let qos = h.flags >> 1 & 3
+    let topic = r.text()
+    let id = if qos > 0 { r.word() } else { 0 }
+    let props = if l.v5 { r.props() } else { Val.Undefined }
+    let payload = r.rest()
+    if r.bad || qos == 3 { l.over(WIRE_PROTOCOL, "", now, mut out); return }
+    l.count("bytes_in", size)
+    let ack: Vec<u8> = []
+    ack.push_u16_be(id)
+    if qos == 1 { l.send(mqtt_packet(MQTT_PUBACK, 0, ack), now, mut out) }
+    if qos == 2 {
+        l.send(mqtt_packet(MQTT_PUBREC, 0, ack), now, mut out)
+        if l.seen.contains(id) { l.count("duplicates", 1); return }
+        let _ = l.seen.insert(id)
+    }
+    if qos == 1 && (h.flags & 8) != 0 { l.count("duplicates", 1) }
+    // Сохранённое брокером прислали не мы и не сейчас.
+    if l.listens { if (h.flags & 1) == 0 { out.push(.Heard { payload, props }) }; return }
+    l.count("received", 1)
+    let m = MqttMessage { topic, payload, qos, retain: (h.flags & 1) != 0, props }
+    l.apply_rules(m, now, mut out)
+    if l.expects.len() > 0 && l.meets(m, now) { l.settle(now, mut out); return }
+    l.held_bytes += m.payload.len()
+    l.held.push_back(m)
+    while l.held.len() > MQTT_KEEP || l.held_bytes > MQTT_KEEP_BYTES {
+        if l.held.pop_front() is .Some(old) { l.held_bytes -= old.payload.len() }
+        l.count("evicted", 1)
+    }
+}
+
+priv fn MqttLine.apply_rules(mut l: MqttLine, m: MqttMessage, now: u64, mut out: Vec<WireAct>) {
+    let used: Vec<u64> = []
+    for x in l.rules { if mqtt_matches(mqtt_bare(x.filter), m.topic) && !used.contains(x.sub) { used.push(x.sub) } }
+    for k in used {
+        if l.subs[k].tallies.len() + l.subs[k].captures.len() + l.subs[k].answers.len() == 0 { continue }
+        let f = Frame.of_text(std.text.from_utf8_lossy(m.payload), true)
+        for c in l.subs[k].captures { l.session.capture(c, f) }
+        let named: Vec<str> = []
+        for t in l.subs[k].tallies { if t.when.len() == 0 || l.session.matches(t.when, f) { named.push("tally_${t.name}") } }
+        for n in named { l.count(n, 1) }
+        let replies: Vec<Val> = []
+        for a in l.subs[k].answers {
+            if (a.0.len() == 0 || l.session.matches(a.0, f)) && l.session.render(a.1, f) is .Some(v) { replies.push(v.clone()) }
+        }
+        for v in replies {
+            if l.answered >= MAX_ANSWERS_SENT { l.count("answers_skipped", 1); continue }
+            l.answered += 1
+            l.count("answers", 1)
+            let b: Vec<u8> = []
+            push_text(mut b, field_str(v, "topic"))
+            if l.v5 { b.push_bytes(mqtt_props(Val.Undefined)) }
+            b.push_bytes(wire_bytes(v.field("payload") ?? Val.Undefined) ?? [])
+            l.send(mqtt_packet(MQTT_PUBLISH, 0, b), now, mut out)
+        }
+    }
+}
+
+/// Засчитывает сообщение первому ожиданию, которому оно подошло.
+priv fn MqttLine.meets(mut l: MqttLine, m: MqttMessage, now: u64) -> bool {
+    let f: Option<Frame> = .None
+    for i in 0..l.expects.len() {
+        if l.expects[i].left == 0 || l.expects[i].failed || !mqtt_matches(l.expects[i].filter, m.topic) { continue }
+        if l.expects[i].when.len() > 0 {
+            if f is .None { f = .Some(Frame.of_text(std.text.from_utf8_lossy(m.payload), true)) }
+            if f is .Some(frame) && !l.session.matches(l.expects[i].when, frame) { continue }
+        }
+        l.expects[i].left -= 1
+        l.expects[i].result.answered = true
+        l.expects[i].result.body = mqtt_payload(m.payload)
+        let all = if l.expects[i].result.messages is .List { items } { items.clone() } else { [] }
+        if all.len() < MQTT_KEEP { all.push(m.value()) }
+        l.expects[i].result.messages = Val.List { items: all }
+        if l.expects[i].result.first == 0 { l.expects[i].result.first = now }
+        l.expects[i].result.ended = now
+        return true
+    }
+    false
+}
+
+/// Новое ожидание смотрит и то, что пришло раньше него.
+priv fn MqttLine.look_back(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    for _ in 0..l.held.len() {
+        let m = l.held.pop_front() ?? break
+        if l.meets(m, now) { l.held_bytes -= m.payload.len() } else { l.held.push_back(m) }
+    }
+    l.settle(now, mut out)
+}
+
+/// Отдаёт исполненные и проваленные ожидания, которых кто-то ждёт.
+priv fn MqttLine.settle(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    let i: u64 = 0
+    while i < l.expects.len() {
+        let e = l.expects[i]
+        if e.job == 0 || (e.left > 0 && !e.failed) { i += 1; continue }
+        let r = e.result.clone()
+        if e.left > 0 { r.reason = WIRE_TIMEOUT.clone(); r.ended = now }
+        r.ended = std.num.max(r.ended, r.began)
+        r.first = std.num.max(r.first, r.began)
+        out.push(.Done { job: e.job, result: r })
+        l.expects.remove(i) catch { _ => return }
+    }
+}
+
+/// Шаг `job` не дождался своего.
+pub fn MqttLine.expire(mut l: MqttLine, job: u64, now: u64, mut out: Vec<WireAct>) {
+    if l.connect is .Some(c) && c.0 == job {
+        let r = c.1.clone()
+        r.reason = WIRE_TIMEOUT.clone()
+        r.ended = now
+        l.connect = .None
+        l.phase = .Over
+        out.push(.Done { job, result: r })
+        out.push(.Close { polite: false })
+        return
+    }
+    for i in 0..l.expects.len() {
+        if l.expects[i].job == job { l.expects[i].failed = true; l.settle(now, mut out); return }
+    }
+    let id: Option<u16> = .None
+    for k in l.flights.keys_view() { if l.flights.lookup(k) is .Some(f) && f.job == job { id = .Some(k) } }
+    if id is .Some(k) && l.flights.remove(k) is .Some(f) {
+        // Номер остаётся занятым у брокера, но опоздавшее подтверждение — уже ничьё.
+        if f.kind == MQTT_PUBLISH { l.open -= 1 }
+        f.result.reason = WIRE_TIMEOUT.clone()
+        f.result.ended = now
+        out.push(.Done { job, result: f.result })
+        l.pump(now, mut out)
+        return
+    }
+    for _ in 0..l.waiting.len() {
+        let w = l.waiting.pop_front() ?? break
+        if w.job != job { l.waiting.push_back(w); continue }
+        out.push(.Done { job, result: WireResult { reason: WIRE_TIMEOUT.clone(), began: now, ended: now, codes: ["window_full"] } })
+    }
+}
+
+/// Соединению конец: всё, что ждало, проваливается.
+priv fn MqttLine.over(mut l: MqttLine, reason: str, code: str, now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Over { return }
+    if l.phase == .Up && !l.listens {
+        l.lost = true
+        out.push(.Gauge { delta: -1 })
+    }
+    l.phase = .Over
+    let jobs: Vec<(u64, WireResult)> = []
+    if l.connect is .Some(c) { jobs.push((c.0, c.1.clone())) }
+    l.connect = .None
+    for k in l.flights.keys_view() { if l.flights.lookup(k) is .Some(f) { jobs.push((f.job, f.result.clone())) } }
+    while l.waiting.pop_front() is .Some(w) { jobs.push((w.job, w.result.clone())) }
+    for e in l.expects { if e.job != 0 { jobs.push((e.job, e.result.clone())) } }
+    if code != "" && jobs.len() == 0 { l.count("closed_$code", 1) }
+    for j in jobs {
+        let r = j.1.clone()
+        r.reason = reason.clone()
+        if code != "" { r.codes.push(code.clone()) }
+        r.ended = now
+        out.push(.Done { job: j.0, result: r })
+    }
+    out.push(.Close { polite: false })
+}
+
+/// Брокер закрыл соединение.
+pub fn MqttLine.closed(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Up { l.count("closed_by_broker", 1) }
+    l.over(WIRE_CLOSED, "", now, mut out)
+}
+
+/// Мы закрыли сами: в учёте открытых его больше нет.
+pub fn MqttLine.left(mut l: MqttLine) -> bool {
+    let was = l.phase == .Up && !l.listens
+    l.phase = .Over
+    was
+}
+
+pub fn MqttLine.wake_at(l: MqttLine) -> Option<u64> {
+    let at: Option<u64> = .None
+    if l.phase != .Up { return at }
+    if l.keep > 0 { at = .Some(if l.pong_due > 0 { l.pong_due } else { l.wrote + l.keep / 4 * 3 }) }
+    // Срок ожидания, у которого есть шаг, следит сам шаг.
+    for e in l.expects { if e.left > 0 && !e.failed && e.due < (at ?? e.due + 1) { at = .Some(e.due) } }
+    at
+}
+
+pub fn MqttLine.wake(mut l: MqttLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase != .Up { return }
+    for e in mut l.expects { if e.left > 0 && now >= e.due { e.failed = true } }
+    l.settle(now, mut out)
+    if l.keep == 0 { return }
+    if l.pong_due > 0 {
+        if now >= l.pong_due {
+            l.count("lost", 1)
+            l.over(WIRE_CLOSED, "no_pingresp", now, mut out)
+        }
+        return
+    }
+    if now >= l.wrote + l.keep / 4 * 3 {
+        l.send(mqtt_packet(MQTT_PINGREQ, 0, []), now, mut out)
+        l.pong_due = now + l.keep / 2
+        l.count("pings", 1)
+    }
+}
+
+/// DISCONNECT: завещание при нём не срабатывает.
+pub fn MqttLine.farewell(mut l: MqttLine) -> Vec<u8> {
+    if l.phase != .Up { return [] }
+    let b = mqtt_packet(MQTT_DISCONNECT, 0, [])
+    if l.ws.len() > 0 { l.ws[0].wrap(b) } else { b }
+}

@@ -1,0 +1,11 @@
+namespace loadgen
+
+test "raw: a line of CSV is one request whatever the value has" {
+    let l = RawLine { csv: true }
+    l.word(true, "meta.a", "one\r\ntwo\nthree\rfour, five")
+    l.word(true, "meta.b", "\n=1")
+    std.test.assert_eq("csv", l.out, "\"one two three four, five\",\" =1\"")
+    let j = RawLine { csv: false }
+    j.word(true, "meta.a", "one\ntwo")
+    std.test.assert_eq("json", j.out, "{\"meta.a\":\"one\\ntwo\"")
+}

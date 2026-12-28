@@ -1,0 +1,81 @@
+/// Shared by the agent and TURN: where to send, what to ask of the driver, random identifiers.
+namespace ice
+
+const ICE_MS: u64 = 1_000_000
+const ICE_SEC: u64 = 1_000_000_000
+const ICE_NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+/// Where to send finished bytes: as a datagram through a driver socket or into a TCP/TLS stream.
+@derive(Copy, std.Eq)
+pub enum IceRoute {
+    Datagram { sock: u32, to: std.sys.SocketAddr },
+    Stream { conn: u32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IceState { New, Checking, Connected, Disconnected, Failed, Closed }
+
+/// The selected pair.
+@derive(Copy, std.Eq)
+pub struct IceChosen {
+    pub local: std.sys.SocketAddr,
+    pub local_kind: IceType,
+    pub remote: std.sys.SocketAddr,
+    pub remote_kind: IceType,
+    pub tcp: bool,
+}
+
+/// What the driver must do.
+pub enum IceAction {
+    /// Send the bytes.
+    Send { route: IceRoute, bytes: std.bytes.Bytes },
+    /// Connect over TCP, plus TLS with server name `name` when `tls` is set. Then call `conn_up` or `conn_down`.
+    Connect { conn: u32, to: std.sys.SocketAddr, tls: bool, name: str },
+    /// Close the connection; `conn_down` is not needed afterwards.
+    Hangup { conn: u32 },
+    /// May we send to this address? Answer with `allow`. Nothing goes there before the answer.
+    Ask { ip: std.sys.IpAddr },
+    /// A local candidate for signaling.
+    Candidate { line: str },
+    /// There will be no more local candidates.
+    Gathered,
+    State(IceState),
+    Selected(IceChosen),
+    /// A STUN or TURN server yielded no candidate.
+    ServerFailed { server: std.sys.SocketAddr, why: str },
+}
+
+fn wake(mut at: u64, t: u64) { if t < at { at = t } }
+
+/// Source of transaction IDs, ufrags and passwords derived from the driver's seed: SHA-256(seed || counter).
+@derive(Copy)
+struct IceDice {
+    seed: [u8; 32],
+    count: u64 = 0,
+}
+
+fn IceDice.roll(mut d: IceDice) -> [u8; 32] {
+    let block: [u8; 40] = [0u8; 40]
+    for i in 0..32 { block[i] = d.seed[i] }
+    std.bytes.store_u64_be_slice(mut block, 32, d.count)
+    d.count += 1
+    std.crypto.sha256(block)
+}
+
+fn IceDice.id(mut d: IceDice) -> [u8; 12] {
+    let r = d.roll()
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12 { id[i] = r[i] }
+    id
+}
+
+fn IceDice.number(mut d: IceDice) -> u64 { std.bytes.load_u64_be(d.roll(), 0) }
+
+/// `n` characters from the 64 allowed ones (ice-char), n <= 32.
+fn IceDice.text(mut d: IceDice, n: u64) -> str {
+    let abc: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let r = d.roll()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(abc[(r[i] & 63).to_u64()]) }
+    out.into_str_lossy()
+}

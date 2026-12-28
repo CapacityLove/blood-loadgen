@@ -1,0 +1,19 @@
+namespace loadgen
+
+priv fn shown_ips(list: Vec<std.sys.IpAddr>) -> str { std.text.join(list.map { a => "$a" }, " ") }
+
+test "sources: addresses, networks, interfaces and refusals" {
+    provide { std.sys.Host, IfaceSys } {
+        assert shown_ips(source_addresses("127.0.0.0/30, 127.0.0.2")?) == "127.0.0.0 127.0.0.1 127.0.0.2 127.0.0.3" || shown_ips(source_addresses("127.0.0.0/30")?) == "127.0.0.1 127.0.0.2"
+        assert shown_ips(source_addresses("lo")?).contains("127.0.0.1")
+        for (text, why) in [("192.0.2.1", "is not an address of this machine"), ("192.0.2.0/28", "has no address in"), ("10.0.0.0/8", "more than 4096"), ("nope0", "is neither"), (" , ", "names no address"), ("1.2.3.4/40", "is not a network")] {
+            let said = try { let _ = source_addresses(text)?; "" } catch { e => e.detail.clone() }
+            assert said.contains(why)
+        }
+    }
+}
+
+test "sources: a network of IPv6 addresses" {
+    let list = network_of("2001:db8::5/126")?
+    assert list.len() == 4 && "${list[0]}" == "2001:db8::4" && "${list[3]}" == "2001:db8::7"
+}

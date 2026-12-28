@@ -1,0 +1,81 @@
+/// Доля времени в норме: приёмка 3.22 и сложение отрезков частей.
+namespace loadgen
+
+const HOURS: u64 = 180
+
+fn steady(share: f64, slice: u64, percentile: u64 = 95) -> StopConditions {
+    StopConditions { window_seconds: 60, conditions: [StopCondition { label: "steady", bounds: [Bound { metric: .Latency, percentile, max_ms: 800.0 }], time_share: .Some(TimeShare { share, slice_seconds: slice }) }] }
+}
+
+/// Полка в `minutes` минут, по два ответа в секунду; в минутах `bad` ответ идёт 2340 мс. Конец — секунда остановки.
+fn hold(minutes: u64, bad: Vec<u64>, stop: StopConditions, part: bool = false, spoiled: Option<u64> = .None) -> (Collector, u64) {
+    let c = Collector.new(SummaryConfig { stages: [SummaryStage { id: "hold", duration: minutes * 60 * SECOND_NS, start_rps: 2.0, target_rps: 2.0 }], steps: [SummaryStep { name: "x" }], stop: .Some(stop.clone()), slo: stop.conditions.clone(), request_timeout: 5 * SECOND_NS, part })
+    for sec in 0..minutes * 60 {
+        for i in 0u64..2 {
+            let at = sec * SECOND_NS + i * SECOND_NS / 2
+            c.record_sent(0, at, 0, "")
+            c.record(SummaryRequest { at, actual: if bad.contains(sec / 60) { 2340 * SUMMARY_MS } else { 100 * SUMMARY_MS }, status: 200, sent: true })
+        }
+        if spoiled == .Some(sec / 60) { for _i in 0..20 { c.record_tick(sec * SECOND_NS, 400 * SUMMARY_MS, 0, 1) } }
+        c.record_second(sec, SelfSample {}, 1, .None)
+        if c.slo_stop() is .Some(_) { return (c, sec + 1) }
+    }
+    (c, minutes * 60)
+}
+
+fn row_of(mut c: Collector, end: u64) -> (TimeShareRow, StageSummary) fails { SummaryTooLarge } {
+    let s = c.build([Stage { id: "hold", planned: 2 * end, sent: 2 * end }], end * SECOND_NS)?.summary
+    (s.stages[0].time_share[0].clone(), s.stages[0].clone())
+}
+
+test "time share: the first bad minute of 180 does not stop the run and the second does" {
+    let (_, one) = hold(HOURS, [20], steady(0.99, 60))
+    assert one == HOURS * 60
+    let (c, two) = hold(HOURS, [20, 40], steady(0.99, 60))
+    // Вторая плохая минута закрывается, когда пришли её ответы.
+    assert two >= 41 * 60 && two <= 41 * 60 + 6
+    let .Some(stop) = c.slo_stop() else { assert false; return }
+    assert stop.breached == ["steady: 2 of 41 slices of 60 s out of target, 99.00% of the time was asked"]
+}
+
+test "time share: four bad minutes of 180 fail 99 % and the worst one is named" {
+    let cond = steady(0.99, 60)
+    cond.conditions[0].severity = .Warn
+    let (c, end) = hold(HOURS, [20, 40, 100, 161], cond)
+    assert end == HOURS * 60 && c.slo.warned.len() == 1
+    let (r, st) = row_of(mut c, end)?
+    assert (r.slices, r.good, r.few, r.excluded) == (180, 176, 0, 0)
+    let .Some(w) = r.worst else { assert false; return }
+    assert w.t_s == 20 * 60 && w.value > 2200.0 && w.value < 2500.0
+    let .Some(v) = judge_time_share(st, cond.conditions[0], TimeShare { share: 0.99, slice_seconds: 60 }) else { assert false; return }
+    assert v.outcome == .Fail && v.good == 176 && v.n == 180
+}
+
+test "time share: thin and spoiled slices leave the count, and more than half of them leave no verdict" {
+    let cond = steady(0.9, 60)
+    let (c, end) = hold(10, [], cond, false, .Some(3))
+    let (r, _) = row_of(mut c, end)?
+    assert (r.slices, r.good, r.few, r.excluded) == (10, 9, 0, 1)
+    // Два ответа в секунду: секунде их мало.
+    let thin = steady(0.9, 1)
+    let (d, last) = hold(1, [], thin)
+    let (few, st) = row_of(mut d, last)?
+    assert (few.slices, few.good, few.few) == (60, 0, 60)
+    let .Some(v) = judge_time_share(st, thin.conditions[0], TimeShare { share: 0.9, slice_seconds: 1 }) else { assert false; return }
+    assert v.outcome == .Unmeasured
+}
+
+test "time share: parts add up slice by slice" {
+    let cond = steady(0.5, 60)
+    let rows: Vec<TimeShareRow> = []
+    // Минута 1 плоха у обеих частей, минута 3 — у одной: 120 хороших из 240 — тоже мимо 95 %.
+    let bads: Vec<Vec<u64>> = [[1], [1, 3]]
+    for bad in bads {
+        let (c, end) = hold(6, bad, cond, true)
+        let (row, _) = row_of(mut c, end)?
+        rows.push(row)
+    }
+    assert rows.all(|r| r.part is .Some(_))
+    let whole = merged_time_share(rows)
+    assert (whole.slices, whole.good, whole.few, whole.excluded) == (6, 4, 0, 0) && whole.part is .None
+}

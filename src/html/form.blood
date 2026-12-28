@@ -1,0 +1,206 @@
+/// Форма страницы: какие поля и куда она отправит. Правила — HTML Living Standard, «constructing the entry list»;
+/// поля внутри `datalist` входят, как в Chromium.
+namespace loadgen
+
+@derive(Copy, Eq, std.Show)
+pub enum FormChoice { None, First, Random }
+
+/// Чего хотят от формы: какой, какой кнопкой и что выбрать там, где ничего не выбрано.
+pub struct FormPick { query: CssQuery, selector: str, submit: Option<(CssQuery, str)>, choose: FormChoice }
+
+/// Готовая форма: адрес как написан (`None` — адрес страницы), значения с переводами строк CRLF.
+pub struct PageForm { pub action: Option<str>, pub method: str, pub enctype: str, pub pairs: Vec<(str, str)>, pub hidden: Vec<str> }
+
+const FORMS_SHOWN: u64 = 10
+
+pub fn FormPick.of(v: Val, at_where: str) -> FormPick fails { BadPlan } {
+    let choose: FormChoice = match field_str(v, "choose") { "" => .None, "first" => .First, "random" => .Random, _ => fail BadPlan { detail: "$at_where: choose is first or random" } }
+    let button = field_str(v, "submit")
+    let selector = field_str(v, "selector")
+    FormPick { query: css_query(selector, at_where)?, submit: if button.is_empty() { .None } else { .Some((css_query(button, "$at_where submit")?, button.clone())) }, selector: move selector, choose }
+}
+
+fn css_query(text: str, at_where: str) -> CssQuery fails { BadPlan } {
+    CssQuery.parse(text) catch { BadSelector { at, why } => fail BadPlan { detail: "$at_where: CSS selector ${quoted(text)}, character $at: $why" } }
+}
+
+/// Первая подходящая форма; ошибка — что искали и какие формы на странице есть.
+pub fn HtmlPage.form(p: HtmlPage, pick: FormPick, mut rng: Pcg) -> Result<PageForm, str> {
+    let form: Option<u32> = .None
+    for id in pick.query.find(p) { if p.nodes[id.to_u64()].tag == .Form { form = .Some(id); break } }
+    let id = form ?? return .Err("no form ${pick.selector}; ${p.forms_shown()}")
+    let button = NO_NODE
+    if pick.submit is .Some(want) {
+        for x in want.0.find(p) { if p.submits(x) && p.form_of(x) == .Some(id) { button = x; break } }
+        if button == NO_NODE { return .Err("no button ${want.1} in the form ${pick.selector}") }
+    }
+    let out = PageForm {
+        action: p.form_attribute(id, button, "action"), method: "GET", enctype: "application/x-www-form-urlencoded", pairs: [], hidden: [],
+    }
+    let method = p.form_attribute(id, button, "method") ?? ""
+    if method.eq_ignore_ascii_case("post") { out.method = "POST" } else if method.eq_ignore_ascii_case("dialog") { return .Err("the form ${pick.selector} has method dialog: it sends nothing") }
+    let enctype = (p.form_attribute(id, button, "enctype") ?? "").ascii_lower_str()
+    if enctype == "multipart/form-data" { out.enctype = enctype.clone() }
+    if enctype == "text/plain" && out.method == "POST" { return .Err("the form ${pick.selector} has enctype text/plain, which is not supported") }
+    let groups: Vec<(str, u32)> = []
+    for i in 0..p.elements.len() {
+        let x = p.elements[i].node
+        let node = p.nodes[x.to_u64()]
+        match node.tag { .Input | .Button | .Select | .Textarea => {}, _ => continue }
+        if p.form_of(x) != .Some(id) || p.disabled(i) { continue }
+        let name = form_lines(p.attribute(x, "name") ?? "")
+        let kind = if node.tag == .Input { (p.attribute(x, "type") ?? "text").ascii_lower_str() } else { "" }
+        if x == button && kind == "image" {
+            let dot = if name.is_empty() { "" } else { "$name." }
+            out.pairs.push(("${dot}x", "0"))
+            out.pairs.push(("${dot}y", "0"))
+            continue
+        }
+        if name.is_empty() { continue }
+        if node.tag == .Button || kind == "submit" { if x == button { out.pairs.push((name, form_lines(p.attribute(x, "value") ?? ""))) }; continue }
+        if node.tag == .Select {
+            let list = p.select_values(x, pick.choose, mut rng)
+            for v in list { out.pairs.push((name.clone(), form_lines(v))) }
+            continue
+        }
+        if node.tag == .Textarea { out.pairs.push((name, form_lines(p.text_of(x)))); continue }
+        match kind {
+            "reset" | "button" | "image" | "file" => {}
+            "checkbox" => { if p.attribute(x, "checked") is .Some(_) { out.pairs.push((name, form_lines(p.attribute(x, "value") ?? "on"))) } }
+            "radio" => {
+                let on: Option<u32> = .None
+                for g in groups { if g.0 == name { on = .Some(g.1) } }
+                if on is .None {
+                    on = .Some(p.radio_chosen(id, name, pick.choose, mut rng))
+                    groups.push((name.clone(), on ?? NO_NODE))
+                }
+                if on == .Some(x) { out.pairs.push((name, form_lines(p.attribute(x, "value") ?? "on"))) }
+            }
+            "hidden" => {
+                let value = if name.eq_ignore_ascii_case("_charset_") { "UTF-8" } else { p.attribute(x, "value") ?? "" }
+                out.hidden.push(value.clone())
+                out.pairs.push((name, form_lines(value)))
+            }
+            _ => out.pairs.push((name, typed_value(kind, p.attribute(x, "value") ?? "")))
+        }
+    }
+    .Ok(out)
+}
+
+/// Значение, каким поле его хранит: однострочное поле переводы строк выбрасывает.
+priv fn typed_value(kind: str, value: str) -> str {
+    let line = value.replace("\r", "").replace("\n", "")
+    match kind {
+        "email" | "url" => line.trim()
+        "color" => if line.is_empty() { "#000000" } else { line.ascii_lower_str() }
+        "range" => if line.is_empty() { "50" } else { line }
+        _ => line
+    }
+}
+
+/// Переводы строк формы — CRLF.
+pub fn form_lines(s: str) -> str { if find_at(s, "\n", 0) is .None && find_at(s, "\r", 0) is .None { s.clone() } else { s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n") } }
+
+/// `formaction` и другие у нажатой кнопки важнее своих у формы; пустой адрес — адрес страницы.
+priv fn HtmlPage.form_attribute(p: HtmlPage, form: u32, button: u32, name: str) -> Option<str> {
+    if button != NO_NODE { if p.attribute(button, "form$name") is .Some(own) { return if own.is_empty() { .None } else { .Some(own) } } }
+    let own = p.attribute(form, name) ?? return .None
+    if own.trim().is_empty() { .None } else { .Some(own) }
+}
+
+/// Форма поля: названная в `form`, иначе та, что была открыта.
+fn HtmlPage.form_of(p: HtmlPage, x: u32) -> Option<u32> {
+    if p.attribute(x, "form") is .Some(id) {
+        for e in p.elements { if p.attribute(e.node, "id") == .Some(id.clone()) { return if p.nodes[e.node.to_u64()].tag == .Form { .Some(e.node) } else { .None } } }
+        return .None
+    }
+    for o in p.owners { if o.0 == x { return .Some(o.1) } }
+    .None
+}
+
+priv fn HtmlPage.submits(p: HtmlPage, x: u32) -> bool {
+    let kind = (p.attribute(x, "type") ?? "").ascii_lower_str()
+    match p.nodes[x.to_u64()].tag { .Button => kind != "button" && kind != "reset", .Input => kind == "submit" || kind == "image", _ => false }
+}
+
+priv fn drawn(mut rng: Pcg, n: u64) -> u64 { std.num.min((rng.float64() * n.to_f64()).to_u64(), n - 1) }
+
+priv fn HtmlPage.select_values(p: HtmlPage, x: u32, choose: FormChoice, mut rng: Pcg) -> Vec<str> {
+    let many = p.attribute(x, "multiple") is .Some(_)
+    let free: Vec<u32> = []
+    let taken: Vec<u32> = []
+    let any = false
+    let from: u64 = 0
+    while from < p.elements.len() && p.elements[from].node != x { from += 1 }
+    if from == p.elements.len() { return [] }
+    for k in from + 1..p.elements[from].end.to_u64() {
+        let o = p.elements[k].node
+        if p.nodes[o.to_u64()].tag != .Option { continue }
+        let off = p.disabled(k)
+        if !off { free.push(o) }
+        if p.attribute(o, "selected") is .None { continue }
+        any = true
+        // Без `multiple` выбрана последняя отмеченная.
+        if !many { taken = [] }
+        if !off { taken.push(o) }
+    }
+    if !any && free.len() > 0 && (!many || choose != .None) && (choose != .None || p.one_line(x)) {
+        taken = [free[if choose == .Random { drawn(mut rng, free.len()) } else { 0 }]]
+    }
+    [p.option_value(o) for o in taken]
+}
+
+/// Список в одну строку: в нём всегда что-то выбрано.
+priv fn HtmlPage.one_line(p: HtmlPage, x: u32) -> bool {
+    let size = p.attribute(x, "size") ?? return true
+    (std.num.parse_u64(size) catch { _ => 1 }) <= 1
+}
+
+/// Выбранный в группе переключателей: последний отмеченный, а без него — по `choose`.
+priv fn HtmlPage.radio_chosen(p: HtmlPage, form: u32, name: str, choose: FormChoice, mut rng: Pcg) -> u32 {
+    let free: Vec<u32> = []
+    let on = NO_NODE
+    let off = false
+    for i in 0..p.elements.len() {
+        let x = p.elements[i].node
+        if p.nodes[x.to_u64()].tag != .Input || !(p.attribute(x, "type") ?? "").eq_ignore_ascii_case("radio") || form_lines(p.attribute(x, "name") ?? "") != name || p.form_of(x) != .Some(form) { continue }
+        let closed = p.disabled(i)
+        if !closed { free.push(x) }
+        if p.attribute(x, "checked") is .Some(_) { on = x; off = closed }
+    }
+    if on == NO_NODE {
+        if choose == .None || free.len() == 0 { return NO_NODE }
+        on = free[if choose == .Random { drawn(mut rng, free.len()) } else { 0 }]
+    } else if off { return NO_NODE }
+    on
+}
+
+/// Формы страницы для сообщения; значений полей здесь нет.
+priv fn HtmlPage.forms_shown(p: HtmlPage) -> str {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for e in p.elements {
+        if p.nodes[e.node.to_u64()].tag != .Form { continue }
+        n += 1
+        if n > FORMS_SHOWN { continue }
+        let one = "form"
+        if p.attribute(e.node, "id") is .Some(x) { one.push("#$x") }
+        if p.attribute(e.node, "name") is .Some(x) { one.push("[name=$x]") }
+        if p.attribute(e.node, "action") is .Some(x) { one.push(" action=${x[0..find_at(x, "?", 0) ?? x.len()]}") }
+        out.push(one)
+    }
+    if n == 0 { "the page has no forms" } else { "forms of the page ($n): ${std.text.join(out, ", ")}" }
+}
+
+/// Адреса ссылок по селектору и сколько на странице всего ссылок.
+pub fn HtmlPage.links(p: HtmlPage, q: CssQuery) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in q.find(p) { if p.attribute(id, "href") is .Some(x) { out.push(x) } }
+    out
+}
+
+/// `<base href>` страницы.
+pub fn HtmlPage.base(p: HtmlPage) -> Option<str> {
+    for e in p.elements { if p.nodes[e.node.to_u64()].tag == .Base { if p.attribute(e.node, "href") is .Some(x) { return .Some(x) } } }
+    .None
+}

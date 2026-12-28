@@ -1,0 +1,370 @@
+/// Поиск комнат: уровень — комнат в игре одновременно. Слот держит одну комнату: успешно закончившаяся сменяется
+/// сразу, павшая — после паузы слота. Ступень рассажена, когда прошли прогрев все её комнаты; от рассадки идут hold.min,
+/// hold.max и окна устойчивости. Ход судит ступень, на которой его отправили, и только пока она открыта.
+/// Комнаты играет раннер: сюда приходят их события, отсюда — эффекты.
+namespace loadgen
+
+const ROOM_WARM: u64 = 5 * SECOND_NS
+const ROOM_SEAT_LIMIT: u64 = 180 * SECOND_NS
+const ROOM_SEAT_FAILS: u64 = 3
+const ROOM_WINDOW: u64 = 30 * SECOND_NS
+const ROOM_WINDOW_MIN: u64 = 50
+
+priv struct RoomLevel {
+    i: u64 = 0,
+    level: u64,
+    /// Позже решения на паузу.
+    start: u64,
+    seated: Option<u64> = .None,
+    /// Старт последней комнаты, добавленной ступенью: от него лимит рассадки.
+    last_start: u64 = 0,
+    reply: Histogram = Histogram {},
+    unanswered: u64 = 0,
+    requests: u64 = 0,
+    failed: u64 = 0,
+    played: u64 = 0,
+    rooms_failed: u64 = 0,
+    win: Histogram = Histogram {},
+    win_from: u64 = 0,
+    windows: Vec<f64> = [],
+}
+
+/// `room` — комната, которая играет; `next` — когда начать следующую.
+@derive(Copy)
+priv struct RoomSlot { id: u64, fails: u64 = 0, room: Option<u64> = .None, next: Option<u64> }
+
+/// Комната в игре: и после отмены слота, пока не кончится.
+@derive(Copy)
+priv struct LiveRoom { slot: u64, warm_due: Option<u64> = .None, warm_at: Option<u64> = .None }
+
+pub struct RoomSearch {
+    priv config: SearchConfig,
+    priv alg: SearchAlg,
+    priv conds: Vec<StopCondition> = [],
+    /// Цель reply_pXX для устойчивости; `None` — устойчивость не проверяется.
+    priv reply: Option<Bound> = .None,
+    priv hold_min: u64,
+    /// У workflow есть барьеры: прогрев — от первого барьера, а не от первой сессии.
+    priv barrier: bool,
+    priv every: u64,
+    priv names: Option<SummaryUnitNames>,
+    priv start: u64 = 0,
+    priv st: RoomLevel,
+    priv slots: Vec<RoomSlot> = [],
+    priv rooms: Map<u64, LiveRoom> = Map.new(),
+    priv next_slot: u64 = 0,
+    priv next_room: u64 = 0,
+    /// Комнат подряд, павших до конца прогрева, по всем слотам ступени.
+    priv seat_fails: u64 = 0,
+    priv decisions: Vec<SearchDecision> = [],
+    priv live: Vec<LiveStage> = [],
+    priv ended: bool = false,
+    priv stopped: bool = false,
+}
+
+pub struct RoomSearchOptions {
+    /// `adaptiveHold.minSeconds`, секунд.
+    pub hold_min_s: u64,
+    /// У сценария есть барьеры.
+    pub barrier: bool = false,
+    /// Темп старта комнат, мс; меньше секунды — раз в секунду.
+    pub start_every_ms: u64 = 0,
+    pub names: Option<SummaryUnitNames> = .None,
+}
+
+pub fn RoomSearch.new(c: SearchConfig, conditions: [StopCondition], o: RoomSearchOptions) -> RoomSearch fails { BadPlan } {
+    let rs = RoomSearch {
+        config: c.clone(), alg: SearchAlg.new(c), hold_min: o.hold_min_s * SECOND_NS, barrier: o.barrier,
+        every: std.num.max(o.start_every_ms * 1_000_000, SECOND_NS), names: if o.names is .Some(n) && n.one != "" && n.many != "" { .Some(n.clone()) } else { .None },
+        st: RoomLevel { level: search_level(c.from), start: 0 },
+    }
+    for cd in conditions {
+        if cd.limits.len() > 0 || cd.group != "" || cd.labels.len() > 0 { fail BadPlan { detail: "engine_feature: a search of rooms judges reply_pXX and errors of the whole stage, not ${quoted(cd.label)}" } }
+        if cd.workflows is .None && cd.bound(.Latency) is .Some(b) {
+            fail BadPlan { detail: "engine_feature: a search of rooms judges reply_pXX and errors, not p${b.percentile} (seating latency is not judged)" }
+        }
+        if !room_judged(cd) { continue }
+        if rs.reply is .None { rs.reply = cd.bound(.Reply) }
+        rs.conds.push(cd.clone())
+    }
+    if rs.conds.len() == 0 { fail BadPlan { detail: "engine_feature: a search of rooms needs a reply_pXX or errors objective" } }
+    rs
+}
+
+/// Старт нагрузки: первая ступень и её комнаты.
+pub fn RoomSearch.begin(mut rs: RoomSearch, now: u64) -> Vec<HoldEffect> {
+    rs.start = now
+    rs.st.start = now
+    let out: Vec<HoldEffect> = [.SetStage { index: 0, start: 0, rps: rs.st.level.to_f64() }]
+    rs.grow(rs.st.level, now, mut out)
+    rs.launch(now, mut out)
+    out
+}
+
+/// Поиск кончился или прогон остановлен: новых комнат не будет.
+pub fn RoomSearch.over(rs: RoomSearch) -> bool { rs.ended || rs.stopped }
+/// Комнат, которые ещё не кончились.
+pub fn RoomSearch.playing(rs: RoomSearch) -> u64 { rs.rooms.len() }
+
+/// Прогон остановлен: все комнаты отменяются.
+pub fn RoomSearch.stop(mut rs: RoomSearch) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    if rs.over() { return out }
+    rs.stopped = true
+    rs.keep_slots(0, .Run, mut out)
+    out
+}
+
+priv fn RoomSearch.grow(mut rs: RoomSearch, n: u64, now: u64, mut out: Vec<HoldEffect>) {
+    if n > 0 { rs.st.last_start = std.num.max(now, rs.st.start) + (n - 1) * rs.every }
+    for k in 0..n {
+        let at = now + k * rs.every
+        rs.slots.push(RoomSlot { id: rs.next_slot, next: .Some(at) })
+        rs.next_slot += 1
+        out.push(.WakeAt { at })
+    }
+}
+
+/// Отменяет самые новые слоты сверх `keep`.
+priv fn RoomSearch.keep_slots(mut rs: RoomSearch, keep: u64, why: RoomStop, mut out: Vec<HoldEffect>) {
+    for i in std.num.min(keep, rs.slots.len())..rs.slots.len() {
+        if rs.slots[i].room is .Some(room) { out.push(.CancelRoom { room, why }) }
+    }
+    rs.slots.truncate(keep)
+}
+
+/// Начинает комнаты слотов, чей срок настал.
+priv fn RoomSearch.launch(mut rs: RoomSearch, now: u64, mut out: Vec<HoldEffect>) {
+    for i in 0..rs.slots.len() {
+        if !(rs.slots[i].next is .Some(at) && at <= now) { continue }
+        let room = rs.next_room
+        rs.next_room += 1
+        rs.slots[i].next = .None
+        rs.slots[i].room = .Some(room)
+        rs.rooms.insert(room, LiveRoom { slot: rs.slots[i].id })
+        rs.st.played += 1
+        out.push(.StartRoom { room, stage: rs.st.i })
+    }
+}
+
+/// Срок, о котором просил `WakeAt`: конец прогрева или старт комнаты. Лишний вызов безвреден.
+pub fn RoomSearch.wake(mut rs: RoomSearch, now: u64) -> Vec<HoldEffect> {
+    let rooms = rs.rooms.values_view_mut()
+    for lr in mut rooms {
+        if lr.warm_at is .Some(_) || !(lr.warm_due is .Some(at) && at <= now) { continue }
+        lr.warm_at = .Some(now)
+        rs.seat_fails = 0
+        let slot = lr.slot
+        if rs.slots.find_index({ s => s.id == slot }) is .Some(i) { rs.slots[i].fails = 0 }
+    }
+    let out: Vec<HoldEffect> = []
+    rs.launch(now, mut out)
+    out
+}
+
+/// Пауза слота после `fails` подряд павших комнат: 1, 2, 4… с, не больше 30.
+pub fn room_backoff(fails: u64) -> u64 { std.num.min(1u64 << std.num.min(fails, 5), 30) * SECOND_NS }
+
+/// Комната кончилась; `failed` — её провалил участник (`RoomState.failed`).
+pub fn RoomSearch.room_ended(mut rs: RoomSearch, room: u64, failed: bool, now: u64) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    let .Some(lr) = rs.rooms.remove(room) else { return out }
+    // Слот снят вместе с комнатой: её конец — отмена.
+    let .Some(slot) = rs.slots.find_index { s => s.id == lr.slot } else { return out }
+    rs.slots[slot].room = .None
+    if failed {
+        rs.slots[slot].next = .Some(now + room_backoff(rs.slots[slot].fails))
+        rs.slots[slot].fails += 1
+        if rs.st.seated is .Some(_) { rs.st.rooms_failed += 1 }
+        // Провалы в паузе после прошлой ступени не в счёт.
+        if lr.warm_at is .None && now >= rs.st.start {
+            rs.seat_fails += 1
+            if rs.seat_fails >= ROOM_SEAT_FAILS { rs.decide(.Fail, now, mut out) }
+        }
+        if slot < rs.slots.len() && rs.slots[slot].next is .Some(at) { out.push(.WakeAt { at }) }
+    } else {
+        rs.slots[slot].next = .Some(now)
+        rs.launch(now, mut out)
+    }
+    out
+}
+
+/// Места комнаты сошлись у барьера.
+pub fn RoomSearch.barrier_open(mut rs: RoomSearch, room: u64, now: u64) -> Vec<HoldEffect> {
+    let .Some(i) = rs.room_index(room) else { return [] }
+    let rooms = rs.rooms.values_view_mut()
+    if rooms[i].warm_due is .Some(_) { return [] }
+    let at = now + ROOM_WARM
+    rooms[i].warm_due = .Some(at)
+    [.WakeAt { at }]
+}
+
+/// Открылась сессия места.
+pub fn RoomSearch.opened(mut rs: RoomSearch, room: u64, now: u64) -> Vec<HoldEffect> {
+    if rs.barrier { [] } else { rs.barrier_open(room, now) }
+}
+
+priv fn RoomSearch.room_index(rs: RoomSearch, room: u64) -> Option<u64> {
+    let i = rs.rooms.index_of(room) catch { std.NotFound => return .None }
+    .Some(i)
+}
+
+/// Ход комнаты, отправленный в `sent`, судит открытая ступень: она рассажена и комната прогрелась до него.
+priv fn RoomSearch.judges(rs: RoomSearch, room: u64, sent: u64) -> bool {
+    !rs.ended && rs.st.seated is .Some(seated) && sent >= seated && rs.rooms.get_view(room) is .Some(lr) &&
+        lr.warm_at is .Some(warm) && sent >= warm
+}
+
+/// Ответ на ход, отправленный в `sent`, через `d`.
+pub fn RoomSearch.reply(mut rs: RoomSearch, room: u64, sent: u64, d: u64) {
+    if !rs.judges(room, sent) { return }
+    let v = HistValue.of_ns(d)
+    rs.st.reply.put(v)
+    rs.st.win.put(v)
+}
+
+pub fn RoomSearch.unanswered(mut rs: RoomSearch, room: u64, sent: u64) {
+    if rs.judges(room, sent) { rs.st.unanswered += 1 }
+}
+
+/// Ответ HTTP или конец сессии места (и каждое `RoomState.waited_out` как провал): выборка errors с начала ступени.
+pub fn RoomSearch.record(mut rs: RoomSearch, failed: bool, now: u64) {
+    if rs.ended || now < rs.st.start { return }
+    rs.st.requests += 1
+    if failed { rs.st.failed += 1 }
+}
+
+priv fn RoomLevel.judged(st: RoomLevel) -> RoomStage {
+    RoomStage {
+        reply_hist: st.reply.encode(ROOM_HIST_SCALE),
+        unanswered: st.unanswered,
+        requests: st.requests,
+        failed: st.failed,
+        rooms_played: st.played,
+        rooms_failed: st.rooms_failed,
+        seated_s: if st.seated is .Some(at) { .Some(seconds_ms(at - st.start)) } else { .None },
+    }
+}
+
+/// Раз в секунду: рассадка, окна устойчивости и вердикт открытой ступени.
+pub fn RoomSearch.second(mut rs: RoomSearch, now: u64) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    if rs.over() || now < rs.st.start { return out }
+    let .Some(seated) = rs.st.seated else {
+        let warm = rs.slots.count { s => s.room is .Some(room) && rs.rooms.get_view(room) is .Some(lr) && lr.warm_at is .Some(_) }
+        if warm >= rs.st.level {
+            rs.st.seated = .Some(now)
+            rs.st.win_from = now
+        } else if now >= std.num.max(rs.st.start, rs.st.last_start) + ROOM_SEAT_LIMIT {
+            rs.decide(.Fail, now, mut out)
+        }
+        return out
+    }
+    if now - rs.st.win_from >= ROOM_WINDOW && rs.st.win.count >= ROOM_WINDOW_MIN {
+        rs.st.windows.push(rs.st.win.quantile(rs.reply_quantile()) / 1000.0)
+        rs.st.win = Histogram {}
+        rs.st.win_from = now
+    }
+    let judged = room_stage_verdict(rs.st.judged(), rs.conds)
+    let v = judged.outcome
+    let held = now - seated
+    let stable = !(rs.reply is .Some(b)) || room_windows_stable(rs.st.windows, b.max_ms)
+    if judged.fails_early() || (v == .Fail && held >= rs.hold_min) {
+        rs.decide(.Fail, now, mut out)
+    } else if held >= rs.hold_min && v == .Pass && stable {
+        rs.decide(.Pass, now, mut out)
+    } else if held >= rs.config.hold_max_s * SECOND_NS {
+        rs.decide(if v == .TooFew { .TooFew } else { .Inconclusive }, now, mut out)
+    }
+    out
+}
+
+priv fn RoomSearch.reply_quantile(rs: RoomSearch) -> f64 { if rs.reply is .Some(b) { b.target() } else { 0.95 } }
+
+/// Три последних окна (мс) согласны ±10 % или все ниже половины цели.
+pub fn room_windows_stable(windows: [f64], objective_ms: f64) -> bool {
+    if windows.len() < 3 { return false }
+    let last = newest(windows, 3)
+    (last[0] < objective_ms / 2.0 && last[1] < objective_ms / 2.0 && last[2] < objective_ms / 2.0) || within_band(last, 0.10, 0.0)
+}
+
+/// Закрывает открытую ступень и назначает следующую.
+priv fn RoomSearch.decide(mut rs: RoomSearch, o: SearchOutcome, at: u64, mut out: Vec<HoldEffect>) {
+    let i = rs.st.i
+    let have = rs.st.level
+    let d = rs.decision(o)
+    out.push(.CutStage { index: i, end: at - rs.start })
+    rs.close_live(d, at)
+    let next = rs.alg.next(have * 1000, o, StepMetrics {})
+    let head = "engine: room search stage ${d.stage} at $have rooms: ${d.outcome}"
+    if !(next is .Some(_)) || i + 1 >= rs.config.stages {
+        if rs.alg.end is .None { rs.alg.end = .Some(.Precision) }
+        rs.decisions.push(move d)
+        rs.ended = true
+        out.push(.Log { line: "$head, search ends: ${rs.end()}" })
+        rs.keep_slots(0, .Slot, mut out)
+        out.push(.SearchOver)
+        return
+    }
+    let .Some(n) = next else { return }
+    let level = search_level(n.rate)
+    let start = if n.pause { at + SEARCH_ROOMS_PAUSE_NS } else { at }
+    d.next_level = .Some(level)
+    if n.pause { d.pause_s = .Some(seconds_ms(SEARCH_ROOMS_PAUSE_NS)) }
+    rs.decisions.push(move d)
+    out.push(.Log { line: "$head, next $level" })
+    out.push(.SetStage { index: i + 1, start: start - rs.start, rps: level.to_f64() })
+    let slots = rs.slots.len()
+    rs.st = RoomLevel { i: i + 1, level, start, played: std.num.min(slots, level) }
+    rs.seat_fails = 0
+    rs.keep_slots(level, .Slot, mut out)
+    if level > slots {
+        rs.grow(level - slots, at, mut out)
+        rs.launch(at, mut out)
+    }
+}
+
+priv fn RoomSearch.decision(rs: RoomSearch, o: SearchOutcome) -> SearchDecision {
+    SearchDecision {
+        stage: search_stage_id(rs.st.i), start_s: seconds_ms(rs.st.start - rs.start), level: .Some(rs.st.level), outcome: o.text(),
+        judged: .Some(rs.st.judged()),
+    }
+}
+
+/// Закрытая ступень для снимка: rps — комнаты, решение — без выборки и, как в Go, без следующего уровня.
+priv fn RoomSearch.close_live(mut rs: RoomSearch, d: SearchDecision, at: u64) {
+    let st = rs.st
+    rs.live.push(LiveStage {
+        id: d.stage.clone(), start_s: d.start_s, duration_s: seconds_ms(at - st.start), rps: st.level.to_f64(),
+        requests: st.reply.count + st.unanswered, failed: st.failed, p95_ms: live_ms(st.reply, rs.reply_quantile()),
+        end: d.outcome.clone(), decision: .Some(SearchDecision { judged: .None, ..d.clone() }), units: rs.names.clone(),
+    })
+}
+
+priv fn RoomSearch.end(rs: RoomSearch) -> str { if rs.alg.end is .Some(e) { e.text() } else { "" } }
+
+/// Последние закрытые ступени для снимка.
+pub fn RoomSearch.live_stages(rs: RoomSearch) -> Vec<LiveStage> { recent_stages(rs.live) }
+
+/// Пишет поиск в сводку: неначатые ступени отбрасываются, открытая — «stopped». Повторный вызов даёт то же.
+pub fn RoomSearch.apply(mut rs: RoomSearch, mut s: Summary, now: u64) {
+    if !rs.ended {
+        if now >= rs.st.start { rs.decisions.push(rs.decision(.Stopped)) }
+        rs.alg.end = .Some(.Stopped)
+        rs.ended = true
+    }
+    s.stages.truncate(rs.decisions.len())
+    s.search = .Some(SummarySearch {
+        from: search_level(rs.config.from).to_f64(),
+        to: search_level(rs.config.to).to_f64(),
+        precision: rs.config.precision,
+        last_pass: known_level(rs.alg.last_pass),
+        first_fail: known_level(rs.alg.first_fail),
+        end: rs.end(),
+        decisions: rs.decisions.clone(),
+        unit: "rooms",
+        unit_names: rs.names.clone(),
+    })
+}
+
+priv fn known_level(rate: u64) -> Option<f64> { if rate > 0 { .Some(search_level(rate).to_f64()) } else { .None } }

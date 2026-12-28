@@ -1,0 +1,243 @@
+namespace loadgen
+
+priv fn solo(load: (LoadKind) -> Vec<(u64, SimLoad)>, p: SimPlan) -> Sim { sim_run(p, { _k, _m, _n, _t => "" }, load) }
+priv fn whole_run() -> Vec<(u64, SimLoad)> { [(1000, sim_done("{\"schema\":\"capacitylab.summary/2\"}", .Completed, ""))] }
+
+priv fn cloud_env(name: str, progress: str, max: str) -> str {
+    match name { "JOB_URL" => "j", "RESULT_URL" => "https://e.test/runs/r1/result", "RUN_TOKEN" => "t", "MAX_SECONDS" => max.clone(), "PROGRESS_URL" => progress.clone(), _ => "" }
+}
+
+test "job: environment" {
+    let c = CloudConfig.from_env({ name => cloud_env(name, "", "90") })?
+    assert c.progress_url == "https://e.test/runs/r1/progress" && c.max_seconds == 90
+    assert CloudConfig.from_env({ name => cloud_env(name, "x", "90") })?.progress_url == "x"
+    assert (try CloudConfig.from_env({ name => cloud_env(name, "", "0") })) is .Err(e) && e.detail == "MAX_SECONDS must be a positive integer"
+    assert (try CloudConfig.from_env({ name => if name == "RUN_TOKEN" { "" } else { cloud_env(name, "", "9") } })) is .Err(e) && e.detail == "RUN_TOKEN is not set"
+}
+
+test "job: a short run still sends the snapshot of each second" {
+    // Снимок готов чуть позже круглой секунды.
+    let s = solo({ _k => [(1010, sim_snap(1, "")), (2010, sim_snap(2, "")), (2100, sim_done("{}", .Completed, ""))] }, SimPlan { job: "{}" })
+    assert s.code == 0 && s.progress == 2
+}
+
+test "job: exit codes of claim and delivery" {
+    let job = "{\"run_id\":\"r1\"}"
+    let refused = solo({ _k => whole_run() }, SimPlan { job: job.clone(), job_codes: [410, 200] })
+    assert refused.code == 0 && refused.loads.len() == 0 && refused.logs == ["job not granted, no load: HTTP 410"]
+    let broken = solo({ _k => whole_run() }, SimPlan { job: job.clone(), job_codes: [502] })
+    assert broken.code == 1 && broken.loads.len() == 0 && broken.logs == ["job claim failed: HTTP 502"] && broken.now >= SIM_START + 6 * SECOND_NS
+    let late = solo({ _k => whole_run() }, SimPlan { job: job.clone(), job_codes: [502, 502, 502, 200] })
+    assert late.code == 0 && late.results == 1 && late.exit_code == "0" && late.reason == ""
+    // 409 на повторе: прежняя попытка дошла.
+    assert solo({ _k => whole_run() }, SimPlan { job: job.clone(), result_codes: [503, 409] }).code == 0
+    let conflict = solo({ _k => whole_run() }, SimPlan { job: job.clone(), result_codes: [409] })
+    assert conflict.code == 1 && conflict.logs == ["summary not delivered: HTTP 409"]
+    assert solo({ _k => whole_run() }, SimPlan { job: job.clone(), result_codes: [400] }).code == 1
+}
+
+test "job: outcome and reason reach the worker" {
+    let s = solo({ _k => [(10, sim_done("{\"target_stop\":{\"reason\":\"no_response\"}}", .SelfStop, "boom\n\"x\"<y>ж"))] }, SimPlan { job: "{}" })
+    assert s.code == 0 && s.exit_code == "99" && s.reason == "boomxy"
+    let long = "a"
+    for _ in 0..9u64 { long = "$long$long" }
+    assert safe_reason(long).len == 300 && safe_reason("GET /a-b (x=1), 5%: ok.") == "GET /a-b (x=1), 5: ok."
+}
+
+test "job: a stop command or 409 stops the load" {
+    let s = solo({ _k => [(0, sim_snap(1, ""))] }, SimPlan { job: "{}", progress_body: "{\"command\":\"stop\"}", on_stop: [(100, sim_done("{}", .Stopped, "stopped"))] })
+    assert s.code == 0 && s.stops == 1 && s.exit_code == "0" && s.reason == "stopped" && s.progress == 1 && s.logs == ["engine: stop command"]
+    let c = solo({ _k => [(0, sim_snap(1, ""))] }, SimPlan { job: "{}", progress_code: 409, on_stop: [(100, sim_done("{}", .Stopped, "stopped"))] })
+    assert c.code == 0 && c.stops == 1 && c.logs == ["engine: run is no longer in progress, stopping"]
+}
+
+test "job: a stop with a grace may be shortened, never extended" {
+    let s = solo({ _k => [(0, sim_snap(1, "")), (1000, sim_snap(2, ""))] }, SimPlan { job: "{}", progress_body: "{\"command\":\"stop\",\"grace_ms\":30000}", on_stop: [(3000, sim_done("{}", .Stopped, "stopped"))] })
+    // Повтор той же команды ничего не меняет, но снимки идут: с ними придёт и срок короче.
+    assert s.code == 0 && s.stops == 1 && s.progress >= 2 && s.logs == ["engine: stop command"]
+    let command = parse_val("{\"command\":\"stop\",\"grace_ms\":900000}")?
+    assert stop_ask(command).grace == .Some(STOP_GRACE_MAX_MS * 1_000_000) && stop_ask(parse_val("{}")?).grace is .None
+}
+
+test "job: snapshot failures do not stop the load" {
+    let codes: Vec<u64> = [503, 413]
+    for code in codes {
+        let s = solo({ _k => [(0, sim_snap(1, "")), (4500, sim_done("{}", .Completed, ""))] }, SimPlan { job: "{}", progress_code: code })
+        assert s.code == 0 && s.stops == 0 && s.progress == 4 && s.logs.len() == (if code == 413 { 1 } else { 0 })
+    }
+}
+
+test "job: MAX_SECONDS cancels the load and the summary still goes" {
+    let s = solo({ _k => [] }, SimPlan { job: "{}", max_seconds: 3, on_cancel: [(50, sim_done("{\"requests\":1}", .Aborted, "max_seconds reached"))] })
+    assert s.code == 0 && s.cancels == [LoadKind.Whole] && s.results == 1 && s.exit_code == "1" && s.now - s.load_at >= 3 * SECOND_NS && s.now - s.load_at < 4 * SECOND_NS
+}
+
+test "job: payload" {
+    let j = JobPayload.parse("{\"run_id\":\"r1\",\"plan\":{\"schema\":\"x\"},\"secrets\":{\"A\":\"1\",\"B\":null}}")?
+    assert j.run_id == "r1" && j.plan.json() == "{\"schema\":\"x\"}" && j.secrets.lookup("A") == .Some("1") && j.secrets.lookup("B") == .Some("")
+    // Допуска в задании больше нет: старое поле не мешает и ничего не значит.
+    assert JobPayload.parse("{\"plan\":{},\"in_flight\":{\"w\":40}}")?.in_flight.len() == 0
+    let bad: Vec<str> = ["{", "{}", "{\"plan\":null}", "{\"plan\":{},\"secrets\":{\"A\":1}}", "{\"plan\":{},\"run_id\":1}"]
+    for text in bad { assert (try JobPayload.parse(text)) is .Err(e) && e.detail.starts_with("job: ") }
+}
+
+// --- Снимок.
+
+priv fn big_snapshot(second: u64, reasons: Vec<(str, u64)>) -> Snapshot {
+    let s = Snapshot { elapsed_s: second, second: SnapshotSecond {} }
+    s.media_failed.insert("token", second)
+    let failed: u64 = 0
+    let map: Map<str, u64> = Map.new()
+    for r in reasons { failed += r.1; map.insert(r.0.clone(), r.1) }
+    for i in 0..10u64 { s.operations.push(LiveOperation { operation: "op$i${"ж".repeat(120)}", failed, reasons: map.clone() }) }
+    // Чётные секунды снимок переполнен ступенями.
+    if second % 2 == 0 {
+        for i in 0..16u64 { s.stages.push(LiveStage { id: "$i${"y".repeat(500)}", steps: [[1.0, 0.0, 2.5]] }) }
+        s.transactions = [LiveTransaction { workflow: "w".repeat(SNAPSHOT_MAX - 4150), iterations: 1 }]
+    }
+    s
+}
+
+test "snapshot: frames count every reason once" {
+    let seconds: Vec<Snapshot> = [
+        big_snapshot(1, [("500", 20)]),
+        big_snapshot(2, [("500", 40), ("timeout", 30), ("502", 20), ("503", 10), ("504", 5)]),
+        big_snapshot(3, [("500", 60), ("timeout", 50), ("502", 40), ("503", 30), ("504", 60), ("429", 1)]),
+    ]
+    let line = seconds[1].line()
+    assert line.len <= SNAPSHOT_MAX && !line.contains("reasons") && !line.contains("stages")
+    let (total, failed, media): (u64, u64, u64) = (0, 0, 0)
+    let prev = Snapshot { second: SnapshotSecond {} }
+    for i in 0..3u64 {
+        let b = bucket_frame(prev, seconds[i]).buckets[0].clone()
+        assert b.ops[0].reasons.len() <= LIVE_REASONS
+        for r in b.ops[0].reasons.entries() { total += r.1 }
+        failed += b.ops[0].failed
+        media += b.media_failed.lookup("token") ?? 0
+        prev = seconds[i].clone()
+    }
+    assert total == 241 && failed == 241 && media == 3
+}
+
+test "snapshot: the oldest stages go first" {
+    let s = Snapshot { elapsed_s: 9, second: SnapshotSecond {} }
+    for i in 0..4u64 { s.stages.push(LiveStage { id: "s$i", steps: [[1.0, 0.0, 2.5] for _ in 0..500u64] }) }
+    let kept = s.line()
+    assert kept.len <= SNAPSHOT_MAX && kept.contains("\"id\":\"s0\"") && kept.contains("\"id\":\"s3\"") && kept.contains("\"steps\":[[1,0,2.5]")
+    for st in mut s.stages { st.id = "${st.id}${"x".repeat(6000)}" }
+    let two = s.line()
+    assert two.len <= SNAPSHOT_MAX && !two.contains("\"s1x") && two.contains("\"s3x")
+}
+
+test "snapshot: the second goes only to the coordinator" {
+    let s = Snapshot {
+        elapsed_s: 8, sent: 10, p99_ms: 100.0,
+        transactions: [LiveTransaction { workflow: "a<b>&c\\u003c", iterations: 3 }],
+        second: SnapshotSecond { stage_id: "s2", health: .Some(Health { cpu_pct: 90.0 }), dispatch_delay_p99_ms: .Some(7.5), evidence: parse_val("{\"k\":7}")? },
+    }
+    let want = "{\"schema\":\"capacitylab.progress/2\",\"elapsed_s\":8,\"iterations\":0,\"in_flight\":0,\"sent\":10,\"failed\":0,\"p99_ms\":100,\"transactions_total\":0,\"transactions\":[{\"workflow\":\"a<b>&c\\\\u003c\",\"iterations\":3}]}"
+    std.test.assert_eq("line", s.line(), want)
+    let f = bucket_frame(Snapshot { second: SnapshotSecond {} }, s)
+    assert f.buckets[0].stage_id == "s2" && f.buckets[0].dispatch_delay_p99_ms == .Some(7.5) && f.health.cpu_pct == 90.0 && f.buckets[0].evidence == "{\"k\":7}"
+}
+
+// --- Офлайн-раннер.
+
+fn offline_sum(n: u64, p95: str, rest: str) -> str { "{\"requests\":$n,\"duration_s\":60,\"latency_ms\":{\"med\":10,\"p95\":$p95}$rest}" }
+
+fn slo_stage(id: str, of: str, start: u64, n: u64, p: str) -> str { "{\"id\":\"$id\",\"workflow\":\"$of\",\"start_s\":$start,\"duration_s\":30,\"start_rps\":10,\"target_rps\":10,\"planned\":$n,\"requests\":$n,\"business_operations\":$n,\"latency_ms\":{\"med\":5,\"p95\":$p}}" }
+
+test "offline: files in, summary and the result line out" {
+    provide { std.sys.Host } {
+        let dir = "target/offline-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/plan.json", "{\"schema\":\"nope\"}")?
+        std.sys.Fs.write_atomic("$dir/bad.json", "{\"TOKEN\": 1}")?
+        std.sys.Fs.write_atomic("$dir/secrets.json", "{\"A\":\"s3cret\"}")?
+        let c = OfflineConfig { plan_path: "$dir/plan.json", summary_path: "$dir/s.json", secrets_path: "$dir/secrets.json", run_id: "offline_test" }
+        let ready = c.prepare()?
+        assert ready.job.run_id == "offline_test" && ready.job.secrets.lookup("A") == .Some("s3cret") && ready.job.plan.json() == "{\"schema\":\"nope\"}"
+        std.test.assert_eq("warning", ready.warnings, ["run: warning: secrets file $dir/secrets.json is readable by group or others (mode 0644): chmod 600 it"])
+        let id = OfflineConfig { run_id: "", secrets_path: "", ..c.clone() }.prepare()?.job.run_id
+        assert id.starts_with("offline_") && id.len == 20
+
+        let end = c.finish("offline_test", "{\"requests\":1}", .SelfStop, "target \"x\"")
+        std.test.assert_eq("result", end.line, "{\"schema\":\"capacitylab.offline-result/1\",\"run_id\":\"offline_test\",\"outcome\":\"self_stop\",\"reason\":\"target x\"}")
+        assert end.code == OFFLINE_OK && end.log == "" && std.sys.Fs.read_text("$dir/s.json")? == "{\"requests\":1}"
+        assert c.finish("r", "{}", .Aborted, "").code == OFFLINE_ABORTED
+        let empty = c.finish("r", "", .Completed, "")
+        assert empty.code == OFFLINE_ABORTED && empty.line == "{\"schema\":\"capacitylab.offline-result/1\",\"run_id\":\"r\",\"outcome\":\"aborted\",\"reason\":\"summary not written\"}" && empty.log == "run: summary: empty summary"
+
+        // Имя без папки — текущая папка.
+        assert (try OfflineConfig { summary_path: "s.json", ..c.clone() }.prepare()) is .Ok(_)
+
+        // --fail-on-slo: слово вердикта и код — из одной сводки.
+        let gate = OfflineConfig { fail_on_slo: true, ..c.clone() }
+        let p95: Vec<StopCondition> = [StopCondition { label: "p95", bounds: [Bound { metric: .Latency, percentile: 95, max_ms: 800.0 }] }]
+        let cases: Vec<(str, RunOutcome, str, u8)> = [
+            (offline_sum(10000, "100", ""), .Completed, "pass", 0),
+            (offline_sum(10000, "912", ""), .Completed, "fail", 3),
+            (offline_sum(40, "912", ""), .Completed, "too_few", 10),
+            (offline_sum(10000, "100", ",\"failed_rate\":0.05"), .Completed, "fail", 3),
+            (offline_sum(10000, "100", ",\"slo_stop\":{\"breached\":[\"p95\"]}"), .SelfStop, "fail", 3),
+            (offline_sum(10000, "100", ",\"planned\":10000,\"unsent_dispatch\":200"), .Completed, "not_delivered", 7),
+            (offline_sum(10000, "912", ",\"target_stop\":{\"reason\":\"no_response\"}"), .SelfStop, "fail", 6),
+            (offline_sum(0, "0", ",\"setup\":{\"ok\":false}"), .Completed, "not_measured", 5),
+            (offline_sum(10000, "912", ""), .Aborted, "not_measured", 7),
+            (offline_sum(10000, "100", ""), .Stopped, "pass", 130),
+        ]
+        assert gate.finish("r", offline_sum(10000, "100", ""), .Aborted, "$EXPORT_LOST: metrics: gone", p95).code == EXIT_NO_RESULT
+        for x in cases {
+            let got = gate.finish("r", x.0, x.1, "", p95)
+            std.test.assert_eq(x.0, "${got.code} ${got.line.contains("\"verdict\":\"${x.2}\"")}", "${x.3} true")
+        }
+
+        // Остановка на первой ступени: до последней прогон не дошёл. Свои расписания: судят худший из сценариев.
+        for (rows, more, want) in [
+            ("${slo_stage("a", "", 0, 300, "100")},${slo_stage("b", "", 30, 300, "912")},${slo_stage("c", "", 60, 0, "0")}", ",\"slo_stop\":{\"breached\":[\"p95\"]}", "3 fail"),
+            ("${slo_stage("a", "", 0, 40, "912")}", ",\"slo_stop\":{\"breached\":[\"p95\"]}", "10 too_few"),
+            // «Мало данных» у соседней ступени или сценария остановку не отменяет.
+            ("${slo_stage("a", "", 0, 300, "912")},${slo_stage("b", "", 30, 40, "100")}", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[\"p95: 9 of 90\"]}", "3 fail"),
+            ("${slo_stage("a", "browse", 0, 300, "100")},${slo_stage("b", "search", 0, 40, "100")}", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[\"p95: 9 of 90\"]}", "3 fail"),
+            ("${slo_stage("a", "browse", 0, 300, "100")},${slo_stage("b", "search", 0, 40, "912")}", ",\"slo_stop\":{\"stage_id\":\"b\",\"breached\":[\"p95: 9 of 40\"]}", "10 too_few"),
+            // Имя машины перед нарушением, пустой список и имя, которого нет среди условий.
+            ("${slo_stage("a", "", 0, 40, "912")}", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[\"eu-1: p95: 9 of 40\",\"us-1: p95: 3 of 20\"]}", "10 too_few"),
+            ("${slo_stage("a", "", 0, 40, "912")}", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[]}", "3 fail"),
+            ("${slo_stage("a", "", 0, 40, "912")}", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[\"eu-1: other p95: 9 of 40\"]}", "3 fail"),
+            ("${slo_stage("a", "browse", 0, 300, "912")},${slo_stage("b", "search", 0, 300, "100")}", "", "3 fail"),
+            ("${slo_stage("a", "browse", 0, 300, "100")},${slo_stage("b", "search", 0, 300, "100")}", "", "0 pass"),
+        ] {
+            let got = gate.finish("r", offline_sum(600, "100", "$more,\"stages\":[$rows]"), .Completed, "", p95)
+            std.test.assert_msg(got.line.contains("\"verdict\":\"${want.split(" ")[1]}\"") && "${got.code}" == want.split(" ")[0], "$want: ${got.code} ${got.line}")
+        }
+
+        // Похожие имена: судят то условие, что нарушено. У задержки до 800 мс сорока ответов мало, порогу p50 хватает.
+        let twins: Vec<StopCondition> = [
+            StopCondition { label: "all: slo", bounds: [Bound { metric: .Latency, percentile: 95, max_ms: 800.0 }] },
+            StopCondition { label: "all: slo (2)", bounds: [Bound { metric: .Latency, percentile: 50, max_ms: 5000.0 }] },
+        ]
+        for (label, want) in [("all: slo", "10 too_few"), ("eu-1: all: slo", "10 too_few"), ("all: slo (2)", "3 fail")] {
+            let got = gate.finish("r", offline_sum(600, "100", ",\"slo_stop\":{\"stage_id\":\"a\",\"breached\":[\"$label: 9 of 40\"]},\"stages\":[${slo_stage("a", "", 0, 40, "912")}]"), .Completed, "", twins)
+            std.test.assert_msg("${got.code}" == want.split(" ")[0] && got.line.contains("\"verdict\":\"${want.split(" ")[1]}\""), "$label: $want: ${got.code} ${got.line}")
+        }
+
+        let bad: Vec<(OfflineConfig, str)> = [
+            (OfflineConfig { plan_path: "$dir/missing.json", ..c.clone() }, "run: plan: open $dir/missing.json: no such file or directory"),
+            (OfflineConfig { summary_path: "$dir/no-dir/s.json", ..c.clone() }, "run: summary: directory $dir/no-dir does not exist"),
+            (OfflineConfig { secrets_path: "$dir/bad.json", ..c.clone() }, "run: secrets: $dir/bad.json must be a JSON object of strings"),
+            (OfflineConfig { summary_path: "", ..c.clone() }, "run: --plan and --summary are required"),
+        ]
+        for b in bad {
+            let got = try b.0.prepare()
+            let text = if got is .Err(e) { e.detail.clone() } else { "" }
+            std.test.assert_msg(text == b.1, text)
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "job: the answer to a snapshot carries a live command" {
+    let s = solo({ _k => [(0, sim_snap(1, "")), (100, sim_done("{}", .Completed, ""))] }, SimPlan { job: "{}", progress_body: "{\"command\":{\"id\":\"a\",\"do\":\"rate\",\"rate\":50,\"over\":30,\"at\":6}}" })
+    assert s.stops == 0 && s.controls.len() == 1
+    assert s.controls[0].0 == ControlCommand { id: "a", what: .Rate, rate: 50.0, over_s: 30, at_s: 6 } && s.controls[0].1 is .None
+}

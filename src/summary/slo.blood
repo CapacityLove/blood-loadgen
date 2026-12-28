@@ -1,0 +1,490 @@
+/// Условия SLO прогона и замеры, которыми судят окно остановки и полку ступени нужной длины.
+namespace loadgen
+
+/// Что ограничивает SLO (`SLO_METRICS` плана).
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Metric { Latency, FirstEvent, FirstText, FirstTool, Tpot, Turn, Reply }
+
+/// Перцентиль метрики не выше `max_ms`.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Bound {
+    pub metric: Metric,
+    pub percentile: u64,
+    @std.Json(rename: "maxMs") pub max_ms: f64,
+}
+
+/// Условие проверяется отдельно на каждой операции или сценарии из своего списка.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Each { Operation, Workflow }
+
+/// `Warn` виден в сводке, но не останавливает прогон и не меняет вердикт.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Severity { Fail, Warn }
+
+/// `workflows` и `operations`: `None` и пустой список — разное, вердикт судит их по-разному.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct StopCondition {
+    pub label: str = "",
+    pub bounds: Vec<Bound> = [],
+    @std.Json(rename: "errorRatio") pub error_ratio: f64 = 0.0,
+    pub workflows: Option<Vec<str>> = .None,
+    pub operations: Option<Vec<str>> = .None,
+    pub each: Option<Each> = .None,
+    pub severity: Severity = Severity.Fail,
+    pub limits: Vec<Limit> = [],
+    /// Группа шагов: её имя или путь.
+    pub group: str = "",
+    pub labels: Map<str, str> = Map.new(),
+    /// `during`: условие держится, если в норме такая доля отрезков ступени.
+    @std.Json(rename: "timeShare") pub time_share: Option<TimeShare> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct StopConditions {
+    @std.Json(rename: "windowSeconds") pub window_seconds: u64 = 0,
+    pub conditions: Vec<StopCondition> = [],
+    /// Окно, начавшееся раньше, не останавливает; вердикта ступени отсрочка не касается.
+    @std.Json(rename: "delaySeconds") pub delay_seconds: u64 = 0,
+    /// Окно, где у условия меньше запросов, не судит.
+    @std.Json(rename: "minSamples") pub min_samples: u64 = 1,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BadStopConditions { pub detail: str }
+
+priv fn without_nulls(v: Val) -> Val {
+    match v {
+        .List { items } => {
+            let out: Vec<Val> = []
+            for x in items { out.push(without_nulls(x)) }
+            .List { items: move out }
+        }
+        .Obj { value } => {
+            let out = Obj.new()
+            for i in 0..value.keys.len() { if !(value.vals[i] is .Null) { out.set(value.keys[i], without_nulls(value.vals[i])) } }
+            Val.object(move out)
+        }
+        _ => v.json_clone()
+    }
+}
+
+/// Разбирает `stopConditions` плана. Незнакомое поле или метрика и условие, которое ничего не ограничивает, — ошибка:
+/// иначе прогон молча шёл бы без SLO. Пустой текст и `null` — условий нет.
+pub fn parse_stop_conditions(text: str) -> Option<StopConditions> fails { BadStopConditions } {
+    if text.trim() == "" { return .None }
+    // Go читает `null` как отсутствие поля.
+    let plain = try { without_nulls(parse_val(text)?).json() } catch { _ => text.clone() }
+    let parsed = std.json.decode<Option<StopConditions>>(plain) catch {
+        e => fail BadStopConditions { detail: "stopConditions: ${e.format()}" }
+    }
+    let .Some(out) = parsed else { return .None }
+    let rows: u64 = 0
+    for c in out.conditions {
+        if c.bounds.len() == 0 && c.error_ratio == 0.0 && c.limits.len() == 0 {
+            fail BadStopConditions { detail: "stopConditions: \"${c.label}\" sets neither bounds nor errorRatio" }
+        }
+        c.check_scope(out.conditions, mut rows)?
+        c.check_time_share()?
+        if c.limits.len() > LIMITS_MAX || out.conditions.len() > LIMITS_MAX && c.limits.len() > 0 {
+            fail BadStopConditions { detail: "stopConditions: at most $LIMITS_MAX conditions with $LIMITS_MAX limits each" }
+        }
+        for l in c.check_limits() {
+            if l.stat != "share" || l.op != .Lt { fail BadStopConditions { detail: "stopConditions: \"${c.label}\": checks takes stat share and op lt" } }
+            if c.group != "" || c.labels.len() > 0 { fail BadStopConditions { detail: "stopConditions: \"${c.label}\": checks are counted by operation, not by group or label" } }
+            if !(l.value > 0.0 && l.value < 1.0) { fail BadStopConditions { detail: "stopConditions: \"${c.label}\": a share of checks is between 0 and 1" } }
+        }
+        if c.each is .Some(_) && c.each_names().len() == 0 {
+            fail BadStopConditions { detail: "stopConditions: \"${c.label}\" has each without the list it is checked on" }
+        }
+        for i in 0..c.bounds.len() {
+            let b = c.bounds[i]
+            if b.percentile < 1 || b.percentile > 99 || !(b.max_ms > 0.0) {
+                fail BadStopConditions { detail: "stopConditions: SLO bound: metric, percentile and maxMs are required" }
+            }
+            for j in 0..i {
+                if c.bounds[j].metric == b.metric {
+                    fail BadStopConditions { detail: "stopConditions: \"${c.label}\" bounds ${b.metric.name()} twice" }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn Metric.index(m: Metric) -> u64 {
+    match m { .Latency => 0, .FirstEvent => 1, .FirstText => 2, .FirstTool => 3, .Tpot => 4, .Turn => 5, .Reply => 6 }
+}
+
+pub fn Metric.name(m: Metric) -> str {
+    match m {
+        .Latency => "latency", .FirstEvent => "first_event", .FirstText => "first_text", .FirstTool => "first_tool",
+        .Tpot => "tpot", .Turn => "turn", .Reply => "reply",
+    }
+}
+
+/// Как в нарушении окна называются неответы метрики.
+fn Metric.missed(m: Metric) -> str {
+    match m {
+        .Latency | .Reply => "unanswered", .FirstEvent => "no first event", .FirstText | .FirstTool => "",
+        .Tpot => "no_tpot", .Turn => "no_audio/timeout",
+    }
+}
+
+/// Перцентиль метрики в словах: «p95», «first event p95».
+fn Bound.title(b: Bound) -> str {
+    if b.metric == .Latency { "p${b.percentile}" } else { "${b.metric.name().replace("_", " ")} p${b.percentile}" }
+}
+
+/// Порог как длительность, нс.
+pub fn Bound.limit(b: Bound) -> u64 { (b.max_ms * 1e6).to_u64() }
+
+/// Доля замеров, которая должна уложиться в порог.
+pub fn Bound.target(b: Bound) -> f64 { b.percentile.to_f64() / 100.0 }
+
+pub fn StopCondition.bound(c: StopCondition, m: Metric) -> Option<Bound> {
+    for b in c.bounds { if b.metric == m { return .Some(b) } }
+    .None
+}
+
+/// Имена, на каждом из которых условие с `each` проверяется отдельно.
+pub fn StopCondition.each_names(c: StopCondition) -> Vec<str> {
+    match c.each {
+        .Some(.Operation) => c.operations.clone() ?? []
+        .Some(.Workflow) => c.workflows.clone() ?? []
+        .None => []
+    }
+}
+
+/// Есть ли `name` в списке условия; отсутствующий и пустой список пропускают всех.
+fn listed(list: Option<Vec<str>>, name: str) -> bool {
+    if list is .Some(names) && names.len() > 0 { return names.contains(name) }
+    true
+}
+
+/// Запрос шага `step` сценария `workflow` входит в условие.
+pub fn StopCondition.covers(c: StopCondition, step: str, workflow: str) -> bool {
+    listed(c.operations, step) && listed(c.workflows, workflow)
+}
+
+/// Время ответов и число неответов: они вне любого порога.
+@derive(std.Default)
+pub struct SloSample { pub hist: Histogram = Histogram {}, pub missed: u64 = 0 }
+
+pub fn SloSample.total(s: SloSample) -> u64 { s.hist.count + s.missed }
+
+/// Чем замеры нарушают границу; `None` — держат или замеров нет.
+fn SloSample.breach(s: SloSample, b: Bound) -> Option<str> {
+    let total = s.total()
+    if total == 0 { return .None }
+    let q = b.target()
+    if s.missed > 0 {
+        if s.hist.count.to_f64() / total.to_f64() < q {
+            return .Some("${b.title()} exceeded (${b.metric.missed()} ${s.missed} of $total)")
+        }
+        // Неответы — нарушения: ранг среди всех замеров — более высокий квантиль среди ответов.
+        q = std.f64.min(1.0, q * total.to_f64() / s.hist.count.to_f64())
+    }
+    let p = s.hist.quantile_ms(q)
+    if p > b.max_ms { .Some("${b.title()} ${fixed(p, 0)} ms > ${fixed(b.max_ms, 0)} ms") } else { .None }
+}
+
+/// `%.Nf` из Go.
+fn fixed(x: f64, decimals: u8) -> str {
+    let out = ""
+    std.text.push_f64_ties_even(mut out, x, decimals)
+    out
+}
+
+/// Замеры всех метрик SLO, по [[Metric.index]].
+pub struct SloSamples { pub by: Vec<SloSample> }
+
+pub fn SloSamples.new() -> SloSamples { SloSamples { by: Vec.from_fn(7) { _i => SloSample {} } } }
+
+pub fn SloSamples.record(mut s: SloSamples, m: Metric, ns: u64) { s.by[m.index()].hist.record_ns(ns) }
+pub fn SloSamples.miss(mut s: SloSamples, m: Metric, n: u64) { s.by[m.index()].missed += n }
+
+/// Что известно только по концу запроса: время и TPOT.
+pub fn SloSamples.add_finished(mut s: SloSamples, r: SummaryRequest) {
+    if r.timed() { s.record(.Latency, r.actual) }
+    if r.stream is .Some(st) {
+        if st.has_tpot { s.record(.Tpot, st.tpot) }
+        if st.no_tpot { s.miss(.Tpot, 1) }
+    }
+    if r.voice is .Some(v) {
+        for ms in v.turn_ms { s.by[Metric.Turn.index()].hist.record_us(ms * 1000.0) }
+        s.miss(.Turn, v.no_audio + v.timeout)
+    }
+}
+
+/// Все замеры законченного запроса.
+pub fn SloSamples.add(mut s: SloSamples, r: SummaryRequest) {
+    s.add_finished(r)
+    if r.stream is .Some(st) {
+        // О первом событии сессии между шагами говорит её конец.
+        if st.has_first { s.record(.FirstEvent, st.first_event) } else if st.part == .Whole { s.miss(.FirstEvent, 1) }
+        // Поток без текста или вызова инструмента — не нарушение: их в ответе могло и не быть.
+        if st.has_first_text { s.record(.FirstText, st.first_text) }
+        if st.tool_calls > 0 && st.has_first_tool { s.record(.FirstTool, st.first_tool) }
+        for d in st.replies { s.record(.Reply, d) }
+        s.miss(.Reply, st.reply_unanswered)
+    }
+    if r.ws is .Some(ws) {
+        for d in ws.replies { s.record(.Reply, d) }
+        s.miss(.Reply, ws.answer_unanswered)
+    }
+    if r.grpc_stream is .Some(g) {
+        for d in g.talk.replies { s.record(.Reply, d) }
+        s.miss(.Reply, g.talk.unanswered)
+    }
+}
+
+pub fn SloSamples.merge(mut s: SloSamples, o: SloSamples) {
+    for i in 0..s.by.len() {
+        s.by[i].hist.merge(o.by[i].hist)
+        s.by[i].missed += o.by[i].missed
+    }
+}
+
+/// Одно условие в одном окне. `answered < sent` — окно ещё ждёт ответов; сессии и потоки учитываются по концу и в
+/// `sent` не входят. `sent` со знаком: у части учёта, собранной отдельно, отмен может быть больше отправок.
+struct SloWindow {
+    samples: SloSamples,
+    requests: u64 = 0,
+    failed: u64 = 0,
+    sent: i64 = 0,
+    answered: i64 = 0,
+    checks: Vec<CheckTally> = [],
+}
+
+/// Одно окно на условие; у условия с `each` — на каждое имя: `at` ведёт от имени к номеру.
+struct SloUnit { cond: u64, first: u64, names: Vec<str>, at: Map<str, u64> }
+
+struct OpenWindow { stage: u64, k: u64, wins: Vec<SloWindow>, cells: Vec<ScopeCell> = [] }
+
+/// Окна считаются от начала каждой ступени по моменту отправки. Окно проверяется, когда оно кончилось и на все его
+/// запросы пришли ответы, но не позже таймаута запроса после его конца; окна проверяются по порядку, чтобы остановка
+/// называла первое нарушенное. Опоздавший ответ проверенного окна не учитывается.
+struct SloEval {
+    conditions: Vec<StopCondition>,
+    width: u64,
+    timeout: u64,
+    delay: u64 = 0,
+    min_samples: u64 = 1,
+    keys: CheckKeys = CheckKeys {},
+    units: Vec<SloUnit> = [],
+    /// Окон у одного отрезка времени.
+    wins: u64 = 0,
+    /// По ступени и номеру окна.
+    open: Vec<OpenWindow> = [],
+    checked: std.Set<(u64, u64)> = std.Set.new(),
+    stop: Option<SloStop> = .None,
+    /// Нарушения условий `Warn`, по первому на условие, и отрезки, пропущенные из-за `min_samples`.
+    warned: Vec<str> = [],
+    warned_wins: std.Set<u64> = std.Set.new(),
+    skipped: u64 = 0,
+    scopes: ScopePlan = ScopePlan {},
+    /// Окна — отрезки доли времени: только на полках, без останова; закрытые копятся в `sliced` со своей ступенью.
+    slicing: bool = false,
+    sliced: Vec<(u64, TimeSlice)> = [],
+}
+
+fn SloEval.new(stop: Option<StopConditions>, timeout: u64, checks: Vec<Vec<CheckName>>, move scopes: ScopePlan = ScopePlan {}) -> SloEval {
+    if stop is .Some(s) && s.window_seconds > 0 {
+        let units: Vec<SloUnit> = []
+        let wins: u64 = 0
+        for i in 0..s.conditions.len() {
+            let names = s.conditions[i].each_names()
+            let at: Map<str, u64> = Map.new()
+            for j in 0..names.len() { at.insert(names[j].clone(), j) }
+            let n = std.num.max(names.len(), 1)
+            units.push(SloUnit { cond: i, first: wins, names, at })
+            wins += n
+        }
+        return SloEval {
+            conditions: s.conditions.clone(), width: s.window_seconds * SECOND_NS, timeout, delay: s.delay_seconds * SECOND_NS,
+            min_samples: s.min_samples, keys: CheckKeys.new(s.conditions, checks), units, wins, scopes: move scopes,
+        }
+    }
+    SloEval { conditions: [], width: 1, timeout }
+}
+
+fn SloEval.idle(e: SloEval) -> bool { e.conditions.len() == 0 || e.stop is .Some(_) }
+
+/// Номер открытого окна момента `at`; `None` — окно уже проверено, ступень не судят или учёта нет.
+fn SloEval.window(mut e: SloEval, stages: [SummaryStage], stage: u64, at: u64) -> Option<u64> {
+    if e.idle() || stage >= stages.len() || stages[stage].hold_ramp || !stages[stage].measure { return .None }
+    let k = at.saturating_sub(stages[stage].start) / e.width
+    // Неполный последний отрезок доли времени не судят.
+    if e.slicing && (!stages[stage].is_hold() || (k + 1) * e.width > stages[stage].duration) { return .None }
+    e.place(stage, k)
+}
+
+fn SloEval.place(mut e: SloEval, stage: u64, k: u64) -> Option<u64> {
+    let i = e.open.len()
+    while i > 0 && (e.open[i - 1].stage > stage || (e.open[i - 1].stage == stage && e.open[i - 1].k > k)) { i -= 1 }
+    if i > 0 && e.open[i - 1].stage == stage && e.open[i - 1].k == k { return .Some(i - 1) }
+    if e.checked.contains((stage, k)) { return .None }
+    let n = e.wins
+    e.open.insert(i, OpenWindow { stage, k, wins: Vec.from_fn(n) { _j => SloWindow { samples: SloSamples.new() } } }) ?? ()
+    .Some(i)
+}
+
+/// Окно условия `j`, в которое входит запрос; `None` — условие его не касается.
+fn SloEval.win_of(e: SloEval, j: u64, step: str, workflow: str) -> Option<u64> {
+    let c = e.conditions[j]
+    let u = e.units[j]
+    if c.each is .Some(by) {
+        let name = if by == .Operation { step } else { workflow }
+        let .Some(k) = u.at.lookup(name) else { return .None }
+        return if by == .Operation && !listed(c.workflows, workflow) || by == .Workflow && !listed(c.operations, step) { .None } else { .Some(u.first + k) }
+    }
+    if c.covers(step, workflow) { .Some(u.first) } else { .None }
+}
+
+/// Запрос отправлен (`n = 1`) или так и не получил ответа из-за остановки (`n = -1`).
+fn SloEval.sent(mut e: SloEval, stages: [SummaryStage], stage: u64, at: u64, step: str, workflow: str, n: i64) {
+    let .Some(i) = e.window(stages, stage, at) else { return }
+    for j in 0..e.conditions.len() {
+        if e.win_of(j, step, workflow) is .Some(w) { e.open[i].wins[w].sent += n }
+    }
+}
+
+fn SloEval.record(mut e: SloEval, stages: [SummaryStage], step: str, r: SummaryRequest) {
+    let .Some(i) = e.window(stages, r.stage, r.at) else { return }
+    for j in 0..e.conditions.len() {
+        let .Some(w) = e.win_of(j, step, r.workflow) else { continue }
+        // Окно ждёт и запросы другой группы или метки: до ответа их не отличить.
+        if r.sent { e.open[i].wins[w].answered += 1 }
+        let c = e.conditions[j]
+        if (c.group != "" || c.labels.len() > 0) && !e.scopes.covers(c.label, r) { continue }
+        e.open[i].wins[w].requests += 1
+        if r.failed { e.open[i].wins[w].failed += 1 }
+        if e.conditions[j].bounds.len() > 0 { e.open[i].wins[w].samples.add(r) }
+        if e.conditions[j].check_limits().len() > 0 { e.keys.count(mut e.open[i].wins[w].checks, r.step, r.checks) }
+    }
+    if !e.scopes.idle() { e.scopes.request(mut e.open[i].cells, 0, r) }
+}
+
+/// Окно события `at` итерации из ступени `stage`: позже последней ступени — последнее её окно.
+priv fn SloEval.scope_window(mut e: SloEval, stages: [SummaryStage], stage: u64, at: u64) -> Option<u64> {
+    if e.scopes.idle() || stage >= stages.len() || stages[stage].hold_ramp || !stages[stage].measure { return .None }
+    let now = stage
+    for i in stage + 1..stages.len() { if stages[i].start <= at && stages[i].duration > 0 { now = i } }
+    e.window(stages, now, std.num.min(at, stages[now].start + stages[now].duration.saturating_sub(1)))
+}
+
+fn SloEval.pass(mut e: SloEval, stages: [SummaryStage], stage: u64, x: ScopePass) {
+    if e.scope_window(stages, stage, x.at) is .Some(i) { e.scopes.pass(mut e.open[i].cells, 0, x) }
+}
+
+fn SloEval.delivery(mut e: SloEval, stages: [SummaryStage], stage: u64, name: str, took: u64, lost: bool, at: u64) {
+    if e.scope_window(stages, stage, at) is .Some(i) { e.scopes.delivery(mut e.open[i].cells, 0, name, took, lost, at) }
+}
+
+fn SloEval.slots(mut e: SloEval, stages: [SummaryStage], stage: u64, workflow: str, sent: u64, wait: u64, lost: u64, at: u64) {
+    if e.scope_window(stages, stage, at) is .Some(i) { e.scopes.slots(mut e.open[i].cells, 0, workflow, sent, wait, lost, at) }
+}
+
+/// Превышенные штучные пределы `over`; `due` — отсрочка остановки прошла.
+fn SloEval.judge_totals(mut e: SloEval, over: Vec<(str, bool, str)>, stage_id: str, due: bool) {
+    let breached: Vec<str> = []
+    for x in over {
+        if !x.1 { if breached.len() < MAX_BREACHED { breached.push("${x.0}: ${x.2}") }; continue }
+        if e.warned.len() < MAX_BREACHED && !e.warned.any({ y => y.starts_with("${x.0}: ") }) { e.warned.push("${x.0}: ${x.2}") }
+    }
+    if breached.len() > 0 && due && e.stop is .None { e.stop = .Some(SloStop { stage_id: stage_id.clone(), breached }) }
+}
+
+/// Проверяет по порядку окна, чьи запросы к моменту `now` уже не могут прийти; `None` — конец прогона, все окна.
+fn SloEval.close(mut e: SloEval, stages: [SummaryStage], now: Option<u64>) {
+    if e.idle() { return }
+    let done: u64 = 0
+    while done < e.open.len() {
+        let w = e.open[done]
+        if now is .Some(at) {
+            let st = stages[w.stage]
+            let end = st.start + std.num.min((w.k + 1) * e.width, st.duration)
+            if at < end || (at < end + e.timeout && w.wins.any { x => x.answered < x.sent }) { break }
+        }
+        e.checked.insert((w.stage, w.k))
+        if e.slicing { e.sliced.push((w.stage, w.wins[0].slice(e.conditions[0], w.k))) }
+        else if e.stop is .None { e.judge(done, stages[w.stage].id, stages[w.stage].start + w.k * e.width, ns_to_s(std.num.min(e.width, stages[w.stage].duration.saturating_sub(w.k * e.width)))) }
+        done += 1
+    }
+    e.open.drop_front(done)
+}
+
+const MAX_BREACHED: u64 = 8
+
+/// Судит закрытое окно длиной `took` секунд, начавшееся в `from`.
+fn SloEval.judge(mut e: SloEval, i: u64, stage_id: str, from: u64, took: f64) {
+    let breached: Vec<str> = []
+    let few = false
+    for u in 0..e.units.len() {
+        let c = e.conditions[e.units[u].cond]
+        for k in 0..std.num.max(e.units[u].names.len(), 1) {
+            let at = e.units[u].first + k
+            let w = e.open[i].wins[at]
+            if w.requests > 0 && w.requests < e.min_samples { few = true }
+            let found: Option<str> = if w.requests == 0 || w.requests < e.min_samples { .None } else { w.breach(c, e.keys) }
+            if found is .None && c.limits.len() > 0 { found = e.scopes.window_breach(e.open[i].cells, c.label, if e.units[u].names.len() > 0 { e.units[u].names[k] } else { "" }, e.min_samples, took) }
+            let .Some(broken) = found else { continue }
+            let label = if e.units[u].names.len() > 0 { "${c.label} (${e.units[u].names[k]})" } else { c.label.clone() }
+            if c.severity == .Warn {
+                if e.warned.len() < MAX_BREACHED && e.warned_wins.insert(at) { e.warned.push("$label: $broken") }
+            } else if breached.len() < MAX_BREACHED { breached.push("$label: $broken") }
+        }
+    }
+    if few { e.skipped += 1 }
+    if breached.len() > 0 && from >= e.delay { e.stop = .Some(SloStop { stage_id: stage_id.clone(), breached }) }
+}
+
+/// Чем окно нарушает условие. У `each` сравнений много, и крайнее из них выбросит случайно: нужна выборка вердикта.
+fn SloWindow.breach(w: SloWindow, c: StopCondition, keys: CheckKeys) -> Option<str> {
+    let many = c.each is .Some(_)
+    for b in c.bounds {
+        let s = w.samples.by[b.metric.index()]
+        if many && s.total() < min_sample(b.target()) { continue }
+        if s.breach(b) is .Some(text) { return .Some(text) }
+    }
+    for l in c.check_limits() {
+        let t = keys.of(w.checks, l)
+        if !t.breaks(l) || (many && t.ran < min_sample(l.target())) { continue }
+        return .Some("${l.title()} failed ${fixed(100.0 * ratio(t.failed, t.ran), 2)}% > ${fixed(100.0 * l.value, 2)}%")
+    }
+    let share = ratio(w.failed, w.requests)
+    if c.error_ratio == 0.0 || share <= c.error_ratio || (many && w.requests < min_sample(1.0 - c.error_ratio)) { return .None }
+    .Some("errors ${fixed(100.0 * share, 2)}% > ${fixed(100.0 * c.error_ratio, 2)}%")
+}
+
+/// Ступень закрыта ранним unstable: её окна больше не проверяются.
+fn SloEval.skip_stage(mut e: SloEval, stage: u64, stage_id: str) {
+    e.open.retain { w => w.stage != stage }
+    if e.stop is .Some(s) && s.stage_id == stage_id { e.stop = .None }
+}
+
+fn SloEval.merge(mut e: SloEval, move o: SloEval) {
+    if e.stop is .None { e.stop = o.stop.clone() }
+    for key in o.checked.items_view() { e.checked.insert(key) }
+    for x in o.warned { if e.warned.len() < MAX_BREACHED && !e.warned.contains(x) { e.warned.push(x.clone()) } }
+    e.skipped += o.skipped
+    if e.idle() { return }
+    for w in o.open {
+        let .Some(i) = e.place(w.stage, w.k) else { continue }
+        for j in 0..w.wins.len() {
+            e.open[i].wins[j].samples.merge(w.wins[j].samples)
+            merge_tallies(mut e.open[i].wins[j].checks, w.wins[j].checks)
+            e.open[i].wins[j].requests += w.wins[j].requests
+            e.open[i].wins[j].failed += w.wins[j].failed
+            e.open[i].wins[j].sent += w.wins[j].sent
+            e.open[i].wins[j].answered += w.wins[j].answered
+        }
+        merge_scope_cells(mut e.open[i].cells, w.cells)
+    }
+}

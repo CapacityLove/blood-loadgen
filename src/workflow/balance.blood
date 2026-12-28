@@ -1,0 +1,72 @@
+/// Несколько адресов одной цели: итерация выбирает адрес один раз, чередованием с весами, и держится его до конца.
+namespace loadgen
+
+pub const MAX_TARGET_SPOTS: u64 = 16
+
+@derive(std.Eq, std.Show)
+pub struct SpotPlan { pub url: str, pub weight: u64 }
+
+pub struct TargetSpot { pub origin: TargetOrigin, pub addr: str }
+
+/// `order` — чей черёд; `stride` — период целей раньше этой: на его проходе черёд сдвигается, и выбор целей независим.
+pub struct BalancedTarget { pub id: str, pub spots: Vec<TargetSpot>, pub order: Vec<u64>, pub stride: u64 }
+
+/// Ровное чередование: за каждый период каждый адрес берут столько раз, каков его вес, и не подряд.
+pub fn spot_order(weights: Vec<u64>) -> Vec<u64> {
+    let unit = weights.fold(0) { n, w => gcd_u64(n, w) }
+    let total: i64 = 0
+    let shares: Vec<i64> = []
+    for w in weights { shares.push((w / std.num.max(unit, 1)).to_i64()); total += (w / std.num.max(unit, 1)).to_i64() }
+    let have = Vec.filled<i64>(weights.len(), 0)
+    let out: Vec<u64> = []
+    for _ in 0..total {
+        let best: u64 = 0
+        for i in 0..have.len() { have[i] += shares[i]; if have[i] > have[best] { best = i } }
+        have[best] -= total
+        out.push(best)
+    }
+    out
+}
+
+pub fn BalancedTarget.pick(b: BalancedTarget, spin: u64) -> u64 {
+    let n = b.order.len()
+    b.order[(spin + if b.stride > 0 { spin / b.stride } else { 0 }) % n]
+}
+
+/// Под каким именем в `Engine.targets` лежит адрес `k` цели; первый — под её собственным.
+pub fn spot_key(id: str, k: u64) -> str { if k == 0 { id.clone() } else { "$id\n$k" } }
+
+/// Цель `id` итерации: `spin` — её номер или номер человека; `None` (setup, teardown) — первый адрес.
+fn Engine.place(e: Engine, id: str, spin: Option<u64>) -> view TargetOrigin from { e } fails { Fault } {
+    let key = id.clone()
+    if spin is .Some(n) { for b in e.balanced { if b.id == id { key = spot_key(id, b.pick(n)) } } }
+    let .Some(t) = e.targets.get_view_str(key) else { fail plain_fault("Unknown deploymentId: $id") }
+    t
+}
+
+/// Номер адреса среди всех адресов всех целей подряд.
+pub fn Engine.spot_at(e: Engine, addr: str) -> Option<u64> {
+    let at: u64 = 0
+    for b in e.balanced { for s in b.spots { if s.addr == addr { return .Some(at) }; at += 1 } }
+    .None
+}
+
+fn Engine.spot_names(e: Engine) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in e.balanced { for s in b.spots { out.push((b.id.clone(), s.origin.base.clone())) } }
+    out
+}
+
+/// Счёт одного адреса.
+pub struct SpotTally { pub iterations: u64 = 0, pub requests: u64 = 0, pub failed: u64 = 0, pub took: Histogram = Histogram {} }
+
+pub fn SpotTally.merge(mut s: SpotTally, o: SpotTally) {
+    s.iterations += o.iterations
+    s.requests += o.requests
+    s.failed += o.failed
+    s.took.merge(o.took)
+}
+
+/// Что досталось адресу цели: итерации, которые к нему ходили, их запросы и время ответа.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TargetAddressRow { pub target: str, pub url: str, pub iterations: u64, pub requests: u64, pub failed: u64, pub latency_ms: Triple }

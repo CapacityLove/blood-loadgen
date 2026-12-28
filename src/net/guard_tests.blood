@@ -1,0 +1,42 @@
+namespace loadgen
+
+priv fn guarded_by(rules: Vec<str>) -> TargetGuard { let g = TargetGuard {}; g.narrow("test", rules) ?? (); g }
+priv fn ip_of(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(0)) }
+priv fn reaches(move rule: str, host: str, port: u16, ip: str) -> bool { let g = guarded_by([rule]); g.may_reach(host, port) && g.admits(host, port, ip_of(ip)) }
+
+test "сеть, домен и имя пропускают ровно своё" {
+    assert reaches("10.20.0.0/16", "10.20.1.1", 80, "10.20.1.1") && !reaches("10.20.0.0/16", "10.21.0.1", 80, "10.21.0.1")
+    assert reaches("*.stage.corp", "a.Stage.corp.", 80, "10.0.0.1") && !reaches("*.stage.corp", "stage.corp", 80, "10.0.0.1")
+    assert !reaches("*.stage.corp", "a.stage.corp.evil", 80, "10.0.0.1") && !reaches("*.stage.corp", "xstage.corp", 80, "10.0.0.1")
+    assert reaches("shop.corp:443", "shop.corp", 443, "10.0.0.1") && !reaches("shop.corp:443", "shop.corp", 80, "10.0.0.1")
+    // Имя не разрешено, а его адрес — в разрешённой сети.
+    assert reaches("10.0.0.0/8:443", "shop.corp", 443, "10.0.0.1") && !reaches("10.0.0.0/8:443", "shop.corp", 443, "11.0.0.1") && !reaches("10.0.0.0/8:443", "shop.corp", 80, "10.0.0.1")
+    assert reaches("[fd12::]/16:443", "x", 443, "fd12:1::1") && !reaches("fd12::/16", "x", 443, "fd13::1") && reaches("::1", "::1", 1, "::1")
+    assert !guarded_by([]).may_reach("shop.corp", 443) && TargetGuard {}.may_reach("shop.corp", 443)
+}
+
+test "метаданные закрыты и именем, и сетью, и внутри IPv6" {
+    for ip in ["169.254.169.254", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "fe80::1", "fd00:ec2::254"] {
+        assert !reaches("0.0.0.0/0", "x", 80, ip) && !reaches("::/0", "x", 80, ip) && !reaches("x", "x", 80, ip)
+    }
+    assert reaches("10.0.0.0/8", "x", 80, "::ffff:10.0.0.1")
+}
+
+test "флаги только сужают файл" {
+    let g = guarded_by(["10.0.0.0/8", "shop.corp"])
+    g.narrow("--allow-target", ["shop.corp:443"])?
+    assert g.admits("shop.corp", 443, ip_of("1.1.1.1")) && !g.admits("shop.corp", 80, ip_of("1.1.1.1")) && !g.admits("10.0.0.1", 443, ip_of("10.0.0.1"))
+}
+
+test "имя, которое узнает только прокси, сеть не открывает" {
+    let g = guarded_by(["10.0.0.0/8", "shop.corp"])
+    assert g.stop_list("evil.example.com", 80, .None, true) is .Some(_) && g.stop_list("evil.example.com", 80, .None) is .None
+    assert g.stop_list("shop.corp", 80, .None, true) is .None && g.stop_list("10.0.0.1", 80, .Some(ip_of("10.0.0.1")), true) is .None
+}
+
+test "негодная запись названа" {
+    for x in ["", "*", "*.", "a b", "shop:", "shop:0", "shop:70000", "10.0.0.0/33", "https://shop.corp", "[::1"] {
+        let refused = (try TargetRule.parse(x)) is .Err(_)
+        assert refused
+    }
+}

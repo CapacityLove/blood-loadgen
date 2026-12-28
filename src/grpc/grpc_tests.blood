@@ -1,0 +1,49 @@
+namespace loadgen
+
+test "статус gRPC: трейлеры, одни заголовки, таблица HTTP" {
+    let kind = ("content-type", "application/grpc")
+    let end = grpc_end(200, [kind.clone()], [("grpc-status", "5"), ("grpc-message", "%D0%9D%D0%B5%D1%82")])
+    std.test.assert_eq("код", grpc_code_name(end.code), "NOT_FOUND")
+    std.test.assert_eq("текст", end.message, "Нет")
+    std.test.assert_eq("причина", end.failure(), "grpc_not_found")
+    std.test.assert_eq("из заголовков", grpc_end(500, [kind.clone(), ("grpc-status", "9")], []).failure(), "grpc_failed_precondition")
+    std.test.assert_eq("испорченные проценты", grpc_end(200, [kind.clone()], [("grpc-status", "2"), ("grpc-message", "%ZZ%D0a")]).message, "%ZZ�a")
+    std.test.assert_eq("незнакомый код", grpc_code_name(grpc_end(200, [kind.clone()], [("grpc-status", "77")]).code), "UNKNOWN")
+    let table: Vec<(u64, str)> = [(200, "UNKNOWN"), (400, "INTERNAL"), (401, "UNAUTHENTICATED"), (403, "PERMISSION_DENIED"), (404, "UNIMPLEMENTED"), (429, "UNAVAILABLE"), (502, "UNAVAILABLE"), (500, "UNKNOWN")]
+    for (status, name) in table {
+        let got = grpc_end(status, [("content-type", "text/html"), ("grpc-status", "0")], [])
+        std.test.assert_eq("по HTTP $status", (grpc_code_name(got.code), got.failure()), (name.clone(), "grpc_no_status"))
+    }
+}
+
+fn read_only(b: [u8], encoding: str = "identity", limit: u64 = 100) -> str {
+    let r = GrpcReading.of([("grpc-encoding", encoding.clone())], limit)
+    let got: Result<Vec<u8>, GrpcEnd> = try { .Ok(r.only(b, true)?) } catch { e => .Err(e) }
+    match got { .Ok(m) => std.text.from_utf8_lossy(m), .Err(e) => e.failure() }
+}
+
+test "кадры gRPC: одно сообщение, предел, сжатие" {
+    let one = grpc_frame(std.bytes.of_str("abc"))
+    std.test.assert_eq("кадр", one, [0, 0, 0, 0, 3, 'a', 'b', 'c'])
+    std.test.assert_eq("одно", read_only(one), "abc")
+    std.test.assert_eq("нет", read_only([]), "grpc_internal")
+    std.test.assert_eq("обрезан", read_only(one[..7]), "grpc_internal")
+    let two = one.clone()
+    two.push_bytes(one)
+    std.test.assert_eq("два", read_only(two), "grpc_internal")
+    std.test.assert_eq("велико", read_only(one, "identity", 2), "grpc_message_too_large")
+    let packed = grpc_frame(std.bytes.of_str("a".repeat(100)), true)
+    std.test.assert_eq("сжато", read_only(packed, "gzip"), "a".repeat(100))
+    std.test.assert_eq("бомба", read_only(packed, "gzip", 99), "grpc_message_too_large")
+    std.test.assert_eq("сжато без спроса", read_only(packed), "grpc_internal")
+    std.test.assert_eq("незнакомое сжатие", read_only(packed, "zstd"), "grpc_unimplemented")
+    std.test.assert_eq("срок", (grpc_timeout(1200), grpc_timeout(100_000_000)), ("1200m", "100000S"))
+}
+
+test "трейлеры: второе значение и двоичное" {
+    let all: Vec<(str, str)> = [("x-shard", "a"), ("X-Shard", "b"), ("x-t-bin", "AAE"), ("x-t-bin", "AAEC,AA==")]
+    std.test.assert_eq("первое", trailer_value(all, "x-shard", 0), .Some("a"))
+    std.test.assert_eq("второе", trailer_value(all, "x-shard", 1), .Some("b"))
+    std.test.assert_eq("нет", trailer_value(all, "x-shard", 2), .None)
+    std.test.assert_eq("двоичное", (trailer_value(all, "x-t-bin", 0), trailer_value(all, "x-t-bin", 2)), (.Some("AAE="), .Some("AA==")))
+}

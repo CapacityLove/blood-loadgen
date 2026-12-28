@@ -1,0 +1,452 @@
+/// Функции `$fn` над строками, списками и временем. Время между функциями — миллисекунды Unix.
+namespace loadgen
+
+const FN_STRING: str = "data.fn-string"
+const FN_LIST: str = "data.fn-list"
+const FN_TIME: str = "data.fn-time"
+const FN_LIST_MAX: u64 = 1000
+
+/// Чего функции не хватает среди аргументов: время или случайное число приходят последним.
+@derive(Copy, Eq)
+pub enum FnNeed { Nothing, Clock, Chance, Unique }
+
+// --- проверка при загрузке ---
+
+/// Разобранные литералы вызова: регулярное выражение и текст замены.
+pub struct FnReady { pub find: TextRegex, pub parts: Vec<(str, Option<u64>)> = [] }
+
+priv fn literal_text(items: Vec<Expr>, i: u64) -> Option<str> { if i < items.len() && items[i] is .Literal { value } && value.as_str() is .Some(s) { .Some(s.to_owned()) } else { .None } }
+
+/// Что не так с литералами вызова; верное выражение возвращается собранным.
+pub fn fn_prepare(name: str, items: Vec<Expr>, at_where: str) -> Vec<FnReady> fails { BadPlan } {
+    if name == "match" || name == "replace_regex" {
+        let .Some(text) = literal_text(items, 1) else { fail BadPlan { detail: "$at_where: $name takes its pattern as a string in quotes" } }
+        let v = Obj.new()
+        v.set("selector", Val.str(text))
+        if name == "replace_regex" {
+            let .Some(put) = literal_text(items, 2) else { fail BadPlan { detail: "$at_where: replace_regex takes its replacement as a string in quotes" } }
+            v.set("group", Val.num(0.0))
+            let groups = re2_groups(text) ?? fail BadPlan { detail: regex_error(at_where, text) }
+            return [FnReady { find: TextRegex.of(Val.object(move v), at_where)?, parts: replacement_of(put, groups.names, at_where, "replace")? }]
+        }
+        if items.len() > 2 {
+            let .Literal { value } = items[2] else { fail BadPlan { detail: "$at_where: the group of match is a number or a name in quotes" } }
+            v.set("group", value.clone())
+        }
+        return [FnReady { find: TextRegex.of(Val.object(move v), at_where)? }]
+    }
+    let zone_at: u64 = if name == "now" { 1 } else { 2 }
+    if (name == "now" || name == "format_time" || name == "parse_time") && literal_text(items, zone_at) is .Some(z) && zone_minutes(z) is .None {
+        fail BadPlan { detail: "$at_where: ${quoted(z)} is not a zone: use UTC or an offset such as +03:00" }
+    }
+    if name == "add_time" && literal_text(items, 1) is .Some(s) && time_shift(s) is .None { fail BadPlan { detail: "$at_where: ${quoted(s)} is not a shift such as -90m, 1d, 2w, 3mo" } }
+    []
+}
+
+/// `match` и `replace_regex`: выражение собрано при загрузке.
+pub fn FnReady.run(r: FnReady, name: str, a: Vec<FnV>) -> FnV {
+    let s = str_arg(a, 0)
+    if name == "match" { return if r.find.find(std.bytes.of_str(s)) is .Some(v) { fn_str(v) } else { .Absent } }
+    fn_str(r.find.replace_all(s, r.parts) catch { Fault { .. } => return fn_bad("too_large") })
+}
+
+// --- строки ---
+
+/// Байт, с которого начинается знак номер `n`; за концом — длина.
+priv fn char_offset(s: str, n: u64) -> u64 {
+    let left = n
+    let i: u64 = 0
+    while i < s.len() {
+        if s.is_char_boundary(i) { if left == 0 { return i }; left -= 1 }
+        i += 1
+    }
+    s.len()
+}
+
+fn fn_capitalize(s: str) -> FnV {
+    let cut = char_offset(s, 1)
+    fn_str("${s[0..cut].upper()}${s[cut..s.len()]}")
+}
+
+fn fn_char(n: f64) -> FnV {
+    if n < 0.0 || n > 1114111.0 || n != std.f64.floor(n) || (n >= 55296.0 && n < 57344.0) { return fn_bad("range") }
+    let out = ""
+    push_symbol(mut out, n.to_u64())
+    fn_str(out)
+}
+
+fn fn_concat(a: Vec<FnV>) -> FnV {
+    let out = ""
+    for x in a { if x is .V { value } { out.push(value.js_string()) } }
+    fn_str(out)
+}
+
+fn fn_join(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let parts: Vec<str> = []
+    for x in items { if x.is_container() { return fn_bad("type") }; parts.push(x.js_string()) }
+    fn_str(std.text.join(parts, str_arg(a, 1)))
+}
+
+fn fn_pad(a: Vec<FnV>) -> FnV {
+    let (s, width, fill, side) = (str_arg(a, 0), num_arg(a, 1), str_arg(a, 2), str_arg(a, 3))
+    if width < 0.0 || width > FN_CHARS.to_f64() || width != std.f64.floor(width) || char_count(fill) != 1 || (side != "left" && side != "right") { return fn_bad("range") }
+    let more = fill.repeat(width.to_u64().saturating_sub(char_count(s)))
+    fn_str(if side == "left" { "$more$s" } else { "$s$more" })
+}
+
+fn fn_replace(a: Vec<FnV>) -> FnV {
+    let (s, from, to) = (str_arg(a, 0), str_arg(a, 1), str_arg(a, 2))
+    if from.is_empty() { return fn_bad("range") }
+    let out = ""
+    let at: u64 = 0
+    while find_at(s, from, at) is .Some(i) {
+        out.push(s[at..i])
+        out.push(to)
+        at = i + from.len()
+        if out.len() > FN_BYTES { return fn_bad("too_large") }
+    }
+    out.push(s[at..s.len()])
+    fn_str(out)
+}
+
+fn fn_split(a: Vec<FnV>) -> FnV {
+    let (s, by) = (str_arg(a, 0), str_arg(a, 1))
+    let out: Vec<Val> = []
+    if by.is_empty() {
+        for c in s.chars() { let one = ""; one.push_char(c); out.push(Val.Str { value: move one }); if out.len() > FN_LIST_MAX { return fn_bad("too_large") } }
+        return .V { value: .List { items: move out } }
+    }
+    let at: u64 = 0
+    while find_at(s, by, at) is .Some(i) {
+        out.push(Val.str(s[at..i].clone()))
+        at = i + by.len()
+        if out.len() >= FN_LIST_MAX { return fn_bad("too_large") }
+    }
+    out.push(Val.str(s[at..s.len()].clone()))
+    .V { value: .List { items: move out } }
+}
+
+/// Часть строки в знаках; отрицательное начало — с конца. Начало за строкой — отсутствие.
+fn fn_substr(a: Vec<FnV>) -> FnV {
+    let s = str_arg(a, 0)
+    let n = char_count(s).to_f64()
+    let (from, count) = (num_arg(a, 1), if a.len() > 2 { num_arg(a, 2) } else { n })
+    if from != std.f64.floor(from) || count != std.f64.floor(count) || count < 0.0 { return fn_bad("range") }
+    if from < 0.0 { from += n }
+    if from < 0.0 || from > n || (from == n && n > 0.0) { return .Absent }
+    let lo = char_offset(s, from.to_u64())
+    let hi = char_offset(s, std.num.min(from + count, n).to_u64())
+    fn_str(s[lo..hi].clone())
+}
+
+/// Обратные косые JSON и JavaScript: `\n`, `\t`, `\\`, `\"`, `\'`, `\/`, `\uXXXX` с парами.
+fn fn_unescape(s: str) -> FnV {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && s.byte(i) != '\\' { i += 1 }
+        out.push(s[from..i])
+        if i >= s.len() { break }
+        if i + 1 >= s.len() { return fn_bad("decode") }
+        let c = s.byte(i + 1)
+        i += 2
+        match c {
+            'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r")
+            'b' => push_symbol(mut out, 8), 'f' => push_symbol(mut out, 12)
+            '\\' => out.push("\\"), '"' => out.push("\""), '\'' => out.push("'"), '/' => out.push("/")
+            'u' => {
+                let hi = hex_four(s, i) ?? return fn_bad("decode")
+                i += 4
+                if hi >= 0xdc00 && hi < 0xe000 { return fn_bad("decode") }
+                if hi >= 0xd800 && hi < 0xdc00 {
+                    if !s.matches_at(i, "\\u") { return fn_bad("decode") }
+                    let lo = hex_four(s, i + 2) ?? return fn_bad("decode")
+                    if lo < 0xdc00 || lo > 0xdfff { return fn_bad("decode") }
+                    i += 6
+                    hi = 0x10000 + (hi - 0xd800) * 1024 + (lo - 0xdc00)
+                }
+                push_symbol(mut out, hi)
+            }
+            _ => return fn_bad("decode")
+        }
+    }
+    fn_str(out)
+}
+
+priv fn hex_four(s: str, at: u64) -> Option<u64> {
+    if at + 4 > s.len() { return .None }
+    let x: u64 = 0
+    for i in at..at + 4 {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        x = x * 16 + d.to_u64()
+    }
+    .Some(x)
+}
+
+// --- списки ---
+
+priv fn list_arg(a: Vec<FnV>) -> Option<Vec<Val>> { if a[0] is .V { value } && value is .List { items } && items.len() <= FN_LIST_MAX { .Some(items.clone()) } else { .None } }
+priv fn list_trouble(a: Vec<FnV>) -> FnV { fn_bad(if a[0] is .V { value } && value is .List { .. } { "too_large" } else { "type" }) }
+
+/// Элемент по номеру, отрицательный — с конца; нет такого — отсутствие.
+fn fn_item(a: Vec<FnV>, n: i64) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let i = if n < 0 { n + items.len().to_i64() } else { n }
+    if i < 0 || i >= items.len().to_i64() { return .Absent }
+    .V { value: items[i.to_u64()].clone() }
+}
+
+fn fn_keys(a: Vec<FnV>) -> FnV {
+    if a[0] is .V { value: v } && v is .Obj { value } { return .V { value: .List { items: [Val.str(k) for k in value.keys] } } }
+    fn_bad("type")
+}
+
+/// Поле каждого элемента; у кого его нет — `null`.
+fn fn_map(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let at = str_arg(a, 1)
+    if !pointer_valid(at) { return fn_bad("type") }
+    let out: Vec<Val> = []
+    for x in items { out.push(if resolve_pointer(x, at) is .Some(v) && !v.is_undefined() { v.to_owned() } else { Val.Null }) }
+    .V { value: .List { items: move out } }
+}
+
+fn fn_size(a: Vec<FnV>) -> FnV {
+    let .V { value } = a[0] else { return .Absent }
+    match value { .List { items } => fn_num(items.len().to_f64()), .Obj { value: o } => fn_num(o.len().to_f64()), _ => fn_bad("type") }
+}
+
+fn fn_slice(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let n = items.len().to_f64()
+    let ends: Vec<u64> = []
+    for x in [num_arg(a, 1), if a.len() > 2 { num_arg(a, 2) } else { n }] {
+        if x != std.f64.floor(x) { return fn_bad("range") }
+        ends.push(std.num.max(std.num.min(if x < 0.0 { x + n } else { x }, n), 0.0).to_u64())
+    }
+    .V { value: .List { items: [items[i].clone() for i in ends[0]..std.num.max(ends[0], ends[1])] } }
+}
+
+fn fn_sum(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let total = 0.0
+    for x in items { total += x.as_num() ?? return fn_bad("type") }
+    fn_num(total)
+}
+
+/// Числа по величине или строки по кодам знаков; смесь — ошибка вида.
+fn fn_sort(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let numbers = items.all(|x| x is .Num { .. })
+    if !numbers && !items.all(|x| x is .Str { .. }) { return fn_bad("type") }
+    items.sort_by(|x, y| if numbers { (x.as_num() ?? 0.0).cmp(y.as_num() ?? 0.0) } else { (x.as_str() ?? "").cmp(y.as_str() ?? "") })
+    .V { value: .List { items: move items } }
+}
+
+/// Последний аргумент — случайное число.
+fn fn_shuffle(a: Vec<FnV>) -> FnV {
+    let .Some(items) = list_arg(a) else { return list_trouble(a) }
+    let rng = Pcg.new(num_arg(a, 1).to_u64(), 0x9e37_79b9_7f4a_7c15)
+    let i = items.len()
+    while i > 1 {
+        i -= 1
+        items.swap(i, std.f64.floor(rng.float64() * (i + 1).to_f64()).to_u64())
+    }
+    .V { value: .List { items: move items } }
+}
+
+// --- время ---
+
+const DAY_MS: i64 = 86_400_000
+/// ±100 000 дней ECMAScript хватает с запасом; дальше год не помещается в четыре знака.
+const TIME_MIN: f64 = -62_167_219_200_000.0
+const TIME_MAX: f64 = 253_402_300_799_999.0
+
+/// Год, месяц и день от дня Unix (алгоритм Хиннанта).
+priv fn civil_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn days_of(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 { return if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// Минуты зоны `UTC` или `±HH:MM`; пусто — UTC.
+priv fn zone_minutes(z: str) -> Option<i64> {
+    if z == "" || z == "UTC" || z == "Z" { return .Some(0) }
+    if z.len() != 6 || z.byte(3) != ':' || (z.byte(0) != '+' && z.byte(0) != '-') { return .None }
+    let h = digits_at(z, 1, 2) ?? return .None
+    let m = digits_at(z, 4, 2) ?? return .None
+    if h > 14 || m > 59 { return .None }
+    .Some(if z.byte(0) == '-' { 0 - h * 60 - m } else { h * 60 + m })
+}
+
+priv fn digits_at(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() { return .None }
+    let x: i64 = 0
+    for i in at..at + n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        x = x * 10 + (c - '0').to_i64()
+    }
+    .Some(x)
+}
+
+/// Месяцы и миллисекунды сдвига `-90m`, `1d`, `2w`, `3mo`.
+priv fn time_shift(s: str) -> Option<(i64, i64)> {
+    let from: u64 = if s.len() > 0 && one_of(s.byte(0), "+-") { 1 } else { 0 }
+    let end = from
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    if end == from || end - from > 12 { return .None }
+    let n = digits_at(s, from, end - from) ?? return .None
+    if from == 1 && s.byte(0) == '-' { n = 0 - n }
+    match s[end..s.len()] {
+        "ms" => .Some((0, n)), "s" => .Some((0, n * 1000)), "m" => .Some((0, n * 60_000)), "h" => .Some((0, n * 3_600_000))
+        "d" => .Some((0, n * DAY_MS)), "w" => .Some((0, n * 7 * DAY_MS)), "mo" => .Some((n, 0)), "y" => .Some((n * 12, 0))
+        _ => .None
+    }
+}
+
+priv fn time_fits(t: f64) -> bool { t >= TIME_MIN && t <= TIME_MAX }
+
+/// Месяцы сохраняют число, а в коротком месяце берётся последнее.
+fn fn_add_time(t: f64, shift: str) -> FnV {
+    let (months, ms) = time_shift(shift) ?? return fn_bad("decode")
+    if !time_fits(t) || std.i64.abs(months) > 120_000 || std.i64.abs(ms) > 400_000_000_000_000 { return fn_bad("range") }
+    let at = std.f64.floor(t).to_i64()
+    if months != 0 {
+        let day = std.i64.div_floor(at, DAY_MS)
+        let (y, m, d) = civil_of(day)
+        let all = y * 12 + m - 1 + months
+        let year = std.i64.div_floor(all, 12)
+        let month = all - year * 12 + 1
+        at = days_of(year, month, std.num.min(d, month_days(year, month))) * DAY_MS + (at - day * DAY_MS)
+    }
+    let out = (at + ms).to_f64()
+    if time_fits(out) { fn_num(out) } else { fn_bad("range") }
+}
+
+/// Имя вида → шаблон.
+priv fn time_template(format: str) -> str {
+    match format { "" | "rfc3339" => "YYYY-MM-DDTHH:mm:ss", "date" => "YYYY-MM-DD", _ => format.clone() }
+}
+
+const TIME_MARKS: [(str, u64); 7] = [("YYYY", 4), ("MM", 2), ("DD", 2), ("HH", 2), ("mm", 2), ("SSS", 3), ("ss", 2)]
+
+fn fn_format_time(t: f64, format: str, zone: str) -> FnV {
+    let offset = zone_minutes(zone) ?? return fn_bad("decode")
+    if !time_fits(t) { return fn_bad("range") }
+    let at = std.f64.floor(t).to_i64()
+    if format == "unix_ms" { return fn_num(at.to_f64()) }
+    if format == "unix" { return fn_num(std.i64.div_floor(at, 1000).to_f64()) }
+    if format == "http" { offset = 0 }
+    let local = at + offset * 60_000
+    let day = std.i64.div_floor(local, DAY_MS)
+    let (y, m, d) = civil_of(day)
+    let ms = local - day * DAY_MS
+    if y < 0 || y > 9999 { return fn_bad("range") }
+    let values: [i64; 7] = [y, m, d, ms / 3_600_000, ms / 60_000 % 60, ms % 1000, ms / 1000 % 60]
+    if format == "http" {
+        let week = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let name = week[(day - std.i64.div_floor(day, 7) * 7).to_u64()]
+        return fn_str("$name, ${wide(d, 2)} ${months[(m - 1).to_u64()]} ${wide(y, 4)} ${wide(values[3], 2)}:${wide(values[4], 2)}:${wide(values[6], 2)} GMT")
+    }
+    let text = time_template(format)
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let hit = false
+        for k in 0..7 {
+            if hit || !text.matches_at(i, TIME_MARKS[k].0) { continue }
+            out.push(wide(values[k], TIME_MARKS[k].1))
+            i += TIME_MARKS[k].0.len()
+            hit = true
+        }
+        if hit { continue }
+        let from = i
+        i += 1
+        while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+        out.push(text[from..i])
+    }
+    if format == "" || format == "rfc3339" {
+        let away = std.i64.abs(offset)
+        out.push(if offset == 0 { "Z" } else { "${if offset < 0 { "-" } else { "+" }}${wide(away / 60, 2)}:${wide(away % 60, 2)}" })
+    }
+    fn_str(out)
+}
+
+priv fn wide(n: i64, width: u64) -> str {
+    let s = "$n"
+    if s.len() < width { "${"0".repeat(width - s.len())}$s" } else { s }
+}
+
+/// `now()` — число, `now(вид, зона)` — текст; последний аргумент — время.
+fn fn_now(a: Vec<FnV>) -> FnV {
+    let t = num_arg(a, a.len() - 1)
+    if a.len() == 1 { return fn_num(t) }
+    fn_format_time(t, str_arg(a, 0), if a.len() > 2 { str_arg(a, 1) } else { "" })
+}
+
+fn fn_parse_time(s: str, format: str, zone: str) -> FnV {
+    let offset = zone_minutes(zone) ?? return fn_bad("decode")
+    if format == "unix" || format == "unix_ms" {
+        let n = std.num.parse_i64(s) ?? return fn_bad("decode")
+        return if time_fits(n.to_f64() * (if format == "unix" { 1000.0 } else { 1.0 })) { fn_num((if format == "unix" { n * 1000 } else { n }).to_f64()) } else { fn_bad("range") }
+    }
+    if format == "http" { return if http.parse_date(s) is .Some(t) { fn_num((t.ns / 1_000_000).to_f64()) } else { fn_bad("decode") } }
+    let text = time_template(format)
+    let values: [i64; 7] = [1970, 1, 1, 0, 0, 0, 0]
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let hit = false
+        for k in 0..7 {
+            if hit || !text.matches_at(i, TIME_MARKS[k].0) { continue }
+            values[k] = digits_at(s, at, TIME_MARKS[k].1) ?? return fn_bad("decode")
+            at += TIME_MARKS[k].1
+            i += TIME_MARKS[k].0.len()
+            hit = true
+        }
+        if hit { continue }
+        if at >= s.len() || s.byte(at) != text.byte(i) { return fn_bad("decode") }
+        at += 1
+        i += 1
+    }
+    if format == "" || format == "rfc3339" {
+        if at < s.len() && s.byte(at) == '.' {
+            let from = at + 1
+            at = from
+            while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+            if at == from { return fn_bad("decode") }
+            // Дальше миллисекунд точность не нужна.
+            for k in 0..3 { values[5] = values[5] * 10 + (if from + k < at { (s.byte(from + k) - '0').to_i64() } else { 0 }) }
+        }
+        if at >= s.len() { return fn_bad("decode") }
+        offset = zone_minutes(s[at..s.len()]) ?? return fn_bad("decode")
+        at = s.len()
+    }
+    let (y, m, d, h) = (values[0], values[1], values[2], values[3])
+    let (min, ms, sec) = (values[4], values[5], values[6])
+    if at != s.len() || m < 1 || m > 12 || d < 1 || d > month_days(y, m) || h > 23 || min > 59 || sec > 59 { return fn_bad("decode") }
+    fn_num((days_of(y, m, d) * DAY_MS + h * 3_600_000 + min * 60_000 + sec * 1000 + ms - offset * 60_000).to_f64())
+}

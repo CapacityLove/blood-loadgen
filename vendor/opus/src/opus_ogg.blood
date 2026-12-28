@@ -1,0 +1,27 @@
+/// Ogg Opus container, RFC 7845: packet extraction only.
+namespace opus
+
+/// Opus packets of an Ogg file in order, without `OpusHead` and `OpusTags`. The checksum is not verified;
+/// for a truncated file, returns the packets that were completed.
+@overflow(wrap)
+pub fn opus_read_ogg(file: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = []
+    let at: u64 = 0
+    while file.len() - at >= 27 && file[at..].starts_with(b"OggS") {
+        let segments = file[at + 26].to_u64()
+        let lacing = at + 27
+        if file.len() - lacing < segments { return out }
+        at = lacing + segments
+        for i in 0..segments {
+            let len = file[lacing + i].to_u64()
+            if file.len() - at < len { return out }
+            packet.push_bytes(file[at..at + len])
+            at += len
+            if len == 255 { continue }
+            if !packet[..].starts_with(b"OpusHead") && !packet[..].starts_with(b"OpusTags") { out.push(packet.clone()) }
+            packet.clear()
+        }
+    }
+    out
+}

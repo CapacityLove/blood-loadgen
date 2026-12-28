@@ -1,0 +1,46 @@
+/// Остановка прогона человеком или сервисом: сколько доработать и чем кончились итерации, что были в полёте.
+namespace loadgen
+
+/// Предел `--grace` и `--stop-grace`.
+pub const STOP_GRACE_MAX_MS: u64 = 120_000
+
+/// Кто просит остановиться: [[STOP_BY_SIGNAL]], [[STOP_BY_COMMAND]] или [[STOP_BY_SERVICE]]; `grace` — срок в нс, `None` — обычный.
+pub struct StopAsk { pub by: str, pub grace: Option<u64> = .None }
+
+pub const STOP_BY_SIGNAL: str = "signal"
+pub const STOP_BY_COMMAND: str = "command"
+/// Сервис или координатор замолчал либо прогон у него уже закрыт.
+pub const STOP_BY_SERVICE: str = "service"
+
+/// Итерации после остановки: доработали и оборваны.
+@derive(Copy)
+pub struct StopEnds { pub finished: u64 = 0, pub cut: u64 = 0 }
+
+pub struct StopWatch {
+    pub by: str = "",
+    pub grace: u64,
+    pub ends: StopEnds = StopEnds {},
+}
+
+/// Просьба остановиться. Первая задаёт срок, повторная его только сокращает.
+fn Runner.ask_stop(mut r: Runner, ask: StopAsk, now: u64) {
+    let grace = ask.grace ?? r.quit.grace
+    if !r.stop_asked {
+        r.stop_asked = true
+        r.quit.by = ask.by.clone()
+        r.quit.grace = grace
+        return
+    }
+    if ask.grace is .None { return }
+    r.quit.grace = std.num.min(r.quit.grace, grace)
+    r.hurry_stop(now + grace)
+}
+
+/// Сокращает срок доработки уже остановленной нагрузки.
+fn Runner.hurry_stop(mut r: Runner, until: u64) { if r.grace_at is .Some(t) { r.grace_at = .Some(std.num.min(t, until)) } }
+
+/// Итог остановки для сводки; `None` — прогон кончился иначе.
+fn Runner.stop_row(r: Runner) -> Option<StopRow> {
+    if r.quit.by == "" || !(r.halted == .Some(STOP_COMMAND) || r.halted == .Some(COORDINATOR_LOST)) { return .None }
+    .Some(StopRow { by: r.quit.by.clone(), grace_ms: r.quit.grace / 1_000_000, finished: r.quit.ends.finished, cut: r.quit.ends.cut })
+}

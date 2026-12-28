@@ -1,0 +1,786 @@
+/// Дерево HTML по правилам WHATWG, кроме перестановки формирующих тегов (`<b><p></b>`): узлы в одном массиве, имена и
+/// тексты — места в странице.
+namespace loadgen
+
+pub const HTML_NODES_MAX: u64 = 200_000
+const HTML_DEPTH_MAX: u64 = 512
+pub const NO_NODE: u32 = 0xffff_ffff
+
+/// Теги, от которых зависит разбор; остальные — `Other`.
+@derive(Copy, Eq)
+pub enum HtmlTag {
+    Other, Html, Head, Body, P, Li, Dd, Dt, Option, Optgroup, Select, Table, Tbody, Thead, Tfoot, Tr, Td, Th, Caption, Colgroup, Col,
+    Form, Input, Button, Textarea, Fieldset, Legend, A, Base, Title, Script, Style, Template, Heading, Block, Div, List, Scope, HeadOnly, Void, Raw, Plain,
+    Pre, Rt, Rb, Svg, Math, Br, Hr, Frameset,
+}
+
+/// Вид узла: `node.kind`.
+const NODE_ELEMENT: u8 = 0
+const NODE_TEXT: u8 = 1
+/// Текст без `&…;`: содержимое script и style.
+const NODE_RAW: u8 = 2
+/// CDATA: текст без `&…;`.
+const NODE_CDATA: u8 = 3
+
+@derive(Copy)
+pub struct HtmlNode {
+    pub kind: u8,
+    pub tag: HtmlTag,
+    pub parent: u32,
+    pub first: u32 = NO_NODE,
+    pub last: u32 = NO_NODE,
+    pub next: u32 = NO_NODE,
+    pub prev: u32 = NO_NODE,
+    /// Имя элемента или текст в странице; у вставленного разбором элемента пусто.
+    pub from: u32,
+    pub to: u32,
+    pub attrs: u32 = 0,
+    pub attr_count: u32 = 0,
+    /// Только у XML: номер пространства имён в `spaces` и конец элемента в тексте.
+    pub space: u32 = 0,
+    pub close: u32 = 0,
+}
+
+/// Имя и значение атрибута в странице.
+@derive(Copy)
+pub struct HtmlAttr { name: u32, name_to: u32, from: u32, to: u32, space: u32 = 0 }
+
+/// Элемент в порядке документа; номера `parent` и `prev` — в том же порядке.
+@derive(Copy)
+pub struct HtmlElement {
+    pub node: u32,
+    pub parent: u32,
+    pub prev: u32,
+    pub no: u32,
+    pub last_child: bool,
+    /// Номер после последнего потомка.
+    pub end: u32,
+}
+
+pub struct HtmlPage {
+    pub text: str,
+    pub nodes: Vec<HtmlNode> = [],
+    attrs: Vec<HtmlAttr> = [],
+    pub elements: Vec<HtmlElement> = [],
+    /// Поле и его форма, если разбор связал их не по дереву.
+    pub owners: Vec<(u32, u32)> = [],
+    /// Документ XML: имена различают регистр. `spaces` — адреса пространств имён, нулевой — «нет».
+    pub xml: bool = false,
+    pub spaces: Vec<str> = [""],
+}
+
+/// Имя в нижнем регистре.
+fn html_tag(name: str) -> HtmlTag {
+    match name {
+        "html" => .Html, "head" => .Head, "body" => .Body, "p" => .P, "li" => .Li, "dd" => .Dd, "dt" => .Dt,
+        "option" => .Option, "optgroup" => .Optgroup, "select" => .Select, "table" => .Table, "tbody" => .Tbody, "thead" => .Thead,
+        "tfoot" => .Tfoot, "tr" => .Tr, "td" => .Td, "th" => .Th, "caption" => .Caption, "colgroup" => .Colgroup, "col" => .Col,
+        "form" => .Form, "input" => .Input, "button" => .Button, "textarea" => .Textarea, "fieldset" => .Fieldset, "legend" => .Legend,
+        "a" => .A, "base" => .Base, "title" => .Title, "script" => .Script, "style" => .Style, "template" => .Template,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => .Heading
+        "address" | "div" => .Div
+        "ol" | "ul" => .List
+        "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "dl" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "section" | "summary" | "search" => .Block
+        "pre" | "listing" => .Pre
+        "applet" | "marquee" | "object" => .Scope
+        "link" | "meta" | "basefont" | "bgsound" => .HeadOnly
+        "area" | "embed" | "img" | "wbr" | "param" | "source" | "track" | "keygen" => .Void
+        "iframe" | "noembed" | "noframes" | "noscript" | "xmp" => .Raw
+        "plaintext" => .Plain
+        "rt" | "rp" => .Rt
+        "rb" | "rtc" => .Rb
+        "svg" => .Svg, "math" => .Math, "br" => .Br, "hr" => .Hr, "frameset" | "frame" => .Frameset
+        _ => .Other
+    }
+}
+
+fn implied_name(t: HtmlTag) -> str {
+    match t { .Html => "html", .Head => "head", .Body => "body", .Tbody => "tbody", .Tr => "tr", .Colgroup => "colgroup", .P => "p", _ => "" }
+}
+
+fn HtmlTag.void(t: HtmlTag) -> bool { t == .Input || t == .Base || t == .HeadOnly || t == .Void || t == .Br || t == .Hr || t == .Col }
+
+/// Открытие закрывает незакрытый `p`.
+priv fn HtmlTag.ends_p(t: HtmlTag) -> bool {
+    match t { .P | .Li | .Dd | .Dt | .Table | .Form | .Fieldset | .Heading | .Block | .Div | .List | .Plain | .Pre | .Hr => true, _ => false }
+}
+
+/// «Особые» элементы: через них закрытие чужого тега не проходит.
+priv fn HtmlTag.special(t: HtmlTag) -> bool { !(t == .Other || t == .A || t == .Option || t == .Optgroup || t == .Svg || t == .Math || t == .Legend || t == .Rt || t == .Rb) }
+
+/// Границы видимости: обычные, у таблицы — свои.
+priv fn HtmlTag.scope(t: HtmlTag) -> bool { t == .Html || t == .Table || t == .Td || t == .Th || t == .Caption || t == .Scope || t == .Template }
+
+priv struct HtmlBuilder { page: HtmlPage, open: Vec<u32>, form: u32 = NO_NODE, head: u32 = NO_NODE, body: u32 = NO_NODE, foreign: u64 = 0 }
+
+/// `None` — узлов больше [[HTML_NODES_MAX]].
+pub fn HtmlPage.parse(html: str) -> Option<HtmlPage> {
+    let b = HtmlBuilder { page: HtmlPage { text: html.clone() }, open: [] }
+    b.page.nodes.push(HtmlNode { kind: NODE_ELEMENT, tag: .Html, parent: NO_NODE, from: 0, to: 0 })
+    b.open.push(0)
+    if !b.read() { return .None }
+    b.need_body()
+    b.page.number()
+    let done = std.mem.replace<HtmlPage>(mut b.page, HtmlPage { text: "" })
+    .Some(move done)
+}
+
+fn html_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0x0c }
+
+/// Ложь — страница слишком велика.
+priv fn HtmlBuilder.read(mut b: HtmlBuilder) -> bool {
+    let n = b.page.text.len()
+    let i: u64 = 0
+    while i < n {
+        if b.page.nodes.len() > HTML_NODES_MAX { return false }
+        let lt = find_at(b.page.text, "<", i) ?? n
+        if lt > i { b.characters(i, lt, NODE_TEXT) }
+        if lt == n { return true }
+        if lt + 1 >= n { b.characters(lt, n, NODE_TEXT); return true }
+        let c = b.page.text.byte(lt + 1)
+        if c == '!' || c == '?' {
+            i = b.declaration(lt)
+        } else if c == '/' {
+            if lt + 2 < n && std.text.is_ascii_alpha(b.page.text.byte(lt + 2)) {
+                let at = b.page.attributes(name_end(b.page.text, lt + 2), .None)
+                if at.0 == 0 { return true }
+                b.close(lt + 2, name_end(b.page.text, lt + 2))
+                i = at.0
+            } else if lt + 2 >= n {
+                b.characters(lt, n, NODE_TEXT)
+                return true
+            } else { i = (find_at(b.page.text, ">", lt + 2) ?? return true) + 1 }
+        } else if std.text.is_ascii_alpha(c) {
+            let to = name_end(b.page.text, lt + 1)
+            let from_attr = b.page.attrs.len()
+            let at = b.page.attributes(to, .Some(from_attr))
+            if at.0 == 0 { return true }
+            i = b.start(lt + 1, to, from_attr, at.0, at.1)
+        } else {
+            b.characters(lt, lt + 1, NODE_TEXT)
+            i = lt + 1
+        }
+    }
+    true
+}
+
+priv fn name_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !html_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+    i
+}
+
+/// Место после `>` и закрыт ли тег сам (`/>`); ноль — страница кончилась внутри тега.
+priv fn HtmlPage.attributes(mut p: HtmlPage, at: u64, keep: Option<u64>) -> (u64, bool) {
+    let n = p.text.len()
+    let j = at
+    let slash = false
+    while j < n {
+        let c = p.text.byte(j)
+        if c == '>' { return (j + 1, slash) }
+        if c == '/' { slash = true; j += 1; continue }
+        if html_space(c) { j += 1; continue }
+        slash = false
+        let name = j
+        j += 1
+        while j < n && !html_space(p.text.byte(j)) && p.text.byte(j) != '/' && p.text.byte(j) != '>' && p.text.byte(j) != '=' { j += 1 }
+        let name_to = j
+        while j < n && html_space(p.text.byte(j)) { j += 1 }
+        let from = j
+        let to = j
+        if j < n && p.text.byte(j) == '=' {
+            j += 1
+            while j < n && html_space(p.text.byte(j)) { j += 1 }
+            if j >= n { return (0, false) }
+            let quote = p.text.byte(j)
+            if quote == '"' || quote == '\'' {
+                from = j + 1
+                to = find_at(p.text, if quote == '"' { "\"" } else { "'" }, from) ?? return (0, false)
+                j = to + 1
+            } else {
+                from = j
+                while j < n && !html_space(p.text.byte(j)) && p.text.byte(j) != '>' { j += 1 }
+                to = j
+            }
+        }
+        if keep is .Some(_) { p.attrs.push(HtmlAttr { name: name.to_u32(), name_to: name_to.to_u32(), from: from.to_u32(), to: to.to_u32() }) }
+    }
+    (0, false)
+}
+
+/// Комментарий, doctype или CDATA: где продолжать.
+priv fn HtmlBuilder.declaration(mut b: HtmlBuilder, lt: u64) -> u64 {
+    let n = b.page.text.len()
+    if b.page.text.matches_at(lt, "<!--") {
+        if b.page.text.matches_at(lt + 4, ">") { return lt + 5 }
+        if b.page.text.matches_at(lt + 4, "->") { return lt + 6 }
+        let a = find_at(b.page.text, "-->", lt + 4) ?? n
+        let c = find_at(b.page.text[0..a], "--!>", lt + 4) ?? n
+        return if c < a { c + 4 } else { std.num.min(a + 3, n) }
+    }
+    if b.foreign > 0 && b.page.text.matches_at(lt, "<![CDATA[") && b.in_foreign() {
+        let end = find_at(b.page.text, "]]>", lt + 9) ?? n
+        b.characters(lt + 9, end, NODE_CDATA)
+        return std.num.min(end + 3, n)
+    }
+    (find_at(b.page.text, ">", lt + 1) ?? (n - 1)) + 1
+}
+
+priv fn HtmlBuilder.current(b: HtmlBuilder) -> HtmlTag { b.page.nodes[b.open[b.open.len() - 1].to_u64()].tag }
+
+/// Где `t` в стеке открытых; `None` — раньше встретилась граница.
+priv fn HtmlBuilder.in_scope(b: HtmlBuilder, t: HtmlTag, button: bool) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let here = b.page.nodes[b.open[i].to_u64()].tag
+        if here == t { return .Some(i) }
+        if here.scope() || (button && here == .Button) { return .None }
+    }
+    .None
+}
+
+priv fn HtmlBuilder.table_scope(b: HtmlBuilder, t: HtmlTag) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let here = b.page.nodes[b.open[i].to_u64()].tag
+        if here == t { return .Some(i) }
+        if here == .Html || here == .Table || here == .Template { return .None }
+    }
+    .None
+}
+
+/// Оставляет в стеке первые `n`.
+priv fn HtmlBuilder.cut(mut b: HtmlBuilder, n: u64) {
+    while b.open.len() > std.num.max(n, 1) {
+        let last = b.open.try_pop() ?? break
+        let t = b.page.nodes[last.to_u64()].tag
+        if t == .Svg || t == .Math { b.foreign = b.foreign.saturating_sub(1) }
+    }
+}
+
+priv fn HtmlBuilder.close_p(mut b: HtmlBuilder) { if b.in_scope(.P, true) is .Some(at) { b.cut(at) } }
+
+/// Новый узел под текущим; внутри таблицы, но не в ячейке, — перед ней.
+priv fn HtmlBuilder.add(mut b: HtmlBuilder, node: HtmlNode, misplaced: bool) -> u32 {
+    let id = b.page.nodes.len().to_u32()
+    let top = b.open[b.open.len() - 1]
+    let one = node
+    let before = NO_NODE
+    one.parent = top
+    if misplaced {
+        let i = b.open.len() - 1
+        while i > 0 && b.page.nodes[b.open[i].to_u64()].tag != .Table && b.page.nodes[b.open[i].to_u64()].tag != .Template { i -= 1 }
+        let at = b.open[i]
+        if b.page.nodes[at.to_u64()].tag == .Table {
+            before = at
+            one.parent = b.page.nodes[at.to_u64()].parent
+        } else { one.parent = at }
+    }
+    let up = one.parent.to_u64()
+    if before != NO_NODE {
+        one.next = before
+        one.prev = b.page.nodes[before.to_u64()].prev
+        b.page.nodes[before.to_u64()].prev = id
+        if one.prev == NO_NODE { b.page.nodes[up].first = id } else { b.page.nodes[one.prev.to_u64()].next = id }
+    } else {
+        one.prev = b.page.nodes[up].last
+        if one.prev == NO_NODE { b.page.nodes[up].first = id } else { b.page.nodes[one.prev.to_u64()].next = id }
+        b.page.nodes[up].last = id
+    }
+    b.page.nodes.push(one)
+    id
+}
+
+priv fn HtmlBuilder.in_table(b: HtmlBuilder) -> bool {
+    let t = b.current()
+    t == .Table || t == .Tbody || t == .Thead || t == .Tfoot || t == .Tr
+}
+
+/// Элемент, которого в странице нет, но он подразумевается.
+priv fn HtmlBuilder.imply(mut b: HtmlBuilder, tag: HtmlTag) -> u32 {
+    let id = b.add(HtmlNode { kind: NODE_ELEMENT, tag, parent: 0, from: 0, to: 0 }, false)
+    b.open.push(id)
+    id
+}
+
+priv fn HtmlBuilder.need_head(mut b: HtmlBuilder) {
+    if b.head == NO_NODE { b.head = b.imply(.Head) } else if b.open.len() == 1 { b.open.push(b.head) }
+}
+
+priv fn HtmlBuilder.need_body(mut b: HtmlBuilder) {
+    if b.body != NO_NODE { return }
+    b.need_head()
+    b.cut(1)
+    b.body = b.imply(.Body)
+}
+
+priv fn HtmlBuilder.characters(mut b: HtmlBuilder, from: u64, to: u64, kind: u8) {
+    if from >= to { return }
+    let word = from
+    while word < to && html_space(b.page.text.byte(word)) { word += 1 }
+    let blank = word == to
+    if b.body == NO_NODE && !(b.open.len() > 1 && b.current() != .Head) {
+        // Пробелы до текста остаются в head, а до него и после него не считаются.
+        if b.current() == .Head && word > from { let _ = b.add(HtmlNode { kind, tag: .Other, parent: 0, from: from.to_u32(), to: word.to_u32() }, false) }
+        if blank { return }
+        b.need_body()
+        b.characters(word, to, kind)
+        return
+    }
+    if !blank && b.current() == .Colgroup { b.cut(b.open.len() - 1) }
+    let last = b.page.nodes[b.open[b.open.len() - 1].to_u64()].last
+    // `<` без тега: текст продолжается.
+    if last != NO_NODE && b.page.nodes[last.to_u64()].kind == kind && b.page.nodes[last.to_u64()].to.to_u64() == from {
+        b.page.nodes[last.to_u64()].to = to.to_u32()
+        return
+    }
+    let _ = b.add(HtmlNode { kind, tag: .Other, parent: 0, from: from.to_u32(), to: to.to_u32() }, !blank && b.in_table())
+}
+
+/// Открывающий тег; где читать дальше.
+priv fn HtmlBuilder.start(mut b: HtmlBuilder, from: u64, to: u64, attr: u64, after: u64, slash: bool) -> u64 {
+    let tag = b.page.tag_at(from, to)
+    let node = HtmlNode { kind: NODE_ELEMENT, tag, parent: 0, from: from.to_u32(), to: to.to_u32(), attrs: attr.to_u32(), attr_count: (b.page.attrs.len() - attr).to_u32() }
+    if b.foreign > 0 && b.in_foreign() {
+        // Разметка страницы внутри svg выводит из него.
+        if leaves_foreign(b.page.name_at(from, to)) {
+            while b.open.len() > 1 && !(b.current() == .Svg || b.current() == .Math) { b.cut(b.open.len() - 1) }
+            b.cut(b.open.len() - 1)
+        } else {
+            let plain = node
+            // Внутри этих снова обычная разметка, и видимость из них не выходит.
+            let host = match b.page.name_at(from, to) { "foreignobject" | "desc" | "title" => true, _ => false }
+            if tag != .Svg && tag != .Math { plain.tag = if host { .Scope } else { .Other } }
+            let id = b.add(plain, false)
+            if !slash && b.push(id) && plain.tag == tag && !host { b.foreign += 1 }
+            return after
+        }
+    }
+    match tag {
+        .Html => {
+            b.page.take_tag(0, node)
+            return after
+        }
+        .Head => {
+            if b.head == NO_NODE { b.head = b.add(node, false); b.open.push(b.head) }
+            return after
+        }
+        .Body => {
+            if b.body == NO_NODE {
+                b.need_head()
+                b.cut(1)
+                b.body = b.add(node, false)
+                b.open.push(b.body)
+            } else {
+                b.page.take_tag(b.body, node)
+            }
+            return after
+        }
+        .Frameset => return after
+        .Base | .Title | .Script | .Style | .HeadOnly | .Template => { if b.body == NO_NODE { b.need_head() } }
+        .Raw => { if b.body == NO_NODE { if b.page.name_at(from, to) == "noscript" || b.page.name_at(from, to) == "noframes" { b.need_head() } else { b.need_body() } } }
+        _ => { if b.body == NO_NODE && !(b.open.len() > 1 && b.current() != .Head) { b.need_body() } }
+    }
+    // Внутри select из разметки есть только его строки.
+    if b.in_scope(.Select, false) is .Some(at) {
+        match tag {
+            .Option => if b.current() == .Option { b.cut(b.open.len() - 1) }
+            .Optgroup | .Hr => { if b.current() == .Option { b.cut(b.open.len() - 1) }; if b.current() == .Optgroup { b.cut(b.open.len() - 1) } }
+            .Select => { b.cut(at); return after }
+            .Input | .Textarea => b.cut(at)
+            .Caption | .Table | .Tbody | .Tfoot | .Thead | .Tr | .Td | .Th => { if b.open.len() == 0 || b.table_scope(.Table) is .None { return after }; b.cut(at) }
+            .Script | .Template => {}
+            _ => return after
+        }
+    }
+    let misplaced = false
+    match tag {
+        .Caption | .Colgroup | .Col | .Tbody | .Thead | .Tfoot | .Tr | .Td | .Th => { if !b.table_part(tag) { return after } }
+        .Li => {
+            b.close_item(.Li, .Li)
+            b.close_p()
+        }
+        .Dd | .Dt => {
+            b.close_item(.Dd, .Dt)
+            b.close_p()
+        }
+        .Option | .Optgroup => { if b.current() == .Option { b.cut(b.open.len() - 1) } }
+        .Heading => {
+            b.close_p()
+            if b.current() == .Heading { b.cut(b.open.len() - 1) }
+        }
+        .Button => { if b.in_scope(.Button, false) is .Some(at) { b.cut(at) } }
+        .A => {
+            let i = b.open.len()
+            while i > 1 {
+                i -= 1
+                let t = b.page.nodes[b.open[i].to_u64()].tag
+                if t == .A { b.cut(i); break }
+                if t.special() { break }
+            }
+        }
+        .Rt | .Rb => { while b.current() == .P || b.current() == .Rt || (b.current() == .Rb && (tag == .Rb || b.page.name(b.page.nodes[b.open[b.open.len() - 1].to_u64()]) == "rb")) { b.cut(b.open.len() - 1) } }
+        .Raw => { if b.page.name_at(from, to) == "xmp" { b.close_p() } }
+        .Form => {
+            if b.form != NO_NODE { return after }
+            if b.in_table() {
+                b.form = b.add(node, false)
+                return after
+            }
+            b.close_p()
+        }
+        .Table => {
+            if b.in_table() { if b.table_scope(.Table) is .Some(at) { b.cut(at) } }
+            b.close_p()
+        }
+        _ => if tag.ends_p() { b.close_p() }
+    }
+    if b.current() == .Colgroup && tag != .Col && tag != .Template { b.cut(b.open.len() - 1) }
+    if b.in_table() {
+        misplaced = match tag {
+            .Caption | .Colgroup | .Col | .Tbody | .Thead | .Tfoot | .Tr | .Td | .Th | .Script | .Style | .Template => false
+            .Input => { !(b.page.attribute_of(node, "type") ?? "").eq_ignore_ascii_case("hidden") }
+            _ => true
+        }
+    }
+    let id = b.add(node, misplaced)
+    if tag == .Form { b.form = id }
+    if b.form != NO_NODE && (tag == .Input || tag == .Button || tag == .Select || tag == .Textarea) { b.page.owners.push((id, b.form)) }
+    if tag.void() { return after }
+    if tag == .Svg || tag == .Math {
+        if !slash { if b.push(id) { b.foreign += 1 } }
+        return after
+    }
+    let raw = tag == .Script || tag == .Style || tag == .Raw
+    if raw || tag == .Title || tag == .Textarea {
+        let name = b.page.name_at(from, to)
+        let end = raw_text_end(b.page.text, name, after) ?? b.page.text.len()
+        let start = if tag == .Textarea { line_after(b.page.text, after, end) } else { after }
+        if start < end {
+            let at = b.page.nodes.len().to_u32()
+            b.page.nodes.push(HtmlNode { kind: if raw { NODE_RAW } else { NODE_TEXT }, tag: .Other, parent: id, from: start.to_u32(), to: end.to_u32() })
+            b.page.nodes[id.to_u64()].first = at
+            b.page.nodes[id.to_u64()].last = at
+        }
+        if end == b.page.text.len() { return end }
+        let next = b.page.attributes(end + 2 + name.len(), .None).0
+        return if next == 0 { b.page.text.len() } else { next }
+    }
+    if tag == .Plain {
+        let _ = b.push(id)
+        b.characters(after, b.page.text.len(), NODE_RAW)
+        return b.page.text.len()
+    }
+    let _ = b.push(id)
+    if tag == .Pre { return line_after(b.page.text, after, b.page.text.len()) }
+    after
+}
+
+/// Ложь — глубже предела: содержимое ляжет рядом.
+priv fn HtmlBuilder.push(mut b: HtmlBuilder, id: u32) -> bool {
+    if b.open.len() >= HTML_DEPTH_MAX { return false }
+    b.open.push(id)
+    true
+}
+
+/// Имя и атрибуты тега — уже вставленному элементу.
+priv fn HtmlPage.take_tag(mut p: HtmlPage, id: u32, node: HtmlNode) {
+    let at = id.to_u64()
+    if p.nodes[at].to > 0 { return }
+    p.nodes[at].from = node.from
+    p.nodes[at].to = node.to
+    p.nodes[at].attrs = node.attrs
+    p.nodes[at].attr_count = node.attr_count
+}
+
+/// Первый перевод строки в `pre` и `textarea` не содержимое.
+priv fn line_after(s: str, at: u64, end: u64) -> u64 {
+    let i = if at < end && s.byte(at) == '\r' { at + 1 } else { at }
+    if i < end && s.byte(i) == '\n' { i + 1 } else { i }
+}
+
+/// Текущее место — внутри svg или math, а не разметки в них.
+priv fn HtmlBuilder.in_foreign(b: HtmlBuilder) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let node = b.page.nodes[b.open[i].to_u64()]
+        if node.tag == .Svg || node.tag == .Math { return true }
+        if node.tag != .Other { return false }
+    }
+    false
+}
+
+priv fn leaves_foreign(name: str) -> bool {
+    match name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true
+        _ => false
+    }
+}
+
+/// Закрывает незакрытую строку списка, если новая — в том же списке.
+priv fn HtmlBuilder.close_item(mut b: HtmlBuilder, one: HtmlTag, other: HtmlTag) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let t = b.page.nodes[b.open[i].to_u64()].tag
+        if t == one || t == other { b.cut(i); return }
+        if t.special() && t != .Div && t != .P { return }
+    }
+}
+
+/// Место для части таблицы: лишнее закрывается, недостающее вставляется. Ложь — таблицы вокруг нет.
+priv fn HtmlBuilder.table_part(mut b: HtmlBuilder, tag: HtmlTag) -> bool {
+    let table = b.table_scope(.Table) ?? { return b.table_scope(.Template) is .Some(_) }
+    let row = b.table_scope(.Tr)
+    let group: Option<u64> = if b.table_scope(.Tbody) is .Some(at) { .Some(at) } else if b.table_scope(.Thead) is .Some(at) { .Some(at) } else { b.table_scope(.Tfoot) }
+    match tag {
+        .Tr | .Td | .Th => {
+            if tag != .Tr && row is .Some(at) { b.cut(at + 1); return true }
+            if group is .Some(at) { b.cut(at + 1) } else {
+                b.cut(table + 1)
+                let _ = b.imply(.Tbody)
+            }
+            if tag != .Tr { let _ = b.imply(.Tr) }
+        }
+        .Col => {
+            if b.current() != .Colgroup {
+                b.cut(table + 1)
+                let _ = b.imply(.Colgroup)
+            }
+        }
+        _ => b.cut(table + 1)
+    }
+    true
+}
+
+/// Закрывающий тег.
+priv fn HtmlBuilder.close(mut b: HtmlBuilder, from: u64, to: u64) {
+    let tag = b.page.tag_at(from, to)
+    let name = b.page.name_at(from, to)
+    if b.foreign > 0 && b.in_foreign() {
+        let i = b.open.len()
+        while i > 1 {
+            i -= 1
+            let node = b.page.nodes[b.open[i].to_u64()]
+            if b.page.name(node) == name { b.cut(i); return }
+            if node.tag == .Svg || node.tag == .Math { break }
+        }
+    }
+    match tag {
+        .Html | .Body | .Frameset => {}
+        .Head => { if b.current() == .Head { b.cut(1) } }
+        .P => {
+            if b.body == NO_NODE { return }
+            if b.in_scope(.P, true) is .Some(at) { b.cut(at); return }
+            b.need_body()
+            let _ = b.add(HtmlNode { kind: NODE_ELEMENT, tag, parent: 0, from: from.to_u32(), to: to.to_u32() }, b.in_table())
+        }
+        .Br => {
+            b.need_body()
+            let _ = b.add(HtmlNode { kind: NODE_ELEMENT, tag, parent: 0, from: from.to_u32(), to: to.to_u32() }, b.in_table())
+        }
+        .Heading | .Dd | .Dt | .Select => { if b.in_scope(tag, false) is .Some(at) { b.cut(at) } }
+        .Li => {
+            let i = b.open.len()
+            while i > 0 {
+                i -= 1
+                let t = b.page.nodes[b.open[i].to_u64()].tag
+                if t == .Li { b.cut(i); return }
+                if t == .List || t.scope() { return }
+            }
+        }
+        .Form => {
+            let form = b.form
+            b.form = NO_NODE
+            for i in 0..b.open.len() {
+                if b.open[i] != form { continue }
+                // Незакрытое внутри формы остаётся на своём месте.
+                if i + 1 == b.open.len() || !b.any_special(i + 1) { b.cut(i) } else { let _ = b.open.try_remove(i) }
+                return
+            }
+        }
+        .Table | .Tbody | .Thead | .Tfoot | .Tr | .Td | .Th | .Caption | .Template => { if b.table_scope(tag) is .Some(at) { b.cut(at) } }
+        .Colgroup => { if b.current() == .Colgroup { b.cut(b.open.len() - 1) } }
+        .Option => { if b.current() == .Option { b.cut(b.open.len() - 1) } }
+        .Optgroup => {
+            if b.current() == .Option { b.cut(b.open.len() - 1) }
+            if b.current() == .Optgroup { b.cut(b.open.len() - 1) }
+        }
+        _ => {
+            if tag.void() { return }
+            // Блок закрывает всё внутри себя, прочее — только до первого особого элемента.
+            let i = b.open.len()
+            while i > 1 {
+                i -= 1
+                let node = b.page.nodes[b.open[i].to_u64()]
+                if b.page.name(node) == name { b.cut(i); return }
+                if if tag.special() { node.tag.scope() } else { node.tag.special() } { return }
+            }
+        }
+    }
+}
+
+priv fn HtmlBuilder.any_special(b: HtmlBuilder, from: u64) -> bool {
+    for i in from..b.open.len() {
+        let t = b.page.nodes[b.open[i].to_u64()].tag
+        if t.special() && t != .P && t != .Li && t != .Dd && t != .Dt { return true }
+    }
+    false
+}
+
+// --- чтение ---
+
+priv fn HtmlPage.tag_at(p: HtmlPage, from: u64, to: u64) -> HtmlTag { if to - from > 10 { .Other } else { html_tag(p.name_at(from, to)) } }
+
+/// Кусок страницы в нижнем регистре.
+fn HtmlPage.name_at(p: HtmlPage, from: u64, to: u64) -> str { let raw = p.text[from..to].clone(); raw.ascii_lower_str() }
+
+/// Имя элемента в нижнем регистре.
+pub fn HtmlPage.name(p: HtmlPage, node: HtmlNode) -> str {
+    if node.to == 0 { return implied_name(node.tag) }
+    if p.xml { return p.text[node.from.to_u64()..node.to.to_u64()].clone() }
+    p.name_at(node.from.to_u64(), node.to.to_u64())
+}
+
+/// Значение атрибута; `None` — его нет. Имя — в нижнем регистре.
+pub fn HtmlPage.attribute_of(p: HtmlPage, node: HtmlNode, name: str) -> Option<str> {
+    for i in node.attrs.to_u64()..(node.attrs + node.attr_count).to_u64() {
+        let a = p.attrs[i]
+        if p.xml {
+            if p.text[a.name.to_u64()..a.name_to.to_u64()] == name { return .Some(p.attribute_value(i)) }
+            continue
+        }
+        if (a.name_to - a.name).to_u64() == name.len() && p.text[a.name.to_u64()..a.name_to.to_u64()].eq_ignore_ascii_case(name) {
+            return .Some(html_text(p.text[a.from.to_u64()..a.to.to_u64()].clone(), true))
+        }
+    }
+    .None
+}
+
+/// Значение атрибута по его номеру.
+fn HtmlPage.attribute_value(p: HtmlPage, i: u64) -> str {
+    let raw = p.text[p.attrs[i].from.to_u64()..p.attrs[i].to.to_u64()].clone()
+    if p.xml { xml_text(raw, true) } else { html_text(raw, true) }
+}
+
+pub fn HtmlPage.attribute(p: HtmlPage, id: u32, name: str) -> Option<str> { p.attribute_of(p.nodes[id.to_u64()], name) }
+
+/// Имена и значения атрибутов; из повторённых — первый.
+pub fn HtmlPage.attribute_list(p: HtmlPage, id: u32) -> Vec<(str, str)> {
+    let node = p.nodes[id.to_u64()]
+    let out: Vec<(str, str)> = []
+    for i in node.attrs.to_u64()..(node.attrs + node.attr_count).to_u64() {
+        let a = p.attrs[i]
+        let name = p.name_at(a.name.to_u64(), a.name_to.to_u64())
+        let seen = false
+        for x in out { seen = seen || x.0 == name }
+        if !seen { out.push((move name, html_text(p.text[a.from.to_u64()..a.to.to_u64()].clone(), true))) }
+    }
+    out
+}
+
+priv fn lines_of(s: str) -> str { if find_at(s, "\r", 0) is .Some(_) { s.replace("\r\n", "\n").replace("\r", "\n") } else { s.clone() } }
+
+/// Текст страницы: символы раскрыты, переводы строк — `\n`.
+priv fn html_text(s: str, attribute: bool) -> str {
+    let plain = lines_of(s)
+    if find_at(plain, "&", 0) is .None { plain } else { html_unescape(plain, attribute) }
+}
+
+/// Текст элемента со всеми вложенными, как `textContent`.
+pub fn HtmlPage.text_of(p: HtmlPage, id: u32) -> str {
+    let out = ""
+    let at = p.nodes[id.to_u64()].first
+    while at != NO_NODE {
+        let node = p.nodes[at.to_u64()]
+        if node.kind != NODE_ELEMENT { out.push(p.node_text(node)) }
+        at = if node.first != NO_NODE { node.first } else { p.after(at, id) }
+    }
+    out
+}
+
+fn HtmlPage.node_text(p: HtmlPage, node: HtmlNode) -> str {
+    let s = p.text[node.from.to_u64()..node.to.to_u64()].clone()
+    if p.xml && node.kind == NODE_TEXT { return xml_text(s, false) }
+    if node.kind == NODE_RAW || node.kind == NODE_CDATA { lines_of(s) } else { html_text(s, false) }
+}
+
+/// Следующий узел в порядке документа, не заходя внутрь и не выходя из `root`.
+fn HtmlPage.after(p: HtmlPage, from: u32, root: u32) -> u32 {
+    let at = from
+    while at != root && at != NO_NODE {
+        if p.nodes[at.to_u64()].next != NO_NODE { return p.nodes[at.to_u64()].next }
+        at = p.nodes[at.to_u64()].parent
+    }
+    NO_NODE
+}
+
+/// Пробелы сжаты, края срезаны.
+pub fn single_spaced(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if !html_space(s.byte(i)) { i += 1; continue }
+        if i > from { if out.len() > 0 { out.push(" ") }; out.push(s[from..i]) }
+        while i < s.len() && html_space(s.byte(i)) { i += 1 }
+        from = i
+    }
+    if i > from { if out.len() > 0 { out.push(" ") }; out.push(s[from..i]) }
+    out
+}
+
+/// Содержимое элемента разметкой, как `innerHTML`.
+pub fn HtmlPage.inner(p: HtmlPage, id: u32) -> str {
+    let out = ""
+    let at = p.nodes[id.to_u64()].first
+    while at != NO_NODE {
+        let node = p.nodes[at.to_u64()]
+        if node.kind == NODE_RAW { out.push(p.node_text(node)) }
+        else if node.kind != NODE_ELEMENT { out.push(p.node_text(node).replace("&", "&amp;").replace("\u{a0}", "&nbsp;").replace("<", "&lt;").replace(">", "&gt;")) }
+        else {
+            out.push("<${p.name(node)}")
+            for a in p.attribute_list(at) { out.push(" ${a.0}=\"${a.1.replace("&", "&amp;").replace("\u{a0}", "&nbsp;").replace("\"", "&quot;")}\"") }
+            out.push(">")
+        }
+        if node.first != NO_NODE { at = node.first; continue }
+        // Закрываются все, чьё содержимое кончилось.
+        while true {
+            let here = p.nodes[at.to_u64()]
+            if here.kind == NODE_ELEMENT && !here.tag.void() { out.push("</${p.name(here)}>") }
+            if here.next != NO_NODE { at = here.next; break }
+            at = here.parent
+            if at == id || at == NO_NODE { return out }
+        }
+    }
+    out
+}
+
+/// Номера элементов по порядку документа, соседи и концы поддеревьев.
+fn HtmlPage.number(mut p: HtmlPage) {
+    let last: Vec<u32> = []
+    // Путь от корня: номера открытых элементов.
+    let path: Vec<u32> = []
+    let at: u32 = 0
+    while at != NO_NODE {
+        let node = p.nodes[at.to_u64()]
+        if node.kind == NODE_ELEMENT {
+            let here = p.elements.len().to_u32()
+            let parent = if path.len() > 0 { path[path.len() - 1] } else { NO_NODE }
+            let prev = if parent == NO_NODE { NO_NODE } else { last[parent.to_u64()] }
+            if parent != NO_NODE { last[parent.to_u64()] = here }
+            if prev != NO_NODE { p.elements[prev.to_u64()].last_child = false }
+            p.elements.push(HtmlElement { node: at, parent, prev, no: if prev == NO_NODE { 1 } else { p.elements[prev.to_u64()].no + 1 }, last_child: parent != NO_NODE, end: here + 1 })
+            last.push(NO_NODE)
+            if node.first != NO_NODE { path.push(here); at = node.first; continue }
+        }
+        while at != NO_NODE && p.nodes[at.to_u64()].next == NO_NODE {
+            at = p.nodes[at.to_u64()].parent
+            if path.try_pop() is .Some(up) { p.elements[up.to_u64()].end = p.elements.len().to_u32() }
+        }
+        if at != NO_NODE { at = p.nodes[at.to_u64()].next }
+    }
+}

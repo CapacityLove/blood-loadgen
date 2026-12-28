@@ -1,0 +1,130 @@
+/// Кадр координатора `capacitylab.bucket/1`: счётчики — разница двух снимков, счётчик, пошедший назад, даёт 0.
+/// Решение ведущей части о ступенях уходит кадром без секунд.
+namespace loadgen
+
+/// Место в кадре под то, что вписывают после: номера и ступени ведущей.
+const FRAME_ROOM: u64 = 32_768
+
+@derive(std.Json)
+pub struct BucketFrame {
+    pub schema: str = "capacitylab.bucket/1",
+    /// Номер части и кадра ставит отправитель.
+    pub part: u64 = 0,
+    pub seq: u64 = 0,
+    /// Последняя отправленная секунда; -1 — секунд ещё не было.
+    pub watermark: i64,
+    pub buckets: Vec<Bucket> = [],
+    pub health: Health,
+    /// `stages`, `order` и `judged` — от ведущей части: закрытые ступени с вердиктом, решение и последняя полученная
+    /// секунда замеров (координатор её больше не повторяет).
+    @std.Json(omit_empty: true) pub stages: Vec<LiveStage> = [],
+    @std.Json(omit_empty: true) pub order: Option<StageOrderWire> = .None,
+    @std.Json(omit_empty: true) pub judged: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct Bucket {
+    pub k: u64,
+    pub stage_id: str,
+    pub sent: u64,
+    pub failed: u64,
+    @std.Json(omit_empty: true) pub in_flight_avg: Option<u64>,
+    @std.Json(omit_empty: true) pub dispatch_delay_p99_ms: Option<f64>,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist>,
+    @std.Json(omit_empty: true) pub ops: Vec<BucketOp>,
+    @std.Json(omit_empty: true) pub media_failed: Map<str, u64>,
+    /// JSON замеров полок; пусто — их нет.
+    @std.Json(omit_empty: true, raw: true) pub evidence: str,
+}
+
+@derive(std.Json)
+pub struct BucketOp {
+    pub i: u64,
+    pub operation: str,
+    pub sent: u64,
+    pub failed: u64,
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64>,
+}
+
+/// Решение ведущей части: закрыть ступень `cut` (`last` — на ней нагрузка кончается) и начать `next`. Момент назначает
+/// координатор, один для всех частей.
+@derive(std.Eq, std.Show)
+pub struct StageOrder {
+    pub cut: str = "",
+    pub end: str = "",
+    pub cancel_streams: bool = false,
+    pub last: bool = false,
+    pub next: Option<StageStart> = .None,
+}
+
+/// Следующая ступень поиска и её частота, тысячные it/s.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct StageStart { pub index: u64, pub rate_milli: u64 }
+
+pub fn StageOrder.is_empty(o: StageOrder) -> bool { o == StageOrder {} }
+
+/// [[StageOrder]] в кадре: `false` не пишется.
+@derive(std.Json)
+pub struct StageOrderWire {
+    @std.Json(omit_empty: true) pub cut: str,
+    @std.Json(omit_empty: true) pub end: str,
+    @std.Json(omit_empty: true) pub cancel_streams: Option<bool>,
+    @std.Json(omit_empty: true) pub last: Option<bool>,
+    @std.Json(omit_empty: true) pub next: Option<StageStart>,
+}
+
+pub fn StageOrder.wire(o: StageOrder) -> StageOrderWire {
+    StageOrderWire { cut: o.cut.clone(), end: o.end.clone(), cancel_streams: when(o.cancel_streams), last: when(o.last), next: o.next }
+}
+
+priv fn when(on: bool) -> Option<bool> { if on { .Some(true) } else { .None } }
+
+/// Кадр секунды `snap`; `prev` — снимок прошлого кадра, у первого — пустой. `snap.elapsed_s` ≥ 1.
+pub fn bucket_frame(prev: Snapshot, snap: Snapshot) -> BucketFrame {
+    let ops: Vec<BucketOp> = []
+    for i in 0..snap.operations.len() {
+        let op = snap.operations[i]
+        let before = LiveOperation {}
+        for p in prev.operations { if p.operation == op.operation { before = p.clone() } }
+        ops.push(BucketOp {
+            i, operation: op.operation.clone(), sent: grown(before.sent, op.sent), failed: grown(before.failed, op.failed),
+            reasons: cap_counts(grown_all(before.reasons, op.reasons), LIVE_REASONS),
+        })
+    }
+    let k = snap.elapsed_s - 1
+    let late = snap.second.dispatch_delay_p99_ms ?? 0.0
+    let bucket = Bucket {
+        k,
+        stage_id: if snap.second.stage_id == "" { "default" } else { snap.second.stage_id.clone() },
+        sent: grown(prev.sent, snap.sent),
+        failed: grown(prev.failed, snap.failed),
+        in_flight_avg: nonzero(snap.in_flight),
+        dispatch_delay_p99_ms: if late == 0.0 { .None } else { .Some(late) },
+        latency_hist: snap.second.latency_hist.clone(),
+        ops: move ops,
+        media_failed: sorted_map(grown_all(prev.media_failed, snap.media_failed)),
+        evidence: snap.second.evidence.json(),
+    }
+    BucketFrame { watermark: k.to_i64(), buckets: [move bucket], health: snap.second.health ?? Health {} }
+}
+
+/// Укладывает кадр в `max` байт: сначала уходит таблица операций (она нужна только ходу), затем замеры операций
+/// складываются в одну строку. `true` — замеры укрупнены, и судить по этой секунде нельзя.
+fn BucketFrame.shrink(mut f: BucketFrame, max: u64) -> bool {
+    if f.buckets.len() == 0 || go_json(f).len() + FRAME_ROOM <= max { return false }
+    f.buckets[0].ops = []
+    if go_json(f).len() + FRAME_ROOM <= max { return false }
+    f.buckets[0].evidence = coarse_evidence(f.buckets[0].evidence)
+    true
+}
+
+priv fn grown(before: u64, now: u64) -> u64 { if now > before { now - before } else { 0 } }
+
+priv fn grown_all(before: Map<str, u64>, now: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for e in now.entries() {
+        let n = grown(before.lookup(e.0) ?? 0, e.1)
+        if n > 0 { out.insert(e.0.clone(), n) }
+    }
+    out
+}

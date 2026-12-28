@@ -1,0 +1,211 @@
+/// Socket.IO 3 и новее поверх WebSocket: пакеты Engine.IO 4, рукопожатие, пространство имён, номера подтверждений.
+/// Сценарий о пакетах не знает: событие он видит списком `[имя, аргументы…]`, подтверждение — `[null, аргументы…]`.
+namespace loadgen
+
+/// Столько сервер вправе молчать, пока клиент входит в пространство имён.
+const IO_CONNECT: u64 = 20 * SECOND
+const IO_ATTACHMENTS: u64 = 100
+
+pub struct IoSpec { pub space: str = "/", pub polling: bool = false, pub auth: bool = false }
+
+/// Счёт сессии: событий отправлено и получено, подтверждений пришло и не дождались.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct SocketIoCount { pub emitted: u64 = 0, pub events: u64 = 0, pub acks: u64 = 0, pub ack_missing: u64 = 0 }
+
+pub fn SocketIoCount.plus(a: SocketIoCount, b: SocketIoCount) -> SocketIoCount {
+    SocketIoCount { emitted: a.emitted + b.emitted, events: a.events + b.events, acks: a.acks + b.acks, ack_missing: a.ack_missing + b.ack_missing }
+}
+
+/// Чего ждёт вход: ответа на GET, `3probe`, пакета открытия, места в пространстве имён; потом — жизнь.
+@derive(Copy, Eq)
+priv enum IoStage { Poll, Probe, Open, Join, Live }
+
+priv struct IoState {
+    stage: IoStage = IoStage.Open,
+    auth: Val = Val.Undefined,
+    /// Дольше этого сервер не молчит; `quiet_at` — когда терпение кончится.
+    silence: u64 = 0,
+    quiet_at: u64 = std.u64.MAX,
+    next: u64 = 0,
+    /// Пакет с двоичными вложениями, которых ещё ждут.
+    partial: Vec<Frame> = [],
+    left: u64 = 0,
+}
+
+/// Пакет Socket.IO после цифры вида: вложения, пространство имён, номер, тело.
+@derive(Eq, std.Show)
+pub struct IoPacket { pub attachments: u64 = 0, pub space: str = "/", pub id: Option<u64> = .None, pub body: str = "" }
+
+/// `text` — всё после цифры вида.
+pub fn io_packet(text: str, binary: bool) -> Option<IoPacket> {
+    let p = IoPacket {}
+    let at: u64 = 0
+    if binary {
+        let dash = find_at(text, "-", 0) ?? return .None
+        p.attachments = std.num.parse_u64(text[0..dash]) catch { _ => return .None }
+        if p.attachments > IO_ATTACHMENTS { return .None }
+        at = dash + 1
+    }
+    if at < text.len() && text.byte(at) == '/' {
+        let comma = find_at(text, ",", at) ?? text.len()
+        p.space = text[at..comma].clone()
+        at = std.num.min<u64>(comma + 1, text.len())
+    }
+    let start = at
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    if at > start { p.id = .Some(std.num.parse_u64(text[start..at]) catch { _ => return .None }) }
+    p.body = text[at..text.len()].clone()
+    .Some(p)
+}
+
+priv fn IoSpec.prefix(io: IoSpec) -> str { if io.space == "/" { "" } else { "${io.space}," } }
+
+/// Начинает вход: у `polling` — запросом рядом, иначе сразу сокетом. `false` — среди заголовков есть чужие.
+fn WsSession.approach(mut s: WsSession, spec: WsSpec, door: WsDoor, now: u64, mut out: Vec<SessionAct>) -> bool {
+    let .Some(io) = spec.io else { return s.knock(spec, door, now, mut out) }
+    let auth = std.mem.replace<Val>(mut s.io[0].auth, Val.Undefined)
+    s.io[0] = IoState { auth, stage: if io.polling { .Poll } else { .Open } }
+    if !io.polling { return s.knock(spec, door, now, mut out) }
+    s.timer = now + WS_HANDSHAKE_TIMEOUT
+    s.phase = .Handshake
+    out.push(.Side { call: SideCall { method: "GET", url: door.call.url.replace(IO_SOCKET, IO_POLLING), headers: door.call.headers.clone(), body: .None, keep: true } })
+    true
+}
+const IO_SOCKET: str = "transport=websocket"
+/// Вторая цифра пакетов сценария: событие и подтверждение, простые и с вложениями.
+const IO_EVENTS: [u8; 4] = ['2', '3', '5', '6']
+const IO_POLLING: str = "transport=polling"
+
+/// Ответ на GET рукопожатия: `sid` и cookie уходят в запрос сокета.
+pub fn WsSession.polled(mut s: WsSession, spec: WsSpec, part: WsSpec, status: u64, headers: Vec<(str, str)>, body: str, now: u64, mut out: Vec<SessionAct>) {
+    if s.io.len() == 0 || s.io[0].stage != .Poll || s.phase != .Handshake || s.door.len() == 0 { return }
+    if status != 200 && !body.contains("protocol version") { s.shut_out(spec, part, status, "socket.io: polling handshake", now, mut out); return }
+    let hello = if status == 200 && body.starts_with("0{") { if (try parse_val(body[1..body.len()])) is .Ok(v) { v.clone() } else { Val.Undefined } } else { Val.Undefined }
+    let sid = field_str(hello, "sid")
+    if sid.is_empty() { s.old_server(now, mut out); return }
+    if s.fell is .None { for h in headers { if h.0.lower() == "set-cookie" { s.result.header.push(h.clone()) } } }
+    s.io[0].stage = .Probe
+    s.io[0].silence = io_silence(hello)
+    let door = take_at(mut s.door, 0)
+    let call = copy_call(door.call)
+    call.headers = io_cookies(call.headers, headers)
+    let next = WsDoor { call, host: door.host.clone(), target: "${door.target}&sid=${oauth_escape(sid)}", protocol: door.protocol.clone() }
+    if !s.knock(spec, next, now, mut out) { s.refuse(0, .Some("websocket: duplicate header not allowed"), now); out.push(.Close) }
+    s.door.push(move door)
+}
+
+/// Cookie ответа дополняют cookie запроса.
+priv fn io_cookies(asked: Vec<(str, str)>, answered: Vec<(str, str)>) -> Vec<(str, str)> {
+    let set: Vec<str> = []
+    for h in answered { if h.0.lower() == "set-cookie" { set.push(h.1.split(";")[0].trim()) } }
+    if set.is_empty() { return asked.clone() }
+    let out: Vec<(str, str)> = []
+    for h in asked { if h.0.lower() == "cookie" { set.push(h.1.clone()) } else { out.push(h.clone()) } }
+    out.push(("Cookie", std.text.join(set, "; ")))
+    out
+}
+
+priv fn io_silence(hello: Val) -> u64 { field_ms(hello, "pingInterval") + field_ms(hello, "pingTimeout") }
+
+/// Сервер старого протокола или вовсе не Socket.IO.
+priv fn WsSession.old_server(mut s: WsSession, now: u64, mut out: Vec<SessionAct>) {
+    s.refuse(0, .None, now)
+    s.result.end = END_VERSION
+    out.push(.Close)
+}
+
+/// Сокет открыт: вход продолжается пакетами.
+fn WsSession.io_opened(mut s: WsSession, spec: WsSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.io[0].quiet_at = now + IO_CONNECT
+    if s.io[0].stage == .Probe { s.data(spec, http.WS_OPCODE_TEXT, "2probe", mut out) }
+}
+
+priv fn WsSession.io_join(mut s: WsSession, spec: WsSpec, io: IoSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.io[0].stage = .Join
+    s.io[0].quiet_at = now + IO_CONNECT
+    s.state.tape_cover(s.io[0].auth)
+    let auth = if s.io[0].auth.is_absent() { "" } else { s.io[0].auth.json() }
+    s.data(spec, http.WS_OPCODE_TEXT, "40${io.prefix()}$auth", mut out)
+}
+
+/// Кадр сокета; `Some` — событие или подтверждение для сценария.
+fn WsSession.io_message(mut s: WsSession, spec: WsSpec, part: WsSpec, io: IoSpec, text: bool, data: [u8], now: u64, mut out: Vec<SessionAct>) -> Option<Frame> {
+    if !text {
+        if s.io[0].left == 0 { return .None }
+        s.io[0].left -= 1
+        return if s.io[0].left == 0 { .Some(take_at(mut s.io[0].partial, 0)) } else { .None }
+    }
+    let t = std.text.from_utf8_lossy(data)
+    let kind = if t.is_empty() { '?' } else { t.byte(0) }
+    let stage = s.io[0].stage
+    match kind {
+        '0' if stage == .Open => {
+            let hello = if (try parse_val(t[1..t.len()])) is .Ok(v) { v.clone() } else { Val.Undefined }
+            if field_str(hello, "sid").is_empty() { s.leave(spec, part, END_VERSION, now, mut out); return .None }
+            s.io[0].silence = io_silence(hello)
+            s.io_join(spec, io, now, mut out)
+        }
+        '3' if stage == .Probe => {
+            s.data(spec, http.WS_OPCODE_TEXT, "5", mut out)
+            s.io_join(spec, io, now, mut out)
+        }
+        _ if stage == .Open || stage == .Probe => s.leave(spec, part, END_VERSION, now, mut out)
+        '2' => {
+            if !s.closing { s.data(spec, http.WS_OPCODE_TEXT, "3${t[1..t.len()]}", mut out) }
+            if stage == .Live { s.io_heard(now) }
+        }
+        '1' => s.leave(spec, part, END_CLOSED_EARLY, now, mut out)
+        '4' if t.len() > 1 => return s.io_payload(spec, part, io, t.byte(1), t[2..t.len()], now, mut out)
+        _ => {}
+    }
+    .None
+}
+
+/// Терпение считают с последнего ping, как настоящий клиент.
+priv fn WsSession.io_heard(mut s: WsSession, now: u64) { s.io[0].quiet_at = if s.io[0].silence > 0 { now + s.io[0].silence } else { std.u64.MAX } }
+
+priv fn WsSession.io_payload(mut s: WsSession, spec: WsSpec, part: WsSpec, io: IoSpec, kind: u8, text: str, now: u64, mut out: Vec<SessionAct>) -> Option<Frame> {
+    let p = io_packet(text, kind == '5' || kind == '6') ?? { s.result.undecoded += 1; return .None }
+    let body = if p.body.is_empty() { Val.Undefined } else if (try parse_val(p.body)) is .Ok(v) { v.clone() } else { s.result.undecoded += 1; return .None }
+    let live = s.io[0].stage == .Live
+    // Старый сервер впускает сам и без `sid`.
+    if kind == '0' && !live {
+        if field_str(body, "sid").is_empty() { s.leave(spec, part, END_VERSION, now, mut out); return .None }
+        s.io[0].stage = .Live
+        s.io_heard(now)
+        s.settle(spec, part, now, mut out)
+        return .None
+    }
+    if p.space != io.space { return .None }
+    if kind == '4' {
+        let why = field_str(body, "message")
+        s.result.said = if why.is_empty() { p.body.clone() } else { why }
+        s.leave(spec, part, END_CONNECT_ERROR, now, mut out)
+        return .None
+    }
+    if kind == '1' { s.leave(spec, part, END_CLOSED_EARLY, now, mut out); return .None }
+    let .List { items } = body else { return .None }
+    let acked = kind == '3' || kind == '6'
+    let doc: Vec<Val> = if acked { [Val.Null] } else { [] }
+    for x in items { doc.push(x.clone()) }
+    if acked { s.result.io.acks += 1 } else { s.result.io.events += 1 }
+    let f = Frame { text: p.body.clone(), docs: [Val.List { items: move doc }], ack: if acked { p.id } else { .None } }
+    if p.attachments == 0 { return .Some(f) }
+    s.io[0].partial = [move f]
+    s.io[0].left = p.attachments
+    .None
+}
+
+/// Событие `[имя, аргументы…]`; у `acked` — с номером, по которому узнают подтверждение.
+fn WsSession.emit(mut s: WsSession, spec: WsSpec, io: IoSpec, v: Val, acked: bool, mut out: Vec<SessionAct>) -> Option<u64> {
+    let id: Option<u64> = if acked { .Some(s.io[0].next) } else { .None }
+    if acked { s.io[0].next += 1 }
+    s.result.io.emitted += 1
+    s.data(spec, http.WS_OPCODE_TEXT, "42${io.prefix()}${if id is .Some(n) { "$n" } else { "" }}${v.json()}", mut out)
+    id
+}
+
+/// Прощание: сервер снимает клиента с пространства имён сразу, а не по закрытию сокета.
+fn WsSession.io_bye(mut s: WsSession, spec: WsSpec, io: IoSpec, mut out: Vec<SessionAct>) {
+    if s.io[0].stage == .Live { s.data(spec, http.WS_OPCODE_TEXT, "41${io.prefix()}", mut out) }
+}

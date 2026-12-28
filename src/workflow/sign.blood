@@ -1,0 +1,251 @@
+/// Подпись запроса (`http.sign`): последний проход перед сетью. После него запрос не меняет никто.
+namespace loadgen
+
+/// Больше кусков в сообщении и мест для значения не бывает.
+const SIGN_PARTS_MAX: u64 = 64
+const SIGN_INTO_MAX: u64 = 4
+
+/// Кусок сообщения или вставляемого значения. `$request.*` и `$sign.*` известны только перед самой отправкой.
+pub enum SignPart {
+    Text { text: str }
+    /// Номер среди выражений шага: они посчитаны вместе с запросом.
+    Value { at: u64 }
+    Method
+    Path
+    Query
+    Url
+    Body
+    BodySum
+    Header { name: str }
+    Unix
+    UnixMs
+    Datetime
+    Nonce
+    Signature
+}
+
+pub enum SignPlace { Header { name: str }, Query { name: str }, Body { at: str } }
+
+pub struct SignSpec {
+    alg: str,
+    key: Vec<u8>,
+    message: Vec<SignPart>,
+    encoding: str,
+    into: Vec<(SignPlace, Vec<SignPart>)>,
+    /// Подписать тело до сжатия.
+    plain_body: bool,
+    pub reuse: bool,
+    /// Выражения шага внутри сообщения и вставок.
+    pub values: Vec<Expr>,
+}
+
+/// Подпись одной попытки: её время и случайное имя.
+pub struct SignJob { pub way: SignWay, pub values: Vec<str>, pub unix_ms: i64, pub nonce: str }
+pub enum SignWay { Mac { spec: SignSpec }, Aws { spec: SigV4Spec, login: SigV4Login } }
+
+/// Запрос глазами подписи: ровно то, что уйдёт на провод.
+pub struct SignView {
+    pub method: str,
+    pub scheme: str,
+    pub authority: str,
+    /// Путь с запросом.
+    pub target: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub body_len: u64,
+}
+
+/// Что подпись добавляет к запросу; `why` — почему она не вышла (без значений).
+pub struct SignMarks { pub headers: Vec<(str, str)> = [], pub query: str = "",
+    /// Новый путь с запросом целиком.
+    pub target: str = "", pub body: Option<Vec<u8>> = .None, pub signature: str = "", pub why: str = "" }
+
+priv fn sign_part(mut l: Layout, site: ExprSite, text: str, mut values: Vec<Expr>) -> SignPart fails { BadPlan } {
+    if text.starts_with("$$request.header.") && text.len() > 16 { return .Header { name: text[16..text.len()].lower() } }
+    match text {
+        "$$request.method" => return .Method
+        "$$request.path" => return .Path
+        "$$request.query" => return .Query
+        "$$request.url" => return .Url
+        "$$request.body" => return .Body
+        "$$request.body_sha256" => return .BodySum
+        "$$sign.unix" => return .Unix
+        "$$sign.unix_ms" => return .UnixMs
+        "$$sign.datetime" => return .Datetime
+        "$$sign.nonce" => return .Nonce
+        "$$sign.signature" => return .Signature
+        _ => {}
+    }
+    if text.starts_with("$$request.") || text.starts_with("$$sign.") { fail site.bad("sign: unknown reference $text") }
+    values.push(Expr.compile(mut l, site, Val.str(text))?)
+    .Value { at: values.len() - 1 }
+}
+
+/// Текст с вставками `{$имя}` или одно имя целиком.
+priv fn sign_parts(mut l: Layout, site: ExprSite, text: str, mut values: Vec<Expr>) -> Vec<SignPart> fails { BadPlan } {
+    if text.starts_with("$$") && !text.starts_with("$$$$") && !text.contains("{$$") { return [sign_part(mut l, site, text, mut values)?] }
+    let out: Vec<SignPart> = []
+    let at: u64 = 0
+    for m in interpolations(text) {
+        if m.0 > at { out.push(.Text { text: unescaped(text[at..m.0].clone(), at == 0) }) }
+        out.push(sign_part(mut l, site, text[m.0 + 1..m.1 - 1].clone(), mut values)?)
+        at = m.1
+    }
+    if at < text.len() { out.push(.Text { text: unescaped(text[at..text.len()].clone(), at == 0) }) }
+    out
+}
+
+priv fn SignPart.reads_body(p: SignPart) -> bool { p is .Body | .BodySum }
+priv fn SignPlace.in_body(p: SignPlace) -> bool { p is .Body { .. } }
+
+pub fn SignSpec.of(e: Engine, mut l: Layout, site: ExprSite, v: Val, body_kind: str, packs: bool) -> Option<SignSpec> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    let known: Vec<str> = ["algorithm", "key", "keyEncoding", "message", "encoding", "into", "bodyBytes", "onRetry"]
+    for k in obj_keys(v) { if !known.contains(k) { fail site.bad("unknown field ${quoted(k)} in sign") } }
+    let alg = match field_str(v, "algorithm") { "hmac-sha256" => "sha256", "hmac-sha512" => "sha512", "hmac-sha1" => "sha1", other => fail site.bad("sign: unknown algorithm ${quoted(other)}") }
+    let slot = field_str(v.field("key") ?? Val.Undefined, "secret")
+    let secret = e.options.secrets.lookup_str(slot) ?? fail site.bad("sign.key: the secret has no value")
+    let key = key_bytes(field_str(v, "keyEncoding"), secret) catch { BadPlan { detail } => fail site.bad("sign: $detail") }
+    if key.len() == 0 { fail site.bad("sign: the key is empty") }
+    let encoding = field_str(v, "encoding")
+    if encoding != "hex" && encoding != "base64" && encoding != "base64url" { fail site.bad("sign: encoding must be hex, base64 or base64url") }
+    let after = field_str(v, "bodyBytes")
+    let retry = field_str(v, "onRetry")
+    if !(after.is_empty() || after == "sent" || after == "uncompressed") || !(retry.is_empty() || retry == "resign" || retry == "reuse") { fail site.bad("sign: wrong bodyBytes or onRetry") }
+    let values: Vec<Expr> = []
+    let message = sign_parts(mut l, site, field_str(v, "message"), mut values)?
+    if message.len() == 0 || message.len() > SIGN_PARTS_MAX { fail site.bad("sign: a message has 1 to $SIGN_PARTS_MAX parts") }
+    if message.any(|x| x is .Signature) { fail site.bad("sign: a message cannot contain its own signature") }
+    let into: Vec<(SignPlace, Vec<SignPart>)> = []
+    let places = v.field("into") ?? Val.Undefined
+    for x in places.as_list() ?? fail site.bad("sign: into is a list of places") {
+        let text = if x.field("value") is .Some(own) { (own.as_str() ?? fail site.bad("sign: a value of into is a string")).to_owned() } else { "$$sign.signature" }
+        let place: SignPlace = if x.field("header") is .Some(n) { .Header { name: (n.as_str() ?? "").to_owned() } } else if x.field("query") is .Some(n) { .Query { name: (n.as_str() ?? "").to_owned() } } else { .Body { at: field_str(x, "body") } }
+        let parts = sign_parts(mut l, site, text, mut values)?
+        if parts.len() > SIGN_PARTS_MAX { fail site.bad("sign: a value has at most $SIGN_PARTS_MAX parts") }
+        into.push((move place, move parts))
+    }
+    if into.len() == 0 || into.len() > SIGN_INTO_MAX { fail site.bad("sign: into has 1 to $SIGN_INTO_MAX places") }
+    if into.any(|x| x.0.in_body()) {
+        if body_kind != "json" { fail site.bad("sign: a signature goes only into a JSON body") }
+        if packs && after != "uncompressed" { fail site.bad("sign: a signature inside a compressed body cannot sign the compressed bytes: bodyBytes must be uncompressed") }
+        if into.any(|x| x.1.any(|y| y.reads_body())) || message.any(|y| y is .Header { name } && name == "content-length") { fail site.bad("sign: the signature changes the body, so nothing else may carry the body, its hash or its length") }
+    }
+    .Some(SignSpec { alg, key: move key, message: move message, encoding: move encoding, into: move into, plain_body: after == "uncompressed", reuse: retry == "reuse", values: move values })
+}
+
+/// Подпись меняет тело: сжимать его можно только после неё.
+pub fn SignJob.edits_body(j: SignJob) -> bool { if j.way is .Mac { spec } { spec.edits_body() } else { false } }
+/// Нужны байты до сжатия.
+pub fn SignJob.wants_plain(j: SignJob) -> bool { if j.way is .Mac { spec } { spec.plain_body || spec.edits_body() } else { false } }
+pub fn SignJob.wants_body(j: SignJob) -> bool { match j.way { .Mac { spec } => spec.wants_body(), .Aws { spec, .. } => !spec.unsigned && !(spec.presign > 0 && spec.stores()) } }
+
+fn SignSpec.edits_body(s: SignSpec) -> bool { s.into.any(|x| x.0.in_body()) }
+fn SignSpec.wants_body(s: SignSpec) -> bool { s.edits_body() || s.message.any(|x| x.reads_body()) || s.into.any(|x| x.1.any(|y| y.reads_body())) }
+
+/// Дописывает кусок к сообщению; ответ — почему его нет.
+priv fn SignJob.put(j: SignJob, part: SignPart, v: SignView, signature: str, mut out: Vec<u8>) -> Option<str> {
+    let cut = find_at(v.target, "?", 0) ?? v.target.len()
+    let text = match part {
+        .Text { text } => text.clone()
+        .Value { at } => j.values[at].clone()
+        .Method => v.method.clone()
+        .Path => v.target[0..cut].clone()
+        .Query => if cut < v.target.len() { v.target[cut + 1..v.target.len()].clone() } else { "" }
+        .Url => "${v.scheme}://${v.authority}${v.target}"
+        .Body => { out.push_bytes(v.body); return .None }
+        .BodySum => std.enc.hex_str(std.crypto.sha256(v.body))
+        .Header { name } => match name {
+            "host" => v.authority.clone()
+            "content-length" => "${v.body_len}"
+            _ => header_value(v.headers, name) ?? if name == "user-agent" { NET_AGENT } else { return .Some("the request has no header $name") }
+        }
+        .Unix => "${std.i64.div_floor(j.unix_ms, 1000)}"
+        .UnixMs => "${j.unix_ms}"
+        .Datetime => std.time.format_rfc3339(std.time.Timestamp { ns: std.i64.div_floor(j.unix_ms, 1000) * 1_000_000_000 })
+        .Nonce => j.nonce.clone()
+        .Signature => signature.clone()
+    }
+    out.push_bytes(std.bytes.of_str(text))
+    .None
+}
+
+/// Подпись запроса `v` и то, куда она встаёт.
+pub fn SignJob.mark(j: SignJob, mut keys: SigV4Keys, v: SignView) -> SignMarks {
+    match j.way {
+        .Mac { spec } => j.mark_mac(spec, v)
+        .Aws { spec, login } => {
+            if spec.unsigned && v.scheme != "https" { return SignMarks { why: "an unsigned payload goes only over https" } }
+            let done = spec.sign(mut keys, login, v, j.unix_ms)
+            SignMarks { headers: done.headers, target: done.target, signature: done.signature }
+        }
+    }
+}
+
+priv fn SignJob.mark_mac(j: SignJob, spec: SignSpec, v: SignView) -> SignMarks {
+    let message: Vec<u8> = []
+    for part in spec.message { if j.put(part, v, "", mut message) is .Some(why) { return SignMarks { why } } }
+    let mac = hmac_of(spec.alg, spec.key, message) ?? return SignMarks { why: "unknown algorithm" }
+    let signature = match spec.encoding { "hex" => std.enc.hex_str(mac), "base64" => std.enc.base64_str(mac, .Standard), _ => std.enc.base64_str(mac, .UrlNoPad) }
+    let out = SignMarks { signature: signature.clone() }
+    let doc: Option<Val> = .None
+    for x in spec.into {
+        let bytes: Vec<u8> = []
+        for part in x.1 { if j.put(part, v, signature, mut bytes) is .Some(why) { return SignMarks { why } } }
+        let text = std.text.from_utf8(bytes) catch { _ => return SignMarks { why: "a value of into is not text" } }
+        match x.0 {
+            .Header { name } => {
+                for b in bytes { if b < ' ' && b != '\t' || b == 0x7f { return SignMarks { why: "the value of header $name has control characters" } } }
+                out.headers.push((name.clone(), move text))
+            }
+            .Query { name } => {
+                if !out.query.is_empty() { out.query.push("&") }
+                out.query.push("${encode_uri_component(name)}=${encode_uri_component(text)}")
+            }
+            .Body { at } => {
+                let whole = if doc is .Some(d) { d.clone() } else {
+                    let raw = std.text.from_utf8(v.body) catch { _ => return SignMarks { why: "the body is not JSON" } }
+                    parse_val(raw) catch { BadJson { .. } => return SignMarks { why: "the body is not JSON" } }
+                }
+                if (try set_pointer_in(mut whole, at, Val.str(text))) is .Err(_) { add_pointer(mut whole, at, Val.str(text)) catch { _ => return SignMarks { why: "the body has no place $at" } } }
+                doc = .Some(move whole)
+            }
+        }
+    }
+    if doc is .Some(d) { out.body = .Some(std.slice.to_vec(std.bytes.of_str(d.stringify() ?? ""))) }
+    out
+}
+
+/// Тот же источник, другой путь с запросом.
+pub fn retargeted(url: str, target: str) -> str { "${url[0..find_at(url, "/", (find_at(url, "://", 0) ?? 0) + 3) ?? url.len()]}$target" }
+
+/// Адрес с дописанными значениями запроса.
+pub fn signed_url(url: str, query: str) -> str {
+    let end = find_at(url, "#", 0) ?? url.len()
+    "${url[0..end]}${if find_at(url, "?", 0) is .Some(at) && at < end { "&" } else { "?" }}$query"
+}
+
+/// Значения выражений подписи: одни на все попытки шага.
+pub fn Flow.sign_values(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> Vec<str> fails { Fault } {
+    let .Some(spec) = r.sign else { return [] }
+    let out: Vec<str> = []
+    for x in spec.values { out.push(parameter_text(f.request_value(e, p, frame, x)?) catch { Fault { .. } => fail f.fn_fail(r.name, "sign", "value", "sign_failed") }) }
+    out
+}
+
+/// Новая отправка того же запроса — новое время и имя, если шаг не просил тех же байтов.
+pub fn Flow.resign(mut f: Flow, mut call: HttpCall) {
+    let unix_ms = f.wall_ms()
+    with_some(mut call.sign) { mut job => if !(job.way is .Mac { spec } && spec.reuse) { job.unix_ms = unix_ms; job.nonce = f.uuid() } }
+}
+
+/// Повтор теми же байтами: своим у попытки остаётся только место в трассе.
+pub fn HttpCall.repeat(mut c: HttpCall, first: HttpCall) {
+    let headers = first.header.clone()
+    headers.retain(|h| !trace_header(h.0))
+    for h in c.header { if trace_header(h.0) { headers.push(h.clone()) } }
+    c.header = move headers
+    c.cookies = first.cookies.clone()
+    c.body = first.body.clone()
+    c.sign = first.sign.clone()
+}

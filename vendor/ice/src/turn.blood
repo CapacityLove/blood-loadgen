@@ -1,0 +1,350 @@
+/// TURN client (RFC 8656): one allocation on one server. Retry and refresh timings match pion/turn.
+namespace ice
+
+const TURN_RETRIES: u32 = 7
+const TURN_RTO: u64 = 200 * ICE_MS
+const TURN_RTO_MAX: u64 = 1_600 * ICE_MS
+/// A stream does not lose requests: wait for the answer once, for as long as UDP takes with all its retries.
+const TURN_STREAM_WAIT: u64 = 9_400 * ICE_MS
+const TURN_PERMIT_NS: u64 = 120 * ICE_SEC
+const TURN_CHANNEL_NS: u64 = 300 * ICE_SEC
+const TURN_MAX_PEERS: u64 = 64
+
+@derive(Copy, std.Eq)
+enum TurnState { Idle, Working, Ready, Dead }
+
+@derive(Copy, std.Eq)
+enum TurnWork {
+    Allocate,
+    Refresh,
+    Permit { ip: std.sys.IpAddr },
+    Bind { number: u16 },
+}
+
+struct TurnCall {
+    id: [u8; 12],
+    work: TurnWork,
+    raw: std.bytes.Bytes,
+    at: u64,
+    wait: u64 = TURN_RTO,
+    tries: u32 = 0,
+    /// How many times the request was rebuilt because of 401 or 438.
+    renewed: u32 = 0,
+}
+
+@derive(Copy)
+struct TurnPermit {
+    ip: std.sys.IpAddr,
+    ok: bool = false,
+    /// `ICE_NEVER` means the request is in flight or the server refused.
+    renew_at: u64 = ICE_NEVER,
+}
+
+@derive(Copy)
+struct TurnChannel {
+    peer: std.sys.SocketAddr,
+    number: u16,
+    ok: bool = false,
+    renew_at: u64 = ICE_NEVER,
+}
+
+struct TurnClient {
+    route: IceRoute,
+    server: std.sys.SocketAddr,
+    /// For `Connect`; empty with UDP.
+    name: str,
+    tls: bool,
+    user: str,
+    pass: str,
+    realm: Vec<u8> = [],
+    nonce: Vec<u8> = [],
+    key: [u8; 16] = [0u8; 16],
+    /// The server has named its realm, so requests are signed.
+    keyed: bool = false,
+    state: TurnState = .Idle,
+    why: str = "",
+    relayed: Option<std.sys.SocketAddr> = .None,
+    mapped: Option<std.sys.SocketAddr> = .None,
+    renew_at: u64 = ICE_NEVER,
+    expires: u64 = 0,
+    calls: Vec<TurnCall> = [],
+    permits: Vec<TurnPermit> = [],
+    channels: Vec<TurnChannel> = [],
+}
+
+fn TurnClient.is_stream(t: TurnClient) -> bool { t.route is .Stream { .. } }
+
+/// Requests an allocation; for TCP and TLS, call it once the connection is up.
+fn TurnClient.start(mut t: TurnClient, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    t.state = .Working
+    t.request(.Allocate, 0, mut dice, mut out, now)
+}
+
+fn TurnClient.fail(mut t: TurnClient, why: str) {
+    t.state = .Dead
+    t.why = why.clone()
+    t.calls.clear()
+    t.permits.clear()
+    t.channels.clear()
+    t.relayed = .None
+}
+
+/// Returns the client to its initial state: before allocating again after an ICE restart.
+fn TurnClient.reset(mut t: TurnClient, route: IceRoute) {
+    t.fail("")
+    t.route = route
+    t.keyed = false
+    t.mapped = .None
+    t.state = .Idle
+}
+
+priv fn TurnClient.request(mut t: TurnClient, work: TurnWork, renewed: u32, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    let id = dice.id()
+    let raw = std.bytes.Bytes.with_capacity(256)
+    match work {
+        .Allocate => {
+            stun_begin(mut raw, .Request, TURN_ALLOCATE, id)
+            stun_put_u32(mut raw, AT_TRANSPORT, 17 << 24)
+        }
+        .Refresh => {
+            stun_begin(mut raw, .Request, TURN_REFRESH, id)
+            stun_put_u32(mut raw, AT_LIFETIME, 600)
+        }
+        .Permit { ip } => {
+            stun_begin(mut raw, .Request, TURN_PERMISSION, id)
+            stun_put_addr(mut raw, AT_XOR_PEER, std.sys.SocketAddr.from_ip(ip, 0))
+        }
+        .Bind { number } => {
+            stun_begin(mut raw, .Request, TURN_CHANNEL, id)
+            stun_put_u32(mut raw, AT_CHANNEL, number.to_u32() << 16)
+            for c in t.channels { if c.number == number { stun_put_addr(mut raw, AT_XOR_PEER, c.peer) } }
+        }
+    }
+    t.sign(mut raw)
+    out.push_back(.Send { route: t.route, bytes: raw.clone() })
+    let wait = if t.is_stream() { TURN_STREAM_WAIT } else { TURN_RTO }
+    t.calls.push(TurnCall { id, work, raw, at: now + wait, wait, renewed })
+}
+
+priv fn TurnClient.sign(t: TurnClient, mut raw: std.bytes.Bytes) {
+    if !t.keyed {
+        stun_mark(mut raw)
+        return
+    }
+    stun_put(mut raw, AT_USERNAME, t.user)
+    stun_put(mut raw, AT_REALM, t.realm)
+    stun_put(mut raw, AT_NONCE, t.nonce)
+    stun_seal(mut raw, t.key)
+}
+
+/// The server's answer to our request.
+fn TurnClient.answer(mut t: TurnClient, b: [u8], m: StunMsg, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    let k: u64 = 0
+    while k < t.calls.len() && !ice_same(t.calls[k].id, m.id) { k += 1 }
+    if k == t.calls.len() { return }
+    let work = t.calls[k].work
+    let renewed = t.calls[k].renewed
+    if m.class is .Failure && (m.error == 401 || m.error == 438) {
+        if m.nonce.to == m.nonce.from || m.nonce.to - m.nonce.from > 763 || m.realm.to - m.realm.from > 763 { return }
+        // A second 401 in a row means a wrong password; retrying is pointless.
+        let refused = m.error == 401 && renewed > 0
+        t.nonce = b[m.nonce.from..m.nonce.to].to_vec()
+        if m.realm.to > m.realm.from { t.realm = b[m.realm.from..m.realm.to].to_vec() }
+        t.set_key()
+        let _ = try t.calls.swap_remove(k)
+        if refused || renewed >= 3 {
+            t.gave_up(work, m.error, now)
+        } else {
+            t.request(work, renewed + 1, mut dice, mut out, now)
+        }
+        return
+    }
+    // Once authenticated, an answer without a valid signature is not from the server: keep waiting for the real one.
+    if t.keyed && !stun_verify(b, m, t.key) { return }
+    let _ = try t.calls.swap_remove(k)
+    if m.class is .Failure {
+        t.gave_up(work, m.error, now)
+        return
+    }
+    match work {
+        .Allocate | .Refresh => {
+            let life = std.num.min((m.lifetime ?? 600).to_u64(), 3_600)
+            if life == 0 || work is .Allocate && m.relayed is .None {
+                t.fail("bad answer")
+                return
+            }
+            if work is .Allocate {
+                t.relayed = m.relayed
+                t.mapped = m.mapped
+                t.state = .Ready
+            }
+            t.expires = now + life * ICE_SEC
+            t.renew_at = now + life * ICE_SEC / 2
+        }
+        .Permit { ip } => for p in mut t.permits {
+            if p.ip == ip {
+                p.ok = true
+                p.renew_at = now + TURN_PERMIT_NS
+            }
+        }
+        .Bind { number } => for c in mut t.channels {
+            if c.number == number {
+                c.ok = true
+                c.renew_at = now + TURN_CHANNEL_NS
+            }
+        }
+    }
+}
+
+/// Long-term credential key: MD5(username:realm:password).
+priv fn TurnClient.set_key(mut t: TurnClient) {
+    let text = std.bytes.Bytes.new()
+    text.push_str(t.user)
+    text.push_byte(':')
+    text.push_bytes(t.realm)
+    text.push_byte(':')
+    text.push_str(t.pass)
+    t.key = std.crypto.md5(text.view_of())
+    t.keyed = true
+}
+
+/// The request was rejected (`code`) or went unanswered (0).
+priv fn TurnClient.gave_up(mut t: TurnClient, work: TurnWork, code: u16, now: u64) {
+    match work {
+        .Allocate => t.fail(if code == 0 { "no answer" } else { "error $code" })
+        .Refresh => {
+            if code != 0 || now >= t.expires { t.fail(if code == 0 { "expired" } else { "error $code" }) } else {
+                t.renew_at = now + ICE_SEC
+            }
+        }
+        // A refusal is final; with no answer, try again.
+        .Permit { ip } => for p in mut t.permits {
+            if p.ip == ip {
+                if code != 0 { p.ok = false }
+                p.renew_at = if code == 0 { now + ICE_SEC } else { ICE_NEVER }
+            }
+        }
+        // Without a channel, data goes in Send indications.
+        .Bind { number } => for c in mut t.channels {
+            if c.number == number {
+                c.ok = false
+                c.renew_at = now + 30 * ICE_SEC
+            }
+        }
+    }
+}
+
+fn TurnClient.tick(mut t: TurnClient, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    let stream = t.is_stream()
+    let k: u64 = 0
+    while k < t.calls.len() {
+        if t.calls[k].at > now {
+            k += 1
+            continue
+        }
+        if stream || t.calls[k].tries >= TURN_RETRIES {
+            let work = t.calls[k].work
+            let _ = try t.calls.swap_remove(k)
+            t.gave_up(work, 0, now)
+            continue
+        }
+        t.calls[k].tries += 1
+        t.calls[k].wait = std.num.min(t.calls[k].wait * 2, TURN_RTO_MAX)
+        t.calls[k].at = now + t.calls[k].wait
+        out.push_back(.Send { route: t.route, bytes: t.calls[k].raw.clone() })
+        k += 1
+    }
+    if !(t.state is .Ready) { return }
+    if t.renew_at <= now {
+        t.renew_at = ICE_NEVER
+        t.request(.Refresh, 0, mut dice, mut out, now)
+    }
+    for i in 0..t.permits.len() {
+        if t.permits[i].renew_at <= now {
+            t.permits[i].renew_at = ICE_NEVER
+            t.request(.Permit { ip: t.permits[i].ip }, 0, mut dice, mut out, now)
+        }
+    }
+    for i in 0..t.channels.len() {
+        if t.channels[i].renew_at <= now {
+            t.channels[i].renew_at = ICE_NEVER
+            t.request(.Bind { number: t.channels[i].number }, 0, mut dice, mut out, now)
+        }
+    }
+}
+
+fn TurnClient.next_at(t: TurnClient) -> u64 {
+    let at = ICE_NEVER
+    for c in t.calls { wake(mut at, c.at) }
+    if t.state is .Ready {
+        wake(mut at, t.renew_at)
+        for p in t.permits { wake(mut at, p.renew_at) }
+        for c in t.channels { wake(mut at, c.renew_at) }
+    }
+    at
+}
+
+/// Requests a permission for the peer unless already requested.
+fn TurnClient.permit(mut t: TurnClient, ip: std.sys.IpAddr, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    for p in t.permits { if p.ip == ip { return } }
+    if t.permits.len() >= TURN_MAX_PEERS { return }
+    t.permits.push(TurnPermit { ip })
+    t.request(.Permit { ip }, 0, mut dice, mut out, now)
+}
+
+fn TurnClient.permitted(t: TurnClient, ip: std.sys.IpAddr) -> bool {
+    for p in t.permits { if p.ip == ip { return p.ok } }
+    false
+}
+
+/// Binds a channel to the selected pair's address: a 4-byte data header instead of 36.
+fn TurnClient.bind(mut t: TurnClient, peer: std.sys.SocketAddr, mut dice: IceDice, mut out: std.VecDeque<IceAction>, now: u64) {
+    for c in t.channels { if c.peer == peer { return } }
+    if t.channels.len() >= TURN_MAX_PEERS { return }
+    let number = 0x4000 + t.channels.len().to_u16()
+    t.channels.push(TurnChannel { peer, number })
+    t.request(.Bind { number }, 0, mut dice, mut out, now)
+}
+
+/// Puts into `out` a packet for the server carrying `payload` for `peer`. `false` means there is no permission.
+fn TurnClient.wrap(t: TurnClient, peer: std.sys.SocketAddr, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !(t.state is .Ready) || payload.len > 65_000 { return false }
+    for c in t.channels {
+        if c.ok && c.peer == peer {
+            out.clear()
+            out.push_u16_be(c.number)
+            out.push_u16_be(payload.len.to_u16())
+            out.push_bytes(payload)
+            if t.is_stream() { while out.len() % 4 != 0 { out.push_byte(0) } }
+            return true
+        }
+    }
+    if !t.permitted(peer.ip()) { return false }
+    // Nobody checks an indication's transaction ID, so it need not be random.
+    stun_begin(mut out, .Indication, TURN_SEND, [0u8; 12])
+    stun_put_addr(mut out, AT_XOR_PEER, peer)
+    stun_put(mut out, AT_DATA, payload)
+    true
+}
+
+/// Whose ChannelData this is and where its data ends.
+fn TurnClient.unwrap(t: TurnClient, b: [u8]) -> Option<(std.sys.SocketAddr, u64)> {
+    if b.len < 4 { return .None }
+    let number = std.bytes.load_u16_be(b, 0)
+    let end = 4 + std.bytes.load_u16_be(b, 2).to_u64()
+    if end > b.len { return .None }
+    for c in t.channels { if c.number == number { return .Some((c.peer, end)) } }
+    .None
+}
+
+/// Releases the allocation: otherwise the server keeps it until it expires.
+fn TurnClient.release(mut t: TurnClient, mut dice: IceDice, mut out: std.VecDeque<IceAction>) {
+    if t.state is .Ready {
+        let raw = std.bytes.Bytes.with_capacity(256)
+        stun_begin(mut raw, .Request, TURN_REFRESH, dice.id())
+        stun_put_u32(mut raw, AT_LIFETIME, 0)
+        t.sign(mut raw)
+        out.push_back(.Send { route: t.route, bytes: raw })
+    }
+    t.fail("")
+}

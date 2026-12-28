@@ -1,0 +1,135 @@
+/// Клиент Pipecat SmallWebRTC: серверы ICE по HTTP, затем offer, answer и кандидаты по сокету. Перенос voice_smallwebrtc.go.
+namespace loadgen
+
+/// `call.signaling` уже проверен [[media_url_allowed]].
+pub fn RtcClient.small(slot: u64, lease: u32, mut net: Net, mut io: RtcIo, spec: VoiceSpec, call: VoiceCall, now: u64) -> RtcClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let c = RtcClient.new(.SmallWebRtc, slot, lease, RtcPlan { microphone: true, relay_only: spec.relay_only }, now)
+    c.url = call.signaling.clone()
+    let agreed: Vec<(str, str)> = []
+    for h in call.headers {
+        match h.0.lower() {
+            "upgrade" | "connection" | "content-type" | "cookie" | "host" | "content-length" => {}
+            name => if !name.starts_with("sec-websocket-") { agreed.push(h.clone()) }
+        }
+    }
+    if call.cookies.len() > 0 {
+        let parts: Vec<str> = []
+        for k in call.cookies { parts.push("${k.0}=${k.1}") }
+        agreed.push(("Cookie", std.text.join(parts, "; ")))
+    }
+    c.headers = agreed
+    for s in spec.ice_servers { c.servers.push(VoiceIceServer { urls: s.urls.clone(), username: s.username.clone(), credential: s.credential.clone() }) }
+    if spec.ice is .Some(ice) && call.ice_get != "" {
+        c.ice = .Some(VoiceIce { get: call.ice_get.clone(), optional: ice.optional, urls: ice.urls.clone(), username: ice.username.clone(), credential: ice.credential.clone() })
+        c.ice_url = "https://${spec.host}${call.ice_get}"
+        c.ice_until = now + RTC_HTTP_TIMEOUT
+        c.ask_servers(mut net, mut io, now)
+    } else { c.small_dial(mut net, mut io, now) }
+    c
+}
+
+priv fn RtcClient.ask_servers(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let headers = c.headers.clone()
+    if header_value(headers, "Accept") is .None { headers.push(("Accept", "application/json")) }
+    // Срок один на всю цепочку перенаправлений.
+    let left = std.num.max(c.ice_until - std.num.min(now, c.ice_until), 1)
+    let id = net.send(c.lease, NetCall { method: "GET", url: c.ice_url.clone(), headers, sink: .Keep, body_limit: RTC_HTTP_LIMIT, timeout_ns: left }, now)
+    io.nets.insert(id, c.slot)
+    c.http_net = .Some(id)
+}
+
+/// Куда ведёт `Location` ответа на `from`; `None` — на другой хост или адрес не разобрался.
+fn same_host_target(from: str, location: str) -> Option<str> {
+    let a = http.parse_url(from) catch { _ => return .None }
+    let to = location.split("#")[0].clone()
+    let next = to.clone()
+    if to.starts_with("//") { next = "https:$to" } else if !to.contains("://") {
+        let old = a.target.split("?")[0].clone()
+        let path = to.split("?")[0].clone()
+        let query = to[path.len()..].clone()
+        // Относительный путь идёт от каталога прежнего (RFC 3986, 5.2).
+        let parts: Vec<str> = if path.starts_with("/") { [] } else { old.split("/") }
+        if path != "" && parts.len() > 0 { parts.truncate(parts.len() - 1) }
+        for x in path.split("/") {
+            if x == ".." { if parts.len() > 1 { parts.truncate(parts.len() - 1) } } else if x != "." && (path != "" || x != "") { parts.push(x.clone()) }
+        }
+        next = "https://${authority_of(a.host, a.port, true)}${std.text.join(parts, "/")}$query"
+    }
+    let b = http.parse_url(next) catch { _ => return .None }
+    if next.starts_with("https://") && b.host.lower() == a.host.lower() && b.port == a.port { .Some(next) } else { .None }
+}
+
+/// Ответ с серверами ICE.
+fn RtcClient.small_servers(mut c: RtcClient, mut net: Net, mut io: RtcIo, reply: NetReply, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let .Some(ice) = c.ice else { return }
+    if (reply.status == 301 || reply.status == 302 || reply.status == 303 || reply.status == 307 || reply.status == 308) && header_value(reply.headers, "Location") is .Some(to) {
+        c.ice_hops += 1
+        let next = same_host_target(c.ice_url, to)
+        // Как в Go: пятый запрос — последний.
+        if c.ice_hops >= 5 || next is .None { c.refuse(FAIL_ICE); return }
+        c.ice_url = next ?? ""
+        c.ask_servers(mut net, mut io, now)
+        return
+    }
+    let absent = (reply.status == 404 || reply.status == 503) && ice.optional
+    if !absent {
+        if reply.status != 200 || reply.error is .Some(_) { c.refuse(call_fault(reply.error, FAIL_ICE)); return }
+        let doc = parse_val_bytes(reply.body.view_of()) catch { BadJson { .. } => { c.refuse(FAIL_ICE); return } }
+        let urls: Vec<str> = if ice.urls != "" && resolve_pointer(doc, ice.urls) is .Some(v) { voice_urls(v) } else { [] }
+        if urls.len() > 0 { c.servers.push(VoiceIceServer { urls, username: text_at(doc, ice.username), credential: text_at(doc, ice.credential) }) }
+    }
+    c.small_dial(mut net, mut io, now)
+}
+
+/// Строка по указателю; `""` — указателя или строки нет.
+fn text_at(doc: Val, pointer: str) -> str {
+    if pointer != "" && resolve_pointer(doc, pointer) is .Some(v) && v.as_str() is .Some(s) { s.to_owned() } else { "" }
+}
+
+priv fn RtcClient.small_dial(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let url = c.url.clone()
+    let headers = c.headers.clone()
+    c.phase = .Joining
+    c.dial(mut net, mut io, url, headers, now)
+}
+
+/// Сокет открыт: звук в обе стороны, наш offer.
+fn RtcClient.small_offer(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nonce: Vec<u8> = []
+    nonce.push_u64_be(c.rng.next())
+    c.pc_id = "pc_${std.enc.hex_str(nonce)}"
+    let i = c.add_peer(mut net, mut io, .Publisher, true, now)
+    c.peers[i].peer.add_track(.Talk, "audio")
+    let sdp = Val.str(c.peers[i].peer.offer()).json()
+    c.socket[0].text("{\"type\":\"offer\",\"payload\":{\"sdp\":$sdp,\"type\":\"offer\",\"pc_id\":\"${c.pc_id}\"}}")
+    c.peers[i].local = true
+    c.phase = .Connecting
+}
+
+fn RtcClient.small_candidate(mut c: RtcClient, line: str) {
+    let body = "{\"candidate\":${Val.str(line).json()},\"sdpMid\":\"0\",\"sdpMLineIndex\":0}"
+    c.socket[0].text("{\"type\":\"ice-candidate\",\"payload\":{\"pc_id\":\"${c.pc_id}\",\"candidate\":$body}}")
+}
+
+fn RtcClient.small_message(mut c: RtcClient, data: [u8], now: u64) {
+    let v = parse_val_bytes(data) catch { BadJson { .. } => return }
+    let .Some(body) = v.field("payload") else {
+        if field_str(v, "type") == "call-ended" { c.lose(FAIL_CONNECT) } else if field_str(v, "type") == "error" { c.lose(FAIL_CONNECT) }
+        return
+    }
+    match field_str(v, "type") {
+        "answer" => {
+            let sdp = field_str(body, "sdp")
+            if sdp.is_empty() || c.peers.len() == 0 { return }
+            if c.peers[0].peer.accept(sdp, now) { c.remote_ready(0, now) } else { c.lose(FAIL_ICE) }
+        }
+        "ice-candidate" => if body.field("candidate") is .Some(x) { c.candidate(0, field_str(x, "candidate"), now) }
+        "error" => if c.phase != .Live { c.lose(FAIL_CONNECT) }
+        "call-ended" => c.lose(FAIL_CONNECT)
+        _ => {}
+    }
+}

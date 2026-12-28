@@ -1,0 +1,134 @@
+/// Подписи JOSE (RFC 7518) ключами из PEM: добавлено в копии генератора нагрузки, в источнике (blood-rtc) файла нет.
+/// Ключ проходит те же проверки, что у сервера TLS, но живёт обычным значением: им подписывают весь прогон.
+namespace vtls
+
+@derive(Copy, std.Eq)
+pub enum JwsKeyKind { Ed25519, P256, P384, Rsa }
+
+pub struct JwsKey { priv kind: JwsKeyKind, priv secret: std.bytes.Bytes }
+
+impl std.Show for JwsKey {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+priv fn jws_key(move k: ServerKey) -> JwsKey {
+    let kind: JwsKeyKind = match k.kind {
+        ServerKeyKind.Ed25519 => JwsKeyKind.Ed25519
+        ServerKeyKind.P256 => JwsKeyKind.P256
+        ServerKeyKind.P384 => JwsKeyKind.P384
+        ServerKeyKind.Rsa { .. } => JwsKeyKind.Rsa
+    }
+    let out = JwsKey { kind, secret: k.secret.clone() }
+    k.wipe()
+    out
+}
+
+/// PKCS#8, PKCS#1 или SEC1 без шифрования.
+pub fn JwsKey.from_pem(pem: [u8]) -> JwsKey fails { ServerConfigError } { jws_key(ServerKey.from_pem(pem)?) }
+
+/// Числа из JWK; длины произвольны, несовпадающие множители отклоняются.
+pub fn JwsKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> JwsKey fails { ServerConfigError } {
+    jws_key(ServerKey.rsa(n, e, d, p, q, dp, dq, q_inv)?)
+}
+
+pub fn JwsKey.p256(scalar: [u8]) -> JwsKey fails { ServerConfigError } {
+    if scalar.len != 32 { fail ServerConfigError.UnsupportedKey }
+    let d: [u8; 32] = [0; 32]
+    copy_array_exact(mut d, scalar)
+    jws_key(ServerKey.p256(d)?)
+}
+
+pub fn JwsKey.ed25519(seed: [u8]) -> JwsKey fails { ServerConfigError } {
+    if seed.len != 32 { fail ServerConfigError.UnsupportedKey }
+    let d: [u8; 32] = [0; 32]
+    copy_array_exact(mut d, seed)
+    jws_key(ServerKey.ed25519(d))
+}
+
+pub fn JwsKey.kind(k: JwsKey) -> JwsKeyKind { k.kind }
+
+/// Затравка ослепления и соли: своя у каждого сообщения.
+priv fn jws_seed(k: JwsKey, digest: [u8]) -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    sha.update("jws blind seed")
+    sha.update(k.secret.view_of())
+    sha.update(digest)
+    sha.finish_into_wipe(mut seed)
+    seed
+}
+
+/// RSASSA-PKCS1-v1_5 (RFC 8017 §8.2.1). Готовая подпись проверяется открытым ключом: сбой в CRT выдал бы множитель.
+pub fn JwsKey.rsa_pkcs1(k: JwsKey, hash: HashAlg, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    let secret: [u8] = k.secret.view_of()
+    if !(k.kind is JwsKeyKind.Rsa) || !rsa_secret_wellformed(secret) { fail BadSignature {} }
+    let digest: [u8; 64] = [0; 64]
+    let h: u64 = hash.len()
+    hash_into(hash, msg, mut digest[0..h])
+    let size: u64 = rsa_secret_k(secret)
+    let info: [u8; 19] = rsa_digest_info(hash)
+    let t_len: u64 = info.len + h
+    if size > 512 || size < t_len + 11 { fail BadSignature {} }
+    let em: [u8; 512] = [0xff; 512]
+    let t_at: u64 = size - t_len
+    em[0] = 0x00
+    em[1] = 0x01
+    em[t_at - 1] = 0x00
+    for i in 0..info.len { em[t_at + i] = info[i] }
+    for i in 0..h { em[t_at + info.len + i] = digest[i] }
+    let seed: [u8; 32] = jws_seed(k, digest[0..h])
+    let sig: Vec<u8> = rsa_crt_sign(secret, em[0..size], seed)?
+    rsa_pkcs1_verify(rsa_secret_n(secret), rsa_secret_e(secret), hash, digest[0..h], sig.view_of())?
+    sig
+}
+
+/// RSASSA-PSS с солью длиной в хеш.
+pub fn JwsKey.rsa_pss(k: JwsKey, hash: HashAlg, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    if !(k.kind is JwsKeyKind.Rsa) { fail BadSignature {} }
+    let digest: [u8; 64] = [0; 64]
+    let h: u64 = hash.len()
+    hash_into(hash, msg, mut digest[0..h])
+    rsa_pss_sign_message_secret(k.secret.view_of(), hash, msg, jws_seed(k, digest[0..h]))?
+}
+
+/// ES256: `r || s`, по 32 байта с нулями слева.
+pub fn JwsKey.es256(k: JwsKey, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    if !(k.kind is JwsKeyKind.P256) || k.secret.len() != 32 { fail BadSignature {} }
+    let d: [u8; 32] = [0; 32]
+    copy_array_exact(mut d, k.secret.view_of())
+    defer zeroize_bytes(mut d)
+    let digest: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, msg, mut digest)
+    let der: Vec<u8> = ecdsa_p256_sign(d, digest)
+    let out: Vec<u8> = [0 for _ in 0..64]
+    // SEQUENCE { INTEGER r, INTEGER s }: длины одним байтом, лишний ноль знака отбрасывается.
+    let at: u64 = 2
+    for half in 0..2 {
+        let len: u64 = der[at + 1].to_u64()
+        let from: u64 = at + 2
+        let skip: u64 = if len > 32 { len - 32 } else { 0 }
+        for i in skip..len { out[half * 32 + 32 + i - len] = der[from + i] }
+        at = from + len
+    }
+    out
+}
+
+pub fn JwsKey.eddsa(k: JwsKey, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    if !(k.kind is JwsKeyKind.Ed25519) || k.secret.len() != 32 { fail BadSignature {} }
+    std.slice.to_vec(std.crypto.ed25519_sign_slice(k.secret.view_of(), msg))
+}
+
+/// Проверка подписи `r || s`: для тестов генератора.
+pub fn ecdsa_verify_raw(point: [u8], msg: [u8], sig: [u8]) fails { BadSignature } {
+    if sig.len != 64 { fail BadSignature {} }
+    let digest: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, msg, mut digest)
+    let body = std.bytes.Bytes.new()
+    sign_der_integer(mut body, sig[0..32])
+    sign_der_integer(mut body, sig[32..64])
+    let der = std.bytes.Bytes.new()
+    der.push_byte(DER_SEQUENCE)
+    der.push_byte(body.len().to_u8())
+    der.push_bytes(body.view_of())
+    ecdsa_verify(Curve.P256, point, digest, der.view_of())?
+}

@@ -1,0 +1,58 @@
+/// Вход SCRAM (RFC 5802, 7677) без привязки к каналу: общий для PostgreSQL и Kafka. Пароля на проводе нет.
+namespace loadgen
+
+/// Больше — сервер заставляет генератор считать вместо нагрузки.
+const SCRAM_MAX_ITERATIONS: u64 = 100_000
+
+pub struct Scram {
+    /// SHA-512 вместо SHA-256.
+    wide: bool,
+    password: str,
+    nonce: str,
+    bare: str,
+    /// Подпись, которой сервер докажет, что знает пароль.
+    expect: str = "",
+}
+
+/// У PostgreSQL имя здесь пустое: его уже назвал StartupMessage.
+pub fn Scram.new(user: str, password: str, nonce: str, wide: bool) -> Scram {
+    Scram { wide, password: password.clone(), nonce: nonce.clone(), bare: "n=${user.replace("=", "=3D").replace(",", "=2C")},r=$nonce" }
+}
+
+pub fn Scram.first(s: Scram) -> str { "n,,${s.bare}" }
+
+fn scram_mac(wide: bool, key: [u8], data: [u8]) -> Vec<u8> {
+    if wide { std.crypto.hmac_sha512(key, data)[..].to_vec() } else { std.crypto.hmac_sha256(key, data)[..].to_vec() }
+}
+
+fn scram_field(text: str, name: str) -> Option<str> {
+    for part in text.split(",") { if part.starts_with(name) { return .Some(part[name.len()..part.len()].clone()) } }
+    .None
+}
+
+/// Ответ на первое сообщение сервера; `known` хранит посчитанные ключи: у тысячи входов соль одна.
+pub fn Scram.answer(mut s: Scram, server: str, mut known: Map<str, Vec<u8>>) -> Option<str> {
+    let nonce = scram_field(server, "r=") ?? return .None
+    let salt_text = scram_field(server, "s=") ?? return .None
+    let times = std.num.parse_u64(scram_field(server, "i=") ?? "") ?? return .None
+    if !nonce.starts_with(s.nonce) || nonce.len() == s.nonce.len() || times == 0 || times > SCRAM_MAX_ITERATIONS { return .None }
+    let salt = std.enc.base64_decode_vec(salt_text, .Standard) catch { _ => return .None }
+    let name = "${s.wide} $times $salt_text ${s.password}"
+    let salted = known.get_cloned(name) ?? {
+        let word = std.bytes.of_str(s.password)
+        let made = if s.wide { std.crypto.pbkdf2_hmac_sha512(word, salt, times.to_u32(), 64) catch { _ => return .None } } else { std.crypto.pbkdf2_hmac_sha256(word, salt, times.to_u32(), 32) catch { _ => return .None } }
+        known.insert(name, made.clone())
+        made
+    }
+    let client = scram_mac(s.wide, salted, std.bytes.of_str("Client Key"))
+    let stored = if s.wide { std.crypto.sha512(client)[..].to_vec() } else { std.crypto.sha256(client)[..].to_vec() }
+    let last = "c=biws,r=$nonce"
+    let all = std.bytes.of_str("${s.bare},$server,$last")
+    let proof = scram_mac(s.wide, stored, all)
+    for i in 0..proof.len() { proof[i] = proof[i] ^ client[i] }
+    let own = scram_mac(s.wide, salted, std.bytes.of_str("Server Key"))
+    s.expect = "v=${std.enc.base64_str(scram_mac(s.wide, own, all), .Standard)}"
+    .Some("$last,p=${std.enc.base64_str(proof, .Standard)}")
+}
+
+pub fn Scram.proven(s: Scram, server: str) -> bool { s.expect != "" && (server == s.expect || server.starts_with("${s.expect},")) }

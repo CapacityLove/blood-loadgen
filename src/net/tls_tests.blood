@@ -1,0 +1,58 @@
+namespace loadgen
+
+priv fn tls_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(hex)
+    let i: u64 = 0
+    while i + 1 < b.len() { out.push((hex_value(b[i]) ?? 0) * 16 + (hex_value(b[i + 1]) ?? 0)); i += 2 }
+    out
+}
+
+// RFC 8448, §3 «generate resumption secret» и §4 «extract secret "early"», «calculate PSK binder».
+test "tls: the PSK of a ticket and its binder key" {
+    let psk: [u8; 32] = [0; 32]
+    vtls.hkdf_expand_label(.Sha256, tls_bytes("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c").view_of(), "resumption", [0, 0], mut psk)
+    assert std.enc.hex_str(psk) == "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3"
+    let ks = vtls.KeySchedule.with_psk(.Sha256, psk)
+    let key: [u8; 32] = [0; 32]
+    ks.derive("res binder", std.crypto.sha256([]), mut key)
+    assert std.enc.hex_str(key) == "69fe131a3bbad5d63c64eebcc30e395b9d8107726a13d074e389dbc8a4e47256"
+    // Следующий секрет считается из PSK, а не из заготовки для рукопожатия без него.
+    ks.enter_handshake(vtls.Secret32.from_array(first_32(tls_bytes("f44194756ff9ec9d25180635d66ea6824c6ab3bf179977be37f723570e7ccb2e"))))
+    let client: [u8; 32] = [0; 32]
+    ks.derive("c hs traffic", tls_bytes("f736cb34fe25e701551bee6fd24c1cc7102a7daf9405cb15d97aafe16f757d03").view_of(), mut client)
+    assert std.enc.hex_str(client) == "2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f"
+    ks.wipe()
+}
+
+priv fn first_32(v: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+priv fn tls_refused(min: str, max: str, ciphers: Vec<str>, groups: Vec<str>) -> str {
+    let _ = TlsWish.of(min, max, ciphers, groups) catch { e => return e.detail.clone() }
+    ""
+}
+
+test "tls: a wish that cannot be met is refused" {
+    assert tls_refused("1.3", "1.2", [], []).contains("above")
+    assert tls_refused("", "", ["RC4"], []).contains("known: TLS_AES_128_GCM_SHA256")
+    assert tls_refused("", "", ["TLS_AES_128_GCM_SHA256"], []).contains("no cipher of TLS 1.2")
+    assert tls_refused("", "", ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"], []).contains("no cipher of TLS 1.3")
+    assert tls_refused("1.3", "", ["TLS_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"], []).contains("turned off")
+    assert tls_refused("", "", [], ["P-111"]).contains("known: X25519MLKEM768, X25519")
+    assert tls_refused("", "", [], ["X25519", "X25519"]).contains("twice")
+    assert tls_refused("", "1.2", [], ["X25519MLKEM768"]).contains("only in TLS 1.3")
+    assert tls_refused("1.3", "1.3", ["TLS_AES_128_GCM_SHA256"], ["X25519MLKEM768"]) == ""
+}
+
+test "tls: rows beyond the limit go to other" {
+    let t = TlsTally {}
+    for i in 0..40 { t.count("1.3", "c$i", "X25519", 2) }
+    t.count("1.3", "c0", "X25519", 1)
+    assert t.rows.len() == 16
+    assert t.sorted_rows()[0].cipher == "other" && t.sorted_rows()[0].connections == 50
+    assert t.rows.fold(0) { n, r => n + r.connections } == 81
+}

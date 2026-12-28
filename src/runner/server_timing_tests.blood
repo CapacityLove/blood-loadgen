@@ -1,0 +1,13 @@
+namespace loadgen
+
+test "server timing: quoted commas, missing and broken dur" {
+    let got = server_timing([("server-timing", "db;dur=53.2, cache;desc=\"x, y\";dur=0.1, miss, app;dur=abc"), ("X", "db;dur=1")])
+    std.test.assert_eq("took", got.took, [("db", 53.2), ("cache", 0.1)])
+    std.test.assert_eq("invalid", got.invalid, 1)
+}
+
+test "server timing: names, ranges and the first dur" {
+    let got = server_timing([("Server-Timing", "DB ; Dur = \"7\" ;dur=9, neg;dur=-1, far;dur=3600001, inf;dur=inf, ,"), ("Server-Timing", "db;dur=5, a\\b;desc=\"q\\\";dur=4\";dur=3")])
+    std.test.assert_eq("took", got.took, [("db", 7.0), ("a_b", 3.0)])
+    std.test.assert_eq("invalid", got.invalid, 3)
+}

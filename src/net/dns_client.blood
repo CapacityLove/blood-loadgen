@@ -1,0 +1,265 @@
+/// Свой разговор с серверами имён (`dns.servers` плана): резолвер ОС, его `search` и `/etc/hosts` здесь ни при чём.
+/// Поток на это время стоит — как и у [[look_up]].
+namespace loadgen
+
+pub const DNS_SERVERS_MAX: u64 = 4
+const DNS_PORT: u16 = 53
+const DNS_ASK_NS: u64 = 5_000_000_000
+const DNS_TRIES: u64 = 3
+const DNS_ALIASES_MAX: u64 = 8
+const DNS_A: u16 = 1
+const DNS_CNAME: u16 = 5
+const DNS_AAAA: u16 = 28
+/// Вопрос приёмника телеметрии: его имя ищет система, а не серверы плана.
+pub const DNS_SYSTEM: str = "@"
+
+/// `10.0.0.53`, `10.0.0.53:5353`, `fd00::53`, `[fd00::53]:5353`.
+pub fn dns_server(text: str) -> Option<std.sys.SocketAddr> {
+    // `host_ip` снимает скобки, и порт стал бы последней группой адреса.
+    if !text.contains("]:") && host_ip(text) is .Some(ip) { return .Some(std.sys.SocketAddr.from_ip(ip, DNS_PORT)) }
+    let cut = text.rfind(":") ?? return .None
+    let port = std.num.parse_u64(text[cut + 1..]) ?? return .None
+    if port == 0 || port > 65535 || (text[..cut].contains(":") && !text.starts_with("[")) { return .None }
+    let ip = host_ip(text[..cut].clone()) ?? return .None
+    .Some(std.sys.SocketAddr.from_ip(ip, port.to_u16()))
+}
+
+/// Вопрос целиком; `None` — такого имени в DNS быть не может.
+fn dns_question(id: u16, name: str, kind: u16) -> Option<Vec<u8>> {
+    let out: Vec<u8> = [(id >> 8).to_u8(), (id & 0xff).to_u8(), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    if name == "" || name.len() > 253 { return .None }
+    for label in name.split(".") {
+        if label.len() == 0 || label.len() > 63 { return .None }
+        out.push(label.len().to_u8())
+        for i in 0..label.len() { out.push(label.byte(i)) }
+    }
+    for b in [0u8, (kind >> 8).to_u8(), (kind & 0xff).to_u8(), 0, 1] { out.push(b.clone()) }
+    .Some(out)
+}
+
+/// Что вышло из ответа. `Alien` — не наш или испорченный: ждём дальше.
+@derive(std.Eq, std.Show)
+enum DnsRead {
+    Alien,
+    /// Обрезан: спросить то же по TCP.
+    Cut,
+    Missing,
+    /// Сервер ответить не смог.
+    Refused,
+    /// `next` — имя, на котором цепочка CNAME оборвалась; пусто — адреса последние.
+    Found { addrs: Vec<str>, ttl: u64, next: str },
+}
+
+priv fn dns_two(b: [u8], at: u64) -> u64 { b[at].to_u64() << 8 | b[at + 1].to_u64() }
+
+/// Имя с места `at` и место за ним; указатели идут только назад.
+priv fn dns_name(b: [u8], at: u64) -> Option<(str, u64)> {
+    let out = ""
+    let (i, end, edge) = (at, 0u64, at)
+    while true {
+        if i >= b.len { return .None }
+        let n = b[i].to_u64()
+        if n == 0 { return .Some((out, if end > 0 { end } else { i + 1 })) }
+        if n >= 192 {
+            if i + 1 >= b.len { return .None }
+            let to = dns_two(b, i) & 0x3fff
+            if to >= edge { return .None }
+            if end == 0 { end = i + 2 }
+            edge = to
+            i = to
+            continue
+        }
+        if n > 63 || i + 1 + n > b.len || out.len() + n > 254 { return .None }
+        if out != "" { out.push(".") }
+        out.push(std.text.from_utf8_lossy(b[i + 1..i + 1 + n]).lower())
+        i += n + 1
+    }
+    .None
+}
+
+/// Разбирает ответ на вопрос `id`/`name`/`kind`.
+fn dns_read(b: [u8], id: u16, name: str, kind: u16) -> DnsRead {
+    if b.len < 12 || dns_two(b, 0) != id.to_u64() || b[2] < 128 || dns_two(b, 4) != 1 { return .Alien }
+    let .Some((asked, at)) = dns_name(b, 12) else { return .Alien }
+    if asked != name.lower() || at + 4 > b.len || dns_two(b, at) != kind.to_u64() || dns_two(b, at + 2) != 1 { return .Alien }
+    if b[2] & 2 != 0 { return .Cut }
+    let code = b[3] & 15
+    if code == 3 { return .Missing }
+    if code != 0 { return .Refused }
+    let aliases: Vec<(str, str, u64)> = []
+    let found: Vec<(str, str, u64)> = []
+    let i = at + 4
+    for _ in 0..dns_two(b, 6) {
+        let .Some((owner, head)) = dns_name(b, i) else { return .Alien }
+        if head + 10 > b.len { return .Alien }
+        let (sort, ttl, size) = (dns_two(b, head), dns_two(b, head + 4) << 16 | dns_two(b, head + 6), dns_two(b, head + 8))
+        let data = head + 10
+        if data + size > b.len { return .Alien }
+        // Старший бит TTL — ноль (RFC 2181).
+        let life = if ttl >= 0x8000_0000 { 0 } else { ttl }
+        if dns_two(b, head + 2) == 1 {
+            if sort == DNS_CNAME.to_u64() {
+                let .Some((to, _)) = dns_name(b, data) else { return .Alien }
+                aliases.push((owner, to, life))
+            } else if sort == kind.to_u64() {
+                if size != (if kind == DNS_A { 4 } else { 16 }) { return .Alien }
+                found.push((owner, dns_address(b[data..data + size]), life))
+            }
+        }
+        i = data + size
+    }
+    let (here, ttl) = (name.lower(), 0xffff_ffffu64)
+    for _ in 0..DNS_ALIASES_MAX + 1 {
+        let addrs = [f.1.clone() for f in found if f.0 == here]
+        if addrs.len() > 0 {
+            for f in found { if f.0 == here { ttl = std.num.min(ttl, f.2) } }
+            return .Found { addrs, ttl, next: "" }
+        }
+        let .Some(k) = aliases.find_index({ a => a.0 == here }) else { return .Found { addrs: [], ttl, next: if here == name.lower() { "" } else { here } } }
+        ttl = std.num.min(ttl, aliases[k].2)
+        here = aliases[k].1.clone()
+    }
+    .Refused
+}
+
+/// Четыре или шестнадцать байт адреса.
+priv fn dns_address(b: [u8]) -> str {
+    if b.len == 4 { return "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+    let parts: Vec<str> = []
+    for k in 0..8u64 { parts.push(std.text.to_hex(b[k * 2..k * 2 + 2].to_vec())) }
+    let text = std.text.join(parts, ":")
+    if host_ip(text) is .Some(ip) { "$ip" } else { text }
+}
+
+/// Ждёт сокеты, но не дольше `until`.
+priv fn dns_wait(mut poller: std.sys.Poller, until: u64) needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ready: Vec<std.sys.PollEvent> = []
+    if now < until { let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(until - now)) ?? 0 }
+}
+
+/// Имя у серверов плана: A и AAAA разом, серверы по очереди. Адреса IPv4 первыми; `ttl` — наименьший в цепочке.
+pub fn ask_servers(host: str, servers: Vec<std.sys.SocketAddr>) -> DnsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    let fault = FaultCode.DnsTimeout
+    for k in 0..std.num.max(DNS_TRIES, servers.len()) {
+        match ask_once(name, servers[k % servers.len()]) {
+            .Ok((addrs, ttl)) => return if addrs.len() > 0 { DnsAnswer { host: host.clone(), addrs, ttl: .Some(ttl * SECOND_NS) } } else { DnsAnswer { host: host.clone(), addrs: [] } }
+            .Err(why) => {
+                if why == .DnsNotFound { return DnsAnswer { host: host.clone(), addrs: [] } }
+                fault = why
+            }
+        }
+    }
+    DnsAnswer { host: host.clone(), addrs: [], fault: own_shortage() ?? fault }
+}
+
+/// Обе семьи имени у одного сервера, вместе с цепочкой CNAME, которую он не довёл сам.
+priv fn ask_once(name: str, server: std.sys.SocketAddr) -> Result<(Vec<str>, u64), FaultCode> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + DNS_ASK_NS
+    let out: Vec<str> = []
+    let ttl = 0xffff_ffffu64
+    let lost: Option<FaultCode> = .None
+    let wanted: Vec<(str, u16)> = [(name.clone(), DNS_A), (name.clone(), DNS_AAAA)]
+    for _ in 0..DNS_ALIASES_MAX + 1 {
+        let next: Vec<(str, u16)> = []
+        let got = ask_both(wanted, server, until)
+        for i in 0..got.len() {
+            match got[i] {
+                .Ok(.Found { addrs, ttl: life, next: more }) => {
+                    if addrs.len() > 0 || more != "" { ttl = std.num.min(ttl, life) }
+                    for a in addrs { out.push(a.clone()) }
+                    if more != "" { next.push((more.clone(), wanted[i].1)) }
+                }
+                .Ok(.Missing) => return .Err(.DnsNotFound)
+                .Ok(_) => lost = .Some(.DnsFailed)
+                .Err(why) => lost = .Some(why)
+            }
+        }
+        if next.len() == 0 { break }
+        wanted = next
+    }
+    // Одна семья ответила — этого хватает: у части серверов вторая ломается.
+    if lost is .Some(why) && out.len() == 0 { return .Err(why) }
+    .Ok((out, ttl))
+}
+
+/// Задаёт вопросы разом, каждый со своего сокета: порт выбирает ядро, чужие адреса оно же и отбрасывает.
+priv fn ask_both(wanted: Vec<(str, u16)>, server: std.sys.SocketAddr, until: u64) -> Vec<Result<DnsRead, FaultCode>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let out: Vec<Result<DnsRead, FaultCode>> = [Result.Err(FaultCode.DnsTimeout) for _w in wanted]
+    let poller = std.sys.Poll.open() catch { _ => return [Result.Err(FaultCode.GeneratorFiles) for _w in wanted] }
+    let raw: Vec<i32> = []
+    let asks: Vec<(u16, Vec<u8>)> = []
+    for i in 0..wanted.len() {
+        raw.push(-1)
+        let salt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(2)?) } catch { _ => .None }
+        let two = salt ?? [0u8, i.to_u8()]
+        let id = two[0].to_u16() << 8 | two[1].to_u16()
+        let bytes = dns_question(id, wanted[i].0, wanted[i].1) ?? { out[i] = .Ok(.Missing); [] }
+        asks.push((id, bytes))
+        if asks[i].1.len() == 0 { continue }
+        let fd = std.sys.dial_udp(server) catch { e => { out[i] = .Err(io_fault(e, .DnsFailed)); continue } }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable)) ?? ()
+        let _ = std.sys.Net.send_to(fd, server, asks[i].1[..]) ?? 0
+        raw[i] = std.os.into_raw(move fd)
+    }
+    while raw.any({ x => x >= 0 }) && std.sys.Clock.now() < until {
+        dns_wait(mut poller, until)
+        for i in 0..raw.len() {
+            if raw[i] < 0 { continue }
+            let fd: std.os.Fd = std.os.from_raw(raw[i])
+            let done = false
+            while !done {
+                let bytes = std.bytes.Bytes.new()
+                let got: Result<u64, std.sys.IoError> = try { let _ = std.sys.Net.recv_from(fd, mut bytes, UDP_PEER_MAX)?; .Ok(1) } catch { e => .Err(e) }
+                if got is .Err(e) {
+                    if e.kind is .WouldBlock { break }
+                    // Порт закрыт: этот сервер не ответит.
+                    out[i] = .Err(.DnsFailed)
+                    done = true
+                    break
+                }
+                let read = dns_read(bytes.view_of(), asks[i].0, wanted[i].0, wanted[i].1)
+                if read is .Alien { continue }
+                out[i] = if read is .Cut { ask_tcp(asks[i], wanted[i], server, until) } else { .Ok(read) }
+                done = true
+            }
+            if done {
+                std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+                std.sys.Net.close_quiet(move fd)
+                raw[i] = -1
+            } else { let _ = std.os.into_raw(move fd) }
+        }
+    }
+    for x in raw { if x >= 0 { let fd: std.os.Fd = std.os.from_raw(x); std.sys.Net.close_quiet(move fd) } }
+    std.sys.Poll.close(mut poller) ?? ()
+    out
+}
+
+/// Тот же вопрос по TCP: ответ не поместился в датаграмму.
+priv fn ask_tcp(ask: (u16, Vec<u8>), wanted: (str, u16), server: std.sys.SocketAddr, until: u64) -> Result<DnsRead, FaultCode> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch { _ => return .Err(.GeneratorFiles) }
+    let out: Result<DnsRead, FaultCode> = .Err(.DnsFailed)
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try { .Ok(std.sys.Net.connect_start(server)?) } catch { e => .Err(e) }
+    if move started is .Ok(s) {
+        let fd = match move s { .Connected { fd } => fd, .InProgress { fd } => fd }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable)) ?? ()
+        dns_wait(mut poller, until)
+        let sent = try { std.sys.Net.connect_finish(fd)?; let n = ask.1.len(); let whole: Vec<u8> = [(n >> 8).to_u8(), (n & 0xff).to_u8()]; for b in ask.1 { whole.push(b.clone()) }; std.sys.Net.send(fd, whole[..])?; true } catch { _ => false }
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+        let rx = std.bytes.Bytes.new()
+        while sent && std.sys.Clock.now() < until {
+            if rx.len() >= 2 && rx.len() >= 2 + dns_two(rx.view_of(), 0) { break }
+            let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut rx, UDP_PEER_MAX)?) } catch { e => .Err(e) }
+            match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind is .WouldBlock { dns_wait(mut poller, until) } else { break } }
+        }
+        if rx.len() >= 2 && rx.len() >= 2 + dns_two(rx.view_of(), 0) {
+            let read = dns_read(rx.view_of()[2..2 + dns_two(rx.view_of(), 0)], ask.0, wanted.0, wanted.1)
+            if !(read is .Alien | .Cut) { out = .Ok(read) }
+        } else if std.sys.Clock.now() >= until { out = .Err(.DnsTimeout) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    out
+}

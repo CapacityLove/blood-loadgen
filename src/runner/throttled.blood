@@ -1,0 +1,99 @@
+/// Потолок запросов на пути отправки: кто ждёт маркера и что с ним делать, когда тот появится.
+namespace loadgen
+
+pub enum HeldWork {
+    Call { id: u64, call: HttpCall }
+    /// Ресурс страницы `id`.
+    Resource { id: u64, call: NetCall, addr: str, name: str, ask: Option<CacheAsk> }
+}
+
+pub struct HeldCall { pub iter: u64, pub work: HeldWork }
+
+/// Вёдра запроса итерации к `host`; 0 — потолка над ним нет.
+fn Runner.cap_mask(r: Runner, info: RunInfo, i: u64, host: str) -> u64 {
+    if r.throttle.len() == 0 { return 0 }
+    let sc = r.iters[i].scenario
+    if sc == NO_STAGE { r.throttle[0].mask("", host) } else { r.throttle[0].mask(info.scenarios[sc].id, host) }
+}
+
+priv fn Runner.call_host(r: Runner, info: RunInfo, i: u64, call: HttpCall) -> str {
+    if !r.throttle[0].by_host { return "" }
+    if call.kind is .Wire { spec, .. } {
+        let .Some(p) = r.program(info, i) else { return "" }
+        return info.engine.endpoints[p.wire_spec(spec).endpoint].addr.host.clone()
+    }
+    let u = http.parse_url(ws_url(call.url)) catch { _ => return "" }
+    u.host.clone()
+}
+
+/// Отправляет запрос сценария, когда это позволят потолки.
+pub fn Runner.send(mut r: Runner, info: RunInfo, i: u64, id: u64, move call: HttpCall, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // Шаг на открытой сессии — не новый запрос.
+    if r.throttle.len() == 0 || r.iters[i].cancelled || call.refused is .Some(_) || call.kind is .Part { .. } { r.send_turn(info, i, id, move call, 0, now); return }
+    let mask = r.cap_mask(info, i, r.call_host(info, i, call))
+    if mask == 0 || r.throttle[0].take(mask, now) { r.send_turn(info, i, id, move call, 0, now); return }
+    let ticket = r.hold_back(i, mask, now)
+    if ticket is .Some(t) {
+        r.held.insert(t, HeldCall { iter: iter_ref(r.iters[i].gen, i), work: .Call { id, call: move call } })
+        return
+    }
+    call.refused = .Some(NetFault { code: .Throttled, phase: .Send, sample: "" })
+    r.send_turn(info, i, id, move call, 0, now)
+}
+
+/// Место в очереди; `None` — она полна.
+fn Runner.hold_back(mut r: Runner, i: u64, mask: u64, now: u64) -> Option<u64> {
+    match r.throttle[0].park(mask, now) {
+        .Full { cap } => {
+            r.col.caps[cap].throttled += 1
+            .None
+        }
+        .Waits { ticket, cap, depth } => {
+            r.col.caps[cap].waited += 1
+            while r.col.caps[cap].peaks.len() <= r.shard { r.col.caps[cap].peaks.push(0) }
+            r.col.caps[cap].peaks[r.shard] = std.num.max(r.col.caps[cap].peaks[r.shard], depth)
+            r.iters[i].held.push(ticket)
+            .Some(ticket)
+        }
+    }
+}
+
+/// Запрос, который ждать не может, берёт маркер в долг: следующий подождёт за двоих.
+fn Runner.throttle_debit(mut r: Runner, info: RunInfo, i: u64, host: str, now: u64) {
+    let mask = r.cap_mask(info, i, host)
+    if mask > 0 { r.throttle[0].debit(mask, now) }
+}
+
+/// Отпускает всех, чья очередь пришла.
+fn Runner.throttle_step(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for x in r.throttle[0].release(now) {
+        r.col.caps[x.cap].waits.record_ns(x.waited)
+        let .Some(h) = r.held.remove(x.ticket) else { continue }
+        let .Some(i) = r.iter_of(h.iter) else { continue }
+        r.iters[i].held.retain({ t => t != x.ticket })
+        match move h.work {
+            .Call { id, call } => r.send_turn(info, i, id, move call, x.waited, now)
+            .Resource { id, call, addr, name, ask } => r.resource_goes(i, id, move call, addr, name, ask, now)
+        }
+    }
+}
+
+/// Снимает ждущие запросы итерации; `tell` — сценарий ещё ждёт их исхода.
+fn Runner.drop_held(mut r: Runner, info: RunInfo, i: u64, tell: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for t in r.iters[i].held.clone() {
+        // Страница кончается вместе с итерацией: её ресурсы снимает [[Runner.drop_pages]].
+        if r.held.get_view(t) is .Some(x) && x.work is .Resource { .. } { continue }
+        r.throttle[0].forget(t)
+        r.iters[i].held.retain({ x => x != t })
+        let .Some(h) = r.held.remove(t) else { continue }
+        if move h.work is .Call { id, call } {
+            r.iters[i].cancelled = true
+            if tell { r.send_turn(info, i, id, move call, 0, now) } else if call.after is .Some(prev) {
+                let step = info.step_index.get_cloned(call.operation) ?? NO_STAGE
+                if r.hop_done(i, prev, step, call.aside, now) is .Some(b) && b.tracked { r.col.record_unanswered(r.iters[i].stage, b.at, step, info.scenarios[r.iters[i].scenario].id) }
+            }
+        }
+    }
+}

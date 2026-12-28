@@ -1,0 +1,87 @@
+namespace loadgen
+
+priv fn queue_of(capacity: u64, full: StoreFull) -> Stores { Stores.new([StoreSpec { name: "q", kind: .Queue, capacity, full, ttl: 0 }], 1) }
+priv fn letter(ticket: u64, move ask: StoreAsk, shard: u64 = 0) -> StoreLetter { StoreLetter { store: 0, shard, ticket, ask: move ask } }
+priv fn store_answers(mut s: Stores) -> str {
+    let out = ""
+    for x in move s.replies() { out.push("${x.shard}/${x.ticket}:${match x.got { .Value { value, .. } => value.clone(), .Empty => "-", .Done => "+", .Refused { why } => why.clone() }} ") }
+    out
+}
+priv fn balanced(s: Stores) -> bool {
+    let x = s.rows()[0]
+    x.n.put + x.n.seeded == x.n.taken + x.n.dropped + x.left
+}
+
+test "store queue: order, waiters in turn, expiry and return" {
+    let s = queue_of(10, .Oldest)
+    s.handle(letter(1, .Take { wait: 100, keep: false }, 1), 0)
+    s.handle(letter(2, .Take { wait: 50, keep: false }, 2), 0)
+    s.handle(letter(3, .Take { wait: 0, keep: false }), 0)
+    assert store_answers(mut s) == "0/3:- "
+    assert s.next_due() == .Some(50)
+    s.handle(letter(0, .Put { key: "", value: "1" }), 10)
+    assert store_answers(mut s) == "1/1:1 "
+    s.tick(60)
+    assert store_answers(mut s) == "2/2:- "
+    for v in ["2", "3"] { s.handle(letter(0, .Put { key: "", value: v.clone() }), 70) }
+    s.handle(letter(4, .Take { wait: 0, keep: false }), 70)
+    s.handle(letter(0, .Back { value: "2" }), 80)
+    s.handle(letter(5, .Take { wait: 0, keep: true }), 80)
+    s.handle(letter(6, .Size), 80)
+    s.handle(letter(7, .Take { wait: 0, keep: false }), 80)
+    assert store_answers(mut s) == "0/4:2 0/5:2 0/6:2 0/7:2 "
+    let x = s.rows()[0]
+    assert "${x.n.put} ${x.n.taken} ${x.n.returned} ${x.left} ${x.n.waited_out} ${x.n.waiting}" == "3 2 1 1 2 2"
+    assert balanced(s)
+}
+
+test "store queue: what a full one does" {
+    let old = queue_of(2, .Oldest)
+    let newest = queue_of(2, .Newest)
+    for v in ["1", "2", "3"] {
+        old.handle(letter(0, .Put { key: "", value: v.clone() }), 0)
+        newest.handle(letter(0, .Put { key: "", value: v.clone() }), 0)
+    }
+    old.handle(letter(1, .Take { wait: 0, keep: false }), 0)
+    newest.handle(letter(1, .Take { wait: 0, keep: false }), 0)
+    assert store_answers(mut old) == "0/1:2 "
+    assert store_answers(mut newest) == "0/1:1 "
+    assert balanced(old) && balanced(newest)
+    let s = queue_of(1, .Wait)
+    s.seed(0, "", "0", 0)
+    s.handle(letter(1, .Put { key: "", value: "1" }), 0)
+    s.handle(letter(2, .Put { key: "", value: "2" }), 0)
+    assert store_answers(mut s) == ""
+    s.handle(letter(3, .Take { wait: 0, keep: false }), 5)
+    assert store_answers(mut s) == "0/3:0 0/1:+ "
+    s.tick(STORE_FULL_WAIT)
+    assert store_answers(mut s) == "0/2:+ "
+    assert balanced(s)
+}
+
+test "store queue: a stopped run lets everyone go" {
+    let s = queue_of(1, .Wait)
+    s.handle(letter(1, .Take { wait: 1_000_000, keep: false }), 0)
+    s.close(5)
+    s.handle(letter(2, .Take { wait: 1_000_000, keep: false }), 6)
+    assert store_answers(mut s) == "0/1:- 0/2:- "
+}
+
+test "store map: last write, expiry, eviction, waiters and sums" {
+    let s = Stores.new([StoreSpec { name: "m", kind: .Map, capacity: 2, full: .Oldest, ttl: 100 }], 1)
+    s.handle(letter(1, .Get { key: "a", wait: 50 }, 3), 0)
+    s.handle(letter(0, .Put { key: "a", value: "1" }), 10)
+    s.handle(letter(0, .Put { key: "b", value: "2" }), 20)
+    s.handle(letter(0, .Put { key: "a", value: "3" }), 30)
+    s.handle(letter(0, .Put { key: "c", value: "4" }), 40)
+    for k in ["a", "b", "c"] { s.handle(letter(2, .Get { key: k.clone(), wait: 0 }), 50) }
+    assert store_answers(mut s) == "3/1:1 0/2:3 0/2:- 0/2:4 "
+    s.handle(letter(3, .Add { key: "n", by: 1.0 }), 135)
+    s.handle(letter(4, .Add { key: "n", by: 1.5 }), 135)
+    s.handle(letter(5, .Get { key: "a", wait: 0 }), 135)
+    s.handle(letter(6, .Delete { key: "n" }), 136)
+    s.handle(letter(7, .Get { key: "n", wait: 0 }), 137)
+    assert store_answers(mut s) == "0/3:1 0/4:2.5 0/5:- 0/6:+ 0/7:- "
+    let x = s.rows()[0]
+    assert "${x.n.hits} ${x.n.misses} ${x.n.max} ${x.n.dropped}" == "3 3 2 2"
+}

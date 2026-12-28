@@ -1,0 +1,74 @@
+/// Ответ GraphQL: код 200 бывает и у ошибки, исход лежит в теле.
+namespace loadgen
+
+/// Разных кодов ошибок GraphQL или SOAP на операцию; дальше — `graphql:other`.
+const CODED_REASONS_MAX: u64 = 16
+const GRAPHQL_CODE_CHARS: u64 = 40
+const GRAPHQL_REASON: str = "graphql:"
+
+/// Счёт ответов операции GraphQL; `partial` — `errors` вместе с данными.
+@derive(std.Json, std.Eq, std.Show, std.Default, Copy)
+pub struct GraphqlCount { pub errors: u64 = 0, pub partial: u64 = 0 }
+
+fn GraphqlCount.plus(a: GraphqlCount, b: GraphqlCount) -> GraphqlCount { GraphqlCount { errors: a.errors + b.errors, partial: a.partial + b.partial } }
+
+/// Что сказал один ответ: счёт и причина провала; "" — успех.
+pub struct GraphqlVerdict { pub count: GraphqlCount, pub reason: str }
+
+/// `mode` — `any_error`, `no_data` или `ignore`.
+pub fn StepAnswer.graphql(mut a: StepAnswer, mode: str) -> GraphqlVerdict {
+    a.parse()
+    let out = GraphqlVerdict { count: GraphqlCount {}, reason: "" }
+    if a.bad || a.doc.as_obj() is .None { out.reason = "graphql_not_json"; return out }
+    let empty = a.doc.field("data") is .None | .Some(.Null)
+    let code: Option<str> = .None
+    if a.doc.field("errors") is .Some(errors) && errors.as_list() is .Some(items) && items.len() > 0 {
+        code = .Some(graphql_code(items[0]))
+        out.count = GraphqlCount { errors: 1, partial: if empty { 0 } else { 1 } }
+    }
+    let failed = match mode { "ignore" => false, "no_data" => empty, _ => code is .Some(_) }
+    if failed { out.reason = code ?? "graphql_error" }
+    out
+}
+
+/// Причина по первой ошибке: код — только короткое имя, сообщение сервера в отчёт не идёт.
+priv fn graphql_code(first: Val) -> str {
+    let .Some(extensions) = first.field("extensions") else { return "graphql_error" }
+    let code = field_str(extensions, "code")
+    if code.is_empty() || code.len() > GRAPHQL_CODE_CHARS { return "graphql_error" }
+    for b in std.bytes.of_str(code) { if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '-') { return "graphql_error" } }
+    "$GRAPHQL_REASON$code"
+}
+
+/// Просит ли ответ текст запроса; `true` — сервер не хранит запросов вовсе.
+pub fn persisted_refusal(body: [u8]) -> Option<bool> {
+    if body.len() > PERSISTED_ANSWER_BYTES { return .None }
+    let doc = parse_val_bytes(body) catch { _ => return .None }
+    let .Some(errors) = doc.field("errors") else { return .None }
+    let .Some(items) = errors.as_list() else { return .None }
+    if items.len() == 0 { return .None }
+    let code = if items[0].field("extensions") is .Some(x) { field_str(x, "code") } else { "" }
+    let message = field_str(items[0], "message")
+    if message == "PersistedQueryNotFound" || code == "PERSISTED_QUERY_NOT_FOUND" { return .Some(false) }
+    if message == "PersistedQueryNotSupported" || code == "PERSISTED_QUERY_NOT_SUPPORTED" { return .Some(true) }
+    .None
+}
+/// Отказ короткий: длинный ответ разбирать второй раз незачем.
+const PERSISTED_ANSWER_BYTES: u64 = 65_536
+
+/// Тело без поля: `query` — остаётся его хеш в `extensions`, или наоборот.
+pub fn graphql_without(ask: Val, name: str) -> Val {
+    let out = Obj.new()
+    for key in obj_keys(ask) { if key != name { if ask.field(key) is .Some(v) { out.set(key, v.to_owned()) } } }
+    Val.object(out)
+}
+
+/// Тело запроса строкой адреса: текст — как есть, остальное — JSON.
+pub fn graphql_query(ask: Val) -> str {
+    let pairs: Vec<str> = []
+    for key in obj_keys(ask) {
+        let .Some(v) = ask.field(key) else { continue }
+        pairs.push("$key=${encode_uri_component(if v.as_str() is .Some(s) { s.to_owned() } else { v.json() })}")
+    }
+    std.text.join(pairs, "&")
+}

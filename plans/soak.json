@@ -1,0 +1,2 @@
+{"maxInFlight":1000,"timeoutMs":5000,"target":{"workers":20,"serviceMs":80,"jitterPercent":50,"seed":9},
+"phases":[{"id":"soak-3h","startsAfterSeconds":0,"durationSeconds":10800,"startRateMilli":100000,"rateMilli":100000}]}

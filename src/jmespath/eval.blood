@@ -1,0 +1,264 @@
+/// Вычисление JMESPath: чего нет — `null`. Путь по именам и номерам идёт по документу без копий.
+namespace loadgen
+
+const JMES_MAX_STEPS: u64 = 100000
+
+/// Почему выражение не вычислилось: имя функции с неверным аргументом или исчерпанный предел (`steps`).
+@derive(Eq, std.Show)
+pub struct JmesFault { pub what: str }
+
+priv struct JmesRun { steps: u64 }
+
+priv fn JmesRun.count(mut r: JmesRun, n: u64) fails { JmesFault } {
+    r.steps += n
+    if r.steps > JMES_MAX_STEPS { fail JmesFault { what: "steps" } }
+}
+
+pub fn Jmes.search(q: Jmes, doc: Val) -> Val fails { JmesFault } {
+    let run = JmesRun { steps: 0 }
+    q.at(q.root, doc, mut run)?
+}
+
+/// Истинность критерия: ложны `null`, `false`, пустые строка, список и объект; ноль истинен.
+pub fn jmes_true(v: Val) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { value } => value
+        .Num { .. } => true
+        .Str { value } => !value.is_empty()
+        .List { items } => items.len() > 0
+        .Obj { value } => value.len() > 0
+    }
+}
+
+/// Узел — часть пути: его значение лежит в документе.
+priv fn Jmes.on_path(q: Jmes, at: u64) -> bool {
+    match q.nodes[at] {
+        .Current | .Field { .. } | .Index { .. } => true
+        .Sub { left, right } => q.on_path(left) && q.on_path(right)
+        _ => false
+    }
+}
+
+priv fn Jmes.look(q: Jmes, at: u64, v: Val) -> Option<view Val> from { v } {
+    match q.nodes[at] {
+        .Current => .Some(v)
+        .Field { name } => v.field(name)
+        .Index { index } => {
+            let items = v.as_list() ?? return .None
+            let i = if index < 0 { index + items.len().to_i64() } else { index }
+            if i >= 0 && i < items.len().to_i64() { .Some(items[i.to_u64()]) } else { .None }
+        }
+        .Sub { left, right } => {
+            let inner = q.look(left, v) ?? return .None
+            q.look(right, inner)
+        }
+        _ => .None
+    }
+}
+
+priv fn Jmes.at(q: Jmes, at: u64, v: Val, mut run: JmesRun) -> Val fails { JmesFault } {
+    run.count(1)?
+    match q.nodes[at] {
+        .Current | .Field { .. } | .Index { .. } => if q.look(at, v) is .Some(x) { x.to_owned() } else { Val.Null }
+        .Literal { value } => value.clone()
+        .Slice { start, end, step } => {
+            let items = v.as_list() ?? return Val.Null
+            let len = items.len().to_i64()
+            let lo: i64 = if step > 0 { 0 } else { -1 }
+            let hi = if step > 0 { len } else { len - 1 }
+            let i = path_bound(start, len, lo, hi) ?? (if step > 0 { lo } else { hi })
+            let stop = path_bound(end, len, lo, hi) ?? (if step > 0 { hi } else { lo })
+            let out: Vec<Val> = []
+            while (step > 0 && i < stop) || (step < 0 && i > stop) {
+                run.count(1)?
+                out.push(items[i.to_u64()].clone())
+                i += step
+            }
+            Val.List { items: move out }
+        }
+        .Sub { left, .. } | .Each { left, .. } | .EachValue { left, .. } | .Filter { left, .. } | .Flatten { left } => {
+            if q.on_path(left) { return if q.look(left, v) is .Some(x) { q.then(at, x, mut run)? } else { q.then(at, Val.Null, mut run)? } }
+            let from = q.at(left, v, mut run)?
+            q.then(at, from, mut run)?
+        }
+        .Compare { op, left, right } => {
+            let a = q.at(left, v, mut run)?
+            let b = q.at(right, v, mut run)?
+            if op == .Eq { return Val.boolean(a.equal(b)) }
+            if op == .Ne { return Val.boolean(!a.equal(b)) }
+            let x = a.as_num() ?? return Val.Null
+            let y = b.as_num() ?? return Val.Null
+            Val.boolean(match op { .Lt => x < y, .Le => x <= y, .Gt => x > y, _ => x >= y })
+        }
+        .Logic { and, left, right } => {
+            let a = q.at(left, v, mut run)?
+            if jmes_true(a) != and { a } else { q.at(right, v, mut run)? }
+        }
+        .Not { of } => { let a = q.at(of, v, mut run)?; Val.boolean(!jmes_true(a)) }
+        .Pack { parts } => {
+            if v.is_absent() { return Val.Null }
+            let out: Vec<Val> = []
+            for x in parts { out.push(q.at(x, v, mut run)?) }
+            Val.List { items: move out }
+        }
+        .PackObj { keys, parts } => {
+            if v.is_absent() { return Val.Null }
+            let out = Obj.new()
+            for i in 0..parts.len() { out.set(keys[i], q.at(parts[i], v, mut run)?) }
+            Val.object(move out)
+        }
+        .Call { name, args } => q.call(name, args, v, mut run)?
+        .Ref { .. } => Val.Null
+    }
+}
+
+/// Узел с уже вычисленной левой частью.
+priv fn Jmes.then(q: Jmes, at: u64, from: Val, mut run: JmesRun) -> Val fails { JmesFault } {
+    match q.nodes[at] {
+        .Sub { right, .. } => q.at(right, from, mut run)?
+        .Each { right, .. } => {
+            let items = from.as_list() ?? return Val.Null
+            q.each(items, .None, right, mut run)?
+        }
+        .Filter { cond, right, .. } => {
+            let items = from.as_list() ?? return Val.Null
+            q.each(items, .Some(cond), right, mut run)?
+        }
+        .EachValue { right, .. } => {
+            let o = from.as_obj() ?? return Val.Null
+            q.each(o.vals.view_of(), .None, right, mut run)?
+        }
+        _ => {
+            let items = from.as_list() ?? return Val.Null
+            let out: Vec<Val> = []
+            for x in items {
+                run.count(1)?
+                if x is .List { items: inner } {
+                    run.count(inner.len())?
+                    for y in inner { out.push(y.clone()) }
+                } else { out.push(x.clone()) }
+            }
+            Val.List { items: move out }
+        }
+    }
+}
+
+priv fn Jmes.each(q: Jmes, items: [Val], cond: Option<u64>, right: u64, mut run: JmesRun) -> Val fails { JmesFault } {
+    let out: Vec<Val> = []
+    for x in items {
+        if cond is .Some(c) { let kept = q.at(c, x, mut run)?; if !jmes_true(kept) { continue } }
+        let y = q.at(right, x, mut run)?
+        if !y.is_absent() { out.push(move y) }
+    }
+    Val.List { items: move out }
+}
+
+priv fn Jmes.call(q: Jmes, name: str, args: Vec<u64>, v: Val, mut run: JmesRun) -> Val fails { JmesFault } {
+    let got: Vec<Val> = []
+    let by: u64 = 0
+    for a in args {
+        if q.nodes[a] is .Ref { of } { by = of; continue }
+        let x = q.at(a, v, mut run)?
+        if name == "not_null" { if !x.is_absent() { return x }; continue }
+        got.push(move x)
+    }
+    if name == "not_null" { return Val.Null }
+    let wrong = JmesFault { what: name.clone() }
+    let a = got[0]
+    match name {
+        "length" => match a {
+            .Str { value } => Val.num(char_count(value).to_f64())
+            .List { items } => Val.num(items.len().to_f64())
+            .Obj { value } => Val.num(value.len().to_f64())
+            _ => fail wrong
+        }
+        "type" => Val.str(match a { .Str { .. } => "string", .Num { .. } => "number", .Bool { .. } => "boolean", .List { .. } => "array", .Obj { .. } => "object", _ => "null" })
+        "to_string" => if a is .Str { .. } { a.clone() } else { Val.str(a.json()) }
+        "to_array" => if a is .List { .. } { a.clone() } else { Val.List { items: [a.clone()] } }
+        "to_number" => match a {
+            .Num { .. } => a.clone()
+            .Str { value } => { let n = parse_val(value) catch { _ => return Val.Null }; if n is .Num { .. } { n } else { Val.Null } }
+            _ => Val.Null
+        }
+        "abs" | "ceil" | "floor" => {
+            let n = a.as_num() ?? fail wrong
+            Val.num(match name { "abs" => if n < 0.0 { 0.0 - n } else { n }, "ceil" => 0.0 - std.f64.floor(0.0 - n), _ => std.f64.floor(n) })
+        }
+        "keys" => if a is .Obj { value: o } { Val.List { items: [Val.str(k) for k in o.keys] } } else { fail wrong }
+        "values" => if a is .Obj { value: o } { Val.List { items: [x.clone() for x in o.vals] } } else { fail wrong }
+        "merge" => {
+            let out = Obj.new()
+            for one in got {
+                let .Obj { value: o } = one else { fail wrong }
+                run.count(o.len())?
+                for i in 0..o.len() { out.set(o.keys[i], o.vals[i].clone()) }
+            }
+            Val.object(move out)
+        }
+        "starts_with" | "ends_with" => {
+            let s = a.as_str() ?? fail wrong
+            let part = got[1].as_str() ?? fail wrong
+            Val.boolean(if name == "starts_with" { s.starts_with(part) } else { s.ends_with(part) })
+        }
+        "contains" => match a {
+            .Str { value } => Val.boolean(if got[1] is .Str { value: part } { value.contains(part) } else { false })
+            .List { items } => {
+                run.count(items.len())?
+                Val.boolean(items.any({ x => x.equal(got[1]) }))
+            }
+            _ => fail wrong
+        }
+        "join" => {
+            let glue = a.as_str() ?? fail wrong
+            let items = got[1].as_list() ?? fail wrong
+            let parts: Vec<str> = []
+            for x in items { parts.push((x.as_str() ?? fail wrong).to_owned()) }
+            Val.str(std.text.join(parts, glue))
+        }
+        "reverse" => match a {
+            .Str { value } => {
+                let out: Vec<u32> = []
+                for c in value.chars() { let scalar: u32 = c; out.push(scalar) }
+                let text = ""
+                while out.try_pop() is .Some(c) { text.push_scalar(c) }
+                Val.str(text)
+            }
+            .List { items } => Val.List { items: [items[items.len() - 1 - i].clone() for i in 0..items.len()] }
+            _ => fail wrong
+        }
+        "sum" | "avg" => {
+            let items = a.as_list() ?? fail wrong
+            let sum = 0.0
+            for x in items { sum += x.as_num() ?? fail wrong }
+            if name == "sum" { Val.num(sum) } else if items.len() == 0 { Val.Null } else { Val.num(sum / items.len().to_f64()) }
+        }
+        "map" => {
+            let items = a.as_list() ?? fail wrong
+            let out: Vec<Val> = []
+            for x in items { out.push(q.at(by, x, mut run)?) }
+            Val.List { items: move out }
+        }
+        _ => {
+            // max, min, sort и те же с ключом: ключи — все числа или все строки.
+            let items = a.as_list() ?? fail wrong
+            let keyed = name.ends_with("_by")
+            let keys: Vec<Val> = []
+            for x in items { keys.push(if keyed { q.at(by, x, mut run)? } else { x.clone() }) }
+            let numbers = keys.all({ k => k is .Num { .. } })
+            if !numbers && !keys.all({ k => k is .Str { .. } }) { fail wrong }
+            let order: Vec<u64> = [i for i in 0..items.len()]
+            if name.starts_with("sort") {
+                order.sort_by(|x, y| jmes_order(keys[x], keys[y]))
+                return Val.List { items: [items[i].clone() for i in order] }
+            }
+            if items.len() == 0 { return Val.Null }
+            let best: u64 = 0
+            for i in 1..items.len() { let c = jmes_order(keys[i], keys[best]); if c == (if name.starts_with("max") { Ordering.Greater } else { Ordering.Less }) { best = i } }
+            items[best].clone()
+        }
+    }
+}
+
+/// Порядок двух чисел или двух строк (по байтам UTF-8).
+priv fn jmes_order(a: Val, b: Val) -> Ordering { if a is .Num { value } { value.cmp(b.as_num() ?? 0.0) } else { (a.as_str() ?? "").cmp(b.as_str() ?? "") } }

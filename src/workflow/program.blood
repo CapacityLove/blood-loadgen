@@ -1,0 +1,1134 @@
+/// План, скомпилированный при загрузке: шаблоны запросов, шаги, узлы, генераторы входов. Дальше только читается:
+/// один `Engine` обслуживает все итерации.
+namespace loadgen
+
+pub struct Engine {
+    pub options: EngineOptions,
+    pub run_header: str,
+    /// Зерно случайности: пауз, веток, строк; не для uuid и ключей.
+    pub seed: str,
+    pub targets: Map<str, TargetOrigin>,
+    /// Цели с несколькими адресами; в `targets` — первый.
+    pub balanced: Vec<BalancedTarget> = [],
+    /// Цели протоколов не по HTTP; их `targets` — тот же адрес.
+    pub endpoints: Vec<WireEndpoint> = [],
+    /// Источники целей и `allowHosts`: сюда можно слать запросы по адресу из ответа.
+    pub origins: Vec<Origin>,
+    pub logins: Vec<OauthSpec> = [],
+    pub stores: Vec<StoreSpec> = [],
+    pub deliveries: Vec<DeliverySpec> = [],
+    save_files: Vec<CaptureSpec> = [],
+    /// Выходы setup, которыми засеяны хранилища; пусто — посева из setup нет.
+    store_seeds: Vec<(str, str)> = [],
+    pub allow_hosts: Vec<AllowedHost>,
+    /// TLS целей с адресом каждой.
+    pub target_tls: Vec<TargetTls>,
+    /// Адреса целей.
+    pub sites: Vec<(str, u16)>,
+    pub versions: Vec<TargetVersion>,
+    pub pools: Vec<TargetPool>,
+    pub data: view DataTables,
+    /// Таблицы учётных записей: их строки тоже в `data`.
+    pub secret_tables: Vec<SecretTable> = [],
+    /// Таблицы с сертификатами клиентов: номера у пар сквозные, по порядку таблиц и строк.
+    pub certificates: Vec<str> = [],
+    pub detours: DetourBook = DetourBook {},
+    pub ops: Vec<OpTemplate>,
+    /// Файлы плана для частей формы: номер — порядок в плане, он же в [[body_files]].
+    pub files: Map<str, FormFile>,
+    pub packs: Vec<(u64, BodyPack)>,
+    /// Непустые значения секретов плана: таких значений не видит `$request.header.*`.
+    pub secret_values: Vec<str>,
+    /// Выходы setup, шаг → имя → значение: общие для всех итераций.
+    pub setup_outputs: Obj,
+    /// Маскировка прогона: секреты и имена `redact` плана.
+    pub redactor: Redactor,
+    /// Схемы protobuf плана, на которые ссылаются шаги HTTP.
+    pub protobufs: Map<str, ProtobufSchema> = Map.new(),
+    /// Схемы ответов плана: номер — в [[ShapeCase]].
+    pub schemas: Vec<AnswerSchema> = [],
+    /// Есть шаг с `capture`.
+    pub captures: bool = false,
+    /// Неудобные строки, см. [[naughty_strings]].
+    pub naughty: Vec<str> = [],
+    /// Имена шагов с сообщениями `log`: номер — в [[StepMessage]].
+    pub messages: Vec<str> = [],
+    /// Принуждённые ветки: программа → проходы.
+    pub forced: Map<str, Vec<Vec<ForcedChoice>>> = Map.new(),
+    priv programs: Vec<Program>,
+    priv scenarios: Map<str, u64>,
+    /// Подготовка и прощание пользователя: `роль сценарий` → программа.
+    priv sides: Map<str, u64> = Map.new(),
+    /// Подготовки и уборки; единственная — с пустым id.
+    pub setups: Vec<RoleSlot> = [],
+    pub teardowns: Vec<RoleSlot> = [],
+}
+
+pub struct RoleSlot {
+    pub id: str,
+    /// Номер программы в `Engine.programs`.
+    at: u64,
+    pub serves: Vec<str>,
+    pub required: bool,
+    pub limit: u64,
+    /// Номера подготовок, которых она ждёт.
+    pub after: Vec<u64> = [],
+}
+
+/// Под этим ключом в `Engine.setup_outputs` лежат исходы подготовок из списка: id → слово сводки. `$` в имени шага нет.
+const SETUP_MARKS: str = "$$setups"
+
+/// Имя шага подготовки среди выходов всех подготовок.
+pub fn setup_key(workflow: str, step: str) -> str { if workflow.is_empty() { step.clone() } else { "$workflow/$step" } }
+
+pub struct FormFile { pub at: u64, pub size: u64, pub filename: str, pub content_type: str }
+
+/// Байты файлов плана по их номерам; пусто, если ни одна операция файла не отправляет.
+pub fn body_files(e: Engine, plan: Val) -> Vec<Vec<u8>> fails { BadPlan } {
+    let out = plan_files(e, plan)?
+    let made = for op in e.ops { if op.made_body() > 0 { break true } } else { false }
+    if e.packs.len() == 0 && !made { return out }
+    while out.len() < e.files.len() { out.push([]) }
+    let packer = BodyPacker.new()
+    for x in e.packs {
+        let op = e.ops[x.0]
+        let body = match op.body_kind {
+            "json" => NetBody.text(op.body_text ?? "")
+            "text" => NetBody.text(op.body.js_string())
+            _ => { let b = NetBody {}; if e.files.get_view_str(field_str(op.body, "file")) is .Some(f) { b.push_file(f.at, f.size) }; b }
+        }
+        out.push(packer.pack(body.flat(out), x.1, 6))
+    }
+    if made { out.push(made_block()) }
+    out
+}
+
+/// Номер блока порождённых тел среди файлов прогона: он последний.
+pub fn Engine.made_at(e: Engine) -> u64 { e.files.len() + e.packs.len() }
+/// Байтов в порождённом теле; 0 — тело своё.
+pub fn OpTemplate.made_body(op: OpTemplate) -> u64 { if op.body_kind == "binary" && op.body.field("generated") is .Some(n) && n.as_num() is .Some(x) { x.to_u64() } else { 0 } }
+
+/// Тела, которые у всех запросов одинаковы, сжимаются один раз: операция и чем сжать.
+priv fn Engine.list_packs(mut e: Engine) {
+    let found: Vec<(u64, BodyPack)> = []
+    for p in e.programs { p.each_request() { r => if r.http.pack != .Plain && r.fixed_body(e.ops[r.op]) && !found.contains((r.op, r.http.pack)) { found.push((r.op, r.http.pack)) } } }
+    e.packs = move found
+}
+
+fn StepRequest.fixed_body(r: StepRequest, op: OpTemplate) -> bool {
+    if r.replacements.len() > 0 || op.body_secrets.len() > 0 || r.protobuf is .Some(_) { return false }
+    op.body_kind == "json" || op.body_kind == "text" || op.body_kind == "binary" && op.body.field("file") is .Some(_)
+}
+
+pub fn Engine.packed(e: Engine, r: StepRequest) -> Option<u64> {
+    if r.http.pack == .Plain || !r.fixed_body(e.ops[r.op]) { return .None }
+    for i in 0..e.packs.len() { if e.packs[i].0 == r.op && e.packs[i].1 == r.http.pack { return .Some(e.files.len() + i) } }
+    .None
+}
+
+priv fn plan_files(e: Engine, plan: Val) -> Vec<Vec<u8>> fails { BadPlan } {
+    if !(for op in e.ops { if op.sends_file() { break true } } else { false }) { return [] }
+    let .Some(all) = plan.field("files") else { return [] }
+    let .Some(files) = all.as_obj() else { return [] }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..files.len() {
+        let text = field_str(files.vals[i], "content")
+        out.push(std.enc.base64_decode_vec(text, .Standard) catch { _ => fail BadPlan { detail: "plan: file ${quoted(files.keys[i])}: malformed base64" } })
+        if out[i].len() != base64_size(text) { fail BadPlan { detail: "plan: file ${quoted(files.keys[i])}: malformed base64" } }
+        let sum = field_str(files.vals[i], "sha256")
+        if !sum.is_empty() && sum != std.enc.hex_32(std.crypto.sha256(out[i])) { fail BadPlan { detail: "plan: file ${quoted(files.keys[i])}: sha256 does not match its content" } }
+    }
+    out
+}
+
+fn OpTemplate.sends_file(op: OpTemplate) -> bool {
+    if op.body_kind == "binary" { return op.body.field("file") is .Some(_) }
+    if op.body_kind != "multipart" { return false }
+    let .Some(parts) = op.body.as_list() else { return false }
+    for x in parts { if x.field("file") is .Some(_) { return true } }
+    false
+}
+
+pub struct TargetOrigin { pub base: str, pub site: Site }
+
+/// То, что все запросы операции отправляют одинаково.
+pub struct OpTemplate {
+    pub id: str,
+    pub deployment_id: str,
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub baggage: str,
+    pub body_kind: str,
+    pub body: Val,
+    /// Готовый текст тела json: замен и секретов нет.
+    pub body_text: Option<str>,
+    /// Указатель в теле и значение секрета; `Undefined` — секрета нет.
+    pub body_secrets: Vec<(str, Val)>,
+    pub credential_headers: Vec<str>,
+    pub reads_body: bool,
+    pub expected: Vec<u64>,
+    /// Строки учёта проверок всех шагов операции.
+    pub check_names: Vec<CheckName> = [],
+    pub refusals: Vec<Refusal>,
+    pub max_response_bytes: u64,
+    /// Правило ошибок GraphQL или пусто.
+    pub graphql: str = "",
+    pub persisted: bool = false,
+    pub soap: Option<SoapRule> = .None,
+    pub cloud: Option<CloudRule> = .None,
+    /// Ключ объекта S3 — всё после бакета: косая черта в нём не граница пути.
+    pub object_key: bool = false,
+}
+
+/// Бизнес-операция одного сценария. У простой программы один workflow, его узлы — шаги по порядку.
+pub struct Program {
+    pub id: str,
+    pub deployment_id: str,
+    pub default_phase: str,
+    pub structured: bool,
+    /// Шаги можно миновать или пережить их провал: запрос без нужного выхода не уходит.
+    pub guarded: bool,
+    pub secret_inputs: bool,
+    pub limits: Limits,
+    pub entry: u64,
+    pub wfs: Vec<FlowWorkflow>,
+    /// Ответ шага видят и следующие шаги, и вызвавший workflow: признаки одни на всю программу.
+    pub reads_body: bool,
+    pub reads_request: bool,
+    pub reads_headers: bool,
+    pub reads_length: bool,
+    /// Хеши тела, которые читают выражения вне шагов.
+    pub sums: u8 = 0,
+    /// Кеш браузера; `reads_answers` — тела ответов читает хоть один шаг: их надо хранить.
+    pub cache: CacheMode = CacheMode.Off,
+    pub browser: Option<BrowserRules> = .None,
+    pub reads_answers: bool = false,
+    /// Есть шаги с адресом из ответа: у выходов помнится, откуда они.
+    pub follows: bool,
+    pub links: bool = false,
+    /// Предел выполнений шага по leaf id.
+    pub leaf_limits: Map<str, u64>,
+    pub ws_specs: Vec<WsSpec>,
+    pub grpc_specs: Vec<GrpcStreamSpec> = [],
+    pub mcp_specs: Vec<McpSpec> = [],
+    pub stream_specs: Vec<StreamSpec>,
+    pub voice_specs: Vec<VoiceSpec>,
+    pub wire_specs: Vec<WireSpec> = [],
+    pub gathers: Vec<GatherPoint> = [],
+    /// Шагов с запросом, считая `wire_specs`.
+    pub requests: u64 = 0,
+    /// Клипы звонков программы, по имени без повторов.
+    pub clips: Vec<VoiceClip>,
+    pub secrets: SecretSlots = SecretSlots {},
+    /// Ноль или одно описание памяти пользователя.
+    pub user: Vec<UserPlan> = [],
+    /// Имена банок cookie кроме обычной и cookie, с которыми итерация начинается.
+    pub banks: Vec<str> = [],
+    pub initial: Vec<CookieSet> = [],
+    pub output_max: u64 = OUTPUT_MAX_BYTES,
+    pub outputs_max: u64 = OUTPUTS_MAX_BYTES,
+    /// Пределы выходов свои: сводке нужен самый большой.
+    pub sizes: bool = false,
+    /// Таблицы, расход которых считается.
+    pub rows: Vec<RowUse> = [],
+    /// Неравномерные таблицы: вход, строк и доля десяти самых частых.
+    pub skewed: Vec<(str, u64, f64)> = [],
+    pub naughty: bool = false,
+    /// Кем итерация назовётся в заголовке PROXY; ноль или одна запись.
+    pub proxy: Vec<ProxyPlan> = [],
+    /// Вход со строкой таблицы секретов, чьим сертификатом назовётся итерация, и сколько сертификатов до этой таблицы; ноль или одна запись.
+    pub certificate: Vec<(u64, u64)> = [],
+    /// Прокси, которые итерация собирает из своей строки данных.
+    pub detours: Vec<DetourPlan> = [],
+    /// Итераций до конца счётчика с `onMax: stop`.
+    pub quota: Option<u64> = .None,
+    /// Выражения читают ступень или время прогона.
+    pub reads_moment: bool = false,
+}
+
+/// Адрес для заголовка PROXY: один на всех или вход запускаемого workflow.
+pub struct ProxyPlan { pub version: u64, pub from: ProxyFrom }
+pub enum ProxyFrom { Fixed { ip: std.sys.IpAddr }, Input { slot: u64 } }
+
+/// Workflow или вложенный блок. У блока входы, слоты и счётчики заходов — владельца `root`.
+pub struct FlowWorkflow {
+    pub id: str,
+    pub root: u64,
+    pub block: bool,
+    /// Счётчики заходов всех узлов владельца вместе с узлами его блоков.
+    pub visit_size: u64,
+    pub input_names: Vec<str>,
+    pub out_size: u64,
+    /// Генератор слота; `None` — вход приходит только аргументом.
+    pub inputs: Vec<Option<InputGen>>,
+    pub schema: Val,
+    pub patterns: SchemaPatterns,
+    /// Входам нужны выходы шагов: при вызове они не создаются и не проверяются.
+    pub deferred: Vec<bool>,
+    /// Слоты со строкой на каждый шаг.
+    pub step_inputs: Vec<u64> = [],
+    pub nodes: Vec<FlowNode>,
+    pub outputs: Vec<(str, Expr)>,
+    pub controlled: bool,
+    /// Шаги идут по одному в случайном порядке.
+    pub shuffled: bool = false,
+    /// Выходы вызванных отсюда workflow: номер workflow, имя и слот.
+    pub called: Vec<(u64, str, u64)>,
+}
+
+pub enum GenKind {
+    Iteration
+    /// Только в закрытой модели: номер пользователя и номер его итерации, оба с нуля.
+    User
+    UserIteration
+    Uuid
+    Random { min: f64, max: f64, pad: Option<u64>, spread: Spread }
+    Date { from: f64, to: f64, format: str }
+    /// `None` — секрета нет среди секретов прогона.
+    Secret { value: Option<str> }
+    Row { data: str, sequential: bool }
+    /// Строка без повтора, на пользователя, на шаг или сразу несколько.
+    Rows { plan: RowPlan }
+    Counter { plan: CounterPlan }
+    Decimal { plan: DecimalPlan }
+    Chars { plan: StringPlan }
+    Bytes { size: u64, encoding: str }
+    Choice { plan: ChoicePlan }
+    Totp { plan: TotpPlan }
+    /// Пара RFC 7636 и одноразовые `state` и `nonce` входа с кодом.
+    Pkce
+    Fake { plan: FakePlan }
+    Setup { step: str, name: str, pick: bool }
+    Pick { from: Expr, skew: Option<Skew> }
+    Store { plan: StoreInput }
+    /// Номера неудобных строк; `turns` — по очереди, иначе случайно.
+    Naughty { of: Vec<u64>, turns: bool }
+    Join { parts: Vec<Expr> }
+    Unavailable
+}
+
+/// Чем кончился узел: `$steps.<id>.outcome`.
+@derive(Copy, Eq)
+pub enum StepFate { NotRun, Ok, Failed, Refused, Skipped }
+
+pub fn StepFate.name(x: StepFate) -> str {
+    match x { .NotRun => "not_run", .Ok => "ok", .Failed => "failed", .Refused => "refused", .Skipped => "skipped" }
+}
+
+/// Генератор входа; `schema` — схема объекта с одним этим входом, `None` — проверять нечего.
+pub struct InputGen { pub kind: GenKind, pub schema: Option<Val> }
+
+@derive(Copy, Eq)
+pub enum NodeKind { Request, Call, Wait, Block { wf: u64 }, Choose, Background { wf: u64, every: u64, after: u64, max_times: u64 }, StopBackground { visit_at: u64 }, Set, Gather { point: u64 }, Unknown }
+
+/// Ветка choose; `wf` — её список шагов.
+pub struct FlowBranch { pub name: str, pub weight: u64, pub wf: u64 }
+
+/// Блоки внутри узла: свой список или ветки.
+pub fn FlowNode.lists(n: FlowNode) -> Vec<u64> {
+    match n.kind { .Block { wf } => [wf], .Background { wf, .. } => [wf], .Choose => [b.wf for b in n.branches], _ => [] }
+}
+
+pub struct FlowNode {
+    pub id: str,
+    /// Счётчик заходов узла у владельца.
+    pub visit_at: u64,
+    pub kind: NodeKind,
+    pub request: Option<StepRequest>,
+    pub branches: Vec<FlowBranch>,
+    /// Ветки по очереди, а не случайно.
+    pub rotate: bool,
+    /// По очереди и подряд: все места первой ветки, затем второй.
+    pub cycle: bool = false,
+    pub by_user: bool = false,
+    pub limit: Option<NodeLimit> = .None,
+    pub every: Option<NodeEvery> = .None,
+    pub callee: u64,
+    pub args: Vec<(str, Expr)>,
+    pub outputs: Vec<(str, Expr)>,
+    pub seconds: f64,
+    pub pause: Option<PauseSpec>,
+    pub criteria: Vec<FlowCriterion>,
+    /// Тексты условий `criteria` для отчёта.
+    pub criteria_text: Vec<str> = [],
+    /// Без них узел пропускается; `when_each` — и каждый шаг внутри блока.
+    pub when: Vec<FlowCriterion>,
+    pub when_each: bool,
+    pub on_error: OnError,
+    pub affects_outcome: bool,
+    /// Повторов блока после первой попытки; 0 — без них.
+    pub retry_times: u64,
+    pub retry_delay: u64,
+    pub retry_reset: bool,
+    /// Только после этих причин; пусто — после любой.
+    pub retry_on: Vec<str>,
+    pub group: str = "",
+    /// Исход группы: провалена, если верность условий равна `verdict_fails`.
+    pub verdict: Vec<FlowCriterion> = [],
+    pub verdict_fails: bool = false,
+    /// Доля провалов шага-заглушки.
+    pub simulate: Option<f64> = .None,
+    pub foreach: Option<Foreach>,
+    pub repeat: Option<Repeat>,
+    pub before_seconds: f64,
+    pub after_seconds: f64,
+    /// Блок вне цикла длится не меньше.
+    pub pace_min_ms: u64 = 0,
+    pub pace_max_ms: u64 = 0,
+    pub max_visits: u64,
+    pub on_success: Vec<FlowAct>,
+    pub on_failure: Vec<FlowAct>,
+    pub dependencies: Vec<u64>,
+    /// Слоты выходов узла: новый заход их сбрасывает.
+    pub slots: Vec<(str, u64)>,
+    pub effects: Vec<StepEffect> = [],
+    /// Входы из хранилищ: до условия и цикла узла, до его действий, до самого шага.
+    asks_first: Vec<u64> = [], asks_acts: Vec<u64> = [], asks: Vec<u64> = [],
+    /// Свои значения: имя, слот, выражение — после выходов узла, по порядку.
+    pub sets: Vec<(str, u64, Expr)> = [],
+}
+
+/// Провал, который не взяло ни одно действие; `Leave` — выйти из ближайшего блока по его счётчику заходов.
+@derive(Copy, Eq)
+pub enum OnError { End, Continue, Leave { visit_at: u64 }, EndUser }
+
+/// `goes_on` — проваленный элемент даёт `null` и не кончает цикл.
+pub struct Foreach {
+    pub from: Expr, pub input: u64, pub max_items: u64,
+    pub index: Option<u64>, pub concurrency: u64, pub offset: u64, pub end: Option<u64>, pub goes_on: bool,
+}
+
+pub enum RepeatKind {
+    /// Число проходов: готовое или выражением.
+    Times { times: u64, from: Option<Expr> }
+    /// `after` — условие конца после прохода, иначе условие прохода перед ним.
+    While { condition: Vec<FlowCriterion>, after: bool, fail_on_limit: bool }
+    /// `cut` — срок действует и перед каждым шагом внутри прохода.
+    During { cut: bool }
+}
+
+/// Цикл узла; проходы идут друг за другом.
+pub struct Repeat {
+    pub kind: RepeatKind,
+    pub max_items: u64,
+    /// Срок цикла, 0 — нет.
+    pub lasts: u64,
+    /// Слот входа с номером прохода.
+    pub index: Option<u64>,
+    /// Промежуток между началами проходов; 0 — без него.
+    pub pace_min_ms: u64,
+    pub pace_max_ms: u64,
+    pub collect: Vec<Collect>,
+}
+/// Выход внутреннего шага, который цикл собирает в список: имя, откуда и куда.
+pub struct Collect { pub name: str, pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq)
+pub enum ActKind { End, Goto, Retry, Break, Continue, Stop, Unknown }
+/// `Loop` — охватывающий цикл по его счётчику заходов.
+@derive(Copy, Eq)
+pub enum ActTarget { Same, Step { node: u64 }, Workflow { wf: u64 }, Loop { visit_at: u64 }, Unknown }
+
+pub struct FlowAct {
+    pub kind: ActKind,
+    pub name: str,
+    pub target: ActTarget,
+    pub args: Vec<(str, Expr)>,
+    pub criteria: Vec<FlowCriterion>,
+    pub retry_limit: u64,
+    pub retry_after_seconds: f64,
+    /// Только у `Stop`.
+    pub stop: Option<FlowStop>,
+}
+pub struct FlowStop { pub mode: StopMode, pub after: u64, pub inconclusive: bool, pub reason: Expr }
+
+pub enum FlowCriterion {
+    Simple { left: Expr, op: str, right: Val }
+    /// Условие JSONPath без вставок разобрано заранее; `None` — неверное, никогда не выполняется.
+    Path { ctx: Expr, query: Option<JsonPath> }
+    Jmes { ctx: Expr, query: Jmes }
+    PathTemplate { ctx: Expr, parts: Vec<ExprPart>, tail: str }
+    /// Дерево условия по номерам; `None` — условие неверно.
+    Tree { nodes: Vec<CondNode>, root: Option<u64> }
+}
+
+pub enum CondNode {
+    Literal { value: Val }
+    Value { of: Expr }
+    Not { of: u64 }
+    Logic { and: bool, left: u64, right: u64 }
+    Compare { op: str, left: u64, right: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum ParamPlace { Path, Query, QueryString, Header, Cookie, Unknown }
+/// `reserved` — заголовок занят трассировкой: значение вычисляется, но не уходит.
+pub struct StepParam { pub place: ParamPlace, pub name: str, pub value: Expr, pub reserved: bool, pub query: QueryStyle }
+/// `text` — условие, как его написали.
+pub struct StepCriterion { pub text: str, pub left: Expr, pub op: str, pub right: Val }
+
+/// Голос шага: номер спецификации и значения, которые берутся из ответа и выходов.
+pub struct StepVoice { pub spec: u64, pub token: VoiceText, pub url: VoiceText, pub signaling: VoiceText, pub ice_get: VoiceText }
+
+/// Текст со вставками: куски `(до вставки, значение)` и хвост.
+pub struct VoiceText { pub parts: Vec<(str, Expr)>, pub tail: str }
+
+/// Шаг-запрос.
+/// Замена в теле; `when_empty` — `remove` только для пустого значения.
+pub struct StepReplacement { pub target: str, pub value: Expr, pub mode: ReplaceMode = ReplaceMode.Replace, pub when_empty: bool = false }
+@derive(Copy, Eq)
+pub enum ReplaceMode { Replace, Add, Remove }
+
+pub struct StepRequest {
+    /// Значения зависят от времени: на повторе считаются заново.
+    pub fresh: bool = false,
+    /// Входы с одноразовым кодом: новые на каждую попытку.
+    pub codes: Vec<u64> = [],
+    /// stepId плана.
+    pub id: str,
+    /// Имя шага в учёте и пределах: у структурной программы — leaf id.
+    pub name: str,
+    pub op: u64,
+    pub operation: str,
+    pub params: Vec<StepParam>,
+    /// Адрес из ответа; путь операции тогда — только имя.
+    pub url: Option<Expr>,
+    /// Запрос формы или ссылки со страницы.
+    pub form: Option<StepForm> = .None,
+    pub follow: Option<StepFollow> = .None,
+    /// Загрузить и то, что назвала страница.
+    pub resources: Option<StepResources> = .None,
+    pub cache: StepCache = StepCache.Use,
+    pub trace: Option<RequestTrace> = .None,
+    pub parts: Vec<StepPart>,
+    pub replacements: Vec<StepReplacement>,
+    pub criteria: Vec<StepCriterion>,
+    pub outputs: Vec<StepOutput>,
+    pub checks: Vec<StepCheck> = [],
+    /// Какие хеши ответа нужны шагу ([[BodySums]]).
+    pub sums: u8 = 0,
+    pub reads_body: bool,
+    /// Своего срока нет — 0.
+    pub timeout: u64,
+    pub http: StepHttp,
+    pub cookies: CookieRules,
+    pub max_executions: u64,
+    pub websocket: Option<u64>,
+    pub stream: Option<u64>,
+    pub voice: Option<StepVoice>,
+    pub wire: Option<u64> = .None,
+    pub stream_hold: u64,
+    /// Ссылки уровня итерации, которые сессия или поток получает готовыми значениями.
+    pub refs: Vec<(str, Expr)>,
+    pub seats: Vec<u64>,
+    pub client: Option<Client>,
+    pub measure: str,
+    pub server_timing: bool = false,
+    /// Паузы до и после, если они не равномерные.
+    pub before: Option<PauseSpec>,
+    pub after: Option<PauseSpec>,
+    pub auth: Auth,
+    pub sign: Option<SignSpec> = .None,
+    pub capture: Option<FailureCapture> = .None,
+    pub error_text: Option<ErrorTextSpec> = .None,
+    pub protobuf: Option<PlanProtobuf> = .None,
+    pub grpc: Option<GrpcSpec> = .None,
+    /// Потоковый метод: номер в `grpc_specs`.
+    pub grpc_stream: Option<u64> = .None,
+    /// Что раскодировать в ответе до проверок.
+    pub decode: Vec<DecodeRule> = [],
+    /// Шаг MCP: номер в `mcp_specs`.
+    pub mcp: Option<u64> = .None,
+    /// Имя открытой сессии, с которой шаг работает или которую закрывает.
+    pub joins: Option<str> = .None,
+    pub message: Option<StepMessage> = .None,
+    pub labels: Vec<NamedExpr> = [],
+    pub records: Vec<StepRecord> = [],
+    pub metadata: Vec<NamedExpr> = [],
+    pub effects: Vec<StepEffect> = [],
+}
+
+/// Выходы setup, объявленные в плане: шаг и имена.
+pub struct SetupNames { pub by_step: Map<str, Vec<str>> }
+
+priv fn Engine.program_at(e: Engine, at: Option<u64>) -> Option<view Program> {
+    if at is .Some(i) { return .Some(e.programs[i]) }
+    .None
+}
+pub fn Engine.scenario(e: Engine, id: str) -> Option<view Program> { e.program_at(e.scenarios.lookup_str(id)) }
+/// Проходов отладки у сценария; 0 — ветки не принуждали.
+pub fn Engine.forced_count(e: Engine, id: str) -> u64 { if e.scenario(id) is .Some(p) && e.forced.get_view_str(p.id) is .Some(x) { x.len() } else { 0 } }
+/// `role` — [[USER_SETUP]] или [[USER_TEARDOWN]].
+pub fn Engine.side(e: Engine, role: str, id: str) -> Option<view Program> { e.program_at(e.sides.lookup_str("$role $id")) }
+pub fn Engine.setup(e: Engine) -> Option<view Program> { if e.setups.len() > 0 { .Some(e.programs[e.setups[0].at]) } else { .None } }
+pub fn Engine.teardown(e: Engine) -> Option<view Program> { if e.teardowns.len() > 0 { .Some(e.programs[e.teardowns[0].at]) } else { .None } }
+pub fn Engine.setup_at(e: Engine, k: u64) -> view Program { e.programs[e.setups[k].at] }
+pub fn Engine.teardown_at(e: Engine, k: u64) -> view Program { e.programs[e.teardowns[k].at] }
+/// Выходы и исход одной подготовки — к выходам остальных.
+pub fn Engine.keep_setup(mut e: Engine, id: str, outcome: str, outputs: Obj) {
+    for i in 0..outputs.len() { e.setup_outputs.set(setup_key(id, outputs.keys[i]), outputs.vals[i].clone()) }
+    if id.is_empty() { return }
+    let marks = if e.setup_outputs.get(SETUP_MARKS) is .Some(.Obj { value }) { value.clone() } else { Obj.new() }
+    marks.set(id, Val.str(outcome))
+    e.setup_outputs.set(SETUP_MARKS, Val.object(move marks))
+}
+/// Исход подготовки словом сводки; "" — о ней ничего не известно.
+pub fn Engine.setup_mark(e: Engine, id: str) -> str { if e.setup_outputs.get(SETUP_MARKS) is .Some(m) { field_str(m, id) } else { "" } }
+
+/// Подготовки, чьи выходы читает программа `at`.
+priv fn Engine.setups_read_by(e: Engine, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in e.programs[at].wfs { for g in w.inputs {
+        if g is .Some(gen) && gen.kind is .Setup { step, .. } { for k in 0..e.setups.len() { if !out.contains(k) && step.starts_with("${e.setups[k].id}/") { out.push(k) } } }
+    } }
+    out
+}
+
+/// Сценарии без своей подготовки: `for` её строки, а без него — читающие её выходы.
+pub fn Engine.dropped_workflows(e: Engine) -> Vec<DroppedWorkflow> {
+    let out: Vec<DroppedWorkflow> = []
+    for name in sorted_names(e.scenarios) {
+        let .Some(at) = e.scenarios.lookup_str(name) else { continue }
+        let reads = e.setups_read_by(at)
+        for k in 0..e.setups.len() {
+            let s = e.setups[k]
+            let mark = e.setup_mark(s.id)
+            if mark.is_empty() || mark == "ok" || !(if s.serves.len() > 0 { s.serves.contains(name) } else { reads.contains(k) }) { continue }
+            out.push(DroppedWorkflow { workflow: name.clone(), reason: "setup ${s.id}: $mark" })
+            break
+        }
+    }
+    out
+}
+pub fn Engine.set_setup_outputs(mut e: Engine, move outputs: Obj) { e.setup_outputs = move outputs }
+/// Долгая сессия запроса.
+pub fn StepRequest.session(r: StepRequest) -> Option<SessionSpec> {
+    if r.stream is .Some(at) { return .Some(.Stream { at }) }
+    if r.websocket is .Some(at) { return .Some(.Socket { at }) }
+    if r.grpc_stream is .Some(at) { return .Some(.Grpc { at }) }
+    if r.mcp is .Some(at) { return .Some(.Mcp { at }) }
+    .None
+}
+pub fn Program.ws_spec(p: Program, i: u64) -> view WsSpec { p.ws_specs[i] }
+pub fn Program.grpc_spec(p: Program, i: u64) -> view GrpcStreamSpec { p.grpc_specs[i] }
+/// Темы Kafka, в которые шаги точки `at` пишут или, при `read`, из которых ждут.
+pub fn Engine.kafka_topics(e: Engine, at: u64, read: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in e.programs { for s in p.wire_specs { if s.endpoint == at && (s.what is .Kafka { spec }) && spec.read == read && !out.contains(spec.topic) { out.push(spec.topic.clone()) } } }
+    if read { for d in e.deliveries { if d.endpoint == at && !out.contains(d.topic) { out.push(d.topic.clone()) } } }
+    out
+}
+/// Все запросы программы идут по общим соединениям точек: своих у итерации нет.
+pub fn Program.pooled(p: Program, endpoints: Vec<WireEndpoint>) -> bool {
+    p.wire_specs.len() > 0 && p.wire_specs.len() == p.requests && p.wire_specs.all(|w| w.connection == "" && (endpoints[w.endpoint].pool > 0 || endpoints[w.endpoint].kind == .Kafka))
+}
+
+pub fn Program.wire_spec(p: Program, i: u64) -> view WireSpec { p.wire_specs[i] }
+pub fn Program.voice_spec(p: Program, i: u64) -> view VoiceSpec { p.voice_specs[i] }
+pub fn Program.stream_spec(p: Program, i: u64) -> view StreamSpec { p.stream_specs[i] }
+
+/// Есть ли шаги, которые читают факты о соединении.
+pub fn Engine.reads_links(e: Engine) -> bool { e.programs.any { p => p.links } }
+
+/// Адрес цели `id`: ему положены её соединения, версия HTTP и TLS.
+priv fn Engine.add_spot(mut e: Engine, plan: Plan, id: str, base: str) -> TargetSpot fails { BadPlan } {
+    let .Some(site) = Site.origin(base) else { fail BadPlan { detail: "plan: target ${quoted(id)} must be an http(s) origin" } }
+    let at: Option<http.Url> = try { .Some(http.parse_url(base)?) } catch { _ => .None }
+    let addr = ""
+    if at is .Some(u) {
+        addr = "${u.host}:${u.port}"
+        e.origins.push(Origin.of(u))
+        e.add_tls(plan, id, u.host, u.port)?
+        e.detour_target(plan, id, u.host, u.port)?
+        if plan.target_versions.get_cloned(id) is .Some(version) {
+            if e.version_at(u.host, u.port, version) != version { fail BadPlan { detail: "plan: targetOptions: two targets on ${quoted(u.host)} have different httpVersion" } }
+            e.versions.push(TargetVersion { host: u.host.clone(), port: u.port, version })
+        }
+        if plan.target_pools.get_cloned(id) is .Some(rules) {
+            if e.pools.any({ x => x.host == u.host && x.port == u.port && x.rules != rules }) { fail BadPlan { detail: "plan: targetOptions: two targets on ${quoted(u.host)} have different pool" } }
+            e.pools.push(TargetPool { host: u.host.clone(), port: u.port, rules })
+        }
+    }
+    TargetSpot { origin: TargetOrigin { base: base.clone(), site: site.clone() }, addr }
+}
+
+/// TLS цели по её адресу; сертификат клиента флагов действует на `Engine.sites` и больше никуда.
+fn Engine.add_tls(mut e: Engine, plan: Plan, id: str, host: str, port: u16) fails { BadPlan } {
+    e.sites.push((host.clone(), port))
+    let .Some(own) = plan.target_tls.get_cloned(id) else { return }
+    own.host = host.clone()
+    own.port = port
+    for x in e.target_tls { if x.host == host && x.port == port && x != own { fail BadPlan { detail: "plan: targetOptions: two targets on ${quoted(host)} have different tls" } } }
+    if !own.cert.is_empty() {
+        own.key = e.options.secrets.lookup_str(own.key) ?? fail BadPlan { detail: "plan: target ${quoted(id)}: tls.client.key: the secret has no value" }
+        if !own.password.is_empty() { own.password = e.options.secrets.lookup_str(own.password) ?? fail BadPlan { detail: "plan: target ${quoted(id)}: tls.client.password: the secret has no value" } }
+    }
+    e.target_tls.push(own)
+}
+
+/// Компилирует план; в тексте отказа значения секретов заменены на `[redacted]`.
+pub fn Engine.load(plan: Plan, move opts: EngineOptions, data: DataTables = NO_TABLES) -> Engine fails { BadPlan } {
+    let secrets = opts.secrets.clone()
+    load_engine(plan, move opts, data) catch { BadPlan { detail } => fail BadPlan { detail: redact(detail, secrets) } }
+}
+
+pub fn sorted_names<V>(m: Map<str, V>) -> Vec<str> {
+    let keys = m.keys()
+    keys.sort()
+    keys
+}
+
+/// Часть прогона в засев не входит: номера итераций и пользователей сквозные.
+pub fn run_seed(plan: Plan, run_id: str) -> str { if plan.seed.is_empty() { run_id.clone() } else { plan.seed.clone() } }
+
+priv fn load_engine(plan: Plan, move opts: EngineOptions, data: DataTables) -> Engine fails { BadPlan } {
+    check_redact_names(plan.redact)?
+    let secrets = data.secrets.clone()
+    for k in opts.secrets.keys() { if !k.starts_with(SECRET_TABLE_SLOT) && opts.secrets.get_view_str(k) is .Some(v) { secrets.push(v.to_owned()) } }
+    let e = Engine {
+        packs: [], seed: run_seed(plan, opts.load_run_id),
+        options: move opts,
+        run_header: plan.correlation.load_run_id_header.clone(),
+        targets: Map.new(), origins: [], allow_hosts: [AllowedHost.of(h)? for h in plan.allow_hosts], target_tls: [], versions: [], pools: [], sites: [], data, secret_tables: plan.secret_tables.clone(), ops: [], files: Map.new(), secret_values: [], setup_outputs: Obj.new(),
+        redactor: Redactor.new([v.clone() for v in secrets], plan.redact), programs: [], scenarios: Map.new(), schemas: answer_schemas(plan.schemas)?,
+    }
+    for x in plan.captures { e.save_files.push(CaptureSpec { name: x.name.clone(), csv: x.csv, rows: x.rows, bytes: x.bytes }) }
+    for s in plan.stores {
+        if s.seed_data != "" && data.get(s.seed_data) is .None { fail BadPlan { detail: "plan: store ${quoted(s.name)}: no table ${quoted(s.seed_data)}" } }
+        e.store_seeds.push((s.seed_step.clone(), s.seed_output.clone()))
+        e.stores.push(StoreSpec {
+            name: s.name.clone(), kind: if s.kind == "map" { StoreKind.Map } else { StoreKind.Queue }, capacity: s.capacity, ttl: s.ttl_ms * 1_000_000,
+            full: match s.on_full { "drop-new" => StoreFull.Newest, "wait" => StoreFull.Wait, _ => StoreFull.Oldest },
+        })
+    }
+    if plan.protobuf.as_obj() is .Some(all) {
+        for i in 0..all.len() { e.protobufs.insert(all.keys[i].clone(), ProtobufSchema.types(with_google_rpc(all.vals[i])) catch { ProtobufError { detail, .. } => fail BadPlan { detail: "plan: ${all.keys[i]}: $detail" } }) }
+    }
+    e.add_detours(plan)?
+    if plan.proxies.len() == 0 && e.options.proxy_env.len() == 3 { let _ = e.detours.from_env(e.options.proxy_env[0], e.options.proxy_env[1], e.options.proxy_env[2])? }
+    for id in sorted_names(plan.targets) {
+        let base = plan.targets.lookup_str(id) ?? ""
+        if plan.endpoints.get_view_str(id) is .Some(raw) {
+            let ep = WireEndpoint.parse(id, base, raw, e.options.secrets)?
+            // Cookie и заголовков у такой цели нет: `site` только занимает место.
+            e.targets.insert(id.clone(), TargetOrigin { base: move base, site: Site { https: ep.addr.secure(), host: ep.addr.host.clone() } })
+            e.add_tls(plan, id, ep.addr.host, ep.addr.port)?
+            if ep.kind == .Kafka { for one in move ep.brokers(raw, e.endpoints.len())? { e.endpoints.push(move one) } } else { e.endpoints.push(move ep) }
+            continue
+        }
+        let first = e.add_spot(plan, id, base)?
+        e.targets.insert(id.clone(), TargetOrigin { base: first.origin.base.clone(), site: first.origin.site.clone() })
+        let .Some(list) = plan.balance.get_view_str(id) else { continue }
+        let spots: Vec<TargetSpot> = [move first]
+        for k in 1..list.len() {
+            let s = e.add_spot(plan, id, list[k].url)?
+            e.targets.insert(spot_key(id, k), TargetOrigin { base: s.origin.base.clone(), site: s.origin.site.clone() })
+            spots.push(move s)
+        }
+        let stride = e.balanced.fold(if e.balanced.len() > 0 { 1 } else { 0 }) { n, b => n * b.order.len() }
+        e.balanced.push(BalancedTarget { id: id.clone(), spots: move spots, order: spot_order(list.map({ x => x.weight })), stride })
+    }
+    for d in plan.deliveries { e.deliveries.push(DeliverySpec.parse(d.0, d.1, e.endpoints)?) }
+    let known: Vec<str> = []
+    for b in e.balanced { for s in b.spots {
+        if known.contains(s.addr) { fail BadPlan { detail: "plan: targetPools: ${s.addr} is listed twice" } }
+        known.push(s.addr.clone())
+    } }
+    for s in plan.secrets { e.add_secret(s.env) }
+    for env in plan.input_secret_environment.values_view() { e.add_secret(env) }
+    for name in plan.files.keys() {
+        if plan.files.get_view_str(name) is .Some(f) { e.files.insert(name.clone(), FormFile { at: f.at, size: f.size, filename: f.filename.clone(), content_type: f.content_type.clone() }) }
+    }
+    for op in plan.operations { e.ops.push(e.template(plan, op)?) }
+    e.naughty = naughty_strings()
+    e.name_checks(plan)?
+    let declared: Option<SetupNames> = if plan.setup is .Some(s) { .Some(setup_names(s.program)) } else if plan.setups.len() > 0 {
+        let all: Map<str, Vec<str>> = Map.new()
+        for s in plan.setups {
+            let own = setup_names(s.program)
+            for step in own.by_step.keys() { all.insert(setup_key(s.id, step), own.by_step.get_cloned(step) ?? []) }
+        }
+        .Some(SetupNames { by_step: move all })
+    } else { .None }
+    for w in plan.workflows {
+        let phase = if w.phases.len() > 0 { w.phases[0].id.clone() } else { "" }
+        let user = UserPlan.of("workflow ${w.id}", w)?
+        let own = user.clone()
+        let p = compile_program(e, plan, ProgramSite { id: "workflow ${w.id}", deployment_id: w.deployment_id.clone(), phase: move phase, user: move user, no_user: w.arrivals.kind == "open" && w.user_options.pool == 0, cookies: w.cookies.clone(), cache: CacheMode.of(w.cache, w.id)? }, w.program, declared)?
+        if plan.proxies.len() > 0 { p.detours = p.detours_of(e, plan, w.id)? }
+        p.browser = BrowserRules.of(w)?
+        if e.options.all_branches || e.options.branches.len() > 0 { e.forced.insert(p.id.clone(), p.forced_passes(e.options.branches, e.options.all_branches)) }
+        if w.sockets.proxy is .Some(x) { p.proxy = [p.proxy_of(w.id, x)?] }
+        if w.sockets.certificate != "" { p.certificate = [e.certificate_of(p, w.id, w.sockets.certificate)?] }
+        if w.connections == "per-iteration" || w.connections == "per-request" {
+            for s in p.stream_specs {
+                if s.transport == "h2-multiplex" {
+                    fail BadPlan { detail: "workflow ${w.id} step ${s.step}: transport h2-multiplex cannot be used with connections: ${w.connections}" }
+                }
+            }
+        }
+        e.scenarios.insert(w.id.clone(), e.programs.len())
+        let p_browser = p.browser.clone()
+        e.programs.push(move p)
+        for role in [USER_SETUP, USER_TEARDOWN] {
+            let .Some(own_steps) = (if role == USER_SETUP { w.user_setup.clone() } else { w.user_teardown.clone() }) else { continue }
+            let q = compile_program(e, plan, ProgramSite { id: "workflow ${w.id} $role", deployment_id: w.deployment_id.clone(), phase: role.clone(), user: own.clone(), cookies: w.cookies.clone(), cache: CacheMode.of(w.cache, w.id)? }, own_steps, declared)?
+            q.browser = p_browser.clone()
+            // Вход идёт теми же соединениями, что и итерации: иначе балансировщик или mTLS отказали бы ему одному.
+            if plan.proxies.len() > 0 { q.detours = q.detours_of(e, plan, w.id)? }
+            if w.sockets.proxy is .Some(x) { q.proxy = [q.proxy_of(w.id, x)?] }
+            if w.sockets.certificate != "" { q.certificate = [e.certificate_of(q, w.id, w.sockets.certificate)?] }
+            for u in q.rows {
+                // Людей больше, чем строк, — у двоих были бы одни и те же данные.
+                let people = if w.arrivals.kind == "once" { 1 } else if w.user_options.pool > 0 { w.user_options.pool } else { w.max_in_flight }
+                if u.limit is .Some(most) && people > most { fail BadPlan { detail: "workflow ${w.id} $role: input ${quoted(u.input)} has rows for $most users, and the run has $people" } }
+            }
+            e.sides.insert("$role ${w.id}", e.programs.len())
+            e.programs.push(move q)
+        }
+    }
+    if plan.setup is .Some(r) {
+        let p = compile_program(e, plan, ProgramSite { id: "setup", deployment_id: r.deployment_id.clone(), phase: "setup" }, r.program, declared)?
+        e.setups.push(RoleSlot { id: "", at: e.programs.len(), serves: [], required: true, limit: ROLE_DEADLINE })
+        e.programs.push(move p)
+    }
+    if plan.teardown is .Some(r) {
+        let p = compile_program(e, plan, ProgramSite { id: "teardown", deployment_id: r.deployment_id.clone(), phase: "teardown" }, r.program, declared)?
+        e.teardowns.push(RoleSlot { id: "", at: e.programs.len(), serves: [], required: true, limit: ROLE_DEADLINE })
+        e.programs.push(move p)
+    }
+    for r in plan.setups { e.setups.push(e.role_slot(plan, "setup", r, declared)?) }
+    for r in plan.teardowns { e.teardowns.push(e.role_slot(plan, "teardown", r, declared)?) }
+    for s in e.setups { e.no_stores(s.at)? }
+    for s in e.teardowns { e.no_stores(s.at)? }
+    e.order_setups(plan)?
+    e.hide_logins()
+    e.mark_secrets()
+    e.check_saves()?
+    e.name_messages()
+    e.list_packs()
+    e
+}
+
+/// Строки CSV одного файла устроены одинаково; секрет в файл не пишется.
+priv fn Engine.check_saves(mut e: Engine) fails { BadPlan } {
+    if e.save_files.len() == 0 { return }
+    let columns: Vec<Vec<str>> = [[] for _ in e.save_files]
+    for p in e.programs { for i in 0..p.wfs.len() { for n in p.wfs[i].nodes {
+        e.check_save(p, i, n.id, n.effects, mut columns)?
+        if n.request is .Some(r) { e.check_save(p, i, n.id, r.effects, mut columns)? }
+    } } }
+    for i in 0..columns.len() { e.save_files[i].columns = columns[i].clone() }
+}
+
+priv fn Engine.check_save(e: Engine, p: Program, wf: u64, step: str, list: Vec<StepEffect>, mut columns: Vec<Vec<str>>) fails { BadPlan } {
+    for x in list {
+        let .Save { file, names, values } = x.act else { continue }
+        let bad = "${p.id} step $step: save to ${quoted(e.save_files[file].name)}"
+        for k in 0..names.len() {
+            if e.redactor.hides(names[k]) || e.redactor.expr_hides(p.secrets, p, wf, .None, values[k]) { fail BadPlan { detail: "$bad: ${quoted(names[k])} is a secret" } }
+        }
+        if !e.save_files[file].csv { continue }
+        if columns[file].len() == 0 { columns[file] = names.clone() }
+        if columns[file] != names { fail BadPlan { detail: "$bad: every step gives a CSV file the same fields in the same order" } }
+    }
+}
+
+/// До и после нагрузки хранилищ нет: их ведёт прогон нагрузки.
+priv fn Engine.no_stores(e: Engine, at: u64) fails { BadPlan } {
+    if e.stores.len() == 0 && e.save_files.len() == 0 && e.deliveries.len() == 0 { return }
+    for w in e.programs[at].wfs {
+        if w.nodes.any({ n => n.effects.any { x => x.act is .Save { .. } } || (n.request is .Some(r) && r.effects.any { x => x.act is .Save { .. } }) }) { fail BadPlan { detail: "${e.programs[at].id}: save belongs to the load, not to setup and teardown" } }
+        if w.nodes.any({ n => n.effects.any { x => x.act is .Deliver { .. } } || (n.request is .Some(r) && r.effects.any { x => x.act is .Deliver { .. } }) }) { fail BadPlan { detail: "${e.programs[at].id}: delivers belongs to the load, not to setup and teardown" } }
+        let puts = w.nodes.any { n => n.effects.any { x => x.act is .Put { .. } } || (n.request is .Some(r) && r.effects.any { x => x.act is .Put { .. } }) }
+        if puts || w.inputs.any({ g => g is .Some(x) && x.kind is .Store { .. } }) { fail BadPlan { detail: "${e.programs[at].id}: stores belong to the load, not to setup and teardown" } }
+    }
+}
+
+/// Программа строки `setups` или `teardowns` — в конец программ.
+priv fn Engine.role_slot(mut e: Engine, plan: Plan, role: str, r: RoleWorkflow, declared: Option<SetupNames>) -> RoleSlot fails { BadPlan } {
+    for w in r.serves { if e.scenarios.lookup_str(w) is .None { fail BadPlan { detail: "plan: $role ${r.id}: for names ${quoted(w)}, which is not in workflows" } } }
+    let p = compile_program(e, plan, ProgramSite { id: "$role ${r.id}", deployment_id: r.deployment_id.clone(), phase: role.clone() }, r.program, declared)?
+    e.programs.push(move p)
+    RoleSlot { id: r.id.clone(), at: e.programs.len() - 1, serves: r.serves.clone(), required: r.required, limit: r.timeout_seconds * SECOND_NS }
+}
+
+/// Кто кого ждёт: `dependsOn` и чтение выходов. Круг и чужие выходы — отказ.
+priv fn Engine.order_setups(mut e: Engine, plan: Plan) fails { BadPlan } {
+    if plan.setups.len() + plan.teardowns.len() == 0 { return }
+    let id_at: Map<str, u64> = Map.new()
+    for k in 0..e.setups.len() { id_at.insert(e.setups[k].id.clone(), k) }
+    for k in 0..plan.setups.len() + plan.teardowns.len() {
+        let setup = k < plan.setups.len()
+        let row = if setup { plan.setups[k] } else { plan.teardowns[k - plan.setups.len()] }
+        let after = e.setups_read_by(if setup { e.setups[k].at } else { e.teardowns[k - plan.setups.len()].at })
+        for name in row.depends_on {
+            let .Some(d) = id_at.lookup_str(name) else { fail BadPlan { detail: "plan: ${row.id}: dependsOn names ${quoted(name)}, which is not in setups" } }
+            if !after.contains(d) { after.push(d) }
+        }
+        if setup { e.setups[k].after = move after } else { e.teardowns[k - plan.setups.len()].after = move after }
+    }
+    let ready: Vec<bool> = Vec.filled(e.setups.len(), false)
+    for _ in 0..e.setups.len() { for k in 0..e.setups.len() { if e.setups[k].after.all({ d => ready[d] }) { ready[k] = true } } }
+    for k in 0..ready.len() { if !ready[k] { fail BadPlan { detail: "plan: setups wait for each other in a circle: ${e.setups[k].id}" } } }
+    // Чужая подготовка: сценарий, не названный в `for`, без неё остался бы и читал пустоту.
+    for w in plan.workflows {
+        let .Some(at) = e.scenarios.lookup_str(w.id) else { continue }
+        for k in e.setups_read_by(at) {
+            if e.setups[k].serves.len() > 0 && !e.setups[k].serves.contains(w.id) { fail BadPlan { detail: "plan: workflow ${w.id} reads setup ${e.setups[k].id}, which is not for it" } }
+        }
+    }
+    for s in e.setups { for k in s.after {
+        let given = e.setups[k].serves
+        if given.len() > 0 && (s.serves.len() == 0 || !s.serves.all({ w => given.contains(w) })) { fail BadPlan { detail: "plan: setup ${s.id} needs setup ${e.setups[k].id}, which is not for all of its workflows" } }
+    } }
+}
+
+/// Строки учёта проверок — до разбора шагов: операция одна на все программы.
+priv fn Engine.name_checks(mut e: Engine, plan: Plan) fails { BadPlan } {
+    let steps: Vec<PlanStep> = []
+    for w in plan.workflows {
+        plan_requests(w.program, mut steps)
+        if w.user_setup is .Some(p) { plan_requests(p, mut steps) }
+        if w.user_teardown is .Some(p) { plan_requests(p, mut steps) }
+    }
+    if plan.setup is .Some(r) { plan_requests(r.program, mut steps) }
+    if plan.teardown is .Some(r) { plan_requests(r.program, mut steps) }
+    for r in plan.setups { plan_requests(r.program, mut steps) }
+    for r in plan.teardowns { plan_requests(r.program, mut steps) }
+    e.captures = steps.any(|s| s.capture is .Some(_))
+    for s in steps {
+        for i in 0..e.ops.len() {
+            if e.ops[i].id == s.operation_id { e.ops[i].add_checks("plan: step ${s.step_id}", s.all_checks(plan.operations[i].response_checks), e.redactor)?; e.ops[i].add_soft(s) }
+        }
+    }
+}
+
+priv fn plan_requests(p: PlanProgram, mut out: Vec<PlanStep>) {
+    let .Some(s) = p.program else { for x in p.steps { out.push(x.clone()) }; return }
+    for w in s.workflows.values_view() { for n in w.steps { if n.request is .Some(r) { out.push(r.clone()) } } }
+}
+
+priv fn Engine.add_secret(mut e: Engine, env: str) {
+    if e.options.secrets.lookup_str(env) is .Some(v) && !v.is_empty() && !e.secret_values.contains(v) { e.secret_values.push(v.clone()) }
+}
+
+pub fn obj_keys(v: Val) -> Vec<str> { if v is .Obj { value } { value.keys.clone() } else { [] } }
+
+priv fn setup_names(p: PlanProgram) -> SetupNames {
+    let out: Map<str, Vec<str>> = Map.new()
+    if p.program is .Some(s) {
+        if s.workflows.get_view_str(s.entry) is .Some(w) { add_node_outputs(w.steps, mut out) }
+    } else {
+        for s in p.steps { out.insert(s.step_id.clone(), obj_keys(s.outputs)) }
+    }
+    SetupNames { by_step: move out }
+}
+
+priv fn add_node_outputs(steps: Vec<Node>, mut out: Map<str, Vec<str>>) {
+    for n in steps {
+        out.insert(n.id().to_owned(), node_outputs(n))
+        add_node_outputs(n.steps, mut out)
+    }
+}
+
+/// Выходы узла, объявленные в плане; у foreach — собранные items, у цикла — и его списки.
+priv fn node_outputs(n: Node) -> Vec<str> {
+    if n.controls.repetition.kind == "foreach" { return ["items"] }
+    let out = if n.kind == "request" && n.request is .Some(r) { obj_keys(r.outputs) } else if n.kind == "call" { obj_keys(n.outputs) } else { [] }
+    for k in n.controls.repetition.collect { if !out.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+/// Заголовок, который запрос не берёт из плана: `Host`, трассировка и id прогона.
+pub fn Engine.reserved_header(e: Engine, name: str) -> bool {
+    let l = name.lower()
+    l == "host" || l == "traceparent" || l == "tracestate" || l == "baggage" || l == e.run_header.lower()
+}
+
+/// Метод идёт в строку запроса как есть; CONNECT открывает туннель, а не запрос.
+priv fn method_ok(m: str) -> bool {
+    if m.len() == 0 || m.len() > 32 || m == "CONNECT" { return false }
+    let first = true
+    for b in std.bytes.of_str(m) {
+        if !(b >= 'A' && b <= 'Z') && (first || !((b >= '0' && b <= '9') || b == '-')) { return false }
+        first = false
+    }
+    true
+}
+
+priv fn Engine.template(e: Engine, plan: Plan, op: Operation) -> OpTemplate fails { BadPlan } {
+    if op.protocol == "" && !method_ok(op.method) { fail BadPlan { detail: "operation ${quoted(op.id)}: ${quoted(op.method)} is not a method" } }
+    if op.protocol == "" && !op.path.starts_with("/") { fail BadPlan { detail: "plan: operation ${quoted(op.id)}: path must start with \"/\"" } }
+    let headers: Vec<(str, str)> = []
+    if op.headers.as_obj() is .Some(o) {
+        for i in 0..o.len() {
+            if e.reserved_header(o.keys[i]) { continue }
+            headers.push((o.keys[i].clone(), if o.vals[i].as_str() is .Some(s) { s.to_owned() } else { "" }))
+        }
+    }
+    let credentials: Vec<str> = []
+    let body_secrets: Vec<(str, Val)> = []
+    for s in plan.secrets {
+        if s.operation_id != op.id { continue }
+        let value = e.options.secrets.lookup_str(s.env)
+        if s.placement.kind != "header" {
+            body_secrets.push((s.placement.pointer.clone(), if value is .Some(v) { Val.str(v) } else { Val.Undefined }))
+            continue
+        }
+        let name = s.placement.name.lower()
+        headers.retain(|h| h.0.lower() != name)
+        if !e.reserved_header(name) { headers.push((s.placement.name.clone(), "${s.placement.prefix}${value ?? ""}")) }
+        credentials.push(move name)
+    }
+    let agent = false
+    for h in headers { agent = agent || h.0.lower() == "user-agent" }
+    if !agent { headers.push(("User-Agent", "capacitylab-run/${e.options.load_run_id}")) }
+    let reads = false
+    for r in op.business_refusals { reads = reads || r.match_ is .Some(_) }
+    let cloud = cloud_rule(op)?
+    let asks = if cloud is .Some(c) { c.reads() } else { false }
+    OpTemplate {
+        id: op.id.clone(), deployment_id: op.deployment_id.clone(), method: op.method.clone(), path: op.path.clone(),
+        headers: move headers,
+        baggage: "capacitylab.load_run_id=${e.options.load_run_id},capacitylab.operation_id=${op.id}",
+        body_kind: if op.body is .Some(b) { b.kind.clone() } else { "" },
+        body: if op.body is .Some(b) { b.value.clone() } else { Val.Undefined },
+        body_text: if op.body is .Some(b) && b.kind == "json" && body_secrets.len() == 0 { b.value.stringify() } else { .None },
+        body_secrets: move body_secrets, credential_headers: move credentials, reads_body: reads || asks || !op.graphql.is_empty() || !op.soap.is_empty(), graphql: op.graphql.clone(), persisted: op.persisted, soap: soap_rule(op.soap)?, cloud: move cloud, object_key: op.cloud == "s3",
+        expected: op.expected_statuses.clone(), refusals: op.business_refusals.clone(),
+        max_response_bytes: op.max_response_bytes,
+    }
+}
+
+pub fn Program.each_request(p: Program, f: |StepRequest| -> ()) {
+    for w in p.wfs { for n in w.nodes { if n.request is .Some(r) { f(r) } } }
+}
+
+/// Операции потоковых шагов, чьи команды ждут ответа.
+pub fn Program.stream_reply_ops(p: Program) -> Vec<str> {
+    let out: Vec<str> = []
+    p.each_request() { r =>
+        if r.stream is .Some(s) && p.stream_specs[s].has_command_reply() && !out.contains(r.operation) { out.push(r.operation.clone()) }
+    }
+    out
+}
+
+/// Сколько мест комнаты размера `size` доходит до каждого барьера.
+pub fn Program.barriers(p: Program, size: u64) -> Map<str, u64> {
+    let seats: Map<str, Vec<u64>> = Map.new()
+    let out: Map<str, u64> = Map.new()
+    if p.structured { return out }
+    p.each_request() { r =>
+        let messages = if r.websocket is .Some(ws) { p.ws_specs[ws].messages.clone() } else if r.grpc_stream is .Some(g) { p.grpc_specs[g].talk.messages.clone() } else { [] }
+        for m in messages {
+            if m.barrier.is_empty() { continue }
+            for seat in 0..size {
+                if r.seats.len() > 0 && !r.seats.contains(seat) { continue }
+                if m.seats is .Some(only) && only.len() > 0 && !only.contains(seat.to_i64()) { continue }
+                if seats.get_view_str(m.barrier) is .Some(s) && s.contains(seat) { continue }
+                seats.push_entry(m.barrier.clone(), seat)
+            }
+        }
+    }
+    for name in seats.keys() { out.insert(name.clone(), if seats.get_view_str(name) is .Some(s) { s.len() } else { 0 }) }
+    out
+}
+
+/// Выходы setup, которые читают входы `{kind: setup}` программ нагрузки (и teardown).
+pub fn Engine.setup_reads(e: Engine, with_teardown: bool) -> Vec<(str, str)> {
+    let out = [s.clone() for s in e.store_seeds if s.0 != ""]
+    for i in 0..e.programs.len() {
+        // Единственная подготовка своих выходов так не читает, а подготовки из списка читают друг друга.
+        if e.setups.any({ s => s.at == i && s.id.is_empty() }) { continue }
+        if !with_teardown && e.teardowns.any({ t => t.at == i }) { continue }
+        for w in e.programs[i].wfs {
+            for g in w.inputs {
+                if g is .Some(gen) && gen.kind is .Setup { step, name, .. } { out.push((step.clone(), name.clone())) }
+            }
+        }
+    }
+    out
+}
+
+/// Выход подготовки `id`, который читает нагрузка, а она не отдала (его шаг пропущен); "" — всё на месте.
+pub fn Engine.missing_setup_output(e: Engine, o: IterationOutcome, id: str = "") -> str {
+    for r in e.setup_reads(false) {
+        let step_id = if id.is_empty() { r.0.clone() } else if r.0.starts_with("$id/") { r.0[id.len + 1..].clone() } else { continue }
+        if o.outputs.get(step_id) is .Some(step) && step.field(r.1) is .Some(_) { continue }
+        return "$$steps.$step_id.outputs.${r.1}"
+    }
+    ""
+}
+
+priv fn Program.proxy_of(p: Program, id: str, x: PlanProxy) -> ProxyPlan fails { BadPlan } {
+    if x.source.starts_with("$$inputs.") {
+        let name = x.source["$$inputs.".len..].clone()
+        let .Some(slot) = p.wfs[p.entry].input_names.find_index({ n => n == name }) else {
+            fail BadPlan { detail: "workflow $id: connections.proxyProtocol.source: no input ${quoted(name)}" }
+        }
+        return ProxyPlan { version: x.version, from: .Input { slot } }
+    }
+    let ip = std.sys.IpAddr.parse(x.source) catch { _ => fail BadPlan { detail: "workflow $id: connections.proxyProtocol.source must be an IP address or $$inputs.<name>" } }
+    ProxyPlan { version: x.version, from: .Fixed { ip } }
+}
+
+priv fn Engine.certificate_of(mut e: Engine, p: Program, id: str, x: str) -> (u64, u64) fails { BadPlan } {
+    let bad = BadPlan { detail: "workflow $id: connections.clientCertificate must be $$inputs.<name>, a row of a secret table with the columns cert and key" }
+    if !x.starts_with("$$inputs.") { fail bad }
+    let name = x["$$inputs.".len..].clone()
+    let .Some(slot) = p.wfs[p.entry].input_names.find_index({ n => n == name }) else { fail bad }
+    let .Some(g) = p.wfs[p.entry].inputs[slot] else { fail bad }
+    let data = match g.kind {
+        .Row { data, .. } => data.clone()
+        .Rows { plan } if !plan.list && !plan.all => plan.data.clone()
+        _ => fail bad
+    }
+    if !e.secret_tables.any(|t| t.name == data && t.columns.contains("cert") && t.columns.contains("key")) { fail bad }
+    let before: u64 = 0
+    for name in e.certificates {
+        if name == data { return (slot, before) }
+        before += if e.data.get(name) is .Some(t) { t.len() } else { 0 }
+    }
+    e.certificates.push(move data)
+    (slot, before)
+}
+
+/// Пары таблиц сертификатов разбираются до первого запроса: негодная называет свою строку, но не ключ.
+pub fn Engine.identities(e: Engine, wall_s: i64) -> Vec<vtls.ClientIdentity> fails { BadPlan } {
+    let out: Vec<vtls.ClientIdentity> = []
+    for name in e.certificates {
+        let .Some(t) = e.data.get(name) else { continue }
+        for i in 0..t.len() {
+            let row = t.row(i) catch { _ => fail BadPlan { detail: "secret table ${quoted(name)}: no row ${i + 1}" } }
+            let at = "secret table ${quoted(name)} row ${i + 1}"
+            let id = client_identity(std.bytes.of_str(field_str(row, "cert")), std.bytes.of_str(field_str(row, "key")), std.bytes.of_str(field_str(row, "password"))) catch { why => fail BadPlan { detail: "$at: ${why.detail}" } }
+            if identity_stale(id, wall_s) is .Some(why) { fail BadPlan { detail: "$at: $why" } }
+            out.push(move id)
+        }
+    }
+    out
+}
+
+/// Сертификат этой итерации — номер с единицы, 0 — общий. Выбор один на всю итерацию.
+fn Flow.certificate(mut f: Flow, e: Engine, p: Program) -> u64 fails { Fault } {
+    if p.certificate.len() == 0 { return 0 }
+    let (slot, before) = p.certificate[0]
+    if f.frames[0].ins[slot].is_undefined() { f.materialize(e, p, 0, slot)? }
+    for x in f.frames[0].picked { if x.0 == slot { return before + x.1 + 1 } }
+    fail plain_fault("input_unavailable")
+}
+
+/// Адрес этой итерации. Вход запускаемого workflow создаётся здесь, если его ещё никто не читал.
+fn Flow.proxy(mut f: Flow, e: Engine, p: Program) -> Option<ProxyLine> fails { Fault } {
+    if p.proxy.len() == 0 { return .None }
+    match p.proxy[0].from {
+        .Fixed { ip } => .Some(ProxyLine { version: p.proxy[0].version, source: ip })
+        .Input { slot } => {
+            if f.frames[0].ins[slot].is_undefined() { f.materialize(e, p, 0, slot)? }
+            let text = f.frames[0].ins[slot].as_str() ?? ""
+            .Some(ProxyLine { version: p.proxy[0].version, source: std.sys.IpAddr.parse(text) catch { _ => fail plain_fault("proxy_source_invalid") } })
+        }
+    }
+}

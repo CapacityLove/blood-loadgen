@@ -1,0 +1,156 @@
+/// Память пользователей закрытой модели между итерациями: место в потоке → значения, cookie и соединения.
+namespace loadgen
+
+pub struct UserSlot {
+    /// Ноль или одна память: пусто, пока человек в итерации.
+    memory: Vec<UserState> = [],
+    lease: Option<u32> = .None,
+    /// Его билеты TLS.
+    wallet: u64 = 0,
+    /// Соединения не по HTTP, которые живут с пользователем.
+    wires: Vec<u64> = [],
+    /// Номер прохода этого человека; новый человек начинает с 0.
+    iter: u64 = 0,
+    seated: bool = false,
+}
+
+/// С чем место начинает итерацию: номер прохода и своя память; соединения — в месте.
+pub fn Runner.seat_user(mut r: Runner, info: RunInfo, sc: u64, stage: u64, plan: UserPlan, u: ClosedStart, now: u64) -> (u64, Vec<UserState>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    while r.users.len() <= sc { r.users.push([]) }
+    while r.users[sc].len() <= u.user { r.users[sc].push(UserSlot {}) }
+    let who = u.who
+    let prepared = info.scenarios[sc].care.setup
+    // Подготовка уже завела человека; кто следующий, решает конец итерации.
+    let back = if info.scenarios[sc].care.setup || info.scenarios[sc].care.teardown { r.users[sc][u.user].seated } else { r.users[sc][u.user].seated && (plan.returning >= 1.0 || sample_unit([info.seed.clone(), info.scenarios[sc].id.clone(), "returning", "$who", "${u.iter}"]) < plan.returning) }
+    if !back && prepared && r.users[sc][u.user].memory.len() > 0 { r.users[sc][u.user].seated = true } else if !back {
+        r.wire_part(info, std.mem.take(mut r.users[sc][u.user].wires), now)
+        if plan.connections && r.users[sc][u.user].lease is .Some(l) { r.net.renew(l) }
+        r.users[sc][u.user] = UserSlot { memory: [plan.fresh()], lease: r.users[sc][u.user].lease, wallet: r.net.new_wallet(r.users[sc][u.user].wallet), seated: true }
+    }
+    if plan.connections && r.users[sc][u.user].lease is .None { r.users[sc][u.user].lease = .Some(r.net.acquire(r.pools[sc], now, .Some(who))) }
+    r.col.record_user(info.scenarios[sc].id, stage, back)
+    let iter = r.users[sc][u.user].iter
+    r.users[sc][u.user].iter += 1
+    (iter, std.mem.take(mut r.users[sc][u.user].memory))
+}
+
+/// Итерация кончилась: память возвращается на место. Ушедший человек её теряет.
+pub fn Runner.unseat_user(mut r: Runner, info: RunInfo, sc: u64, stage: u64, user: u64, move memory: Vec<UserState>, leaves: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if memory.len() > 0 { r.col.record_user_bytes(info.scenarios[sc].id, stage, memory[0].bytes(std.sys.Clock.wall().ns / 1_000_000)) }
+    if !leaves {
+        r.users[sc][user].memory = move memory
+        return
+    }
+    if r.users[sc][user].lease is .Some(l) { r.net.renew(l); r.net.release(l, now) }
+    r.net.drop_wallet(r.users[sc][user].wallet)
+    r.wire_part(info, std.mem.take(mut r.users[sc][user].wires), now)
+    r.users[sc][user] = UserSlot {}
+}
+
+/// Места ушедших достаются новым людям: без памяти и соединений прежних.
+pub fn Runner.clear_seats(mut r: Runner, info: RunInfo, sc: u64, left: Vec<u64>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for u in left {
+        if sc >= r.users.len() || u >= r.users[sc].len() { continue }
+        r.wire_part(info, std.mem.take(mut r.users[sc][u].wires), now)
+        if r.users[sc][u].lease is .Some(l) { r.net.renew(l); r.net.release(l, now) }
+        r.net.drop_wallet(r.users[sc][u].wallet)
+        r.users[sc][u] = UserSlot {}
+    }
+}
+
+/// Следующую итерацию на этом месте проводит новый человек: ему нужны своя подготовка, а прежнему — прощание.
+fn Runner.next_is_new(r: Runner, info: RunInfo, sc: u64, u: u64) -> bool {
+    let s = info.scenarios[sc]
+    if !(s.care.setup || s.care.teardown) || s.returning >= 1.0 { return false }
+    let who = info.ticks.nth(u)
+    sample_unit([info.seed.clone(), s.id.clone(), "returning", "$who", "${r.users[sc][u].iter}"]) >= s.returning
+}
+
+/// Подготовка или прощание человека: те же память и соединения, что у его итераций, но вне ступеней.
+pub fn Runner.begin_side(mut r: Runner, info: RunInfo, sc: u64, u: ClosedStart, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let role = if u.part == .Setup { USER_SETUP } else { USER_TEARDOWN }
+    let s = info.scenarios[sc]
+    let who = u.who
+    let memory: Vec<UserState> = []
+    let it = Iter { live: true, scenario: sc, role: role.clone(), intended: now, begin: now, user: .Some(u.user) }
+    let pass: u64 = 0
+    if info.engine.side(role, s.id) is .Some(p) {
+        while r.users.len() <= sc { r.users.push([]) }
+        while r.users[sc].len() <= u.user { r.users[sc].push(UserSlot {}) }
+        pass = r.users[sc][u.user].iter
+        memory = std.mem.take(mut r.users[sc][u.user].memory)
+        if memory.len() == 0 { memory.push(p.user[0].fresh()) }
+        if r.users[sc][u.user].lease is .None { r.users[sc][u.user].lease = .Some(r.net.acquire(r.pools[sc], now)) }
+        if r.users[sc][u.user].lease is .Some(l) { it.lease = l; it.kept = true }
+    }
+    r.sides += 1
+    let salt = "${info.salt}:${info.plan.load_plan_digest}:${s.id}:$role:$who:${r.sides}"
+    r.launch(info, move it, IterationStart {
+        iteration: who, spin: .Some(who), user: .Some((who, pass)), memory: move memory, iteration_in_instance: who, role: role.clone(), trace_id: "", trace_seed: salt,
+        iteration_key: "user:$who/$role:${u.iter}", deadline: now + s.side_timeout,
+    }, now)
+}
+
+/// Подготовка или прощание кончились: память — на место, решение — у того, кто ведёт людей.
+fn Runner.user_side_done(mut r: Runner, info: RunInfo, sc: u64, role: str, u: u64, move memory: Vec<UserState>, ok: bool, cut: bool, took: u64, why: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let s = info.scenarios[sc]
+    let late = !ok && took + 1_000_000 >= s.side_timeout
+    let code = if ok { "" } else if late { USER_SETUP_TIMEOUT } else if cut { "interrupted" } else { why }
+    let setup = role == USER_SETUP
+    if setup { r.col.record_user_setup(s.id, ok, took, code) } else { r.col.record_user_teardown(s.id, ok) }
+    // Неудачная подготовка следов не оставляет: повтор начинает с чистого листа.
+    if setup && ok { r.users[sc][u].memory = move memory }
+    let lost = false
+    match r.arrive[sc] {
+        .Closed { at } => {
+            if setup { lost = r.closed[at].finish_setup(u, now, ok) } else { r.closed[at].finish_teardown(u, now) }
+            r.clear_seats(info, sc, std.mem.take(mut r.closed[at].left), now)
+        }
+        .Open { at } if r.crowds[at].len() > 0 => {
+            if setup { lost = r.crowds[at][0].finish_setup(u, now, ok) } else { r.crowds[at][0].finish_teardown(u, now) }
+            r.clear_seats(info, sc, std.mem.take(mut r.crowds[at][0].left), now)
+        }
+        _ => ()
+    }
+    if lost { r.lose_user(info, sc, now) }
+}
+
+/// Человек выбыл: повторы подготовки или обновления кончились.
+fn Runner.lose_user(mut r: Runner, info: RunInfo, sc: u64, now: u64) needs { std.sys.Stdio } {
+    r.col.record_user_out(info.scenarios[sc].id)
+    if r.shard > 0 { r.told_lost.push(sc) } else { r.user_lost(sc, now) }
+}
+
+/// Счёт всей машины ведёт главный поток; выбыли все — мерить больше некого.
+pub fn Runner.user_lost(mut r: Runner, sc: u64, now: u64) needs { std.sys.Stdio } {
+    r.people[sc] = r.people[sc].saturating_sub(1)
+    if r.people[sc] == 0 { r.halt(USER_SETUP_FAILED, now) }
+}
+
+/// Пул открытой модели: готовые подготовки и прощания и сколько итераций он выдержит.
+pub fn Runner.crowd_turn(mut r: Runner, info: RunInfo, d: u64, sc: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if !r.crowds[d][0].stopped && r.open[d].drained() && r.open[d].in_flight() == 0 { r.crowds[d][0].stop(now) }
+    r.clear_seats(info, sc, std.mem.take(mut r.crowds[d][0].left), now)
+    while r.crowds[d][0].step(now) is .Some(s) { r.begin_side(info, sc, s, now) }
+    r.open[d].room = .Some(r.crowds[d][0].room())
+}
+
+/// С кем не успели проститься — в сводку.
+fn Runner.count_missed(mut r: Runner, info: RunInfo) {
+    for c in 0..r.closed.len() {
+        let id = info.scenarios[r.closed_of[c]].id.clone()
+        r.col.record_user_missed(id, r.closed[c].missed)
+        r.col.record_pace_missed(id, r.closed[c].pace_missed)
+    }
+    for d in 0..r.crowds.len() { for p in r.crowds[d] { r.col.record_user_missed(info.scenarios[r.open_of[d]].id, p.missed) } }
+}

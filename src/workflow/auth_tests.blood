@@ -1,0 +1,67 @@
+/// Вход шага: заголовок на проводе, отказы и маскировка.
+namespace loadgen
+
+fn auth_step(auth: str) -> str { simple_step("\"http\":{\"auth\":$auth}") }
+
+fn one_password(v: str) -> EngineOptions { EngineOptions { load_run_id: "run", secrets: auth_secret(v) } }
+fn auth_secret(v: str) -> Map<str, str> { let m: Map<str, str> = Map.new(); m.insert("CAPACITYLAB_SECRET_0", v.clone()); m }
+
+/// Итерация `main` с одним секретом в слоте 0.
+fn run_secret(p: Plan, secret: str, reply: |HttpCall, u64| -> HttpAnswer) -> TestRun {
+    let e = Engine.load(p, one_password(secret)) catch { BadPlan { detail } => return TestRun { outcome: IterationOutcome { outcome: "load: $detail" } } }
+    let program = e.scenario("main") ?? return TestRun {}
+    drive_flow(e, program, plain_start(), 0, false, reply)
+}
+
+fn auth_error(auth: str, secret: str) -> str {
+    let p = simple_plan(auth_step(auth), "") catch { BadPlan { detail } => return detail.clone() }
+    let _ = Engine.load(p, one_password(secret)) catch { BadPlan { detail } => return detail.clone() }
+    ""
+}
+
+const BASIC: str = "{\"type\":\"basic\",\"username\":\"loadbot\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}}"
+
+test "auth.basic: the header goes with the first request and never comes back to expressions" {
+    let r = run_secret(simple_plan(auth_step(BASIC), "")?, "pässword") { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.outcome == "completed"
+    assert header_of(r.calls[0], "Authorization") == "Basic bG9hZGJvdDpww6Rzc3dvcmQ="
+    let open = run_secret(simple_plan(simple_step("\"outputs\":{}"), "")?, "pässword") { _c, _n => json_answer(200, "{}") }
+    assert header_of(open.calls[0], "Authorization") == ""
+}
+
+test "auth.basic: both the password and the ready value are masked" {
+    let e = Engine.load(simple_plan(auth_step(BASIC), "")?, one_password("abc123"))?
+    assert !e.redactor.text("x bG9hZGJvdDphYmMxMjM= y abc123").contains("bG9h")
+    assert !e.redactor.text("x abc123").contains("abc123")
+    assert e.secret_values.contains("bG9hZGJvdDphYmMxMjM=")
+    // Короткий пароль узнаётся только готовым значением.
+    let short = Engine.load(simple_plan(auth_step(BASIC), "")?, one_password("abc"))?
+    assert !short.redactor.text("x bG9hZGJvdDphYmM= y").contains("bG9h")
+}
+
+test "auth.basic: a colon or a control character from data fails the step before it is sent" {
+    for name in ["a:b", "a\\nb"] {
+        let step = auth_step("{\"type\":\"basic\",\"username\":\"~inputs.u\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}}")
+        let p = Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"inputs\":{\"u\":{\"kind\":\"template\",\"parts\":[\"$name\"]}},\"steps\":[$step]}", "", ""))?
+        let r = run_secret(p, "password") { _c, _n => json_answer(200, "{}") }
+        assert r.calls.len() == 0
+        assert r.outcome.outcome != "completed"
+        assert [f.kind.clone() for f in r.outcome.fn_failures] == ["auth_invalid"]
+    }
+}
+
+test "auth: a wrong block refuses the plan" {
+    assert auth_error("{\"type\":\"basic\",\"username\":\"a:b\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}}", "secret-0").contains("colon")
+    assert auth_error("{\"type\":\"basic\",\"username\":\"a\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"},\"realm\":\"x\"}", "secret-0").contains("realm")
+    let literal = auth_error("{\"type\":\"basic\",\"username\":\"a\",\"password\":\"hunter2\"}", "secret-0")
+    assert literal.contains("must be a secret") && !literal.contains("hunter2")
+}
+
+test "http: auth, redirects and timeouts live in one block" {
+    let step = simple_step("\"http\":{\"auth\":$BASIC,\"redirects\":{\"max\":3},\"timeouts\":{\"connect\":500}}")
+    let r = run_secret(simple_plan(step, "")?, "abc123") { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.outcome == "completed"
+    assert header_of(r.calls[0], "Authorization") != ""
+    std.test.assert_eq("max", r.calls[0].http.redirects.max, 3)
+    std.test.assert_eq("connect", r.calls[0].http.limits.connect, 500_000_000)
+}

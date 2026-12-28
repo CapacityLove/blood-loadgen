@@ -1,0 +1,145 @@
+/// Приёмник для замера предела: на любой запрос — одни и те же готовые байты. Разбирает ровно столько, чтобы найти
+/// конец запроса; отдельный процесс, слушает только loopback.
+namespace loadgen
+
+const SINK_READ: u64 = 65536
+const SINK_HEAD_MAX: u64 = 65536
+const SINK_BODY: str = "{\"ok\":true,\"id\":\"1\"}"
+const SINK_HEAD: str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${SINK_BODY.len}\r\n\r\n"
+/// Слушатель; соединения — от нуля.
+const SINK_DOOR: u64 = 0xffff_ffff
+
+priv struct SinkPeer { fd: i32 = -1, rx: std.bytes.Bytes, tx: std.bytes.Bytes, tx_at: u64 = 0, skip: u64 = 0, waits: bool = false }
+
+/// Что нашлось в начале `rx`: длина заголовка (0 — не весь), длина тела, HEAD ли это.
+@derive(Copy, std.Eq, std.Show)
+pub struct SinkRequest { pub head: u64 = 0, pub body: u64 = 0, pub bare: bool = false }
+
+pub fn sink_request(rx: [u8]) -> SinkRequest {
+    let end = std.bytes.find(rx, 0, rx.len, "\r\n\r\n")
+    if end >= rx.len { return SinkRequest {} }
+    let head = end + 4
+    if rx[0] == 'G' { return SinkRequest { head } }
+    if rx[0] == 'H' { return SinkRequest { head, bare: true } }
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(rx[..end]))
+    let at = text.find("\r\ncontent-length:") ?? return SinkRequest { head }
+    let rest = text[at + "\r\ncontent-length:".len..].clone()
+    SinkRequest { head, body: std.num.parse_u64(rest[..rest.find("\r\n") ?? rest.len].trim()) ?? 0 }
+}
+
+/// Отвечает на все целые запросы из `rx`; `false` — такой заголовок не разобрать.
+priv fn SinkPeer.answer(mut p: SinkPeer) -> bool {
+    let at: u64 = 0
+    while at < p.rx.len() {
+        if p.skip > 0 {
+            let step = std.num.min(p.skip, p.rx.len() - at)
+            p.skip -= step
+            at += step
+            continue
+        }
+        let r = sink_request(p.rx.view_range(at, p.rx.len()))
+        if r.head == 0 { break }
+        at += r.head
+        p.skip = r.body
+        p.tx.push_str(SINK_HEAD)
+        if !r.bare { p.tx.push_str(SINK_BODY) }
+    }
+    p.rx.consume(at)
+    p.rx.len() <= SINK_HEAD_MAX
+}
+
+priv fn sink_blocked(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
+
+/// Пишет, сколько примет сокет; `false` — соединения больше нет.
+priv fn SinkPeer.flush(mut p: SinkPeer) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while p.tx_at < p.tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, p.tx, p.tx_at)?) } catch { e => .Err(e) }
+        match sent {
+            .Ok(n) => p.tx_at += n
+            .Err(e) => return sink_blocked(e)
+        }
+    }
+    p.tx.clear()
+    p.tx_at = 0
+    true
+}
+
+/// Читает и отвечает; `false` — соединение закрыто.
+priv fn SinkPeer.serve(mut p: SinkPeer) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(p.fd)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut p.rx, SINK_READ)?) } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => n > 0 && p.answer() && p.flush()
+        .Err(e) => sink_blocked(e)
+    }
+}
+
+/// Один поток приёмника: свой слушатель того же порта, соединения делит ядро.
+pub fn sink_serve(door: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, door.borrow(), std.sys.Token { raw: SINK_DOOR }, std.sys.Interest.of(.Readable))?
+    let peers: Vec<SinkPeer> = []
+    let free: Vec<u64> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+        for ev in ready {
+            if ev.token.raw == SINK_DOOR {
+                while true {
+                    let fd = std.sys.Net.accept_nonblocking(door) catch { _ => break }
+                    let i = free.pop() ?? peers.len()
+                    if i == peers.len() { peers.push(SinkPeer { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) }
+                    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable)) ?? ()
+                    peers[i] = SinkPeer { fd: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+                }
+                continue
+            }
+            let i = ev.token.raw
+            if i >= peers.len() || peers[i].fd < 0 { continue }
+            let alive = if peers[i].tx_at < peers[i].tx.len() { peers[i].flush() } else { peers[i].serve() }
+            let fd: std.os.Fd = std.os.from_raw(peers[i].fd)
+            if !alive {
+                std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+                std.sys.Net.close_quiet(move fd)
+                peers[i].fd = -1
+                free.push(i)
+                continue
+            }
+            // Клиент не вычитывает: новых запросов не берём, пока не уйдут прежние ответы.
+            let waits = peers[i].tx_at < peers[i].tx.len()
+            if waits != peers[i].waits {
+                std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(if waits { .Writable } else { .Readable })) ?? ()
+                peers[i].waits = waits
+            }
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+}
+
+/// `loadgen sink [--port N] [--threads N]`: работает, пока процесс не остановят.
+pub fn sink_run(port: u64, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { reuse_port: true, backlog: 4096 }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), options)?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let own = std.sys.Net.local_port(door)?
+    std.sys.Stdio.write_out("sink: http://127.0.0.1:$own, threads $threads\n")?
+    scope {
+        let rest: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.with_capacity(threads)
+        for _ in 1..threads { rest.push(fork { sink_thread(own, options)? }) }
+        let end = (try sink_serve(door))
+        for t in move rest { let _ = std.tasks.Task.join(move t) }
+        end?
+    }
+}
+
+priv fn sink_thread(port: u16, options: std.sys.ListenOptions) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    sink_serve(door)?
+}

@@ -1,0 +1,9 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `vtls.io`: non-blocking TLS handshakes and record streams over std networking.
+Package {
+    name: "vtls.io"
+    caps: [.Fs, .Net]
+    deps: [Dep { name: "vtls", caps: [.Fs] }]
+}

@@ -1,0 +1,79 @@
+/// Какой кеш отдал ответ, по его заголовкам: cloudflare, vercel, cache_status (RFC 9211), x_cache, age; `CACHE_MISS` —
+/// кеш на пути есть, но ответил источник; пусто — признаков кеша нет.
+namespace loadgen
+
+const CACHE_HEADERS: [str; 5] = ["Age", "X-Cache", "Cache-Status", "X-Vercel-Cache", "Cf-Cache-Status"]
+
+pub fn cache_source(headers: Vec<(str, str)>) -> str {
+    // У большинства ответов таких заголовков нет, а спрашивают о каждом.
+    if !headers.any(|h| h.0.len() is 3 | 7 | 12 | 14 | 15 && CACHE_HEADERS.any(|x| std.text.eq_ignore_ascii_case(x, h.0))) { return "" }
+    let miss = false
+    for h in [CacheHeader { name: "Cf-Cache-Status", kind: .Cloudflare }, CacheHeader { name: "X-Vercel-Cache", kind: .Vercel },
+        CacheHeader { name: "Cache-Status", kind: .Status }, CacheHeader { name: "X-Cache", kind: .Plain }] {
+        for v in header_parts(headers, h.name) {
+            let low = std.text.ascii_lower_str(v)
+            let hit = match h.kind {
+                .Cloudflare => low == "hit" || low == "stale" || low == "updating"
+                .Vercel => low == "hit" || low == "stale" || low == "prerender"
+                .Status => cache_param(low, "hit")
+                .Plain => cache_word(low)
+            }
+            if hit { return h.kind.source() }
+            miss = miss || (if h.kind is .Status { cache_param(low, "fwd") } else { !v.is_empty() })
+        }
+    }
+    for v in header_parts(headers, "Age") {
+        let n: u64 = 0
+        let seen = false
+        let text = if v.starts_with("+") || v.starts_with("-") { v[1..].clone() } else { v.clone() }
+        for c in std.bytes.of_str(text) {
+            if c < '0' || c > '9' { break }
+            seen = true
+            n = std.num.min(n * 10 + (c - '0').to_u64(), 1_000_000_000)
+        }
+        if n > 0 && !v.starts_with("-") { return "age" }
+        // Age ставит только кеш; 0 — ответ только что от источника.
+        if seen { miss = true }
+    }
+    if miss { CACHE_MISS } else { "" }
+}
+
+@derive(Copy)
+priv enum CacheKind { Cloudflare, Vercel, Status, Plain }
+
+priv struct CacheHeader { name: str, kind: CacheKind }
+
+priv fn CacheKind.source(k: CacheKind) -> str {
+    match k { .Cloudflare => "cloudflare", .Vercel => "vercel", .Status => "cache_status", .Plain => "x_cache" }
+}
+
+pub fn header_parts(headers: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { for p in h.1.split(",") { out.push(p.trim().clone()) } }
+    }
+    out
+}
+
+/// Параметр элемента Cache-Status: `;hit` целым словом или `;fwd=`.
+priv fn cache_param(v: str, name: str) -> bool {
+    let parts = v.split(";")
+    for i in 1..std.num.max(parts.len(), 1) {
+        let p = parts[i].trim_start()
+        if name == "fwd" {
+            if p.starts_with("fwd") && p[3..].trim_start().starts_with("=") { return true }
+        } else if p.starts_with(name) && (p.len() == name.len() || !is_cache_word(p.byte(name.len()))) { return true }
+    }
+    false
+}
+
+/// `hit` в X-Cache: слева не буква, справа — граница слова.
+priv fn cache_word(v: str) -> bool {
+    if v.len() < 3 { return false }
+    for i in 0..v.len() - 2 {
+        if v[i..].starts_with("hit") && (i == 0 || v.byte(i - 1) < 'a' || v.byte(i - 1) > 'z') && (i + 3 == v.len() || !is_cache_word(v.byte(i + 3))) { return true }
+    }
+    false
+}
+
+priv fn is_cache_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }

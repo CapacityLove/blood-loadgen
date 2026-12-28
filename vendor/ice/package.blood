@@ -1,0 +1,5 @@
+/// ICE agent with STUN and TURN for WebRTC: a state machine without I/O.
+Package {
+    name: "ice"
+    src: "src"
+}

@@ -1,0 +1,808 @@
+/// Язык `$fn`: закрытая таблица функций, разбор и вычисление. Новая функция — одна запись в [[function_table]] здесь и
+/// такая же строка в shared/program/functions.ts компилятора; их сверяет `loadgen functions`.
+namespace loadgen
+
+/// Значение внутри выражения: байты и отсутствие наружу не выходят.
+pub enum FnV {
+    Absent
+    V { value: Val }
+    Bytes { data: Vec<u8> }
+    /// Не вычислилось: `absent`, `type`, `range`, `decode`, `too_large`.
+    Bad { kind: str }
+}
+
+/// Какие аргументы вычислять: все, ветку по условию, до первого имеющегося, до первого имеющегося и не `null`.
+@derive(Copy, Eq)
+pub enum FnOrder { All, Branch, Present, NotNull }
+
+/// Виды аргументов в `args`, по букве на место, последняя повторяется до `max`: `n` число, `s` строка, `b` байты или
+/// строка, `k` скаляр, `l` список или объект, `x` любое, `a` любое или отсутствие. `ret` — те же буквы.
+pub struct FnSpec {
+    pub name: str,
+    pub args: str,
+    pub min: u64,
+    pub max: u64,
+    pub ret: str,
+    pub run: fn(Vec<FnV>) -> FnV,
+    pub order: FnOrder = FnOrder.All,
+    /// Возможность для `requires`.
+    pub id: str = "data.functions",
+    /// Судьба секретности: `keep` — как у аргументов, `sign` — в выводе скрыто, но годится в адрес.
+    pub secret: str = "keep",
+    /// Случай и время.
+    pub volatile: bool = false,
+    pub need: FnNeed = FnNeed.Nothing,
+}
+
+const FN_CHARS: u64 = 8192
+const FN_DEPTH: u64 = 8
+const FN_NODES: u64 = 64
+const FN_ARGS: u64 = 16
+const FN_BYTES: u64 = 65536
+const FN_ENCODING: str = "data.fn-encoding"
+const FN_HASH: str = "auth.hash-functions"
+/// Вход хеша: тело ответа или файла целиком длиннее общего предела функций.
+const FN_HASH_BYTES: u64 = 1_048_576
+
+pub fn function_table() -> Vec<FnSpec> {
+    [
+        FnSpec { name: "abs", args: "n", min: 1, max: 1, ret: "n", run: |a| fn_num(std.f64.abs(num_arg(a, 0))) }
+        FnSpec { name: "add_time", args: "ns", min: 2, max: 2, ret: "n", id: FN_TIME, run: |a| fn_add_time(num_arg(a, 0), str_arg(a, 1)) }
+        FnSpec { name: "at", args: "lk", min: 2, max: 2, ret: "a", run: |a| fn_at(a) }
+        FnSpec { name: "base64", args: "b", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(std.enc.base64_str(bytes_arg(a, 0), .Standard)) }
+        FnSpec { name: "base64_decode", args: "s", min: 1, max: 1, ret: "b", id: FN_ENCODING, run: |a| fn_base64_decode(a, false) }
+        FnSpec { name: "base64url", args: "b", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(std.enc.base64_str(bytes_arg(a, 0), .UrlNoPad)) }
+        FnSpec { name: "base64url_decode", args: "s", min: 1, max: 1, ret: "b", id: FN_ENCODING, run: |a| fn_base64_decode(a, true) }
+        FnSpec { name: "base64url_padded", args: "b", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(std.enc.base64_str(bytes_arg(a, 0), .Url)) }
+        FnSpec { name: "boolean", args: "k", min: 1, max: 1, ret: "t", run: |a| fn_boolean(a) }
+        FnSpec { name: "calc", args: "n", min: 1, max: 1, ret: "n", run: |a| fn_num(num_arg(a, 0)) }
+        FnSpec { name: "capitalize", args: "s", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_capitalize(str_arg(a, 0)) }
+        FnSpec { name: "ceil", args: "n", min: 1, max: 1, ret: "n", run: |a| fn_num(std.f64.ceil(num_arg(a, 0))) }
+        FnSpec { name: "char", args: "n", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_char(num_arg(a, 0)) }
+        FnSpec { name: "coalesce", args: "a", min: 2, max: FN_ARGS, ret: "a", order: .NotNull, run: |_| FnV.Absent }
+        FnSpec { name: "concat", args: "k", min: 1, max: FN_ARGS, ret: "s", id: FN_STRING, run: |a| fn_concat(a) }
+        FnSpec { name: "contains", args: "ss", min: 2, max: 2, ret: "t", id: FN_STRING, run: |a| fn_bool(str_arg(a, 0).contains(str_arg(a, 1))) }
+        FnSpec { name: "default", args: "a", min: 2, max: 2, ret: "a", order: .Present, run: |_| FnV.Absent }
+        FnSpec { name: "ends_with", args: "ss", min: 2, max: 2, ret: "t", id: FN_STRING, run: |a| fn_bool(str_arg(a, 0).ends_with(str_arg(a, 1))) }
+        FnSpec { name: "epoch", args: "n", min: 0, max: 1, ret: "n", id: FN_TIME, volatile: true, need: .Clock, run: |a| fn_num(std.f64.floor(num_arg(a, 0) / 1000.0)) }
+        FnSpec { name: "epoch_ms", args: "n", min: 0, max: 1, ret: "n", id: FN_TIME, volatile: true, need: .Clock, run: |a| fn_num(std.f64.floor(num_arg(a, 0))) }
+        FnSpec { name: "exists", args: "a", min: 1, max: 1, ret: "t", run: |a| fn_bool(!(a[0] is .Absent)) }
+        FnSpec { name: "first", args: "l", min: 1, max: 1, ret: "a", id: FN_LIST, run: |a| fn_item(a, 0) }
+        FnSpec { name: "fixed", args: "n", min: 2, max: 2, ret: "s", run: |a| fn_fixed(a) }
+        FnSpec { name: "floor", args: "n", min: 1, max: 1, ret: "n", run: |a| fn_num(std.f64.floor(num_arg(a, 0))) }
+        FnSpec { name: "format_time", args: "nss", min: 1, max: 3, ret: "x", id: FN_TIME, run: |a| fn_format_time(num_arg(a, 0), if a.len() > 1 { str_arg(a, 1) } else { "" }, if a.len() > 2 { str_arg(a, 2) } else { "" }) }
+        FnSpec { name: "hex", args: "b", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(std.enc.hex_str(bytes_arg(a, 0))) }
+        FnSpec { name: "hex_decode", args: "s", min: 1, max: 1, ret: "b", id: FN_ENCODING, run: |a| fn_hex_decode(a) }
+        FnSpec { name: "hmac", args: "sbb", min: 3, max: 3, ret: "b", id: FN_HASH, secret: "sign", run: |a| fn_hmac(a) }
+        FnSpec { name: "html_escape", args: "s", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(markup_escape(str_arg(a, 0), "&#39;")) }
+        FnSpec { name: "html_unescape", args: "s", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(html_unescape(str_arg(a, 0))) }
+        FnSpec { name: "if", args: "xaa", min: 3, max: 3, ret: "a", order: .Branch, run: |_| FnV.Absent }
+        FnSpec { name: "integer", args: "k", min: 1, max: 1, ret: "n", run: |a| fn_integer(a) }
+        FnSpec { name: "join", args: "ls", min: 2, max: 2, ret: "s", id: FN_STRING, run: |a| fn_join(a) }
+        FnSpec { name: "json", args: "x", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_json(a) }
+        FnSpec { name: "keys", args: "l", min: 1, max: 1, ret: "l", id: FN_LIST, run: |a| fn_keys(a) }
+        FnSpec { name: "last", args: "l", min: 1, max: 1, ret: "a", id: FN_LIST, run: |a| fn_item(a, 0 - 1) }
+        FnSpec { name: "len", args: "s", min: 1, max: 1, ret: "n", id: FN_STRING, run: |a| fn_num(char_count(str_arg(a, 0)).to_f64()) }
+        FnSpec { name: "lower", args: "s", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_str(str_arg(a, 0).lower()) }
+        FnSpec { name: "map", args: "ls", min: 2, max: 2, ret: "l", id: FN_LIST, run: |a| fn_map(a) }
+        FnSpec { name: "match", args: "ssk", min: 2, max: 3, ret: "s", id: FN_STRING, run: |_| FnV.Absent }
+        FnSpec { name: "max", args: "x", min: 1, max: FN_ARGS, ret: "n", run: |a| fn_extreme(a, true) }
+        FnSpec { name: "md5", args: "b", min: 1, max: 1, ret: "b", id: FN_HASH, run: |a| fn_hash("md5", a) }
+        FnSpec { name: "min", args: "x", min: 1, max: FN_ARGS, ret: "n", run: |a| fn_extreme(a, false) }
+        FnSpec { name: "now", args: "ss", min: 0, max: 2, ret: "x", id: FN_TIME, volatile: true, need: .Clock, run: |a| fn_now(a) }
+        FnSpec { name: "number", args: "k", min: 1, max: 1, ret: "n", run: |a| fn_number(a) }
+        FnSpec { name: "pad", args: "snss", min: 4, max: 4, ret: "s", id: FN_STRING, run: |a| fn_pad(a) }
+        FnSpec { name: "parse_json", args: "s", min: 1, max: 1, ret: "x", id: FN_ENCODING, run: |a| fn_parse_json(a) }
+        FnSpec { name: "parse_time", args: "sss", min: 1, max: 3, ret: "n", id: FN_TIME, run: |a| fn_parse_time(str_arg(a, 0), if a.len() > 1 { str_arg(a, 1) } else { "" }, if a.len() > 2 { str_arg(a, 2) } else { "" }) }
+        FnSpec { name: "replace", args: "sss", min: 3, max: 3, ret: "s", id: FN_STRING, run: |a| fn_replace(a) }
+        FnSpec { name: "replace_regex", args: "sss", min: 3, max: 3, ret: "s", id: FN_STRING, run: |_| FnV.Absent }
+        FnSpec { name: "round", args: "n", min: 1, max: 2, ret: "n", run: |a| fn_round(a) }
+        FnSpec { name: "sha1", args: "b", min: 1, max: 1, ret: "b", id: FN_HASH, run: |a| fn_hash("sha1", a) }
+        FnSpec { name: "sha256", args: "b", min: 1, max: 1, ret: "b", id: FN_HASH, run: |a| fn_hash("sha256", a) }
+        FnSpec { name: "sha512", args: "b", min: 1, max: 1, ret: "b", id: FN_HASH, run: |a| fn_hash("sha512", a) }
+        FnSpec { name: "shuffle", args: "l", min: 1, max: 1, ret: "l", id: FN_LIST, volatile: true, need: .Chance, run: |a| fn_shuffle(a) }
+        FnSpec { name: "size", args: "l", min: 1, max: 1, ret: "n", id: FN_LIST, run: |a| fn_size(a) }
+        FnSpec { name: "slice", args: "lnn", min: 2, max: 3, ret: "l", id: FN_LIST, run: |a| fn_slice(a) }
+        FnSpec { name: "sort", args: "l", min: 1, max: 1, ret: "l", id: FN_LIST, run: |a| fn_sort(a) }
+        FnSpec { name: "split", args: "ss", min: 2, max: 2, ret: "l", id: FN_STRING, run: |a| fn_split(a) }
+        FnSpec { name: "starts_with", args: "ss", min: 2, max: 2, ret: "t", id: FN_STRING, run: |a| fn_bool(str_arg(a, 0).starts_with(str_arg(a, 1))) }
+        FnSpec { name: "string", args: "k", min: 1, max: 1, ret: "s", run: |a| fn_string(a) }
+        FnSpec { name: "substr", args: "snn", min: 2, max: 3, ret: "s", id: FN_STRING, run: |a| fn_substr(a) }
+        FnSpec { name: "sum", args: "l", min: 1, max: 1, ret: "n", id: FN_LIST, run: |a| fn_sum(a) }
+        FnSpec { name: "trim", args: "s", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_str(js_trim(str_arg(a, 0))) }
+        FnSpec { name: "unescape", args: "s", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_unescape(str_arg(a, 0)) }
+        FnSpec { name: "upper", args: "s", min: 1, max: 1, ret: "s", id: FN_STRING, run: |a| fn_str(str_arg(a, 0).upper()) }
+        FnSpec { name: "urldecode", args: "s", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_urldecode(a) }
+        FnSpec { name: "urlencode", args: "s", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_urlencode(a) }
+        FnSpec { name: "utf8", args: "b", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_utf8(a) }
+        FnSpec { name: "uuid", args: "s", min: 0, max: 0, ret: "s", id: FN_STRING, volatile: true, need: .Unique, run: |a| fn_str(str_arg(a, 0)) }
+        FnSpec { name: "xml_escape", args: "s", min: 1, max: 1, ret: "s", id: FN_ENCODING, run: |a| fn_str(markup_escape(str_arg(a, 0), "&apos;")) }
+    ]
+}
+
+/// Таблица для сверки с компилятором: `loadgen functions`.
+pub fn functions_json() -> str {
+    let out: Vec<Val> = []
+    for f in function_table() {
+        let o = Obj.new()
+        o.set("name", Val.str(f.name))
+        o.set("id", Val.str(f.id))
+        o.set("args", Val.str(f.args))
+        o.set("min", Val.num(f.min.to_f64()))
+        o.set("max", Val.num(f.max.to_f64()))
+        o.set("ret", Val.str(f.ret))
+        o.set("secret", Val.str(f.secret))
+        o.set("volatile", Val.boolean(f.volatile))
+        out.push(Val.object(move o))
+    }
+    Val.List { items: move out }.json()
+}
+
+// --- значения ---
+
+pub fn fn_num(x: f64) -> FnV { if std.f64.is_finite(x) { .V { value: Val.num(if x == 0.0 { 0.0 } else { x }) } } else { fn_bad("range") } }
+pub fn fn_str(s: str) -> FnV { .V { value: Val.str(s) } }
+pub fn fn_bool(b: bool) -> FnV { .V { value: Val.boolean(b) } }
+pub fn fn_bad(kind: str) -> FnV { .Bad { kind: kind.clone() } }
+/// Аргументы уже проверены по [[FnSpec]], поэтому чужого вида здесь не бывает.
+pub fn num_arg(a: Vec<FnV>, i: u64) -> f64 { if a[i] is .V { value } { value.as_num() ?? 0.0 } else { 0.0 } }
+pub fn str_arg(a: Vec<FnV>, i: u64) -> str { if a[i] is .V { value } && value.as_str() is .Some(s) { s.to_owned() } else { "" } }
+pub fn bytes_arg(a: Vec<FnV>, i: u64) -> Vec<u8> {
+    if a[i] is .Bytes { data } { return data.clone() }
+    let s = str_arg(a, i)
+    [s.byte(k) for k in 0..s.len()]
+}
+
+/// Подходит ли значение к букве вида; строка на месте байтов берётся как UTF-8.
+priv fn fn_accepts(kind: u8, v: FnV) -> str {
+    match v {
+        .Absent => if kind == 'a' { "" } else { "absent" }
+        .Bytes { .. } => if kind == 'b' || kind == 'a' { "" } else { "type" }
+        .V { value } => {
+            let ok = match kind {
+                'n' => value is .Num { .. }
+                's' | 'b' => value is .Str { .. }
+                'k' => !value.is_container()
+                'l' => value.is_container()
+                _ => true
+            }
+            if ok { "" } else { "type" }
+        }
+        .Bad { kind: why } => why.clone()
+    }
+}
+
+fn fn_run(func: u64, args: Vec<FnV>) -> FnV {
+    let table = function_table()
+    let run = table[func].run
+    run(args).clone()
+}
+
+/// Готовые аргументы подходят функции; иначе — вид провала.
+pub fn fn_trouble(args: str, a: Vec<FnV>) -> str {
+    for i in 0..a.len() {
+        let why = fn_accepts(args.byte(std.num.min(i, args.len() - 1)), a[i])
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+fn fn_within(move v: FnV, most: u64) -> FnV {
+    let n = match v { .V { value } => value.byte_len() ?? 0, .Bytes { data } => data.len(), _ => 0 }
+    if n > std.num.min(most, FN_BYTES) { fn_bad("too_large") } else { v }
+}
+
+/// Двуместный знак и унарные `-` (`neg`) и `!`.
+pub fn fn_operate(op: str, a: Vec<FnV>) -> FnV {
+    for x in a { let why = fn_accepts('x', x); if !why.is_empty() { return .Bad { kind: move why } } }
+    let .V { value: left } = a[0] else { return fn_bad("type") }
+    if op == "!" { return fn_bool(!left.truthy()) }
+    if op == "neg" { return if left.as_num() is .Some(n) { fn_num(0.0 - n) } else { fn_bad("type") } }
+    let .V { value: right } = a[1] else { return fn_bad("type") }
+    if !one_of(op.byte(0), "+-*/%") {
+        let ok = compare_condition(left, op, right, true) catch { Fault { .. } => return fn_bad("type") }
+        return fn_bool(ok)
+    }
+    let .Some(x) = left.as_num() else { return fn_bad("type") }
+    let .Some(y) = right.as_num() else { return fn_bad("type") }
+    if (op == "/" || op == "%") && y == 0.0 { return fn_bad("range") }
+    fn_num(match op { "+" => x + y, "-" => x - y, "*" => x * y, "/" => x / y, _ => x % y })
+}
+
+// --- реализации ---
+
+priv fn fn_at(a: Vec<FnV>) -> FnV {
+    if a[1] is .V { value: .Num { value: n } } { return if n == std.f64.floor(n) && std.f64.abs(n) < 1e9 { fn_item(a, n.to_i64()) } else { fn_bad("range") } }
+    if !(a[1] is .V { value: .Str { .. } }) { return fn_bad("type") }
+    let at = str_arg(a, 1)
+    if !pointer_valid(at) { return fn_bad("type") }
+    let .V { value } = a[0] else { return .Absent }
+    if resolve_pointer(value, at) is .Some(v) && !v.is_undefined() { .V { value: v.to_owned() } } else { .Absent }
+}
+
+priv fn fn_boolean(a: Vec<FnV>) -> FnV {
+    let .V { value } = a[0] else { return .Absent }
+    match value {
+        .Bool { value: b } => fn_bool(b)
+        .Str { value: s } => if s == "true" { fn_bool(true) } else if s == "false" { fn_bool(false) } else { fn_bad("decode") }
+        _ => fn_bad("type")
+    }
+}
+
+/// Число из числа или строки, которая вся — запись JSON; целое длиннее 2^53 потеряло бы цифры.
+pub fn fn_number(a: Vec<FnV>) -> FnV {
+    let .V { value } = a[0] else { return .Absent }
+    if value is .Num { value: n } { return fn_num(n) }
+    let .Some(s) = value.as_str() else { return fn_bad("type") }
+    if !numeric_text(s) { return fn_bad("decode") }
+    let x = std.num.parse_f64(s) ?? return fn_bad("decode")
+    let whole = !s.contains(".") && !s.contains("e") && !s.contains("E")
+    if whole && std.f64.abs(x) > 9007199254740991.0 { return fn_bad("range") }
+    fn_num(x)
+}
+
+pub fn fn_integer(a: Vec<FnV>) -> FnV {
+    let v = fn_number(a)
+    if v is .V { value } && value.as_num() is .Some(n) && (n != std.f64.floor(n) || std.f64.abs(n) > 9007199254740991.0) { return fn_bad("range") }
+    v
+}
+
+pub fn fn_string(a: Vec<FnV>) -> FnV { if a[0] is .V { value } { fn_str(value.js_string()) } else { .Absent } }
+priv fn fn_json(a: Vec<FnV>) -> FnV { if a[0] is .V { value } { fn_str(value.json()) } else { .Absent } }
+pub fn fn_parse_json(a: Vec<FnV>) -> FnV { .V { value: parse_val(str_arg(a, 0)) catch { BadJson { .. } => return fn_bad("decode") } } }
+
+/// Чем хешируют и `$fn`, и вход Digest, и подпись запроса; незнакомое имя — `None`.
+pub fn hash_of(alg: str, data: [u8]) -> Option<Vec<u8>> {
+    .Some(match alg {
+        "md5" => std.slice.to_vec(std.crypto.md5(data))
+        "sha1" => std.slice.to_vec(std.crypto.sha1(data))
+        "sha256" => std.slice.to_vec(std.crypto.sha256(data))
+        "sha512" => std.slice.to_vec(std.crypto.sha512(data))
+        _ => return .None
+    })
+}
+
+/// HMAC (RFC 2104).
+pub fn hmac_of(alg: str, key: [u8], data: [u8]) -> Option<Vec<u8>> {
+    match alg {
+        "sha1" => return .Some(std.slice.to_vec(std.crypto.hmac_sha1(key, data)))
+        "sha256" => return .Some(std.slice.to_vec(std.crypto.hmac_sha256(key, data)))
+        "sha512" => return .Some(std.slice.to_vec(std.crypto.hmac_sha512(key, data)))
+        "md5" => {}
+        _ => return .None
+    }
+    let block: Vec<u8> = if key.len > 64 { std.slice.to_vec(std.crypto.md5(key)) } else { std.slice.to_vec(key) }
+    while block.len() < 64 { block.push(0) }
+    let inner: Vec<u8> = [b ^ 0x36 for b in block]
+    for b in data { inner.push(b) }
+    let outer: Vec<u8> = [b ^ 0x5c for b in block]
+    for b in std.crypto.md5(inner) { outer.push(b) }
+    .Some(std.slice.to_vec(std.crypto.md5(outer)))
+}
+
+priv fn fn_hash(alg: str, a: Vec<FnV>) -> FnV {
+    let data = bytes_arg(a, 0)
+    if data.len() > FN_HASH_BYTES { return fn_bad("too_large") }
+    if hash_of(alg, data) is .Some(out) { .Bytes { data: out.clone() } } else { fn_bad("range") }
+}
+
+priv fn fn_hmac(a: Vec<FnV>) -> FnV {
+    let data = bytes_arg(a, 2)
+    if data.len() > FN_HASH_BYTES { return fn_bad("too_large") }
+    if hmac_of(str_arg(a, 0), bytes_arg(a, 1), data) is .Some(out) { .Bytes { data: out.clone() } } else { fn_bad("range") }
+}
+
+/// Наименьшее или наибольшее из чисел или из одного списка чисел.
+priv fn fn_extreme(a: Vec<FnV>, most: bool) -> FnV {
+    let list: Vec<Val> = []
+    for x in a { if x is .V { value } { list.push(value.clone()) } }
+    if list.len() == 1 && list[0] is .List { items } { list = items.clone() }
+    let best: Option<f64> = .None
+    for v in list {
+        let .Some(n) = v.as_num() else { return fn_bad("type") }
+        best = .Some(if best is .Some(b) { if most == (n > b) { n } else { b } } else { n })
+    }
+    fn_num(best ?? return fn_bad("range"))
+}
+
+priv fn places_arg(a: Vec<FnV>, i: u64) -> Option<u64> {
+    if a.len() <= i { return .Some(0) }
+    let n = num_arg(a, i)
+    if n >= 0.0 && n <= 15.0 && n == std.f64.floor(n) { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn fn_fixed(a: Vec<FnV>) -> FnV { fn_str(fixed_text(num_arg(a, 0), places_arg(a, 1) ?? return fn_bad("range"))) }
+priv fn fn_round(a: Vec<FnV>) -> FnV {
+    let text = fixed_text(num_arg(a, 0), places_arg(a, 1) ?? return fn_bad("range"))
+    fn_num(std.num.parse_f64(text) ?? return fn_bad("range"))
+}
+
+/// `places` знаков после точки; половина — от нуля. Округляется запись, которую видит человек, а не двоичное значение.
+pub fn fixed_text(x: f64, places: u64) -> str {
+    let text = js_number(std.f64.abs(x))
+    let e = find_at(text, "e", 0) ?? text.len()
+    let dot = find_at(text, ".", 0) ?? e
+    let digits = "${text[0..dot]}${if dot < e { text[dot + 1..e] } else { "" }}"
+    let power = text.replace("+", "")
+    let point = dot.to_i64() + (if e < text.len() { std.num.parse_i64(power[e + 1..power.len()]) ?? 0 } else { 0 })
+    if point < 1 {
+        digits = "${"0".repeat((1 - point).to_u64())}$digits"
+        point = 1
+    }
+    let whole = point.to_u64()
+    let keep = whole + places
+    if digits.len() <= keep { digits = "$digits${"0".repeat(keep + 1 - digits.len())}" }
+    let up = digits.byte(keep) >= '5'
+    let out: Vec<u8> = [digits.byte(i) for i in 0..keep]
+    let i = keep
+    while up && i > 0 {
+        i -= 1
+        if out[i] == '9' { out[i] = '0' } else { out[i] += 1; up = false }
+    }
+    let head = "${if up { "1" } else { "" }}${std.text.from_utf8_lossy(out[0..whole])}"
+    let zero = !up
+    for d in out { zero = zero && d == '0' }
+    let sign = if x < 0.0 && !zero { "-" } else { "" }
+    // Ведущие нули остаются только у нуля целых.
+    let skip: u64 = 0
+    while skip + 1 < head.len() && head.byte(skip) == '0' { skip += 1 }
+    let tail = if places > 0 { ".${std.text.from_utf8_lossy(out[whole..keep])}" } else { "" }
+    "$sign${head[skip..head.len()]}$tail"
+}
+
+pub fn fn_base64_decode(a: Vec<FnV>, url: bool) -> FnV {
+    let s = str_arg(a, 0)
+    // Выравнивание у base64url необязательно, но если есть — верное.
+    let end = s.len()
+    if url && s.len() % 4 == 0 { while end > 0 && s.len() - end < 2 && s.byte(end - 1) == '=' { end -= 1 } }
+    .Bytes { data: std.enc.base64_decode_vec(s[0..end], if url { .UrlNoPad } else { .Standard }) catch { std.Malformed { .. } => return fn_bad("decode") } }
+}
+
+priv fn fn_hex_decode(a: Vec<FnV>) -> FnV {
+    let s = str_arg(a, 0)
+    .Bytes { data: std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => return fn_bad("decode") } }
+}
+
+pub fn fn_utf8(a: Vec<FnV>) -> FnV {
+    let b = bytes_arg(a, 0)
+    fn_str(std.text.from_utf8_slice(b) catch { std.Malformed { .. } => return fn_bad("decode") })
+}
+
+pub fn fn_urlencode(a: Vec<FnV>) -> FnV {
+    let s = str_arg(a, 0)
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || one_of(c, "-._~") { out.push_byte(c & 127) } else { push_percent(mut out, c) }
+    }
+    fn_str(out)
+}
+pub fn fn_urldecode(a: Vec<FnV>) -> FnV { fn_str(decode_uri_component(str_arg(a, 0)) ?? return fn_bad("decode")) }
+
+priv fn markup_escape(s: str, quote: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let name = match s.byte(i) { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => quote, _ => continue }
+        out.push(s[from..i])
+        out.push(name)
+        from = i + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Символы HTML по их именам и номерам; незнакомое остаётся текстом. В значении атрибута имя без `;` перед буквой,
+/// цифрой или `=` — текст: `?a=1&copy=2`.
+pub fn html_unescape(s: str, attribute: bool = false) -> str {
+    let out = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    while find_at(s, "&", from) is .Some(at) {
+        out.push(s[from..at])
+        from = at + 1
+        if from < s.len() && s.byte(from) == '#' {
+            if numeric_symbol(s, from + 1) is .Some(n) { push_symbol(mut out, n.0); from = n.1 } else { out.push("&") }
+            continue
+        }
+        let end = from
+        while end < s.len() && end - from < 32 && std.text.is_ascii_alnum(s.byte(end)) { end += 1 }
+        let done = false
+        if end < s.len() && s.byte(end) == ';' && html_name(s[from..end]) is .Some(found) {
+            push_codes(mut out, found)
+            from = end + 1
+            done = true
+        }
+        // Старые имена верны и без `;`: берётся самое длинное начало.
+        let n: u64 = if done { 0 } else { std.num.min(end - from, 6) }
+        while n >= 2 {
+            if html_name(s[from..from + n]) is .Some(found) && found.ends_with("!") {
+                if attribute && from + n < s.len() && (s.byte(from + n) == '=' || std.text.is_ascii_alnum(s.byte(from + n))) { break }
+                push_codes(mut out, found)
+                from += n
+                done = true
+                break
+            }
+            n -= 1
+        }
+        if !done { out.push("&") }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Коды имени — поиском пополам по строкам таблицы.
+priv fn html_name(name: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi = HTML_NAMES.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        while mid > lo && HTML_NAMES.byte(mid) != ' ' { mid -= 1 }
+        let end = find_at(HTML_NAMES, " ", mid + 1) ?? return .None
+        let cut = find_at(HTML_NAMES, ";", mid) ?? return .None
+        let here = HTML_NAMES[mid + 1..cut].clone()
+        if here == name { return .Some(HTML_NAMES[cut + 1..end].clone()) }
+        if name < here { hi = mid } else { lo = end }
+    }
+    .None
+}
+
+priv fn push_codes(mut out: str, codes: str) {
+    for c in codes.replace("!", "").split(".") { std.text.push_scalar(mut out, (std.num.parse_u64_radix(c, 16) ?? 0xfffd).to_u32()) }
+}
+
+const WINDOWS_1252: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+
+priv fn push_symbol(mut out: str, code: u64) {
+    let c = if code >= 0x80 && code < 0xa0 { WINDOWS_1252[code - 0x80] } else if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { 0xfffd } else { code.to_u32() }
+    std.text.push_scalar(mut out, c)
+}
+
+/// Номер символа после `&#` и место за ним.
+priv fn numeric_symbol(s: str, from: u64) -> Option<(u64, u64)> {
+    let hex = from < s.len() && (s.byte(from) == 'x' || s.byte(from) == 'X')
+    let at = if hex { from + 1 } else { from }
+    let first = at
+    let n: u64 = 0
+    while at < s.len() && (if hex { std.text.is_ascii_hexdigit(s.byte(at)) } else { std.text.is_ascii_digit(s.byte(at)) }) {
+        n = std.num.min(n * (if hex { 16 } else { 10 }) + (std.enc.hex_nibble(s.byte(at)) ?? 0).to_u64(), 0x110000)
+        at += 1
+    }
+    if at == first { return .None }
+    .Some((n, if at < s.len() && s.byte(at) == ';' { at + 1 } else { at }))
+}
+
+// --- разбор ---
+
+/// Вызов из плана, готовый к вычислению.
+pub struct FnCall {
+    pub name: str,
+    pub args: str,
+    pub ret: str,
+    pub order: FnOrder,
+    pub secret: str,
+    /// Строка [[function_table]].
+    pub func: u64,
+    pub items: Vec<Expr>,
+    pub need: FnNeed = FnNeed.Nothing,
+    /// Собранное при загрузке регулярное выражение.
+    pub ready: Vec<FnReady> = [],
+    /// Где стоит выражение: для учёта провалов.
+    pub step: str,
+    pub place: str,
+}
+
+priv struct FnReader { text: str, at: u64 = 0, depth: u64 = 0, nodes: u64 = 0 }
+
+/// Конец вставки `{$fn.…}` от её `{`: скобки внутри кавычек не считаются. `None` — не закрыта.
+pub fn fn_insert_end(s: str, open: u64) -> Option<u64> {
+    let quoted_ = false
+    for i in open + 1..s.len() {
+        if s.byte(i) == '\'' { quoted_ = !quoted_ }
+        if s.byte(i) == '}' && !quoted_ { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// Вся строка — вызов `$fn.имя(…)`.
+pub fn compile_call(mut l: Layout, site: ExprSite, text: str) -> Expr fails { BadPlan } {
+    if char_count(text) > FN_CHARS { fail site.bad("an expression has at most $FN_CHARS characters") }
+    let r = FnReader { text: text.clone() }
+    let x = r.call(mut l, site)?
+    r.blanks()
+    if r.at < text.len() { fail r.bad(site, "unexpected text after the call") }
+    if static_kind(x) == 'b' { fail r.bad(site, "the result is bytes: wrap it in base64(...) or utf8(...)") }
+    x
+}
+
+/// Вид результата, известный без вычисления; `a` — неизвестен.
+priv fn static_kind(x: Expr) -> u8 {
+    match x {
+        .Literal { value } => match value { .Num { .. } => 'n', .Str { .. } => 's', .Bool { .. } => 't', _ => 'z' }
+        .Op { op, .. } => if one_of(op.byte(0), "+-*/%n") { 'n' } else { 't' }
+        .Call { call } => {
+            if call.order == .All { return call.ret.byte(0) }
+            let kind = static_kind(call.items[call.items.len() - 1])
+            let first: u64 = if call.order == .Branch { 1 } else { 0 }
+            for i in first..call.items.len() {
+                let one = static_kind(call.items[i])
+                if one == 'b' { return 'b' }
+                if one != kind { kind = 'a' }
+            }
+            kind
+        }
+        _ => 'a'
+    }
+}
+
+/// Может ли значение вида `kind` стоять на месте вида `want`.
+priv fn kind_fits(want: u8, kind: u8) -> bool {
+    if kind == 'a' || kind == 'x' || want == 'a' { return true }
+    match want {
+        'n' => kind == 'n'
+        's' => kind == 's'
+        'b' => kind == 's' || kind == 'b'
+        'k' => kind != 'b' && kind != 'l'
+        'l' => kind == 'l'
+        _ => kind != 'b'
+    }
+}
+
+priv fn FnReader.bad(r: FnReader, site: ExprSite, detail: str) -> BadPlan { site.bad("${short_text(r.text, 80)}: $detail") }
+priv fn FnReader.blanks(mut r: FnReader) { while r.at < r.text.len() && one_of(r.text.byte(r.at), " \t\r\n") { r.at += 1 } }
+priv fn FnReader.eat(mut r: FnReader, what: str) -> bool {
+    r.blanks()
+    if !r.text.matches_at(r.at, what) { return false }
+    r.at += what.len()
+    true
+}
+
+priv fn FnReader.count(mut r: FnReader, site: ExprSite) fails { BadPlan } {
+    r.nodes += 1
+    if r.nodes > FN_NODES { fail r.bad(site, "an expression has at most $FN_NODES parts") }
+}
+
+priv fn FnReader.call(mut r: FnReader, mut l: Layout, site: ExprSite) -> Expr fails { BadPlan } {
+    r.at += 4
+    let from = r.at
+    while r.at < r.text.len() && is_name_byte(r.text.byte(r.at)) { r.at += 1 }
+    let name = r.text[from..r.at].clone()
+    r.count(site)?
+    r.depth += 1
+    if r.depth > FN_DEPTH { fail r.bad(site, "calls nest at most $FN_DEPTH deep") }
+    let table = function_table()
+    let found: Option<u64> = .None
+    for i in 0..table.len() { if table[i].name == name { found = .Some(i) } }
+    let index = found ?? fail r.bad(site, "no function ${quoted(name)}")
+    let spec = table[index]
+    if r.at >= r.text.len() || r.text.byte(r.at) != '(' { fail r.bad(site, "a call is $$fn.$name(...)") }
+    r.at += 1
+    let items: Vec<Expr> = []
+    if !r.eat(")") {
+        while true {
+            let x = r.level(mut l, site, 0)?
+            let want = spec.args.byte(std.num.min(items.len(), spec.args.len() - 1))
+            if !kind_fits(want, static_kind(x)) { fail r.bad(site, "argument ${items.len() + 1} of $name has another type") }
+            items.push(move x)
+            if r.eat(")") { break }
+            if !r.eat(",") { fail r.bad(site, "expected , or ) after argument ${items.len()} of $name") }
+        }
+    }
+    if items.len() < spec.min || items.len() > spec.max {
+        fail r.bad(site, "$name takes ${if spec.min == spec.max { "${spec.min}" } else { "${spec.min} to ${spec.max}" }} arguments")
+    }
+    if name == "hmac" && !(items[0] is .Literal { value } && hash_of(value.as_str() ?? "", []) is .Some(_)) { fail r.bad(site, "hmac takes 'sha256', 'sha1', 'sha512' or 'md5' as its first argument") }
+    let ready = fn_prepare(name, items, site.at_where)?
+    l.reads_clock = l.reads_clock || spec.need != .Nothing
+    r.depth -= 1
+    .Call { call: FnCall { need: spec.need, ready, name: move name, args: spec.args.clone(), ret: spec.ret.clone(), order: spec.order, secret: spec.secret.clone(), func: index, items, step: site.step.clone(), place: site.place.clone() } }
+}
+
+/// Двуместные знаки по старшинству; длинные раньше своих начал.
+priv fn level_signs(level: u64) -> Vec<str> {
+    match level { 0 => ["||"], 1 => ["&&"], 2 => ["==", "!="], 3 => ["<=", ">=", "<", ">"], 4 => ["+", "-"], _ => ["*", "/", "%"] }
+}
+
+priv fn FnReader.level(mut r: FnReader, mut l: Layout, site: ExprSite, level: u64) -> Expr fails { BadPlan } {
+    if level > 5 { return r.unary(mut l, site)? }
+    let left = r.level(mut l, site, level + 1)?
+    while true {
+        let sign = ""
+        for s in level_signs(level) { if sign.is_empty() && r.eat(s) { sign = s.clone() } }
+        if sign.is_empty() { return left }
+        r.count(site)?
+        let right = r.level(mut l, site, level + 1)?
+        for side in [static_kind(left), static_kind(right)] {
+            if !kind_fits(if level >= 4 { 'n' } else { 'x' }, side) { fail r.bad(site, "$sign needs ${if level >= 4 { "numbers" } else { "values, not bytes" }}") }
+        }
+        left = .Op { op: move sign, items: [move left, move right], step: site.step.clone(), place: site.place.clone() }
+        // Сравнения не сцепляются.
+        if level == 2 || level == 3 { return left }
+    }
+    left
+}
+
+priv fn FnReader.unary(mut r: FnReader, mut l: Layout, site: ExprSite) -> Expr fails { BadPlan } {
+    r.blanks()
+    r.count(site)?
+    let next: u8 = if r.at + 1 < r.text.len() { r.text.byte(r.at + 1) } else { 0 }
+    if r.text.matches_at(r.at, "!") || (r.text.matches_at(r.at, "-") && !std.text.is_ascii_digit(next)) {
+        let op = if r.text.byte(r.at) == '!' { "!" } else { "neg" }
+        r.at += 1
+        let x = r.atom(mut l, site)?
+        if !kind_fits(if op == "neg" { 'n' } else { 'x' }, static_kind(x)) { fail r.bad(site, "- needs a number") }
+        return .Op { op: op.clone(), items: [move x], step: site.step.clone(), place: site.place.clone() }
+    }
+    r.atom(mut l, site)?
+}
+
+priv fn FnReader.atom(mut r: FnReader, mut l: Layout, site: ExprSite) -> Expr fails { BadPlan } {
+    r.blanks()
+    if r.at >= r.text.len() { fail r.bad(site, "a value is missing") }
+    let c = r.text.byte(r.at)
+    if c == '(' {
+        r.at += 1
+        r.depth += 1
+        if r.depth > FN_NODES { fail r.bad(site, "too many parentheses") }
+        let x = r.level(mut l, site, 0)?
+        r.depth -= 1
+        if !r.eat(")") { fail r.bad(site, "a ) is missing") }
+        return x
+    }
+    if c == '\'' {
+        let out = ""
+        let from = r.at + 1
+        while true {
+            let end = find_at(r.text, "'", from) ?? fail r.bad(site, "a string is not closed")
+            out.push(r.text[from..end])
+            from = end + 1
+            if !r.text.matches_at(from, "'") { break }
+            out.push("'")
+            from += 1
+        }
+        r.at = from
+        return .Literal { value: Val.str(out) }
+    }
+    if c == '$' {
+        if r.text.matches_at(r.at, "$$fn.") { return r.call(mut l, site)? }
+        let from = r.at
+        while r.at < r.text.len() && !one_of(r.text.byte(r.at), " \t\r\n,)") { r.at += 1 }
+        let ref = r.text[from..r.at].clone()
+        if ref.starts_with("$$session.") || ref.starts_with("$$stream.") { fail r.bad(site, "$ref is not available in a function") }
+        let x = Expr.compile(mut l, site, Val.str(ref)) catch { BadPlan { detail } => {
+            fail BadPlan { detail: if ref.contains("-") { "$detail (signs need spaces around them)" } else { detail } }
+        } }
+        if x is .Reject || (x is .Literal { .. } && !ref.starts_with("$$run.") && !ref.starts_with("$$workflow.") && !ref.starts_with("$$step.")) { fail r.bad(site, "$ref is not a reference that is available here") }
+        return x
+    }
+    let from = r.at
+    while r.at < r.text.len() && !one_of(r.text.byte(r.at), " \t\r\n,()") { r.at += 1 }
+    let word = r.text[from..r.at].clone()
+    let value = match word { "true" => Val.boolean(true), "false" => Val.boolean(false), "null" => Val.Null, _ => {
+        if !numeric_text(word) { fail r.bad(site, "${quoted(word)} is not a value") }
+        Val.num(std.num.parse_f64(word) ?? 0.0)
+    } }
+    .Literal { value }
+}
+
+/// Есть ли внутри вызов: такие значения считаются по порядку, вместе с подготовкой.
+pub fn Expr.has_call(x: Expr) -> bool {
+    match x {
+        .Call { .. } | .Op { .. } | .Match { .. } | .Cookie { .. } => true
+        .Template { parts, .. } => { for q in parts { if q.value.has_call() { return true } }; false }
+        .List { items } | .Object { items, .. } => { for q in items { if q.has_call() { return true } }; false }
+        .Select { from, .. } => from[0].has_call()
+        _ => false
+    }
+}
+
+// --- вычисление ---
+
+/// Провал выражения для сводки: место и вид, без значений.
+@derive(Eq, std.Show)
+pub struct FnFailure { pub step: str, pub place: str, pub func: str, pub kind: str }
+
+pub fn Flow.fn_fail(mut f: Flow, step: str, place: str, func: str, kind: str) -> Fault {
+    f.fn_failures.push(FnFailure { step: step.clone(), place: place.clone(), func: func.clone(), kind: kind.clone() })
+    Fault { kind: .Step, code: "expression_failed" }
+}
+
+/// Значение выражения с вызовами; отсутствие — `Undefined`.
+pub fn Flow.eval_calls(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> Val fails { Fault } {
+    match x {
+        .Call { .. } | .Op { .. } => match move f.fn_value(e, p, frame, x)? { .V { value } => value, _ => Val.Undefined }
+        .Match { pick } => {
+            let sources = f.match_sources(e, p, frame, pick)?
+            f.pick_matches(e, p, pick, sources)?
+        }
+        .Cookie { name, operation } => f.cookie_for(e, p, name, operation)?
+        .Template { parts, tail, broken } => {
+            let out = ""
+            for q in parts {
+                out.push(q.before)
+                let v = f.eval(e, p, frame, q.value)?
+                if q.value is .Call { call } && !(v is .Str { .. } | .Num { .. } | .Bool { .. }) {
+                    fail f.fn_fail(call.step, call.place, call.name, if v.is_undefined() { "absent" } else { "type" })
+                }
+                out.push(parameter_text(v)?)
+                if out.len() > p.limits.max_value_bytes { break }
+            }
+            out.push(tail)
+            if broken || out.len() > p.limits.max_value_bytes { fail plain_fault("value_rejected") }
+            Val.Str { value: move out }
+        }
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in items { out.push(f.eval(e, p, frame, i)?) }
+            Val.List { items: move out }
+        }
+        .Object { keys, items } => {
+            let out = Obj.new()
+            for i in 0..keys.len() { out.set(keys[i], f.eval(e, p, frame, items[i])?) }
+            Val.object(move out)
+        }
+        .Select { sel, from } => {
+            let v = f.eval(e, p, frame, from[0])?
+            sel.select(v)?
+        }
+        _ => f.eval(e, p, frame, x)?
+    }
+}
+
+priv fn Flow.fn_value(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> FnV fails { Fault } {
+    match x {
+        .Call { call } => {
+            let out = f.fn_call(e, p, frame, call)?
+            if out is .Bad { kind } { fail f.fn_fail(call.step, call.place, call.name, kind) }
+            out
+        }
+        .Op { op, items, step, place } => {
+            let first = f.fn_value(e, p, frame, items[0])?
+            if (op == "&&" || op == "||") && first is .V { value } && value.truthy() != (op == "&&") { return fn_bool(op == "||") }
+            let args: Vec<FnV> = [move first]
+            if items.len() > 1 { args.push(f.fn_value(e, p, frame, items[1])?) }
+            let out = if op == "&&" || op == "||" { if args[1] is .V { value } { fn_bool(value.truthy()) } else { fn_bad("absent") } } else { fn_operate(op, args) }
+            if out is .Bad { kind } { fail f.fn_fail(step, place, op, kind) }
+            out
+        }
+        _ => {
+            let v = f.eval(e, p, frame, x) catch { Fault { kind, code } => {
+                if code == "input_unavailable" || code == "output_unavailable" { return .Absent }
+                fail Fault { kind, code }
+            } }
+            if v.is_undefined() { .Absent } else { .V { value: v } }
+        }
+    }
+}
+
+priv fn Flow.fn_call(mut f: Flow, e: Engine, p: Program, frame: u64, call: FnCall) -> FnV fails { Fault } {
+    let most = p.limits.max_value_bytes
+    match call.order {
+        .All => {
+            let args: Vec<FnV> = []
+            for x in call.items { args.push(f.fn_value(e, p, frame, x)?) }
+            let why = fn_trouble(call.args, args)
+            if !why.is_empty() { return .Bad { kind: move why } }
+            if call.need == .Clock { args.push(fn_num(f.wall_ms().to_f64())) }
+            if call.need == .Chance { args.push(fn_num(f.chance())) }
+            if call.need == .Unique { args.push(fn_str(f.uuid())) }
+            let out = if call.ready.len() > 0 { call.ready[0].run(call.name, args) } else { fn_run(call.func, args) }
+            if call.secret == "sign" && out is .Bytes { data } { for text in [std.enc.hex_str(data), std.enc.base64_str(data, .StandardNoPad), std.enc.base64_str(data, .UrlNoPad)] { f.keep_private(text) } }
+            fn_within(move out, most)
+        }
+        .Branch => {
+            let when = f.fn_value(e, p, frame, call.items[0])?
+            let .V { value } = when else { return fn_bad(if when is .Absent { "absent" } else { "type" }) }
+            let pick: u64 = if value.truthy() { 1 } else { 2 }
+            fn_within(f.fn_value(e, p, frame, call.items[pick])?, most)
+        }
+        _ => {
+            for x in call.items {
+                let v = f.fn_value(e, p, frame, x)?
+                if v is .Absent || (call.order == .NotNull && v is .V { value: .Null }) { continue }
+                return fn_within(move v, most)
+            }
+            .Absent
+        }
+    }
+}

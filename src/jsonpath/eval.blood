@@ -1,0 +1,203 @@
+/// Вычисление JSONPath: узлы — в порядке RFC 9535, без копирования документа до самого конца.
+namespace loadgen
+
+const PATH_MAX_NODES: u64 = 65536
+const PATH_MAX_DEPTH: u64 = 64
+const PATH_MAX_RESULTS: u64 = 4096
+
+/// Вычисление вышло за пределы узлов, глубины или результатов.
+@derive(Copy, Eq, std.Show)
+pub struct PathOverBudget {}
+
+priv struct PathRun {
+    nodes: u64,
+    /// Шаблоны из документа: каждый разбирается один раз за вычисление; `None` — не I-Regexp.
+    regexps: Map<str, Option<regex.Matcher>>,
+}
+
+priv fn PathRun.count(mut r: PathRun, n: u64) fails { PathOverBudget } {
+    r.nodes += n
+    if r.nodes > PATH_MAX_NODES { fail PathOverBudget {} }
+}
+
+/// Значения узлов, которые выбирает запрос.
+pub fn JsonPath.select(q: JsonPath, doc: Val) -> Vec<Val> fails { PathOverBudget } {
+    let out: Vec<Val> = []
+    for v in q.select_views(doc)? { out.push(v.to_owned()) }
+    out
+}
+
+/// То же без копий: узлы живут, пока жив документ.
+pub fn JsonPath.select_views(q: JsonPath, doc: Val) -> Vec<view Val> from { doc } fails { PathOverBudget } {
+    let run = PathRun { nodes: 0, regexps: Map.new() }
+    let out = path_nodes(q.segs, doc, doc, mut run)?
+    if out.len() > PATH_MAX_RESULTS { fail PathOverBudget {} }
+    out
+}
+
+priv fn path_nodes(segs: Vec<PathSeg>, root: Val, start: Val, mut run: PathRun) -> Vec<view Val> from { root, start } fails { PathOverBudget } {
+    let nodes: Vec<view Val> = []
+    path_push(start, mut nodes)
+    for k in 0..segs.len() {
+        let seg = segs[k]
+        let next: Vec<view Val> = []
+        for j in 0..nodes.len() {
+            let n: view Val = nodes[j]
+            if seg.descendant { path_descend(seg.sels, root, n, 0, mut run, mut next)? } else {
+                for i in 0..seg.sels.len() { path_apply(seg.sels[i], root, n, mut run, mut next)? }
+            }
+        }
+        nodes = move next
+    }
+    nodes
+}
+
+priv fn PathQuery.nodes(q: PathQuery, root: Val, cur: Val, mut run: PathRun) -> Vec<view Val> from { root, cur } fails { PathOverBudget } {
+    if q.absolute { path_nodes(q.segs, root, root, mut run)? } else { path_nodes(q.segs, root, cur, mut run)? }
+}
+
+priv fn path_push(v: Val, mut out: Vec<view Val>) {
+    let x: view Val = v
+    out.push(move x)
+}
+
+/// Дети узла: элементы списка или значения объекта.
+priv fn path_kids(v: Val) -> Option<[Val]> {
+    match v {
+        .List { items } => .Some(items.view_of())
+        .Obj { value } => .Some(value.vals.view_of())
+        _ => .None
+    }
+}
+
+priv fn path_descend(sels: Vec<PathSel>, root: Val, n: Val, depth: u64, mut run: PathRun, mut out: Vec<view Val>) fails { PathOverBudget } {
+    if depth > PATH_MAX_DEPTH { fail PathOverBudget {} }
+    for i in 0..sels.len() { path_apply(sels[i], root, n, mut run, mut out)? }
+    let .Some(kids) = path_kids(n) else { return }
+    for i in 0..kids.len() { path_descend(sels, root, kids[i], depth + 1, mut run, mut out)? }
+}
+
+priv fn path_apply(s: PathSel, root: Val, n: Val, mut run: PathRun, mut out: Vec<view Val>) fails { PathOverBudget } {
+    match s {
+        .Name { name } => { if n.field(name) is .Some(v) { path_push(v, mut out) } }
+        .Wild => {
+            let .Some(kids) = path_kids(n) else { return }
+            run.count(kids.len())?
+            for i in 0..kids.len() { path_push(kids[i], mut out) }
+        }
+        .Filter { expr } => {
+            let .Some(kids) = path_kids(n) else { return }
+            run.count(kids.len())?
+            for i in 0..kids.len() { if expr.holds(root, kids[i], mut run)? { path_push(kids[i], mut out) } }
+        }
+        .Index { index } => {
+            let .Some(items) = n.as_list() else { return }
+            let i = if index < 0 { index + items.len().to_i64() } else { index }
+            if i >= 0 && i < items.len().to_i64() { path_push(items[i.to_u64()], mut out) }
+        }
+        .Slice { start, end, step } => {
+            let .Some(items) = n.as_list() else { return }
+            let len = items.len().to_i64()
+            if step == 0 { return }
+            let lo: i64 = if step > 0 { 0 } else { -1 }
+            let hi = if step > 0 { len } else { len - 1 }
+            let i = path_bound(start, len, lo, hi) ?? (if step > 0 { lo } else { hi })
+            let stop = path_bound(end, len, lo, hi) ?? (if step > 0 { hi } else { lo })
+            while (step > 0 && i < stop) || (step < 0 && i > stop) {
+                path_push(items[i.to_u64()], mut out)
+                i += step
+            }
+        }
+    }
+}
+
+fn path_bound(at: Option<i64>, len: i64, lo: i64, hi: i64) -> Option<i64> {
+    let .Some(i) = at else { return .None }
+    let from_start = if i < 0 { i + len } else { i }
+    .Some(std.num.min(std.num.max(from_start, lo), hi))
+}
+
+priv fn PathExpr.holds(e: PathExpr, root: Val, cur: Val, mut run: PathRun) -> bool fails { PathOverBudget } {
+    match e {
+        .Or { subs } => {
+            for s in subs { if s.holds(root, cur, mut run)? { return true } }
+            false
+        }
+        .And { subs } => {
+            for s in subs { if !s.holds(root, cur, mut run)? { return false } }
+            true
+        }
+        .Not { subs } => !subs[0].holds(root, cur, mut run)?
+        .Query { query } => query.nodes(root, cur, mut run)?.len() > 0
+        .Call { call } => call.value(root, cur, mut run)? is .Some(.Bool { value }) && value
+        .Compare { op, left, right } => {
+            let l = left.value(root, cur, mut run)?
+            let r = right.value(root, cur, mut run)?
+            match op {
+                .Eq => path_equal(l, r)
+                .Ne => !path_equal(l, r)
+                .Lt => path_less(l, r)
+                .Gt => path_less(r, l)
+                .Le => path_less(l, r) || path_equal(l, r)
+                .Ge => path_less(r, l) || path_equal(l, r)
+            }
+        }
+    }
+}
+
+priv fn path_equal(l: Option<Val>, r: Option<Val>) -> bool {
+    if l is .Some(a) && r is .Some(b) { return a.equal(b) }
+    l is .None && r is .None
+}
+
+/// Порядок есть только у пары чисел и у пары строк; строки — по байтам UTF-8.
+priv fn path_less(l: Option<Val>, r: Option<Val>) -> bool {
+    if l is .Some(.Num { value: a }) && r is .Some(.Num { value: b }) { return a < b }
+    if l is .Some(.Str { value: a }) && r is .Some(.Str { value: b }) { return a < b }
+    false
+}
+
+/// Значение стороны сравнения или аргумента; `None` — Nothing.
+priv fn PathTerm.value(t: PathTerm, root: Val, cur: Val, mut run: PathRun) -> Option<Val> fails { PathOverBudget } {
+    match t {
+        .Literal { value } => .Some(value.clone())
+        .Query { query } => path_only(query.nodes(root, cur, mut run)?)
+        .Call { call } => call.value(root, cur, mut run)?
+        .Logic => .None
+    }
+}
+
+priv fn path_only(nodes: Vec<view Val>) -> Option<Val> { if nodes.len() == 1 { .Some(nodes[0].to_owned()) } else { .None } }
+
+priv fn PathCall.value(c: PathCall, root: Val, cur: Val, mut run: PathRun) -> Option<Val> fails { PathOverBudget } {
+    if c.name.is_logical() {
+        let s = c.args[0].value(root, cur, mut run)?
+        let pattern = c.args[1].value(root, cur, mut run)?
+        if s is .Some(.Str { value: text }) && pattern is .Some(.Str { value: p }) {
+            return .Some(Val.boolean(c.matches(text, p, mut run)))
+        }
+        return .Some(Val.boolean(false))
+    }
+    if c.args[0] is .Query { query } {
+        let nodes = query.nodes(root, cur, mut run)?
+        if c.name == .Count { return .Some(Val.num(nodes.len().to_f64())) }
+        if c.name == .Value { return path_only(nodes) }
+        return if nodes.len() == 1 { path_length(nodes[0]) } else { .None }
+    }
+    let v = c.args[0].value(root, cur, mut run)?
+    if v is .Some(x) { path_length(x) } else { .None }
+}
+
+priv fn path_length(v: Val) -> Option<Val> {
+    match v {
+        .Str { value } => .Some(Val.num(char_count(value).to_f64()))
+        _ => if path_kids(v) is .Some(kids) { .Some(Val.num(kids.len().to_f64())) } else { .None }
+    }
+}
+
+priv fn PathCall.matches(c: PathCall, text: str, pattern: str, mut run: PathRun) -> bool {
+    if c.re is .Some(re) { return regex.is_match(re, text) }
+    let key = "${if c.name == .Match { "m" } else { "s" }}$pattern"
+    if !run.regexps.contains(key) { run.regexps.insert(key.clone(), iregexp_compile(pattern, c.name == .Match)) }
+    if run.regexps.get_view(key) is .Some(.Some(re)) { regex.is_match(re, text) } else { false }
+}

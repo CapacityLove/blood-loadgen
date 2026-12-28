@@ -1,0 +1,140 @@
+namespace loadgen
+
+fn table_schema() -> ProtobufSchema needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadJson, ProtobufError } {
+    ProtobufSchema.parse(parse_val(go_testdata("protobuf/table.v1.codec.json")?)?)?
+}
+
+fn at_pointer(v: Val, pointer: str) -> str { if resolve_pointer(v, pointer) is .Some(x) { x.json() } else { "absent" } }
+
+test "protobuf: names, defaults and refusals" {
+    provide { std.sys.Host } {
+        let s = table_schema()?
+        let vote = s.encode(s.send, parse_val("{\"request_id\": 7, \"vote\": {\"candidate_seat\": 4}}")?)?
+        let back = s.decode(s.send, vote)?
+        assert at_pointer(back, "/request_id") == "7" && at_pointer(back, "/vote/candidate_seat") == "4"
+        assert s.encode(s.send, parse_val("{\"requestId\": \"7\", \"vote\": {\"candidateSeat\": 4}}")?)? == vote
+
+        let phase = s.encode(s.receive, parse_val("{\"phase_change\": {\"phase\": \"GAME_PHASE_SPEAKING\"}}")?)?
+        let round = s.encode(s.receive, parse_val("{\"phase_change\": {\"round_number\": 3}}")?)?
+        // Два вхождения одного сообщения склеиваются.
+        for b in round { phase.push(b) }
+        let m = s.decode(s.receive, phase)?
+        assert at_pointer(m, "/phase_change/phase") == "\"GAME_PHASE_SPEAKING\"" && at_pointer(m, "/phase_change/round_number") == "3"
+        assert at_pointer(m, "/phase_change/ballot_step") == "\"BALLOT_STEP_UNSPECIFIED\""
+        assert at_pointer(m, "/game_end") == "absent" && at_pointer(m, "/phase_change/tiebreak_candidates") == "[]"
+
+        for text in ["{\"vote\": {\"candidate\": 4}}", "{\"vote\": {\"candidate_seat\": \"four\"}}",
+            "{\"vote\": {\"candidate_seat\": 4}, \"skip_speech\": {}}", "{\"vote\": {\"candidate_seat\": 1.5}}"] {
+            assert (try s.encode(s.send, parse_val(text)?)) is .Err(_)
+        }
+        assert (try s.decode(s.receive, [0x0a, 0x05, 0x01])) is .Err(_)
+    }
+}
+
+test "protobuf: frames of a made-up game round-trip" {
+    provide { std.sys.Host } {
+        let s = table_schema()?
+        let count: u64 = 0
+        for line in go_testdata("protobuf/frames.jsonl")?.lines() {
+            if line.is_empty() { continue }
+            let frame = parse_val(line)?
+            let dir = text_of(frame, "dir")
+            let name: view str = if dir == "out" { s.send } else { s.receive }
+            let first = s.decode(name, std.enc.base64_decode_vec(text_of(frame, "b64"), .Standard)?)?
+            let encoded = s.encode(name, first)?
+            let second = s.decode(name, encoded)?
+            assert second.json() == first.json()
+            assert s.encode(name, second)? == encoded
+            count += 1
+        }
+        std.sys.Stdio.eprintln("protobuf: $count frames")
+        assert count >= 100
+    }
+}
+
+const EVERY_KIND: str = """
+{"send":"M","receive":"M","enums":{"E":{"ZERO":0,"NEG":-1,"ALSO":-1}},"messages":{"M":{"fields":[
+{"name":"i32","number":1,"type":"int32"},{"name":"i64","number":2,"type":"int64"},{"name":"u32","number":3,"type":"uint32"},
+{"name":"u64","number":4,"type":"uint64"},{"name":"s32","number":5,"type":"sint32"},{"name":"s64","number":6,"type":"sint64"},
+{"name":"f32","number":7,"type":"fixed32"},{"name":"f64","number":8,"type":"fixed64"},{"name":"sf32","number":9,"type":"sfixed32"},
+{"name":"sf64","number":10,"type":"sfixed64"},{"name":"d","number":11,"type":"double"},{"name":"f","number":12,"type":"float"},
+{"name":"b","number":13,"type":"bool"},{"name":"s","number":14,"type":"string"},{"name":"raw","number":15,"type":"bytes"},
+{"name":"e","number":16,"type":"enum","enum":"E"},{"name":"p","number":17,"type":"sint32","repeated":true,"packed":true},
+{"name":"o","number":18,"type":"int32","optional":true}]}}}
+"""
+
+/// Кадр получен движком на Go из того же JSON.
+test "protobuf: every kind gives the bytes of the Go codec" {
+    let s = ProtobufSchema.parse(parse_val(EVERY_KIND)?)?
+    let v = parse_val("""
+{"i32":-5,"i64":"-9223372036854775808","u32":4294967295,"u64":"18446744073709551615","s32":-2147483648,"s64":"-9223372036854775808",
+"f32":4294967295,"f64":"18446744073709551615","sf32":-2,"sf64":"-3","d":-0.1,"f":"Infinity","b":true,"s":"жук","raw":"AQID","e":"NEG","p":[0,-1,1],"o":0}
+""")?
+    let frame = s.encode("M", v)?
+    assert std.enc.hex_str(frame) == "08fbffffffffffffffff01108080808080808080800118ffffffff0f20ffffffffffffffffff0128ffffffff0f30ffffffffffffffffff013dffffffff41ffffffffffffffff4dfeffffff51fdffffffffffffff599a9999999999b9bf650000807f68017206d0b6d183d0ba7a030102038001ffffffffffffffffff018a0103000102900100"
+    assert s.decode("M", frame)?.json() == v.json()
+}
+
+priv fn encode_word(s: ProtobufSchema, field: str, value: str) -> str {
+    match (try s.encode("M", parse_val("{\"$field\":$value}") ?? Val.Null)) { .Ok(b) => std.enc.hex_str(b), .Err(e) => e.detail }
+}
+
+/// Границы и «граница ± 1»; кадры годных значений получены `protoc --encode` (testdata/protobuf/ranges.json).
+test "protobuf: integer and float ranges" {
+    provide { std.sys.Host } {
+        let s = ProtobufSchema.parse(parse_val(EVERY_KIND)?)?
+        let cases = parse_val(std.sys.Fs.read_text("testdata/protobuf/ranges.json")?)?
+        let .List { items } = cases else { return }
+        assert items.len() == 76
+        for c in items {
+            let field = text_of(c, "field")
+            let value = text_of(c, "value")
+            let got = encode_word(s, field, value)
+            if c.field("frame") is .Some(.Str { value: frame }) { std.test.assert_eq("$field $value", got, frame) } else {
+                std.test.assert_eq("$field $value", got, "protobuf: field $field takes ${text_of(c, "kind")}, ${(parse_val(value)?.json()).replace("\"", "")} is out of range")
+            }
+        }
+        std.test.assert_eq("fraction", encode_word(s, "u32", "1.5"), "protobuf: field u32 takes uint32, not 1.5")
+    }
+}
+
+test "protobuf: the field path names nested messages" {
+    let s = ProtobufSchema.parse(parse_val("""
+{"send":"M","receive":"M","messages":{"M":{"fields":[{"name":"order","number":1,"type":"message","message":"O"}]},"O":{"fields":[{"name":"qty","number":1,"type":"uint32"}]}}}
+""")?)?
+    std.test.assert_eq("path", encode_word(s, "order", "{\"qty\":-1}"), "protobuf: field order/qty takes uint32, -1 is out of range")
+}
+
+/// Известные типы, map и base64 против Go: кадр proto.Marshal и JSON protojson (oracle/protobuf/known).
+test "protobuf: well-known types and maps as Go protojson" {
+    provide { std.sys.Host } {
+        let s = ProtobufSchema.parse(parse_val(std.sys.Fs.read_text("testdata/protobuf/known.codec.json")?)?)?
+        let count: u64 = 0
+        let bad: Vec<str> = []
+        for line in std.sys.Fs.read_text("testdata/protobuf/known.jsonl")?.lines() {
+            let c = parse_val(line)?
+            let given = (c.field("json") ?? Val.Null).json()
+            let frame = if c.field("frame") is .Some(.Str { value }) { value.clone() } else { "refused" }
+            match (try s.encode(s.send, c.field("json") ?? Val.Null)) {
+                .Err(e) => if frame != "refused" { bad.push("$given: ${e.detail}") }
+                .Ok(b) => {
+                    let back = (try s.decode(s.receive, b)) is .Ok(v) && v.json() == (c.field("back") ?? Val.Null).json()
+                    if std.enc.hex_str(b) != frame || !back { bad.push("$given: ${std.enc.hex_str(b)}, Go $frame") }
+                }
+            }
+            count += 1
+        }
+        std.test.assert_eq("differ from Go", std.text.join(bad, "\n"), "")
+        assert count > 100
+    }
+}
+
+test "protobuf: unknown groups are skipped whole" {
+    let s = ProtobufSchema.parse(parse_val("""
+{"send":"M","receive":"M","messages":{"M":{"fields":[{"name":"a","number":1,"type":"int32"}]}}}
+""")?)?
+    // Поле 5 — группа {1: 7, 6: группа {}}; потом a = 3.
+    std.test.assert_eq("nested", s.decode("M", [0x2b, 0x08, 0x07, 0x33, 0x34, 0x2c, 0x08, 0x03])?.json(), "{\"a\":3}")
+    let torn: [[u8]; 3] = [[0x2b, 0x08, 0x07], [0x2b, 0x33, 0x2c], [0x2c]]
+    for bad in torn { assert (try s.decode("M", bad)) is .Err(_) }
+}

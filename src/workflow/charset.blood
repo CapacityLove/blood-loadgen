@@ -1,0 +1,124 @@
+/// Кодировка ответа: тело не в UTF-8 переводится один раз, до выражений и проверок.
+namespace loadgen
+
+/// `Header` — по `Content-Type`; `Utf16` — порядок байтов по BOM, без него старшим вперёд.
+@derive(Copy, Eq)
+pub enum Charset { Header, Utf8, Latin1, Win1251, Utf16, Utf16Le, Utf16Be }
+
+const CHAR_LOST: u32 = 0xfffd
+/// Байты 0x80..0xbf windows-1251; дальше подряд с «А».
+const WIN1251: [u32; 64] = [
+    0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
+    0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0xfffd, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
+    0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7, 0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407,
+    0x00b0, 0x00b1, 0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7, 0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
+]
+/// Байты 0x80..0x9f windows-1252: ею браузеры читают и ISO-8859-1.
+const WIN1252: [u32; 32] = [
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
+    0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+]
+
+/// `None` — имя незнакомо.
+pub fn Charset.named(name: str) -> Option<Charset> {
+    match name.trim().lower() {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => .Some(.Utf8)
+        "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" => .Some(.Latin1)
+        "windows-1251" | "cp1251" => .Some(.Win1251)
+        "utf-16" => .Some(.Utf16)
+        "utf-16le" => .Some(.Utf16Le)
+        "utf-16be" => .Some(.Utf16Be)
+        _ => .None
+    }
+}
+
+/// `charset` заголовка `Content-Type`; пусто — его нет.
+priv fn header_charset(kind: str) -> str {
+    let from = (find_at(kind, ";", 0) ?? return "") + 1
+    let rest = kind[from..kind.len()].clone()
+    for part in std.text.split(rest, ";") {
+        let eq = find_at(part, "=", 0) ?? continue
+        if !part[0..eq].trim().eq_ignore_ascii_case("charset") { continue }
+        let own = part[eq + 1..part.len()].clone()
+        return own.trim_matches("\"' ").lower()
+    }
+    ""
+}
+
+/// Переводит тело в UTF-8; `false` — кодировку заголовка движок не знает, тело читается как UTF-8.
+pub fn StepAnswer.recode(mut a: StepAnswer, want: Charset) -> bool {
+    if a.unread || a.body.len() == 0 { return true }
+    let known = true
+    let set = want
+    if want == .Header {
+        set = .Utf8
+        if header_value(a.header, "content-type") is .Some(kind) {
+            let name = header_charset(kind)
+            if !name.is_empty() {
+                if Charset.named(name) is .Some(c) { if !a.is_json() { set = c } } else { known = false }
+            }
+        }
+    }
+    let b0 = a.body[0]
+    let b1: u8 = if a.body.len() > 1 { a.body[1] } else { 0 }
+    let skip: u64 = 0
+    // Метка сильнее заголовка, но не однобайтовой кодировки, которую назвал шаг.
+    if !(want == .Latin1 || want == .Win1251) {
+        if b0 == 0xef && b1 == 0xbb && a.body.len() > 2 && a.body[2] == 0xbf { set = .Utf8; skip = 3 }
+        else if b0 == 0xff && b1 == 0xfe { set = .Utf16Le; skip = 2 }
+        else if b0 == 0xfe && b1 == 0xff { set = .Utf16Be; skip = 2 }
+    }
+    if set == .Utf8 && skip == 0 { return known }
+    let text = match set {
+        .Utf8 | .Header => std.slice.to_vec(a.body[skip..a.body.len()])
+        .Latin1 | .Win1251 => text_bytes(single_text(a.body, set == .Win1251))
+        .Utf16 | .Utf16Be => text_bytes(wide_text(a.body[skip..a.body.len()], 0))
+        .Utf16Le => text_bytes(wide_text(a.body[skip..a.body.len()], 1))
+    }
+    a.raw = std.mem.replace<Vec<u8>>(mut a.body, move text)
+    known
+}
+
+/// Тело, каким его прислала цель.
+pub fn StepAnswer.sent_body(a: StepAnswer) -> view Vec<u8> { if a.raw.len() > 0 { a.raw } else { a.body } }
+
+priv fn StepAnswer.is_json(a: StepAnswer) -> bool { a.media_type() is .Some(k) && (k == "application/json" || k.ends_with("+json")) }
+
+priv fn single_text(body: [u8], cyrillic: bool) -> str {
+    let out = ""
+    for b in body {
+        let c = b.to_u32()
+        std.text.push_scalar(mut out, if c < 0x80 { c } else if !cyrillic { if c < 0xa0 { WIN1252[(c - 0x80).to_u64()] } else { c } } else if c < 0xc0 { WIN1251[(c - 0x80).to_u64()] } else { c - 0xc0 + 0x410 })
+    }
+    out
+}
+
+/// `high` — где в паре старший байт.
+priv fn wide_text(body: [u8], high: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at + 1 < body.len() {
+        let c = wide_unit(body, at, high)
+        at += 2
+        if c < 0xd800 || c > 0xdfff { std.text.push_scalar(mut out, c); continue }
+        if c < 0xdc00 && at + 1 < body.len() {
+            let low = wide_unit(body, at, high)
+            if low >= 0xdc00 && low <= 0xdfff {
+                std.text.push_scalar(mut out, 0x10000 + (c - 0xd800) * 1024 + (low - 0xdc00))
+                at += 2
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, CHAR_LOST)
+    }
+    if at < body.len() { std.text.push_scalar(mut out, CHAR_LOST) }
+    out
+}
+
+priv fn wide_unit(body: [u8], at: u64, high: u64) -> u32 { body[at + high].to_u32() * 256 + body[at + 1 - high].to_u32() }
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(s)
+    out
+}

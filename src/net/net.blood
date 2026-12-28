@@ -1,0 +1,3072 @@
+/// Событийный HTTP-клиент одного потока: соединения, TLS, HTTP/1.1 и HTTP/2, аренды по итерациям и разбивка времени.
+/// Перенос internal/httpc: аренда (`lease`) — свой набор соединений итерации, как отдельный http.Transport в Go.
+namespace loadgen
+
+/// Сертификат не тот, что назван в коде: запрос не отправлен.
+pub const PIN_MISMATCH: str = "coordinator_key_mismatch"
+/// Группы обмена ключами, пока план не назвал своих. Без X25519MLKEM768: он добавляет около 120 мкс CPU на соединение, а
+/// сервер, что принимает только его, ещё редкость.
+const OFFERED_GROUPS: [vtls.Group; 4] = [.X25519, .Secp256r1, .Secp384r1, .Secp521r1]
+const IDLE_CONN_NS: u64 = 90_000_000_000
+const IDLE_LEASE_NS: u64 = 30_000_000_000
+const WIRE_CHUNK: u64 = 65_536
+/// Аренды с этим номером нет: соединение не принадлежит итерации.
+/// Соединения с таким номером нет.
+const NO_CONN: u64 = 0xffff_ffff_ffff_ffff
+const NO_CALL: u64 = 0xffff_ffff_ffff_ffff
+/// Тело промежуточного ответа длиннее не дочитывается.
+const HOP_BODY: u64 = 65_536
+const H2_REFUSED_STREAM: u32 = 7
+const CONN_TOKEN: u64 = 0x0100_0000_0000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NetMode {
+    Auto,
+    Http1,
+    /// Одно соединение HTTP/2 на весь сценарий.
+    Multiplex,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BodySink {
+    /// Дочитать до предела и забыть.
+    Discard,
+    Keep,
+    /// Отдавать события `Head`, `Data`, `End` по мере прихода.
+    Stream,
+}
+
+/// Сроки этапов запроса, нс; 0 — своего срока у этапа нет. Общий срок запроса главнее.
+@derive(Copy, std.Eq, std.Show)
+pub struct PhaseLimits {
+    pub dns: u64 = 10_000_000_000,
+    /// Все адреса имени вместе.
+    pub connect: u64 = 10_000_000_000,
+    pub tls: u64 = 10_000_000_000,
+    /// От последнего байта запроса до заголовков ответа; 1xx не в счёт.
+    pub first_byte: u64 = 0,
+    /// Между двумя чтениями тела; у потока (`BodySink.Stream`) не действует.
+    pub idle: u64 = 0,
+}
+
+pub struct NetCall {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: NetBody = NetBody {},
+    pub mode: NetMode = .Auto,
+    pub sink: BodySink = BodySink.Discard,
+    pub body_limit: u64 = 10_485_760,
+    /// Статусы, при которых тело забывается. При остальных `Discard` хранит начало до [[ERROR_BODY_BYTES]] и ещё байт.
+    pub quiet: Vec<u64> = [],
+    /// Запрос нагрузки: идёт в счёт адреса.
+    pub counted: bool = false,
+    /// Читать и считать тело до конца; хранится всё равно не больше `body_limit`.
+    pub count_all: bool = false,
+    /// Хеши тела ([[BodySums]]); вместе с `count_all`.
+    pub sums: u8 = 0,
+    /// Тело ответа с переходом не нужно: читается до [[HOP_BODY]] ради соединения.
+    pub follow: bool = false,
+    /// Распаковать тело, если его читают; `Accept-Encoding` ставит тот, кто зовёт.
+    pub unpack: bool = false,
+    /// Тело, которое не распаковалось до конца, — не ошибка: остаётся то, что вышло.
+    pub lenient: bool = false,
+    /// 0 — без срока.
+    pub timeout_ns: u64 = 0,
+    /// Срок — обрыв, задуманный сценарием: [[FaultCode.ClientAbort]].
+    pub quits: bool = false,
+    /// Сколько тело ждёт ответа 100 после заголовков; 0 — не ждёт.
+    pub expect_ns: u64 = 0,
+    /// Скорость и оборот линии; только у обычных запросов.
+    pub shape: NetShape = NetShape {},
+    /// Свой сертификат клиента: номер в `Net.identities` с единицы; 0 — общий.
+    pub certificate: u64 = 0,
+    pub limits: PhaseLimits = PhaseLimits {},
+    /// `Host` и `:authority` вместо имени из адреса.
+    pub authority: str = "",
+    /// Только открыть соединение и оставить его аренде: запроса нет, ответ — статус 0 без ошибки.
+    pub warm: bool = false,
+    /// Своё соединение без HTTP: `body` уходит как есть, дальше — `write` и события `Data`.
+    pub raw: bool = false,
+    /// Кем назваться в заголовке PROXY: он стоит на соединении, поэтому другим запросам оно не достаётся.
+    pub proxy: Option<ProxyLine> = .None,
+    /// Тело не кончается вместе с `body`: его дописывает `write`. Кроме `raw`, это умеет только HTTP/2.
+    pub open_body: bool = false,
+    /// Только HTTP/2: открытым текстом — сразу его преамбула. Сервер другой версии — [[FaultCode.HttpVersion]].
+    pub h2_only: bool = false,
+    /// Вызов gRPC: без `content-length`, остаток срока уходит в `grpc-timeout`.
+    pub grpc: bool = false,
+    /// Предел первого сообщения gRPC в ответе: длиннее — поток закрывается, как только известна длина. 0 — предела нет.
+    pub frame_limit: u64 = 0,
+    /// Сколько неотправленного может ждать сокета или окна получателя: иначе `write` отвечает `Full`.
+    pub queue_limit: u64 = std.u64.MAX,
+    /// Сырое соединение протокола не по HTTP: в рукопожатии TLS нет ALPN.
+    pub bare: bool = false,
+    /// Запомнить для журнала то, что было на проводе ([[NetWire]]), и столько байт начала тела ответа.
+    pub peek: Option<u64> = .None,
+}
+
+/// Запрос таким, каким он ушёл: заголовки в порядке провода вместе с теми, что ставит клиент, адрес и начало ответа.
+pub struct NetWire {
+    pub call: u64,
+    pub sent: Vec<(str, str)>,
+    pub remote: str = "",
+    pub h2: bool = false,
+    /// Версия TLS и конец срока сертификата в секундах Unix; пусто — без TLS.
+    pub tls: Option<(str, i64)> = .None,
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NetErrorKind { Timeout, Cert, Forbidden, NoAnswer, BadRequest, Encoding }
+
+@derive(std.Eq, std.Show)
+pub struct NetError {
+    /// По нему решают остановку и повтор; `code`, `phase` и `place` — для отчёта.
+    pub kind: NetErrorKind,
+    pub detail: str,
+    pub code: FaultCode,
+    pub phase: FaultPhase = .Wait,
+    /// Адрес или имя сервера; у запроса на соединении место и фазу ставит [[Net.finish]].
+    pub place: str = "",
+    pub certificate: Option<CertFault> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct NetTiming {
+    pub dns: u64 = 0,
+    pub connect: u64 = 0,
+    pub tls: u64 = 0,
+    /// От постановки до готового соединения без dns, connect и tls; у повторённого — от первой постановки. 0 — не ждал.
+    pub blocked: u64 = 0,
+    /// Отправка тела: от начала записи запроса до его последнего байта в сокете; у запроса без тела её нет.
+    pub send: Option<u64> = .None,
+    pub ttfb: u64 = 0,
+    /// Ответ начался раньше конца тела: ожидания у запроса не было.
+    pub early: bool = false,
+    pub download: u64 = 0,
+    pub total: u64 = 0,
+    pub resent: Resent = Resent {},
+    pub traffic: Traffic = Traffic {},
+    pub reused: bool = false,
+    pub got_conn: bool = false,
+    /// По какому соединению шёл запрос: строка адреса и строка TLS у [[Net]] (+ 1, 0 — не дошёл или без TLS), адрес.
+    pub spot: u64 = 0,
+    pub cipher: u64 = 0,
+    pub remote: Option<std.sys.SocketAddr> = .None,
+    /// Версия HTTP соединения: 1 или 2; 0 — соединения не было.
+    pub version: u8 = 0,
+    /// Медленная сеть: какая и сколько ожидания добавила; в остальных временах его нет.
+    pub shape: NetShape = NetShape {},
+    pub added: u64 = 0,
+    /// Строка [[Net.detour_rows]] + 1; 0 — напрямую.
+    pub detour: u64 = 0,
+}
+
+/// Времена последнего запроса цепочки вместе с соединениями, которые открыли прошлые.
+pub fn NetTiming.after(t: NetTiming, before: NetTiming) -> NetTiming {
+    let resent = t.resent.plus(before.resent)
+    let added = t.added + before.added
+    if before.reused || !before.got_conn { return NetTiming { resent, added, ..t } }
+    NetTiming { added, dns: t.dns + before.dns, connect: t.connect + before.connect, tls: t.tls + before.tls, reused: false, got_conn: true, resent, ..t }
+}
+
+pub struct NetReply {
+    /// 0 — ответа нет.
+    pub status: u16 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub bytes_in: u64 = 0,
+    /// Сжатый ответ: чем и сколько из него вышло.
+    pub unpacked: Option<Unpacked> = .None,
+    pub truncated: bool = false,
+    /// Хеши целого тела; оборванного или обрезанного — нет.
+    pub sums: Vec<(u8, str)> = [],
+    /// При ненулевом `status` — тело оборвалось.
+    pub error: Option<NetError> = .None,
+    pub timing: NetTiming = NetTiming {},
+    /// Заголовки после тела HTTP/2.
+    pub trailers: Vec<(str, str)> = [],
+}
+
+/// Что стало с байтами `Net.write`: ушли в сокет; ждут (`bytes` — вся очередь запроса); не приняты, предел; дописывать некуда.
+@derive(Copy, std.Eq, std.Show)
+pub enum NetWrite { Sent, Queued { bytes: u64 }, Full, Gone }
+
+pub enum NetEvent {
+    Done { call: u64, reply: NetReply, at: u64 },
+    Head { call: u64, status: u16, h2: bool, headers: Vec<(str, str)>, at: u64 },
+    Data { call: u64, bytes: std.bytes.Bytes, at: u64 },
+    End { call: u64, error: Option<NetError>, timing: NetTiming, trailers: Vec<(str, str)>, at: u64 },
+    /// Датаграмма сокета `open_udp`.
+    Datagram { sock: u64, from: std.sys.SocketAddr, bytes: std.bytes.Bytes, at: u64 },
+}
+
+@derive(Copy)
+pub struct NetNotes { pub net: bool = false, pub tls: bool = false, pub dns: bool = false }
+
+/// Больше заметок за проход не бывает нужно: журнал пишет тысячу строк в секунду.
+const NET_NOTES_MAX: u64 = 2000
+
+pub fn DnsAnswer.ips(a: DnsAnswer) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    for x in a.addrs { if host_ip(x) is .Some(v) { out.push(v) } }
+    out
+}
+
+pub struct DnsAnswer {
+    pub host: str,
+    pub addrs: Vec<str>,
+    /// Почему адресов нет.
+    pub fault: FaultCode = FaultCode.DnsNotFound,
+    /// Срок записи, если его назвал сервер (`dns.servers`).
+    pub ttl: Option<u64> = .None,
+    /// Ответ системы на имя приёмника, когда у целей свои серверы.
+    pub system: bool = false,
+}
+
+priv enum Link {
+    None,
+    Resolving,
+    Dialing { fd: std.os.Fd },
+    /// Соединились с прокси, ждём дороги к цели.
+    Tunnel { fd: std.os.Fd },
+    /// Рукопожатие и поток TLS — в куче: каждое чтение и запись вынимает связь из слота, а они по полтора-три килобайта.
+    Shaking { hs: Vec<vtls.io.Handshake> },
+    Clear { fd: std.os.Fd },
+    Secure { stream: Vec<vtls.io.Stream> },
+}
+
+priv struct Conn {
+    gen: u32 = 0,
+    used: bool = false,
+    link: Link = .None,
+    key: str = "",
+    lease: u32 = 0,
+    secure: bool = false,
+    h2_offer: bool = false,
+    /// Потоков больше не берёт, пока не кончится начатый.
+    full: bool = false,
+    rules: PoolRules = PoolRules {},
+    /// Место цели + 1; 0 — предела нет.
+    slot: u64 = 0,
+    /// Простой, на который согласен сервер; когда кончится возраст; 0 — никогда.
+    idle: u64 = 0,
+    until: u64 = 0,
+    /// Сервер больше запросов не ждёт.
+    spent: bool = false,
+    /// Чем кончится простой и чем кончился.
+    why: ConnWhy = .Other,
+    left_by: ConnWhy = .Other,
+    /// Стоит в списке простаивающих своей цели.
+    listed: bool = false,
+    h2_only: bool = false,
+    /// Сервер уже говорил на HTTP/2.
+    spoke: bool = false,
+    bare: bool = false,
+    /// Наша сторона закрывается, когда очередь уйдёт: 1 — просили, 2 — закрыта.
+    half: u8 = 0,
+    host: str = "",
+    port: u16 = 0,
+    /// Имя, которое спрашивают у DNS: своё или то, на что его подменили.
+    look: str = "",
+    look_port: u16 = 0,
+    addrs: Vec<std.sys.SocketAddr> = [],
+    /// Сколько адресов уже пробовали; `addr_now` — место того, к которому идёт `link`, + 1.
+    addr_at: u64 = 0,
+    addr_now: u64 = 0,
+    /// У имени обе семьи адресов: не ответившему за 250 мс вдогонку идёт другой, а прежний ждёт в `rival`.
+    race: bool = false,
+    rival: Link = .None,
+    rival_at: u64 = 0,
+    opened_at: u64 = 0,
+    /// Начало текущего этапа: DNS, затем connect, затем TLS.
+    step_at: u64 = 0,
+    /// Сроки запроса, который открыл соединение: остальные ждут его.
+    limits: PhaseLimits = PhaseLimits {},
+    timing: NetTiming = NetTiming {},
+    served: bool = false,
+    /// Последний запрос кончился ответом: закрывать можно сбросом.
+    clean: bool = false,
+    proxy: Option<ProxyLine> = .None,
+    /// Прокси, через который идёт соединение; пусто — напрямую.
+    detour: Vec<Detour> = [],
+    /// Открыто прогревом.
+    warm: bool = false,
+    /// Строка адреса в `reached` + 1; 0 — ещё не заведена.
+    spot: u64 = 0,
+    /// Строка версии, шифра и группы в `ciphers` + 1.
+    cipher: u64 = 0,
+    /// Запрос нагрузки по нему уже шёл.
+    met: bool = false,
+    /// Открыто и посчитано; `end` — кто его кончит.
+    live: bool = false,
+    end: ConnEnd = .Local,
+    waiting: Vec<u64> = [],
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_at: u64 = 0,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    h2: Option<http.H2Conn> = .None,
+    h2_calls: Vec<u64> = [],
+    /// Байты начатого кадра HTTP/2: достанутся потоку, когда кадр кончится.
+    carry: u64 = 0,
+    /// Есть запросы, чьё тело ещё не ушло; `turn` — чья очередь отдать порцию.
+    sending: bool = false,
+    turn: u64 = 0,
+    /// Код GOAWAY сервера, если он не NO_ERROR.
+    goaway: Option<u32> = .None,
+    /// Когда слать следующий PING; 0 — не нужен.
+    ping_at: u64 = 0,
+    /// Запросов канала: среди равных берётся тот, кому досталось меньше.
+    taken: u64 = 0,
+    call: u64 = NO_CALL,
+    watched: std.sys.Interest = std.sys.Interest.empty(),
+    certificate: u64 = 0,
+    shape: NetShape = NetShape {},
+    /// Когда линия освободится вниз и вверх; `dry` — чтение ждёт этого.
+    down_at: u64 = 0,
+    up_at: u64 = 0,
+    dry: bool = false,
+    /// Обороты TCP и TLS, которых стоило соединение.
+    trips: u64 = 0,
+}
+
+@derive(Copy, std.Eq)
+/// `Late` — ответ уже здесь, но медленная сеть отдаст его позже.
+priv enum CallPhase { Free, Waiting, Head, Body, Raw, Late }
+
+priv struct Call {
+    gen: u32 = 0,
+    phase: CallPhase = .Free,
+    lease: u32 = 0,
+    conn: u32 = 0,
+    /// Ждёт места у этой цели + 1.
+    slot: u64 = 0,
+    /// Уже ждал свободный поток канала: второй раз не считается и встаёт в начало очереди.
+    queued: bool = false,
+    stream: u32 = 0,
+    req: NetCall,
+    key: str = "",
+    secure: bool = false,
+    host: str = "",
+    port: u16 = 0,
+    target: str = "",
+    started: u64 = 0,
+    began_at: u64 = 0,
+    /// Сколько тела отдано в соединение; `quit` — сервер ответил отказом, не дочитав: остальное не нужно.
+    body_at: u64 = 0,
+    quit: bool = false,
+    /// Тело ждёт ответа 100.
+    held: bool = false,
+    /// У `open_body`: своя половина закрыта; байты уже уходили, и второй отправки не будет.
+    shut: bool = false,
+    streamed: bool = false,
+    /// Последний байт запроса записан.
+    wrote_at: u64 = 0,
+    /// Сколько байт тела посчитано в [[BodyRoom]]; чтение ждёт места; окно потока HTTP/2, которое пока не возвращено.
+    kept: u64 = 0,
+    /// Обещанная длина тела; `booked` — место под неё уже занято, и тело читается без остановок.
+    size: u64 = 0,
+    booked: bool = false,
+    stalled: bool = false,
+    owed: u64 = 0,
+    /// Сколько последней порции тела ещё идти по медленной линии.
+    tail: u64 = 0,
+    first_at: u64 = 0,
+    head_at: u64 = 0,
+    /// Хранить начало тела при `Discard` ([[NetCall]]`.quiet`).
+    keeps_head: bool = false,
+    deadline: Option<u64> = .None,
+    /// Срок этапа: первого байта, пока ответа нет, затем молчания в теле; 0 — не заведён.
+    until: u64 = 0,
+    reused: bool = false,
+    resent: Resent = Resent {},
+    chunks: Option<http.ChunkedDecoder> = .None,
+    left: Option<u64> = .None,
+    keep_alive: bool = false,
+    reply: NetReply = NetReply {},
+    /// Ноль или один: распаковка этого ответа.
+    decoder: Vec<BodyDecoder> = [],
+    /// Ноль или один: хеши тела, каким оно пришло.
+    sums: Vec<BodySums> = [],
+    /// Ноль или одна запись журнала.
+    wire: Vec<NetWire> = [],
+    traffic: Traffic = Traffic {},
+    /// Сколько байт этой отправки записано и сколько из них — заголовки (HTTP/1.1).
+    written: u64 = 0,
+    head_len: u64 = 0,
+    /// Строка его адреса в `reached` + 1.
+    spot: u64 = 0,
+    /// Прокси соединения, которое откроют ради запроса, и его строка + 1.
+    way: Vec<Detour> = [],
+    detour: u64 = 0,
+}
+
+priv struct Lease {
+    conns: Vec<u32> = [],
+    pool: u32 = 0,
+    since: u64 = 0,
+    /// Место пользователя: его соединения выходят с одного адреса.
+    seat: Option<u64> = .None,
+    /// Чьи билеты TLS.
+    wallet: u64 = 0,
+    /// Запросы, которым не хватило соединений с хостом; `awake` — аренда уже в `Net.waking`.
+    queue: Vec<u64> = [],
+    awake: bool = false,
+    /// Номер итерации и прокси из её строки данных.
+    turn: u64 = 0,
+    detours: Vec<DetourOwn> = [],
+}
+
+/// Дозвон, который ждёт [[Net.tend]].
+@derive(Copy)
+priv struct BoundDial { conn: u64, gen: u32, from: std.sys.IpAddr }
+
+/// К кому ходит пул. Сертификат клиента (mTLS) предъявляется только цели; `Unchecked` — цель, чей сертификат
+/// не судится: `insecureSkipTLSVerify` плана. `Pinned` — координатор: имя, срок и цепочку заменяет отпечаток `Net.pin`.
+@derive(Copy, Eq)
+pub enum PoolPeer { Service, Target, Unchecked, Pinned }
+
+/// Куда пулу нельзя сверх правила прогона: приёмнику OTLP — к адресам метаданных облака, а с `Public` — и в частную сеть.
+@derive(Copy, Eq)
+pub enum PoolReach { Usual, Receiver, Public }
+
+priv struct LeasePool {
+    per_iteration: bool,
+    /// Соединение на один запрос.
+    per_request: bool,
+    /// Своё закрытие — RST: порт не ждёт в TIME_WAIT.
+    reset: bool,
+    peer: PoolPeer,
+    /// Соединений HTTP/1.1 с одним хостом у одной аренды, как у браузера; 0 — без предела.
+    per_host: u64,
+    idle: Vec<u32> = [],
+    /// Общая аренда режима h2-multiplex.
+    shared: Option<u32> = .None,
+    /// Корни и сертификат приёмника OTLP — номер в `Net.profiles`; у целей их находит адрес.
+    profile: Option<u64> = .None,
+    reach: PoolReach = .Usual,
+}
+
+pub struct Net {
+    poller: std.sys.Poller,
+    priv ready: Vec<std.sys.PollEvent> = [],
+    priv timers: std.sys.TimerHeap,
+    priv conns: Vec<Conn>,
+    priv free_conns: Vec<u32> = [],
+    udp: Vec<UdpSock>,
+    free_udp: Vec<u32> = [],
+    /// Почему не открылся последний сокет UDP.
+    pub udp_fault: FaultCode = FaultCode.Unreachable,
+    priv calls: Vec<Call> = [],
+    priv free_calls: Vec<u32> = [],
+    /// Отработавшие слоты: владелец находит запрос по номеру слота, поэтому новый запрос займёт его не раньше,
+    /// чем владелец разберёт событие прежнего. `ended` — событие ещё не отдано, `told` — отдано последним.
+    priv ended: Vec<u32> = [],
+    priv told: Vec<u32> = [],
+    priv leases: Vec<Lease> = [],
+    priv free_leases: Vec<u32> = [],
+    priv pools: Vec<LeasePool> = [],
+    policy: AddressPolicy,
+    /// Подмены адреса и TLS целей; служебных пулов не касаются.
+    pub hosts: Vec<HostRule> = [],
+    pub target_tls: Vec<TargetTls> = [],
+    priv profiles: Vec<TlsProfile>,
+    /// Адреса целей: общий сертификат клиента предъявляют только им.
+    pub sites: Vec<(str, u16)> = [],
+    priv roots: std.sync.Shared<vtls.TrustStore>,
+    /// Файлы, на которые ссылаются тела.
+    priv files: std.sync.Shared<Vec<Vec<u8>>>,
+    priv packer: BodyPacker,
+    pub identity: Option<vtls.ClientIdentity> = .None,
+    /// Сертификаты пользователей из таблиц секретов.
+    pub identities: Vec<vtls.ClientIdentity> = [],
+    /// Правила владельца машины; пусто — целей не ограничивают.
+    pub guard: TargetGuard = TargetGuard {},
+    /// SHA-256 сертификата, который обязан предъявить собеседник пула `Pinned`.
+    pub pin: Vec<u8> = [],
+    /// Повторять ли запрос к цели, если готовое соединение оборвалось: `pool.staleRetry` плана.
+    pub stale_retry: bool = true,
+    /// Правила пула плана: общие и целей. Служебных соединений не касаются.
+    pub rules: PoolRules = PoolRules {},
+    pub target_rules: Vec<TargetPool> = [],
+    slots: Vec<Slot> = [],
+    /// Цели, чью очередь пора посмотреть.
+    hungry: Vec<u64> = [],
+    /// То же для аренд с пределом на хост.
+    waking: Vec<u32> = [],
+    /// Соединения, которым [[Net.tend]] включит keepalive.
+    kept: Vec<(u64, u32)> = [],
+    pub h2: H2Tuning = H2Tuning {},
+    /// Цели («имя:порт»), которые последний раз согласились на HTTP/2: их открываемого соединения стоит подождать.
+    priv speaks_h2: Map<str, bool> = Map.new(),
+    pub dns: DnsBook,
+    /// Имена служебных пулов: настройки `dns` плана на них не действуют.
+    priv own_dns: DnsBook,
+    /// Куда пришли запросы нагрузки; у имени цели было больше одного адреса — `spread`.
+    priv reached: Vec<AddressCount> = [],
+    /// Версии, шифры и группы соединений, как их пишет сводка.
+    priv ciphers: Vec<str> = [],
+    pub spread: bool = false,
+    priv counts: NetCounts = NetCounts {},
+    priv room: BodyRoom = BodyRoom {},
+    /// Буфер чтения, один на все соединения: свой у каждого простаивал бы по 64 КиБ.
+    priv spare: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv open: u64 = 0,
+    /// Наибольшее с прошлого [[Net.take_counts]].
+    priv peak: u64 = 0,
+    /// Имена, которые драйвер должен разрешить в другом потоке и вернуть в `resolved`.
+    questions: Vec<str> = [],
+    events: Vec<NetEvent> = [],
+    priv wires: Vec<NetWire> = [],
+    /// Чего просить у цели и что вышло.
+    pub tls: TlsWish = TlsWish {},
+    priv tally: TlsTally = TlsTally {},
+    /// Строки журнала ключей, ещё не записанные в файл.
+    pub keys: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Билеты: 0 — общие потока, дальше — пользователей.
+    priv wallets: Vec<TicketWallet> = [TicketWallet {}],
+    priv free_wallets: Vec<u64> = [],
+    pub sources: SourceBook = SourceBook {},
+    pub detours: DetourBook = DetourBook {},
+    /// Прокси, которыми шли запросы: правило и адрес.
+    pub detour_rows: Vec<(u64, str)> = [],
+    /// У целей свои серверы имён: приёмников они не касаются.
+    pub own_names: bool = false,
+    /// Куда уходит время потока (`--profile-self`).
+    pub prof: LoopProfile = LoopProfile {},
+    bound: Vec<BoundDial> = [],
+    resets: Vec<Link>,
+    /// О чём писать в журнал движка; заметки забирает раннер.
+    pub noted: NetNotes = NetNotes {},
+    priv notes: Vec<LogNote> = [],
+    pub dials: u64 = 0,
+    /// Готовые соединения с целями по IPv4 и IPv6.
+    pub families: SummaryFamilies = SummaryFamilies {},
+    pub reuses: u64 = 0,
+}
+
+pub fn Net.open(policy: AddressPolicy, move roots: vtls.TrustStore) -> Net needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    Net { poller, timers: std.sys.TimerHeap.new(), conns: Vec.new_linear<Conn>(), profiles: Vec.new_linear<TlsProfile>(), udp: Vec.new_linear<UdpSock>(), resets: Vec.new_linear<Link>(), policy, roots: std.sync.Shared.new<vtls.TrustStore>(move roots), files: std.sync.Shared.new<Vec<Vec<u8>>>([]), packer: BodyPacker.new(), dns: DnsBook.new(.First, 0, 0), own_dns: DnsBook.new(.First, 0, 0) }
+}
+
+pub fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll } {
+    let Net { poller, conns, udp, roots, files, profiles, resets, .. } = move n
+    for p in move profiles {
+        let TlsProfile { roots: own, .. } = move p
+        if move own is .Some(r) { std.sync.Shared.release<vtls.TrustStore>(move r) }
+    }
+    Vec.drain_with<Link>(move resets) { move link => close_link(move link) }
+    std.sync.Shared.release<vtls.TrustStore>(move roots)
+    std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+    Vec.drain_with<UdpSock>(move udp) { move u =>
+        let UdpSock { fd, .. } = move u
+        close_udp(move fd)
+    }
+    Vec.drain_with<Conn>(move conns) { move c =>
+        let Conn { link, rival, .. } = move c
+        close_link(move link)
+        close_link(move rival)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Файлы прогона для тел запросов.
+pub fn Net.lend_files(mut n: Net, files: std.sync.Shared<Vec<Vec<u8>>>) {
+    std.sync.Shared.release<Vec<Vec<u8>>>(std.mem.replace<std.sync.Shared<Vec<Vec<u8>>>>(mut n.files, std.sync.Shared.share<Vec<Vec<u8>>>(files)))
+}
+
+/// Потокобезопасный будильник для ожидания в `poll`.
+pub fn Net.waker(mut n: Net) -> std.sys.Waker fails { std.sys.IoError } { n.poller.waker(std.sys.WAKE_TOKEN)? }
+
+/// Пул аренд сценария.
+pub fn Net.add_pool(mut n: Net, per_iteration: bool, peer: PoolPeer, per_request: bool = false, reset: bool = false, per_host: u64 = 0) -> u32 {
+    n.pools.push(LeasePool { per_iteration, per_request, reset, peer, per_host })
+    (n.pools.len() - 1).to_u32()
+}
+
+/// Пул приёмника OTLP со своими корнями и сертификатом.
+pub fn Net.add_receiver(mut n: Net, move trust: Option<vtls.TrustStore>, move identity: Option<vtls.ClientIdentity>, reach: PoolReach) -> u32 {
+    n.add_profile(move trust, move identity)
+    n.pools.push(LeasePool { per_iteration: false, per_request: false, reset: false, peer: .Service, per_host: 0, profile: .Some(n.profiles.len_linear() - 1), reach })
+    (n.pools.len() - 1).to_u32()
+}
+
+priv fn Net.may_reach(n: Net, c: u64, ip: std.sys.IpAddr) -> bool {
+    n.policy.allows(ip) && match n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].reach { .Usual => true, .Receiver => !cloud_metadata(ip), .Public => AddressPolicy.Public.allows(ip) }
+}
+
+/// `seat` — место пользователя: с несколькими своими адресами ему достаётся аренда его адреса.
+pub fn Net.acquire(mut n: Net, pool: u32, now: u64, seat: Option<u64> = .None) -> u32 needs { std.sys.Net, std.sys.Poll } {
+    let p = pool.to_u64()
+    // Простоявшие дольше предела лежат в начале: возвращённые кладутся в конец.
+    let stale: u64 = 0
+    let patience = n.lease_patience()
+    while stale < n.pools[p].idle.len() && now - n.leases[n.pools[p].idle[stale].to_u64()].since > patience { stale += 1 }
+    if stale > 0 {
+        let old = n.pools[p].idle[..stale].to_vec()
+        n.pools[p].idle = n.pools[p].idle[stale..].to_vec()
+        for l in old { n.drop_lease(l) }
+    }
+    if seat is .Some(s) && !n.sources.is_empty() {
+        let own = s % (std.num.max(n.sources.v4.len(), 1) * std.num.max(n.sources.v6.len(), 1))
+        for k in 0..n.pools[p].idle.len() {
+            let l = n.pools[p].idle[k]
+            if n.leases[l.to_u64()].seat == .Some(own) { let _ = n.pools[p].idle.try_remove(k); return l }
+        }
+        let l = n.new_lease(pool)
+        n.leases[l.to_u64()].seat = .Some(own)
+        return l
+    }
+    if take_free(mut n.pools[p].idle) is .Some(l) { return l }
+    n.new_lease(pool)
+}
+
+priv fn Net.new_lease(mut n: Net, pool: u32) -> u32 {
+    if take_free(mut n.free_leases) is .Some(l) {
+        n.leases[l.to_u64()].pool = pool
+        n.leases[l.to_u64()].seat = .None
+        n.leases[l.to_u64()].wallet = 0
+        n.leases[l.to_u64()].turn = 0
+        n.leases[l.to_u64()].detours = []
+        return l
+    }
+    n.leases.push(Lease { pool })
+    (n.leases.len() - 1).to_u32()
+}
+
+/// Новая итерация на аренде: по её номеру выбирают прокси.
+pub fn Net.lend_turn(mut n: Net, lease: u32, turn: u64) {
+    n.leases[lease.to_u64()].turn = turn
+    n.leases[lease.to_u64()].detours = []
+}
+
+pub fn Net.lend_detours(mut n: Net, lease: u32, move own: Vec<DetourOwn>) { n.leases[lease.to_u64()].detours = move own }
+
+/// Прокси этого запроса и строка счёта + 1.
+priv fn Net.detour_for(mut n: Net, i: u64, lease: u32, url: http.Url, secure: bool) -> Option<Detour> {
+    let l = lease.to_u64()
+    let pool = n.leases[l].pool.to_u64()
+    // Своему сервису и координатору прокси не нужен, протоколам не по HTTP — не положен.
+    let receiver = n.pools[pool].profile is .Some(_)
+    if n.pools[pool].peer is .Pinned || (n.pools[pool].peer == .Service && !receiver) || n.calls[i].req.bare { return .None }
+    let .Some(k) = n.detours.rule_for(url.host, url.port, secure, receiver) else { return .None }
+    let server = n.detours.rules[k].servers[n.leases[l].turn % n.detours.rules[k].servers.len()].clone()
+    for own in n.leases[l].detours { if own.rule == k { server = own.server.clone() } }
+    let place = server.place()
+    let row = n.detour_rows.find_index({ x => x.0 == k && x.1 == place }) ?? n.detour_rows.len()
+    if row == n.detour_rows.len() { n.detour_rows.push((k, move place)) }
+    n.calls[i].detour = row + 1
+    .Some(Detour { tunnel: secure || n.calls[i].req.raw || n.calls[i].req.h2_only || server.kind is .Socks | .SocksRemote, server, headers: n.detours.rules[k].headers.clone(), to: url.host.clone(), port: url.port })
+}
+
+/// Конец итерации: при `shared` соединения ждут следующую, иначе закрываются. Запросов в полёте у аренды быть не должно.
+pub fn Net.release(mut n: Net, lease: u32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let l = lease.to_u64()
+    let p = n.leases[l].pool.to_u64()
+    if n.pools[p].per_iteration {
+        n.drop_lease(lease)
+        return
+    }
+    n.leases[l].since = now
+    n.pools[p].idle.push(lease)
+}
+
+/// Закрывает соединения аренды: следующий запрос откроет новые. Запросов в полёте быть не должно.
+pub fn Net.renew(mut n: Net, lease: u32) needs { std.sys.Net, std.sys.Poll } {
+    let conns = std.mem.replace<Vec<u32>>(mut n.leases[lease.to_u64()].conns, [])
+    for c in conns { n.drop_conn(c.to_u64()) }
+}
+
+priv fn Net.drop_lease(mut n: Net, lease: u32) needs { std.sys.Net, std.sys.Poll } {
+    n.renew(lease)
+    n.free_leases.push(lease)
+}
+
+/// События с прошлого вызова; прошлые к этому времени должны быть разобраны.
+pub fn Net.take_events(mut n: Net) -> Vec<NetEvent> {
+    n.free_calls.append_move(std.mem.take(mut n.told))
+    n.told = std.mem.take(mut n.ended)
+    std.mem.replace<Vec<NetEvent>>(mut n.events, [])
+}
+
+pub fn Net.has_events(n: Net) -> bool { n.events.len() > 0 }
+
+pub fn Net.take_questions(mut n: Net) -> Vec<str> { std.mem.replace<Vec<str>>(mut n.questions, []) }
+
+pub fn Net.next_deadline(n: Net) -> Option<u64> { if n.hungry.len() + n.waking.len() > 0 || (n.room.tight && (n.room.parting > 0 || n.room.eldest == NO_CALL && n.room.stalled.len() > 0)) { .Some(0) } else { n.timers.next() } }
+
+/// Отправляет запрос; итог придёт событием, даже если запрос не собрался.
+pub fn Net.send(mut n: Net, lease: u32, move req: NetCall, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let url: Option<http.Url> = try { .Some(http.parse_url(req.url)?) } catch { _ => .None }
+    n.send_to(lease, move req, move url, now)
+}
+
+/// То же, когда адрес запроса уже разобран.
+fn Net.send_to(mut n: Net, lease: u32, move req: NetCall, move parsed: Option<http.Url>, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let i = if take_free(mut n.free_calls) is .Some(free) { free.to_u64() } else {
+        n.calls.push(Call { req: NetCall { method: "", url: "" } })
+        n.calls.len() - 1
+    }
+    let gen = n.calls[i].gen + 1
+    let id = (gen.to_u64() << 32) | i
+    let deadline: Option<u64> = if req.timeout_ns > 0 { .Some(now + req.timeout_ns) } else { .None }
+    n.calls[i] = Call { gen, phase: .Waiting, lease, req, started: now, deadline }
+    let .Some(url) = parsed else {
+        n.finish(id, .Some(NetError { kind: .BadRequest, detail: "bad URL", code: .BadResponse, phase: .Send, place: "-" }), now)
+        return id
+    }
+    if n.calls[i].req.proxy is .Some(p) && n.policy is .Public && !may_pose_as(p.source) {
+        n.finish(id, .Some(NetError { kind: .Forbidden, detail: "PROXY source ${p.source} is somebody else's address: use a documentation or private one", code: .ForbiddenAddress, phase: .Connect, place: "-" }), now)
+        return id
+    }
+    let secure = url.scheme is http.Scheme.Https
+    let kind = if n.calls[i].req.raw { "w" } else if n.calls[i].req.h2_only { "2" } else if n.calls[i].req.mode is .Http1 { "1" } else { "a" }
+    n.calls[i].key = "$kind|$secure|${url.host}|${url.port}"
+    if n.calls[i].req.proxy is .Some(p) { n.calls[i].key = "${n.calls[i].key}|${p.key()}" }
+    let shape = n.calls[i].req.shape
+    if shape.on() { n.calls[i].key = "${n.calls[i].key}|${shape.down}-${shape.up}-${shape.rtt}" }
+    if secure && n.calls[i].req.certificate > 0 { n.calls[i].key = "${n.calls[i].key}|c${n.calls[i].req.certificate}" }
+    if n.detours.on() && n.detour_for(i, lease, url, secure) is .Some(way) {
+        n.calls[i].key = "${n.calls[i].key}|v${way.server.kind}${way.server.place()}|${if way.server.login.len() > 0 { way.server.login[0].0.clone() } else { "" }}"
+        n.calls[i].way = [move way]
+    }
+    n.calls[i].secure = secure
+    n.calls[i].port = url.port
+    n.calls[i].target = url.target.clone()
+    n.calls[i].host = url.host.clone()
+    if n.calls[i].req.mode is .Multiplex || (n.rules_of_call(i).channels > 0 && !n.calls[i].req.raw && !n.calls[i].req.warm) { n.calls[i].lease = n.shared_lease(n.leases[lease.to_u64()].pool) }
+    n.timers.set(call_timer(i), deadline)
+    n.route(id, NO_CONN, now)
+    id
+}
+
+fn Net.shared_lease(mut n: Net, pool: u32) -> u32 {
+    if n.pools[pool.to_u64()].shared is .Some(l) { return l }
+    let l = n.new_lease(pool)
+    n.pools[pool.to_u64()].shared = .Some(l)
+    l
+}
+
+/// Дописывает байты в открытый запрос (`raw` или `open_body`); `end` закрывает свою половину. До открытия соединения
+/// байты ждут и уходят сразу за заголовками. Предел не мешает одному сообщению любого размера: иначе его не отправить никогда.
+pub fn Net.write(mut n: Net, id: u64, bytes: [u8], end: bool, now: u64) -> NetWrite needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = n.live_call(id) else { return .Gone }
+    if n.calls[i].shut || n.calls[i].quit || !(n.calls[i].req.raw || n.calls[i].req.open_body) { return .Gone }
+    let before = n.unsent(id)
+    if before > 0 && before + bytes.len() > n.calls[i].req.queue_limit { return .Full }
+    let c = n.calls[i].conn.to_u64()
+    n.calls[i].shut = end
+    if n.calls[i].phase is .Raw && n.body_left(i) == 0 { n.conns[c].tx.push_bytes(bytes) } else {
+        if n.calls[i].body_at > 0 {
+            let sent = n.calls[i].body_at
+            n.calls[i].body_at = n.calls[i].req.body.forget(sent)
+        }
+        n.calls[i].req.body.push(bytes.to_vec())
+    }
+    if n.calls[i].phase is .Waiting { return .Queued { bytes: n.unsent(id) } }
+    n.calls[i].streamed = true
+    if n.body_left(i) > 0 { n.conns[c].sending = true }
+    else if end && n.conns[c].h2 is .Some(_) { n.shut_stream(c, i) }
+    n.pump(c, now)
+    let left = n.unsent(id)
+    if left > 0 { .Queued { bytes: left } } else { .Sent }
+}
+
+/// Пустой последний кадр: своя половина потока закрыта.
+priv fn Net.shut_stream(mut n: Net, c: u64, i: u64) {
+    let stream = n.calls[i].stream
+    with_h2(mut n.conns[c]) { mut h, mut out => h.send_data(stream, [], true, mut out) ?? () }
+}
+
+/// Сколько байт запроса ещё не ушло: ждут окна потока, а у своего соединения — и сокета.
+pub fn Net.unsent(n: Net, id: u64) -> u64 {
+    let .Some(i) = n.live_call(id) else { return 0 }
+    n.body_left(i) + (if n.calls[i].phase is .Raw { n.queued(n.calls[i].conn.to_u64()) } else { 0 })
+}
+
+/// Наша сторона сырого соединения кончила говорить: закрывается после очереди. Только без TLS.
+pub fn Net.finish_raw(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = n.live_call(id) else { return }
+    if !(n.calls[i].phase is .Raw) { return }
+    let c = n.calls[i].conn.to_u64()
+    if n.conns[c].half == 0 { n.conns[c].half = 1 }
+    n.pump(c, now)
+}
+
+/// Байт сырого соединения, которые сокет ещё не принял.
+pub fn Net.raw_queued(n: Net, id: u64) -> u64 { if n.live_call(id) is .Some(i) && n.calls[i].phase is .Raw { n.queued(n.calls[i].conn.to_u64()) } else { 0 } }
+
+/// Чего стоило открыть сырое соединение.
+pub fn Net.raw_timing(n: Net, id: u64) -> NetTiming { if n.live_call(id) is .Some(i) && n.calls[i].phase is .Raw { n.conns[n.calls[i].conn.to_u64()].timing } else { NetTiming {} } }
+
+/// Обрывает запрос без события.
+pub fn Net.cancel(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = n.live_call(id) else { return }
+    n.detach(id, now)
+    n.free_call(i)
+}
+
+pub fn Net.open_conns(n: Net) -> u64 { n.conns.len_linear() - n.free_conns.len() }
+
+/// Каким прокси идёт запрос: строка `detour_rows` + 1.
+pub fn Net.detour_row(n: Net, id: u64) -> u64 { if n.live_call(id) is .Some(i) { n.calls[i].detour } else { 0 } }
+
+fn Net.live_call(n: Net, id: u64) -> Option<u64> {
+    let i = id & 0xffff_ffff
+    if i >= n.calls.len() || n.calls[i].gen.to_u64() != id >> 32 || n.calls[i].phase is .Free { return .None }
+    .Some(i)
+}
+
+priv fn Net.free_call(mut n: Net, i: u64) {
+    n.timers.set(call_timer(i), .None)
+    n.calls[i].phase = .Free
+    n.room.parting += n.calls[i].kept
+    n.calls[i].kept = 0
+    n.calls[i].req = NetCall { method: "", url: "" }
+    n.calls[i].reply = NetReply {}
+    n.ended.push(i.to_u32())
+}
+
+/// Снимает недочитанный запрос с соединения: у HTTP/2 сбрасывается поток, у HTTP/1.1 закрывается соединение.
+priv fn Net.detach(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    if n.calls[i].slot > 0 {
+        n.calls[i].slot = 0
+        return
+    }
+    if n.calls[i].phase is .Late { return }
+    let c = n.calls[i].conn.to_u64()
+    if n.calls[i].phase is .Waiting {
+        drop_id(mut n.conns[c].waiting, id)
+        // Соединение, которое открывали ради этого запроса, без него не нужно.
+        if n.conns[c].waiting.len() == 0 && !(n.conns[c].link is .None) { n.drop_conn(c) }
+        return
+    }
+    if n.conns[c].h2 is .None {
+        n.conns[c].call = NO_CALL
+        n.drop_conn(c)
+        return
+    }
+    let stream = n.calls[i].stream
+    drop_id(mut n.conns[c].h2_calls, id)
+    n.conns[c].full = false
+    with_h2(mut n.conns[c]) { mut h, mut out => h.cancel(stream, mut out) }
+    n.pump(c, now)
+}
+
+priv fn with_h2(mut c: Conn, f: |mut http.H2Conn, mut std.bytes.Bytes| -> ()) {
+    let held = std.mem.replace<Option<http.H2Conn>>(mut c.h2, .None)
+    if move held is .Some(h) {
+        f(mut h, mut c.tx)
+        c.h2 = .Some(move h)
+    }
+}
+
+/// Ищет аренде готовое соединение или открывает новое; `refused` — то, которое запрос уже не взяло.
+fn Net.route(mut n: Net, id: u64, refused: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let l = n.calls[i].lease.to_u64()
+    let rules = n.rules_of_call(i)
+    if rules.channels > 0 && !n.calls[i].req.raw && !n.calls[i].req.warm {
+        if !n.take_channel(id, refused, rules, now) {
+            n.wait_stream(id, rules)
+        }
+        return
+    }
+    if !n.calls[i].req.raw && !n.pools[n.leases[l].pool.to_u64()].per_request {
+        for at in 0..n.leases[l].conns.len() {
+            let c = n.leases[l].conns[at].to_u64()
+            if c == refused || n.conns[c].key != n.calls[i].key || n.retired(c, now) { continue }
+            if n.conns[c].link is .Clear { .. } || n.conns[c].link is .Secure { .. } {
+                if n.conns[c].h2 is .Some(h) {
+                    if h.draining() || !n.has_stream(c) { continue }
+                } else if n.conns[c].call != NO_CALL { continue }
+                // Повторить такой запрос будет нельзя, а сервер мог уже закрыть соединение, но цикл этого ещё не прочёл.
+                else if !replayable(n.calls[i].req) && n.gone(c) {
+                    n.conns[c].end = .Remote
+                    n.drop_conn(c)
+                    n.route(id, refused, now)
+                    return
+                }
+                n.reuses += 1
+                n.start(id, c, now)
+                return
+            }
+            if n.worth_waiting(i, c) {
+                n.conns[c].waiting.push(id)
+                n.calls[i].conn = c.to_u32()
+                return
+            }
+        }
+    }
+    n.dial(id, now)
+}
+
+/// Возьмёт ли HTTP/2 ещё один запрос.
+fn Net.has_stream(n: Net, c: u64) -> bool { !n.conns[c].full && n.conns[c].h2 is .Some(h) && !h.draining() && h.active() < n.h2.max_streams.to_u64() }
+
+/// Ждать ли открываемого соединения: на нём будет HTTP/2, и места хватит. Прогреву нужно своё.
+priv fn Net.worth_waiting(n: Net, i: u64, c: u64) -> bool {
+    if n.calls[i].req.mode is .Multiplex { return true }
+    if n.calls[i].req.warm || n.conns[c].waiting.len() >= n.h2.max_streams.to_u64() { return false }
+    n.conns[c].h2_only || (n.conns[c].secure && n.conns[c].h2_offer && (n.h2.prior || n.speaks_h2.contains(n.ticket_peer(c))))
+}
+
+/// Настройки плана — для целей; службам самого сервиса — обычные.
+priv fn Net.h2_config(n: Net, c: u64) -> http.H2Config { if n.mine(c) { n.h2.config() } else { http.H2Config.streaming() } }
+
+/// Можно ли послать запрос второй раз, не зная, дошёл ли первый: правило net/http.
+fn replayable(req: NetCall) -> bool {
+    if req.open_body { return false }
+    match req.method {
+        "GET" | "HEAD" | "OPTIONS" | "TRACE" | "QUERY" => true
+        _ => header_value(req.headers, "Idempotency-Key") is .Some(_) || header_value(req.headers, "X-Idempotency-Key") is .Some(_)
+    }
+}
+
+/// Закрыто ли простаивающее соединение или пришло то, чего не просили.
+fn Net.gone(mut n: Net, c: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let trouble: Option<NetError> = .None
+    n.read(c, mut trouble) is .Closed || (n.conns[c].h2 is .None && n.conns[c].rx.len() > 0)
+}
+
+/// Новое соединение, а при пределе — место в очереди.
+priv fn Net.dial(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    if n.host_full(i) {
+        n.wait_for_host(id)
+        return
+    }
+    let max = n.rules_of_call(i).max
+    if max > 0 {
+        let s = n.slot_for(n.calls[i].host.clone(), n.calls[i].port, max)
+        if n.slots[s].open >= max || n.slots[s].queue.len() > 0 {
+            n.calls[i].slot = s + 1
+            n.slots[s].queue.push_back(id)
+            n.wake_slot(s)
+            return
+        }
+    }
+    n.open_conn(id, now)
+}
+
+fn Net.rules_of_call(n: Net, i: u64) -> PoolRules {
+    if !n.rules.on && n.target_rules.len() == 0 { return PoolRules {} }
+    if !(n.pools[n.leases[n.calls[i].lease.to_u64()].pool.to_u64()].peer is .Target | .Unchecked) { return PoolRules {} }
+    n.pool_rules(n.calls[i].host, n.calls[i].port)
+}
+
+fn Net.open_conn(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let c = if take_free(mut n.free_conns) is .Some(free) { free.to_u64() } else {
+        n.conns.push_linear(Conn {})
+        n.conns.len_linear() - 1
+    }
+    let lease = n.calls[i].lease
+    n.conns[c].gen += 1
+    n.conns[c].used = true
+    n.conns[c].key = n.calls[i].key.clone()
+    n.conns[c].lease = lease
+    n.conns[c].secure = n.calls[i].secure
+    n.conns[c].h2_only = n.calls[i].req.h2_only
+    n.conns[c].spoke = false
+    n.conns[c].h2_offer = n.conns[c].h2_only || (!n.calls[i].req.raw && !(n.calls[i].req.mode is .Http1))
+    n.conns[c].bare = n.calls[i].req.bare
+    n.conns[c].half = 0
+    n.conns[c].full = false
+    let rules = n.rules_of_call(i)
+    n.conns[c].rules = rules
+    n.conns[c].idle = rules.idle
+    n.conns[c].until = 0
+    n.conns[c].spent = false
+    n.conns[c].why = .Other
+    n.conns[c].left_by = .Other
+    n.conns[c].listed = false
+    n.conns[c].slot = 0
+    if rules.max > 0 || rules.channels > 0 {
+        let s = n.slot_for(n.calls[i].host.clone(), n.calls[i].port, std.num.max(rules.max, rules.channels))
+        n.slots[s].open += 1
+        n.conns[c].slot = s + 1
+    }
+    n.conns[c].host = n.calls[i].host.clone()
+    n.conns[c].port = n.calls[i].port
+    n.conns[c].opened_at = now
+    n.conns[c].step_at = now
+    n.conns[c].limits = n.calls[i].req.limits
+    n.conns[c].timing = NetTiming {}
+    n.conns[c].served = false
+    n.conns[c].clean = false
+    n.conns[c].proxy = if n.calls[i].req.proxy is .Some(p) { .Some(p.clone()) } else { .None }
+    n.conns[c].detour = n.calls[i].way.clone()
+    n.conns[c].warm = n.calls[i].req.warm
+    n.conns[c].shape = n.calls[i].req.shape
+    n.conns[c].certificate = n.calls[i].req.certificate
+    n.conns[c].down_at = 0
+    n.conns[c].up_at = 0
+    n.conns[c].dry = false
+    n.conns[c].spot = 0
+    n.conns[c].met = false
+    n.conns[c].carry = 0
+    n.conns[c].live = false
+    n.conns[c].end = .Local
+    n.conns[c].goaway = .None
+    n.conns[c].ping_at = 0
+    n.conns[c].taken = 0
+    n.conns[c].sending = false
+    n.conns[c].addr_at = 0
+    n.conns[c].addr_now = 0
+    n.conns[c].race = false
+    n.conns[c].call = NO_CALL
+    n.conns[c].waiting = [id]
+    n.leases[lease.to_u64()].conns.push(c.to_u32())
+    n.calls[i].conn = c.to_u32()
+    let host = n.conns[c].host.clone()
+    if n.guard.max_connections > 0 && n.conns.len_linear() - n.free_conns.len() > n.guard.max_connections {
+        n.fail_conn(c, NetError { kind: .Forbidden, detail: "maxConnections of this machine is reached", code: .TargetLimit, phase: .Connect, place: "$host:${n.conns[c].port}" }, now)
+        return
+    }
+    n.conns[c].look_port = n.conns[c].port
+    if n.conns[c].detour.len() > 0 {
+        // Имя цели узнает прокси, но закрытые адреса и список владельца машины действуют и здесь.
+        let ip = host_ip(host)
+        if ip is .Some(x) && !n.may_reach(c, x) { n.refuse(c, now); return }
+        if n.guard.stop_list(host, n.conns[c].port, ip, !n.conns[c].detour[0].needs_address()) is .Some(why) { n.not_allowed(c, why, now); return }
+        if n.conns[c].detour[0].server.kind is .Https && n.conns[c].detour[0].tunnel {
+            n.fail_conn(c, NetError { kind: .NoAnswer, detail: "an https:// proxy carries only http:// targets", code: .ProxyRefused, phase: .Connect, place: n.conns[c].detour[0].server.place() }, now)
+            return
+        }
+        if !n.conns[c].detour[0].needs_address() { n.approach(c, now); return }
+    }
+    let service = n.pools[n.leases[lease.to_u64()].pool.to_u64()].peer == .Service
+    if !service && n.hosts.len() > 0 && find_route(n.hosts, host, n.conns[c].port) is .Some(k) {
+        let to = n.hosts[k].to.clone()
+        let port = n.conns[c].port
+        if to[0].ip is .Some(_) {
+            let from = n.dns.turn_of(n.hosts[k].text, to.len(), n.conns[c].warm)
+            let list: Vec<std.sys.SocketAddr> = []
+            n.conns[c].look = ""
+            for i in 0..to.len() { let t = to[(from + i) % to.len()]; if t.ip is .Some(ip) { list.push(std.sys.SocketAddr.from_ip(ip, t.port ?? port)) } }
+            n.reach(c, list, now)
+            return
+        }
+        host = to[0].name.clone()
+        n.conns[c].look_port = to[0].port ?? port
+    }
+    n.seek(c, host, now)
+}
+
+/// К прокси: дальше соединение ищет и набирает его адрес, а не цели.
+priv fn Net.approach(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.conns[c].detour[0].near = true
+    n.conns[c].look_port = n.conns[c].detour[0].server.port
+    n.seek(c, n.conns[c].detour[0].server.host.clone(), now)
+}
+
+/// Спрашивает адреса имени `host`; порт — `look_port`.
+priv fn Net.seek(mut n: Net, c: u64, host: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let service = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Service
+    n.conns[c].look = host.clone()
+    if host_ip(host) is .Some(ip) {
+        n.addressed(c, [ip], .DnsNotFound, now)
+        return
+    }
+    if n.guard.stop_list(host, n.conns[c].look_port, .None) is .Some(why) { n.not_allowed(c, why, now); return }
+    let (known, ask) = if service { n.own_dns.find(host, now) } else { n.dns.find(host, now) }
+    if ask { n.questions.push(if service && n.own_names { "$DNS_SYSTEM$host" } else { host.clone() }) }
+    if known is .Some(addrs) {
+        n.addressed(c, addrs, .DnsNotFound, now)
+        return
+    }
+    n.put_link(c, .Resolving)
+    n.timers.set(conn_timer(c), .Some(now + n.conns[c].limits.dns))
+}
+
+/// Ответ DNS: все соединения, ждавшие имя, идут дальше. Пустой список — имя не нашлось.
+pub fn Net.resolved(mut n: Net, answer: DnsAnswer, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let addrs = answer.ips()
+    if n.noted.dns { n.note(.Dns, "resolved", [("host", answer.host.clone()), ("addresses", std.text.join(answer.addrs, ",")), ("error", if addrs.len() == 0 { answer.fault.name() } else { "" })]) }
+    // Имя могли спросить обе книги: ответ берёт та, что ждёт.
+    let apart = n.own_names
+    let own = if (!apart || answer.system) && n.own_dns.waits(answer.host) { n.own_dns.answer(answer.host, addrs.clone(), now) } else { [] }
+    let known = if !(apart && answer.system) && n.dns.waits(answer.host) { n.dns.answer(answer.host, addrs.clone(), now, answer.ttl) } else { addrs.clone() }
+    let waited: Option<u64> = .None
+    for c in 0..n.conns.len_linear() {
+        if n.conns[c].link is .Resolving && n.conns[c].look == answer.host && n.mine(c) { waited = .Some(std.num.max(waited ?? 0, now - n.conns[c].step_at)) }
+    }
+    if waited is .Some(took) {
+        n.counts.dns += 1
+        n.counts.dns_took.record_ns(took)
+        if addrs.len() == 0 { n.counts.dns_failed += 1 }
+    }
+    for c in 0..n.conns.len_linear() {
+        if !(n.conns[c].link is .Resolving && n.conns[c].look == answer.host) { continue }
+        let service = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Service
+        if apart && service != answer.system { continue }
+        n.addressed(c, if service { own } else { known }, answer.fault, now)
+    }
+}
+
+pub fn Net.take_notes(mut n: Net) -> Vec<LogNote> { std.mem.replace<Vec<LogNote>>(mut n.notes, []) }
+
+priv fn Net.note(mut n: Net, part: LogPart, text: str, move fields: Vec<(str, str)>) {
+    if n.notes.len() < NET_NOTES_MAX { n.notes.push(LogNote { part, text: text.clone(), fields }) }
+}
+
+priv fn Net.addressed(mut n: Net, c: u64, addrs: Vec<std.sys.IpAddr>, missing: FaultCode, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if addrs.len() == 0 {
+        n.conns[c].timing.dns = now - n.conns[c].step_at
+        n.fail_conn(c, NetError { kind: .NoAnswer, detail: "no addresses", code: missing, phase: .Dns, place: n.place(c) }, now)
+        return
+    }
+    // Запрещённый адрес отказывает имени и тогда, когда его семья не выбрана.
+    if addrs.any(|ip| !n.may_reach(c, ip)) { n.refuse(c, now); return }
+    let port = n.conns[c].look_port
+    let service = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Service
+    let list = if service { addrs.clone() } else { n.dns.order(n.conns[c].look, addrs, now, n.conns[c].warm) }
+    if list.len() == 0 {
+        n.conns[c].timing.dns = now - n.conns[c].step_at
+        n.fail_conn(c, NetError { kind: .NoAnswer, detail: "the name has no ${if n.dns.family == .Only6 { "AAAA" } else { "A" }} record", code: .DnsNoAddress, phase: .Dns, place: n.place(c) }, now)
+        return
+    }
+    n.reach(c, [std.sys.SocketAddr.from_ip(ip, port) for ip in list], now)
+}
+
+priv fn Net.refuse(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    n.fail_conn(c, NetError {
+        kind: .Forbidden, detail: "address is private, loopback or reserved: the generator does not connect to it",
+        code: .ForbiddenAddress, phase: .Connect, place: n.place(c),
+    }, now)
+}
+
+/// Адреса соединения известны. Запрещённый в любом их месте отказывает всем.
+priv fn Net.reach(mut n: Net, c: u64, addrs: Vec<std.sys.SocketAddr>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.conns[c].timing.dns = now - n.conns[c].step_at
+    for at in addrs {
+        if !n.may_reach(c, at.ip()) { n.refuse(c, now); return }
+        // Владелец машины разрешает настоящую цель: имя, которое сценарий подменил, здесь не в счёт.
+        if n.guard.stop_list(n.conns[c].look, at.port(), .Some(at.ip())) is .Some(why) { n.not_allowed(c, why, now); return }
+    }
+    if n.conns[c].detour.len() > 0 && !n.conns[c].detour[0].near {
+        n.conns[c].detour[0].aim = .Some(addrs[0].clone())
+        n.approach(c, now)
+        return
+    }
+    let service = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Service
+    n.spread = n.spread || (addrs.len() > 1 && !service)
+    n.conns[c].race = both_families(addrs)
+    n.conns[c].addrs = addrs.clone()
+    n.conns[c].step_at = now
+    n.connect(c, "no reachable address", .Unreachable, now)
+}
+
+/// Владелец машины не разрешил эту цель: соединения не было.
+priv fn Net.not_allowed(mut n: Net, c: u64, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.fail_conn(c, NetError { kind: .Forbidden, detail: "the target is not allowed on this machine: $why", code: .TargetNotAllowed, phase: .Connect, place: "${n.conns[c].host}:${n.conns[c].port}" }, now)
+}
+
+/// Где соединение: адрес, к которому шли последним, или имя, пока адреса нет.
+priv fn Net.place(n: Net, c: u64) -> str {
+    if n.conns[c].detour.len() > 0 { return if n.conns[c].detour[0].near && !n.conns[c].detour[0].done { n.conns[c].detour[0].server.place() } else { "${n.conns[c].host}:${n.conns[c].port}" } }
+    let at = n.conns[c].addr_now
+    if at == 0 || at > n.conns[c].addrs.len() { return n.conns[c].host.clone() }
+    "${n.conns[c].addrs[at - 1]}"
+}
+
+/// Идёт к следующему адресу; `why` и `code` — чем кончилась прошлая попытка.
+priv fn Net.connect(mut n: Net, c: u64, why: str, code: FaultCode, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let detail = why.clone()
+    let last = code
+    while n.conns[c].addr_at < n.conns[c].addrs.len() {
+        let addr = n.conns[c].addrs[n.conns[c].addr_at].clone()
+        n.conns[c].addr_at += 1
+        n.conns[c].addr_now = n.conns[c].addr_at
+        n.conns[c].spot = 0
+        if !n.sources.is_empty() {
+            match n.leave_from(c, addr, now) {
+                .None => return
+                .Some((why, fault)) => { detail = why; last = fault }
+            }
+            if last.side() == "generator" { break }
+            continue
+        }
+        let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try { .Ok(std.sys.Net.connect_start(addr)?) } catch { e => .Err(e) }
+        match move started {
+            .Ok(std.os.TcpConnectStart.Connected { fd }) => {
+                n.dials += 1
+                n.connected(c, move fd, now)
+                return
+            }
+            .Ok(std.os.TcpConnectStart.InProgress { fd }) => {
+                n.dials += 1
+                n.put_link(c, .Dialing { fd })
+                n.time_dial(c, now)
+                n.watch(c)
+                if n.conns[c].rules.alive > 0 { n.kept.push((c, n.conns[c].gen)) }
+                return
+            }
+            .Err(e) => {
+                detail = "connect: $e"
+                last = io_fault(e, .Unreachable)
+                n.count_missed(c, last)
+                // Файлы, порты и память кончились у самой машины: другой адрес не поможет.
+                if last.side() == "generator" { break }
+            }
+        }
+    }
+    // Новых адресов нет, но прежний ещё ждёт ответа.
+    if n.conns[c].rival is .Dialing { fd } {
+        std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? ()
+        n.back_to_rival(c)
+        let prior = std.mem.replace<Link>(mut n.conns[c].rival, .None)
+        n.put_link(c, move prior)
+        n.timers.set(conn_timer(c), .Some(n.conns[c].step_at + n.conns[c].limits.connect))
+        n.watch(c)
+        return
+    }
+    n.fail_conn(c, NetError { kind: .NoAnswer, detail, code: last, phase: .Connect, place: n.place(c) }, now)
+}
+
+/// На каждый адрес — своя доля срока, но не меньше секунды; при двух семьях первому — `RACE_NS`, дальше гонка.
+priv fn Net.time_dial(mut n: Net, c: u64, now: u64) {
+    let limit = n.conns[c].limits.connect
+    let chased = n.conns[c].race && n.conns[c].rival is .None && n.conns[c].addr_at < n.conns[c].addrs.len()
+    let share = if chased { RACE_NS } else { std.num.max(limit / n.conns[c].addrs.len(), 1_000_000_000) }
+    n.timers.set(conn_timer(c), .Some(std.num.min(now + share, n.conns[c].step_at + limit)))
+}
+
+/// Готовит дозвон со своего адреса; начнёт его [[Net.tend]]. Ответ — почему не вышло.
+priv fn Net.leave_from(mut n: Net, c: u64, to: std.sys.SocketAddr, now: u64) -> Option<(str, FaultCode)> needs { std.sys.Net } {
+    let ip = to.ip()
+    let v4 = ip is std.sys.IpAddr.V4(_)
+    let .Some(from) = n.sources.pick(ip, n.leases[n.conns[c].lease.to_u64()].seat) else {
+        return .Some(("no source address of the family of $to: add an ${if v4 { "IPv4" } else { "IPv6" }} address to --source-addresses", .GeneratorPorts))
+    }
+    let made: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.socket(if v4 { .V4 } else { .V6 }, .Stream)?) } catch { e => .Err(e) }
+    match move made {
+        .Err(e) => return .Some(("socket: $e", io_fault(e, .Unreachable)))
+        .Ok(fd) => {
+            let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+            n.dials += 1
+            n.put_link(c, .Dialing { fd })
+            n.time_dial(c, now)
+            n.bound.push(BoundDial { conn: c, gen: n.conns[c].gen, from })
+        }
+    }
+    .None
+}
+
+/// Дозвон со своего адреса не начался: порты машины кончились, или пора к следующему адресу цели.
+fn Net.retry_from(mut n: Net, c: u64, e: std.sys.IoError, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let code = io_fault(e, .Unreachable)
+    if code.side() == "generator" {
+        n.fail_conn(c, NetError { kind: .NoAnswer, detail: "connect: $e", code, phase: .Connect, place: n.place(c) }, now)
+        return
+    }
+    n.connect(c, "connect: $e", code, now)
+}
+
+priv fn Net.connected(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.conns[c].timing.connect = now - n.conns[c].step_at
+    let six = n.conns[c].addrs[n.conns[c].addr_now - 1].ip() is std.sys.IpAddr.V6(_)
+    if n.conns[c].race {
+        n.drop_rival(c)
+        n.dns.won(n.conns[c].look, six, now)
+    }
+    if n.mine(c) { if six { n.families.v6 += 1 } else { n.families.v4 += 1 } }
+    n.conns[c].step_at = now
+    if n.conns[c].detour.len() > 0 && n.conns[c].detour[0].tunnel { n.open_tunnel(c, move fd, now); return }
+    n.carry(c, move fd, now)
+}
+
+/// Просит прокси о дороге к цели.
+priv fn Net.open_tunnel(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let bytes = n.conns[c].detour[0].hello()
+    if !sent_whole(fd, bytes[..]) {
+        std.sys.Net.close_quiet(move fd)
+        n.tunnel_lost(c, "the proxy closed the connection", .ProxyUnreachable, now)
+        return
+    }
+    n.put_link(c, .Tunnel { fd })
+    n.timers.set(conn_timer(c), .Some(now + n.conns[c].limits.connect))
+    n.watch(c)
+}
+
+/// Короткое сообщение на свежем сокете помещается целиком.
+priv fn sent_whole(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } { try { std.sys.Net.send(fd, bytes)?; true } catch { _ => false } }
+
+priv fn Net.tunnel_lost(mut n: Net, c: u64, why: str, code: FaultCode, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    n.fail_conn(c, NetError { kind: .NoAnswer, detail: why.clone(), code, phase: .Connect, place: n.conns[c].detour[0].server.place() }, now)
+}
+
+/// Прокси отвечает; за ним сразу может говорить цель, поэтому читается ровно его ответ.
+priv fn Net.tunnel_step(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let over: Option<(FaultCode, str)> = .None
+    loop {
+        let want = n.conns[c].detour[0].wants()
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut n.conns[c].detour[0].rx, want)?) } catch { e => .Err(e) }
+        match got {
+            .Err(e) if e.kind is .WouldBlock => {
+                n.put_link(c, .Tunnel { fd })
+                n.watch(c)
+                return
+            }
+            .Err(_) | .Ok(0) => { over = .Some((.ProxyUnreachable, "the proxy closed the connection")); break }
+            .Ok(_) => ()
+        }
+        match n.conns[c].detour[0].heard() {
+            .More => ()
+            .Send { bytes } => if !sent_whole(fd, bytes[..]) { over = .Some((.ProxyUnreachable, "the proxy closed the connection")); break }
+            .Refused { code, why } => { over = .Some((code, why)); break }
+            .Ready => break
+        }
+    }
+    n.unwatch(c, fd.borrow())
+    if over is .Some((code, why)) {
+        std.sys.Net.close_quiet(move fd)
+        n.tunnel_lost(c, why, code, now)
+        return
+    }
+    n.conns[c].timing.connect += now - n.conns[c].step_at
+    n.conns[c].step_at = now
+    n.carry(c, move fd, now)
+}
+
+/// Дорога до цели есть: дальше разговор с ней самой.
+priv fn Net.carry(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.timers.set(conn_timer(c), .None)
+    let hop = n.hop_tls(c)
+    if n.conns[c].detour.len() > 0 && !hop { n.conns[c].detour[0].done = true }
+    if n.conns[c].proxy is .Some(p) {
+        let to = n.conns[c].addrs[n.conns[c].addr_now - 1].clone()
+        // Заголовок короче сотни байт: свежий сокет берёт его целиком.
+        let head = p.bytes(std.sys.Net.local_port(fd) ?? 0, to.ip(), to.port())
+        let sent = try { std.sys.Net.send(fd, head.view_of())?; true } catch { _ => false }
+        if !sent {
+            std.sys.Net.close_quiet(move fd)
+            n.fail_conn(c, NetError { kind: .NoAnswer, detail: "PROXY header was not sent", code: .Closed, phase: .Connect, place: n.place(c) }, now)
+            return
+        }
+    }
+    n.count_opened(c)
+    if n.noted.net { n.note(.Net, "connected", [("host", n.conns[c].host.clone()), ("address", n.place(c)), ("us", "${n.conns[c].timing.connect / 1000}")]) }
+    if !n.conns[c].secure && !hop {
+        if n.conns[c].h2_only { n.conns[c].h2 = .Some(http.H2Conn.open(http.H2Role.Client, n.h2_config(c), mut n.conns[c].tx)) }
+        n.put_link(c, .Clear { fd })
+        n.opened(c, now)
+        return
+    }
+    n.begin_tls(c, move fd, now)
+}
+
+/// Рукопожатие идёт с самим прокси (`https://`), а не с целью.
+priv fn Net.hop_tls(n: Net, c: u64) -> bool { n.conns[c].detour.len() > 0 && n.conns[c].detour[0].server.kind is .Https }
+
+/// Продолжает открытое соединение шифрованным: протокол договорился об этом сам. После рукопожатия придёт второй `Head`.
+pub fn Net.secure_raw(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = n.live_call(id) else { return }
+    if !(n.calls[i].phase is .Raw) { return }
+    let c = n.calls[i].conn.to_u64()
+    match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        .Clear { fd } => {
+            n.unwatch(c, fd.borrow())
+            n.conns[c].secure = true
+            n.conns[c].bare = true
+            n.conns[c].step_at = now
+            n.conns[c].served = false
+            n.conns[c].call = NO_CALL
+            n.conns[c].waiting = [id]
+            n.calls[i].phase = .Waiting
+            n.begin_tls(c, move fd, now)
+        }
+        other => close_link(move other)
+    }
+}
+
+priv fn Net.begin_tls(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let pinned = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Pinned
+    let (server_name, hide_name) = if n.profile_of(c) is .Some(p) { (n.target_tls[p].server_name.clone(), n.target_tls[p].hide_name) } else { ("", false) }
+    // Имя координатора неважно: адрес вместо него не попадёт в рукопожатие.
+    let asked = if pinned { "127.0.0.1" } else if n.hop_tls(c) { n.conns[c].detour[0].server.host.clone() } else if server_name.is_empty() { n.conns[c].host.clone() } else { server_name }
+    let name: Option<vtls.ServerName> = try { .Some(vtls.ServerName.parse(asked)?) } catch { _ => .None }
+    let seed: Option<[u8; 32]> = random_seed()
+    if name is .Some(judged) && seed is .Some(s) {
+        let hop = n.hop_tls(c)
+        let alpn: Vec<str> = if hop { ["http/1.1"] } else if n.conns[c].h2_only { ["h2"] } else if n.conns[c].bare { [] } else if n.conns[c].h2_offer { ["h2", "http/1.1"] } else { ["http/1.1"] }
+        let peer = n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer
+        // У приёмника свои корни и сертификат: цели их не видят, а он — сертификатов целей.
+        let profile: Option<u64> = if hop { .None } else if peer == .Service { n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].profile } else { n.profile_of(c) }
+        let own: Option<vtls.ClientIdentity> = if pinned || hop { .None } else if n.conns[c].certificate > 0 && n.is_site(c) { .Some(n.identities[n.conns[c].certificate - 1].duplicate()) } else if profile is .Some(p) && n.profiles[p].identity is .Some(id) { .Some(id.duplicate()) } else if peer != .Service && n.identity is .Some(id) && n.is_site(c) { .Some(id.duplicate()) } else { .None }
+        let roots = if profile is .Some(p) && n.profiles[p].roots is .Some(own_roots) { std.sync.Shared.share<vtls.TrustStore>(own_roots) } else { std.sync.Shared.share<vtls.TrustStore>(n.roots) }
+        let wall = std.sys.Clock.wall()
+        let wish = if peer is .Target | .Unchecked && !hop { n.tls.clone() } else { TlsWish {} }
+        let ticket: Option<vtls.Ticket> = if wish.resume { n.wallets[n.leases[n.conns[c].lease.to_u64()].wallet].take(n.ticket_peer(c), wall) } else { .None }
+        let offer = vtls.Offer { tls12: wish.tls12, tls13: wish.tls13, suites: wish.suites.clone(), resume: wish.resume, ticket, keylog: wish.keylog }
+        let client = vtls.Client.from_shared(judged, move roots, alpn, [], wish.groups.clone(), own, (peer == .Unchecked && !hop) || pinned, hide_name && !hop, offer)
+        n.put_link(c, .Shaking { hs: heap_cell<vtls.io.Handshake>(vtls.io.Handshake.from_client_manual(client, move fd, s, wall)) })
+        client.close()
+        n.timers.set(conn_timer(c), .Some(now + n.conns[c].limits.tls))
+        n.shake(c, now)
+        return
+    }
+    std.sys.Net.close_quiet(move fd)
+    n.fail_conn(c, NetError { kind: .NoAnswer, detail: "TLS could not start", code: .Tls, phase: .Tls, place: n.place(c) }, now)
+}
+
+/// Предъявил ли собеседник сертификат с этим SHA-256.
+priv fn shows_pin(s: vtls.io.Stream, pin: [u8]) -> bool { s.peer_cert_der() is .Some(der) && std.crypto.sha256(der)[..] == pin }
+
+/// Корни и сертификат цели, в порядке `target_tls`.
+pub fn Net.add_profile(mut n: Net, move trust: Option<vtls.TrustStore>, move identity: Option<vtls.ClientIdentity>) {
+    let roots: Option<std.sync.Shared<vtls.TrustStore>> = if move trust is .Some(t) { .Some(std.sync.Shared.new<vtls.TrustStore>(move t)) } else { .None }
+    n.profiles.push(TlsProfile { roots: move roots, identity: move identity })
+}
+
+priv fn Net.is_site(n: Net, c: u64) -> bool {
+    for (host, port) in n.sites { if port == n.conns[c].port && host == n.conns[c].host { return true } }
+    false
+}
+
+/// Номер настроек TLS цели этого соединения.
+priv fn Net.profile_of(n: Net, c: u64) -> Option<u64> {
+    if n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Service { return .None }
+    for i in 0..n.target_tls.len() { if n.target_tls[i].port == n.conns[c].port && n.target_tls[i].host == n.conns[c].host { return .Some(i) } }
+    .None
+}
+
+priv fn random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    .Some(seed)
+}
+
+priv fn Net.shake(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        .Shaking { hs } => {
+            let own = hs.try_pop()
+            close_link(.Shaking { hs: move hs })
+            if move own is .Some(x) { n.shake_step(c, move x, now) }
+        }
+        other => close_link(move other)
+    }
+}
+
+priv fn Net.shake_step(mut n: Net, c: u64, move hs: vtls.io.Handshake, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // Снять с опроса до шага: при ошибке TLS сам закрывает сокет.
+    n.unwatch(c, hs.borrow_fd())
+    let mine = n.mine(c)
+    let was = n.prof.enter(PART_TLS)
+    let step: Result<vtls.io.Drive, vtls.Error> = try { .Ok(hs.advance()?) } catch { e => .Err(e) }
+    let _ = n.prof.enter(was)
+    match move step {
+        .Ok(vtls.io.Drive.Waiting { hs: next }) => {
+            n.put_link(c, .Shaking { hs: heap_cell<vtls.io.Handshake>(next) })
+            n.watch(c)
+        }
+        .Ok(vtls.io.Drive.Open { stream }) => {
+            n.conns[c].timing.tls = now - n.conns[c].step_at
+            if mine {
+                let resumed = stream.peer() is .Some(p) && p.resumed
+                if resumed { n.counts.tls_resumed += 1 } else { n.counts.tls_full += 1 }
+                n.counts.tls.record_ns(n.conns[c].timing.tls)
+                n.counts.wire_out += TLS_HELLO_BYTES
+                // Возобновлённому сервер не шлёт сертификата.
+                n.counts.wire_in += if resumed { TLS_RESUMED_BYTES } else { TLS_GREETING_BYTES }
+            }
+            if n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer == .Pinned && !shows_pin(stream, n.pin) {
+                vtls.io.Stream.close(move stream)
+                n.fail_conn(c, NetError { kind: .Cert, detail: PIN_MISMATCH, code: .Certificate, phase: .Tls, place: n.place(c) }, now)
+                return
+            }
+            if n.hop_tls(c) { n.conns[c].detour[0].done = true } else { n.note_tls(c, mut stream) }
+            if n.noted.tls {
+                let (version, cipher) = stream.negotiated()
+                n.note(.Tls, "handshake done", [("host", n.conns[c].host.clone()), ("address", n.place(c)), ("version", version), ("cipher", cipher), ("alpn", stream.alpn() ?? ""), ("us", "${n.conns[c].timing.tls / 1000}")])
+            }
+            if n.conns[c].h2_offer && !n.hop_tls(c) {
+                let peer = n.ticket_peer(c)
+                if stream.alpn() == .Some("h2") { n.speaks_h2.insert(peer, true) } else { n.speaks_h2.remove(peer) }
+            }
+            if stream.alpn() == .Some("h2") {
+                n.conns[c].h2 = .Some(http.H2Conn.open(http.H2Role.Client, n.h2_config(c), mut n.conns[c].tx))
+            }
+            n.put_link(c, .Secure { stream: heap_cell<vtls.io.Stream>(stream) })
+            n.opened(c, now)
+        }
+        // Сертификат судят по имени, а не по адресу.
+        .Err(e) => {
+            let why = tls_error(e, .Tls)
+            let peer = n.pool_of(c).peer
+            if peer is .Target | .Unchecked && n.tls.refusal(e) is .Some(more) { why.detail = "${why.detail}: $more" }
+            if e is .Io { .. } || e is .Truncated { .. } { n.conns[c].end = .Reset }
+            n.fail_conn(c, NetError { phase: .Tls, place: if e is .Cert { .. } { n.conns[c].host.clone() } else { n.place(c) }, ..why }, now)
+        }
+    }
+}
+
+/// Сервер не взял ни одной из предложенных версий HTTP (RFC 7301).
+const TLS_NO_PROTOCOL: u8 = 120
+
+priv fn not_h2() -> NetError { NetError { kind: .NoAnswer, detail: "the server does not speak HTTP/2", code: .HttpVersion } }
+
+/// Рукопожатие с целью удалось: что согласовано, чей сертификат, есть ли билет.
+priv fn Net.note_tls(mut n: Net, c: u64, mut stream: vtls.io.Stream) needs { std.sys.Clock } {
+    let peer = n.pool_of(c).peer
+    if !(peer is .Target | .Unchecked) { return }
+    let .Some(p) = stream.peer() else { return }
+    n.tally.shaken(p, n.conns[c].timing.tls)
+    n.conns[c].cipher = n.cipher_row(peer_text(p))
+    if n.tls.keylog { n.keys.push_bytes(stream.take_keylog().view_of()) }
+    if n.tally.certificates.len() < MAX_CERTIFICATES && stream.peer_cert_der() is .Some(der) {
+        let host = "${n.conns[c].host}:${n.conns[c].port}"
+        if !n.tally.certificates.any({ x => x.host == host }) {
+            if certificate_info(host, der, p.chain_len.to_u64(), peer is .Unchecked, std.sys.Clock.wall().ns / 1_000_000_000) is .Some(x) { n.tally.certificates.push(x) }
+        }
+    }
+    n.keep_tickets(c, mut stream)
+}
+
+/// Билет годится только той же паре: имя, проверка сертификата; корни у процесса одни. Свой сертификат — и билеты свои.
+priv fn Net.ticket_peer(n: Net, c: u64) -> str { if n.conns[c].certificate > 0 { "${n.conns[c].host}:${n.conns[c].port}|c${n.conns[c].certificate}" } else { "${n.conns[c].host}:${n.conns[c].port}" } }
+
+priv fn Net.keep_tickets(mut n: Net, c: u64, mut stream: vtls.io.Stream) {
+    if !stream.has_tickets() { return }
+    let list = stream.take_tickets()
+    n.wallets[n.leases[n.conns[c].lease.to_u64()].wallet].put(n.ticket_peer(c), list)
+}
+
+/// Своя память о билетах для нового пользователя вместо `old` ушедшего; 0 — общая потока.
+pub fn Net.new_wallet(mut n: Net, old: u64) -> u64 {
+    n.drop_wallet(old)
+    if !n.tls.resume { return 0 }
+    let w = n.free_wallets.pop() ?? n.wallets.len()
+    if w == n.wallets.len() { n.wallets.push(TicketWallet {}) }
+    w
+}
+
+pub fn Net.drop_wallet(mut n: Net, w: u64) {
+    if w == 0 { return }
+    n.wallets[w] = TicketWallet {}
+    n.free_wallets.push(w)
+}
+
+/// Чьими билетами открывать соединения аренды.
+pub fn Net.lend_wallet(mut n: Net, lease: u32, w: u64) { n.leases[lease.to_u64()].wallet = w }
+
+/// Счёт TLS с прошлого раза; сертификаты остаются, чтобы не снимать их заново.
+pub fn Net.take_tls(mut n: Net) -> TlsTally {
+    let out = std.mem.replace<TlsTally>(mut n.tally, TlsTally { certificates: n.tally.certificates.clone() })
+    out
+}
+
+/// `lost` — чем считать оборванный транспорт: до конца рукопожатия это сбой TLS, после — закрытое соединение.
+priv fn tls_error(e: vtls.Error, lost: FaultCode) -> NetError {
+    let (kind, code): (NetErrorKind, FaultCode) = match e {
+        .Cert { .. } => (.Cert, .Certificate)
+        .Io { fault } => (.NoAnswer, if lost == .Tls { .Tls } else { io_fault(fault, lost) })
+        .Truncated { .. } => (.NoAnswer, lost)
+        // Сервер жалуется на сертификат, а предъявляет его здесь только клиент; TLS 1.2 на пустой ответ шлёт
+        // handshake_failure после нашей половины рукопожатия.
+        .Alert { code, at } if code == 116 || (code >= 42 && code <= 46) || code == 48 || (code == 40 && at == .Finished) => (.NoAnswer, .TlsClientCertificate)
+        .Alert { code: TLS_NO_PROTOCOL, .. } => (.NoAnswer, .HttpVersion)
+        _ => (.NoAnswer, .Tls)
+    }
+    // Байты сертификата в текст ошибки не идут: его имена и сроки — в `certificate`.
+    let detail = if e is .Cert { fault, depth, .. } { "tls: Error.Cert { fault: $fault, depth: $depth }" } else { "tls: $e" }
+    NetError { kind, detail, code, certificate: cert_fault(e) }
+}
+
+/// Соединение готово: ждавшие запросы уходят; HTTP/1.1 берёт один, остальные ищут себе другое.
+priv fn Net.opened(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.timers.set(conn_timer(c), .None)
+    if n.conns[c].rules.on { n.begin_life(c, now) }
+    if n.conns[c].shape.on() { n.conns[c].trips = 1 + if n.tls_seen(c) is .Some(t) { if t.0 == "1.3" { 1 } else { 2 } } else { 0 } }
+    n.wake_lease(n.conns[c].lease)
+    let waiting = std.mem.replace<Vec<u64>>(mut n.conns[c].waiting, [])
+    let multi = n.conns[c].h2 is .Some(_)
+    let first = true
+    for id in waiting {
+        if n.live_call(id) is .None { continue }
+        if first || multi { n.start(id, c, now) } else { n.dial(id, now) }
+        first = false
+    }
+    if first { n.settle(c, now) }
+}
+
+/// Соединение к цели, а не к службам самого сервиса.
+priv fn Net.mine(n: Net, c: u64) -> bool { n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()].peer != .Service }
+
+/// Ушло `k` байт очереди соединения.
+priv fn Net.count_sent(mut n: Net, c: u64, k: u64) {
+    if n.mine(c) { n.counts.wire_out += k + if n.conns[c].secure { tls_extra(k) } else { 0 } }
+    if n.conns[c].h2 is .Some(_) || n.conns[c].call == NO_CALL { return }
+    let i = n.conns[c].call & 0xffff_ffff
+    let (was, now) = (n.calls[i].written, n.calls[i].written + k)
+    n.calls[i].written = now
+    n.calls[i].traffic.wire_out += k
+    if n.calls[i].req.raw { return }
+    let head = n.calls[i].head_len
+    n.calls[i].traffic.body_out += std.num.max(now, head) - std.num.max(was, head)
+}
+
+/// Пришло `k` байт данных одной порцией; у TLS порция — одна запись.
+priv fn Net.count_got(mut n: Net, c: u64, k: u64) {
+    if k == 0 { return }
+    if n.mine(c) { n.counts.wire_in += k + if n.conns[c].secure { TLS_RECORD_EXTRA } else { 0 } }
+    if n.conns[c].h2 is .None && n.conns[c].call != NO_CALL { n.calls[n.conns[c].call & 0xffff_ffff].traffic.wire_in += k }
+}
+
+/// Строка адреса, к которому соединение шло последним.
+priv fn Net.row(mut n: Net, c: u64) -> u64 {
+    if n.conns[c].spot == 0 {
+        let address = if n.conns[c].addr_now == 0 { "" } else if n.conns[c].detour.len() > 0 { "via ${n.conns[c].detour[0].server.place()}" } else { "${n.conns[c].addrs[n.conns[c].addr_now - 1].ip()}" }
+        n.conns[c].spot = reached_at(mut n.reached, n.conns[c].host, address) + 1
+    }
+    n.conns[c].spot - 1
+}
+
+/// Попытка соединиться не удалась.
+priv fn Net.count_missed(mut n: Net, c: u64, code: FaultCode) {
+    if !n.mine(c) { return }
+    match code {
+        .ConnectRefused => {
+            n.counts.refused += 1
+            let k = n.row(c)
+            n.reached[k].refused += 1
+        }
+        .ConnectTimeout | .TlsTimeout => n.counts.timeout += 1
+        _ => ()
+    }
+}
+
+priv fn Net.count_opened(mut n: Net, c: u64) {
+    if !n.mine(c) { return }
+    n.conns[c].live = true
+    n.open += 1
+    n.peak = std.num.max(n.peak, n.open)
+    n.counts.opened += 1
+    let k = n.row(c)
+    n.reached[k].opened += 1
+}
+
+priv fn Net.count_closed(mut n: Net, c: u64) {
+    if !n.conns[c].live { return }
+    n.conns[c].live = false
+    n.open -= 1
+    match n.conns[c].end {
+        .Local => {
+            n.counts.closed_local += 1
+            match n.conns[c].left_by { .Idle => n.counts.closed_idle += 1, .Aged => n.counts.closed_age += 1, .Other => () }
+        }
+        .Remote => n.counts.closed_remote += 1
+        .Reset => {
+            n.counts.reset += 1
+            let k = n.row(c)
+            n.reached[k].reset += 1
+        }
+    }
+}
+
+/// Счёт с прошлого раза; следующий начинается с нуля.
+pub fn Net.take_counts(mut n: Net) -> NetCounts {
+    let out = std.mem.replace<NetCounts>(mut n.counts, NetCounts {})
+    out.open = n.peak
+    n.counts.bodies = n.room.kept
+    n.peak = n.open
+    out
+}
+
+/// Байты запроса, который ещё в полёте.
+pub fn Net.traffic(n: Net, id: u64) -> Traffic { if n.live_call(id) is .Some(i) { Traffic { body_in: n.calls[i].reply.bytes_in, ..n.calls[i].traffic } } else { Traffic {} } }
+
+/// Спросить имя заранее; ответ придёт в `resolved`.
+pub fn Net.look_ahead(mut n: Net, host: str, now: u64) {
+    let (known, ask) = n.dns.find(host, now)
+    if ask && known is .None { n.questions.push(host.clone()) }
+}
+
+priv fn Net.cipher_row(mut n: Net, move text: str) -> u64 {
+    for i in 0..n.ciphers.len() { if n.ciphers[i] == text { return i + 1 } }
+    n.ciphers.push(text)
+    n.ciphers.len()
+}
+
+/// Имена строк, на которые указывают `NetTiming.spot` и `NetTiming.cipher`: адреса и TLS.
+pub fn Net.row_names(n: Net) -> (Vec<(str, str)>, Vec<str>) { ([(a.host.clone(), a.address.clone()) for a in n.reached], n.ciphers.clone()) }
+
+/// Соединение запроса словами, для выражений шага.
+pub fn Net.facts(n: Net, t: NetTiming) -> LinkFacts {
+    let out = LinkFacts { remote: if t.remote is .Some(a) { "${a.ip()}" } else { "" } }
+    if t.cipher == 0 { return out }
+    let parts = std.text.split(n.ciphers[t.cipher - 1], " ")
+    out.version = parts[0].clone()
+    out.cipher = parts[1].clone()
+    out
+}
+
+/// Счёт адресов с прошлого раза; следующий начинается с нуля.
+pub fn Net.take_reached(mut n: Net) -> Vec<AddressCount> {
+    let out: Vec<AddressCount> = []
+    for a in mut n.reached {
+        if a.requests + a.opened + a.refused + a.reset == 0 { continue }
+        out.push(std.mem.replace<AddressCount>(mut a, AddressCount { host: a.host.clone(), address: a.address.clone() }))
+    }
+    out
+}
+
+priv fn Net.count_address(mut n: Net, c: u64) {
+    let k = n.row(c)
+    if !n.conns[c].met {
+        n.conns[c].met = true
+        n.reached[k].connections += 1
+    }
+    n.reached[k].requests += 1
+}
+
+/// Пишет запрос в соединение.
+fn Net.start(mut n: Net, id: u64, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let fresh = !n.conns[c].served
+    n.conns[c].served = true
+    // Вверх: округлённый вниз срок сервера кончался бы раньше нашего.
+    let left = if n.calls[i].deadline is .Some(d) { (d.saturating_sub(now) + 999_999) / 1_000_000 } else { 0 }
+    if n.calls[i].req.grpc && n.calls[i].deadline is .Some(_) && left == 0 {
+        if n.conns[c].h2_calls.len() == 0 { n.settle(c, now) }
+        n.finish(id, .Some(NetError { kind: .Timeout, detail: "the deadline passed before sending", code: .Timeout, phase: .Connect, place: n.place(c) }), now)
+        return
+    }
+    n.conns[c].clean = false
+    n.calls[i].conn = c.to_u32()
+    n.calls[i].phase = .Head
+    n.calls[i].reused = !fresh
+    n.calls[i].began_at = now
+    n.calls[i].written = 0
+    n.calls[i].head_len = 0
+    if n.calls[i].req.counted {
+        n.count_address(c)
+        n.calls[i].spot = n.conns[c].spot
+        if !fresh { n.counts.reused += 1 }
+    }
+    n.calls[i].body_at = 0
+    n.calls[i].quit = false
+    n.calls[i].held = n.calls[i].req.expect_ns > 0 && n.calls[i].req.body.len > 0
+    n.calls[i].wrote_at = 0
+    n.calls[i].first_at = 0
+    n.conns[c].sending = n.conns[c].sending || n.calls[i].req.body.len > 0
+    if n.calls[i].held { n.arm(i, now + n.calls[i].req.expect_ns) }
+    let t = n.conns[c].timing
+    let version: u8 = if n.conns[c].h2 is .Some(_) { 2 } else { 1 }
+    n.calls[i].reply.timing = if fresh {
+        NetTiming { dns: t.dns, connect: t.connect, tls: t.tls, got_conn: true, version }
+    } else { NetTiming { reused: true, got_conn: true, version } }
+    if n.calls[i].req.counted {
+        n.calls[i].reply.timing.spot = n.conns[c].spot
+        n.calls[i].reply.timing.cipher = n.conns[c].cipher
+        n.calls[i].reply.timing.remote = if n.conns[c].addr_now > 0 { .Some(n.conns[c].addrs[n.conns[c].addr_now - 1].clone()) } else { .None }
+    }
+    n.timers.set(conn_timer(c), .None)
+    n.arm_ping(c, now)
+    let authority = if n.calls[i].req.authority.is_empty() { authority_of(n.calls[i].host, n.calls[i].port, n.calls[i].secure) } else { n.calls[i].req.authority.clone() }
+    if n.calls[i].req.warm {
+        n.finish(id, .None, now)
+        n.settle(c, now)
+        n.pump(c, now)
+        return
+    }
+    if n.conns[c].h2 is .None {
+        if (n.calls[i].req.open_body || n.calls[i].req.h2_only) && !n.calls[i].req.raw {
+            n.settle(c, now)
+            n.finish(id, .Some(NetError { phase: .Send, ..not_h2() }), now)
+            return
+        }
+        n.conns[c].call = id
+        if n.calls[i].req.raw {
+            n.calls[i].phase = .Raw
+            if n.calls[i].req.peek is .Some(_) {
+                let head: Vec<u8> = n.calls[i].req.body.flat([])
+                n.note_wire(id, c, head_pairs(head))
+                n.give_wire(i)
+            }
+            // Соединение открыто: поток TURN начинает говорить сам.
+            n.events.push(.Head { call: id, status: 0, h2: false, headers: [], at: now })
+        } else {
+            let from = n.conns[c].tx.len()
+            if n.conns[c].detour.len() > 0 && !n.conns[c].detour[0].tunnel {
+                // Запрос идёт самому прокси: полный адрес и его заголовки.
+                let headers = n.calls[i].req.headers.clone()
+                headers.retain(|h| !h.0.eq_ignore_ascii_case("Proxy-Authorization"))
+                headers.append_move(detour_basic(n.conns[c].detour[0].server))
+                for h in n.conns[c].detour[0].headers { headers.push(h.clone()) }
+                write_head(mut n.conns[c].tx, n.calls[i].req.method, "http://${n.calls[i].host}${if n.calls[i].port == 80 { "" } else { ":${n.calls[i].port}" }}${n.calls[i].target}", authority, headers, n.calls[i].req.body.len)
+            } else { write_head(mut n.conns[c].tx, n.calls[i].req.method, n.calls[i].target, authority, n.calls[i].req.headers, n.calls[i].req.body.len) }
+            n.calls[i].head_len = n.conns[c].tx.len() - from
+            if n.calls[i].req.peek is .Some(_) {
+                let sent = head_pairs(n.conns[c].tx.view_of()[from..])
+                n.note_wire(id, c, move sent)
+            }
+        }
+        n.pump(c, now)
+        return
+    }
+    let fields = h2_fields(n.calls[i].req, n.calls[i].target, authority, n.calls[i].secure)
+    if n.calls[i].req.grpc && left > 0 { fields.push(http.H2Field.new("grpc-timeout", grpc_timeout(left))) }
+    if n.calls[i].req.peek is .Some(_) {
+        let sent: Vec<(str, str)> = []
+        for h in fields { sent.push((std.text.from_utf8_lossy(h.name), std.text.from_utf8_lossy(h.value))) }
+        n.note_wire(id, c, move sent)
+    }
+    let opened: Result<u32, http.H2Error> = .Ok(0)
+    let before = n.conns[c].tx.len()
+    let held = std.mem.replace<Option<http.H2Conn>>(mut n.conns[c].h2, .None)
+    if move held is .Some(h) {
+        opened = try { .Ok(h.open_stream(move fields, n.calls[i].req.body.len == 0 && (!n.calls[i].req.open_body || n.calls[i].shut), mut n.conns[c].tx)?) } catch { e => .Err(e) }
+        n.conns[c].h2 = .Some(move h)
+    }
+    match opened {
+        .Ok(stream) => {
+            n.calls[i].stream = stream
+            n.calls[i].traffic.wire_out += n.conns[c].tx.len() - before
+        }
+        .Err(e) => {
+            if n.conns[c].h2_calls.len() == 0 { n.settle(c, now) }
+            // Соединение исчерпано: запрос идёт по новому. Отказ нового соединения и любая другая ошибка — уже ответ.
+            if e.code is .RefusedStream && !fresh {
+                n.calls[i].phase = .Waiting
+                n.conns[c].full = true
+                n.route(id, c, now)
+            } else { n.finish(id, .Some(NetError { kind: .NoAnswer, detail: "HTTP/2 request refused: ${variant_name("${e.code}")}", code: .H2Protocol }), now) }
+            return
+        }
+    }
+    n.conns[c].h2_calls.push(id)
+    n.pump(c, now)
+}
+
+priv fn Net.tls_seen(n: Net, c: u64) -> Option<(str, i64)> {
+    match n.conns[c].link {
+        .Secure { stream } => {
+            let until = if stream[0].peer_cert_der() is .Some(der) { try { vtls.Cert.parse(der)?.not_after } catch { _ => 0 } } else { 0 }
+            .Some((stream[0].negotiated().0, until))
+        }
+        _ => .None
+    }
+}
+
+/// Запрос пошёл заново — запись о прежней отправке заменяется.
+priv fn Net.note_wire(mut n: Net, id: u64, c: u64, move sent: Vec<(str, str)>) {
+    n.calls[id & 0xffff_ffff].wire = [NetWire { call: id, sent: move sent, remote: n.place(c), h2: n.conns[c].h2 is .Some(_), tls: n.tls_seen(c) }]
+}
+
+priv fn Net.give_wire(mut n: Net, i: u64) { n.wires.append_move(std.mem.take(mut n.calls[i].wire)) }
+
+/// Запись о запросе `id`: есть, когда пришло его событие `Head`, `Done` или `End`.
+pub fn Net.take_wire(mut n: Net, id: u64) -> Option<NetWire> {
+    for k in 0..n.wires.len() { if n.wires[k].call == id { return n.wires.try_remove(k) } }
+    .None
+}
+
+/// Тело сжатым: готовое — файл прогона `ready`, иначе сжимается сейчас.
+pub fn Net.packed(mut n: Net, b: NetBody, pack: BodyPack, ready: Option<u64>) -> NetBody {
+    let out = NetBody {}
+    let files = std.sync.Shared.share<Vec<Vec<u8>>>(n.files)
+    if ready is .Some(at) {
+        let size = std.sync.Shared.with<Vec<Vec<u8>>, u64>(files) { lent => lent[at].len() }
+        out.push_file(at, size)
+    } else {
+        let whole = std.sync.Shared.with<Vec<Vec<u8>>, Vec<u8>>(files) { lent => b.flat(lent) }
+        out.push(n.packer.pack(whole, pack, 1))
+    }
+    std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+    out
+}
+
+/// Всё тело одним куском.
+pub fn Net.whole(n: Net, b: NetBody) -> Vec<u8> {
+    let files = std.sync.Shared.share<Vec<Vec<u8>>>(n.files)
+    let out = std.sync.Shared.with<Vec<Vec<u8>>, Vec<u8>>(files) { lent => b.flat(lent) }
+    std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+    out
+}
+
+/// Начало тела, которое ещё не отдано сети.
+pub fn Net.body_head(n: Net, b: NetBody, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let end = std.num.min(b.len, limit)
+    let files = std.sync.Shared.share<Vec<Vec<u8>>>(n.files)
+    std.sync.Shared.with<Vec<Vec<u8>>, ()>(files) { lent =>
+        while out.len() < end { out.push_bytes(b.part(lent, out.len(), end - out.len())) }
+    }
+    std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+    out
+}
+
+fn authority_of(host: str, port: u16, secure: bool) -> str {
+    let name = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+    if port == (if secure { 443 } else { 80 }) { name } else { "$name:$port" }
+}
+
+priv fn h2_fields(req: NetCall, target: str, authority: str, secure: bool) -> Vec<http.H2Field> {
+    let out = [
+        http.H2Field.new(":method", req.method),
+        http.H2Field.new(":scheme", if secure { "https" } else { "http" }),
+        http.H2Field.new(":authority", authority),
+        http.H2Field.new(":path", target),
+    ]
+    if header_value(req.headers, "User-Agent") is .None { out.push(http.H2Field.new("user-agent", NET_AGENT)) }
+    if req.body.len > 0 && !req.open_body && !req.grpc { out.push(http.H2Field.new("content-length", "${req.body.len}")) }
+    for h in req.headers {
+        let name = std.text.ascii_lower_str(h.0)
+        if skipped_header(name) || name == "connection" || name == "upgrade" || name == "keep-alive" || name == "proxy-connection" { continue }
+        out.push(http.H2Field.new(name, h.1))
+    }
+    out
+}
+
+/// Ждёт сокеты и таймеры не дольше `wait_ns` и продвигает всё готовое.
+pub fn Net.poll(mut n: Net, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    n.serve_slots(std.sys.Clock.now())
+    if n.room.limit > 0 { n.ease(std.sys.Clock.now()) }
+    n.ready.clear()
+    let _ = n.prof.enter(PART_IDLE)
+    let waited: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Poll.wait(mut n.poller, mut n.ready, .Some(wait_ns))?) } catch { e => .Err(e) }
+    let _ = n.prof.enter(PART_NET)
+    let _ = waited?
+    let ready = std.mem.replace<Vec<std.sys.PollEvent>>(mut n.ready, [])
+    let now = std.sys.Clock.now()
+    for ev in ready {
+        if ev.token.raw < CONN_TOKEN || ev.token.raw == std.sys.WAKE_TOKEN.raw { continue }
+        if (ev.token.raw & UDP_TOKEN) != 0 { n.read_udp(ev.token.raw); continue }
+        let c = ev.token.raw & 0xffff_ffff
+        if c >= n.conns.len_linear() || !n.conns[c].used { continue }
+        let token = conn_token(c, n.conns[c].gen)
+        if token | RIVAL_TOKEN == ev.token.raw { n.rival_ready(c, std.sys.Clock.now()); continue }
+        if token != ev.token.raw { continue }
+        // Время — у каждого события своё: в большой пачке общее занизило бы задержки последних.
+        n.on_ready(c, std.sys.Clock.now())
+    }
+    n.ready = ready
+    n.expire(now)
+    n.serve_slots(now)
+}
+
+/// Событие второго сокета того же соединения.
+const RIVAL_TOKEN: u64 = 0x0040_0000_0000
+
+fn conn_token(c: u64, gen: u32) -> u64 { CONN_TOKEN | ((gen.to_u64() & 0x3f_ffff) << 41) | c }
+
+priv fn Net.expire(mut n: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while n.timers.pop_due(now) is .Some(slot) {
+        if slot & 1 == 1 {
+            let i = slot >> 1
+            let id = (n.calls[i].gen.to_u64() << 32) | i
+            if n.live_call(id) is .None { continue }
+            if n.calls[i].held && !(n.calls[i].deadline is .Some(d) && d <= n.calls[i].until) {
+                n.free_body(id, now)
+                continue
+            }
+            if n.calls[i].phase is .Late {
+                n.arrive(id, now)
+                continue
+            }
+            let (phase, place) = n.whereabouts(id)
+            let until = n.calls[i].until
+            let error = if n.calls[i].req.quits && (until == 0 || (n.calls[i].deadline is .Some(d) && d <= until)) { NetError { kind: .Timeout, detail: "aborted by the scenario", code: .ClientAbort, phase, place } }
+                else if n.calls[i].stalled { NetError { kind: .Timeout, detail: "the answer waited for memory of the generator", code: .GeneratorMemory, phase, place } }
+                else if until == 0 || (n.calls[i].deadline is .Some(d) && d <= until) { NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase, place } }
+                else if n.calls[i].phase is .Head { NetError { kind: .Timeout, detail: "first byte timeout", code: .FirstByteTimeout, phase: .Wait, place } }
+                else { NetError { kind: .Timeout, detail: "idle timeout", code: .IdleTimeout, phase: .Receive, place } }
+            // Срок запроса вышел, пока прокси не ответил: цель о нём и не знает.
+            let k = n.calls[i].conn.to_u64()
+            if error.code != .ClientAbort && n.calls[i].phase is .Waiting && n.calls[i].slot == 0 && n.conns[k].detour.len() > 0 && n.conns[k].detour[0].near && !n.conns[k].detour[0].done { error = NetError { code: .ProxyUnreachable, phase: .Connect, detail: "the proxy did not answer in time", ..error } }
+            n.detach(id, now)
+            n.finish(id, .Some(error), now)
+            continue
+        }
+        let c = slot >> 1
+        if !n.conns[c].used { continue }
+        match n.conns[c].link {
+            .Dialing { .. } => {
+                let last = n.conns[c].step_at + n.conns[c].limits.connect
+                if n.conns[c].race && now < last {
+                    n.drop_rival(c)
+                    if n.conns[c].addr_at < n.conns[c].addrs.len() { n.yield_to_next(c, now) } else { n.timers.set(conn_timer(c), .Some(last)) }
+                    continue
+                }
+                n.drop_link(c)
+                n.count_missed(c, .ConnectTimeout)
+                if n.conns[c].addr_at < n.conns[c].addrs.len() && now < n.conns[c].step_at + n.conns[c].limits.connect {
+                    n.connect(c, "connect timeout", .ConnectTimeout, now)
+                } else {
+                    n.fail_conn(c, NetError { kind: .Timeout, detail: "connect timeout", code: .ConnectTimeout, phase: .Connect, place: n.place(c) }, now)
+                }
+            }
+            .Tunnel { .. } => n.tunnel_lost(c, "the proxy did not answer in time", .ProxyUnreachable, now)
+            .Resolving => n.fail_conn(c, NetError { kind: .Timeout, detail: "DNS timeout", code: .DnsTimeout, phase: .Dns, place: n.place(c) }, now)
+            .Shaking { .. } => {
+                n.count_missed(c, .TlsTimeout)
+                n.fail_conn(c, NetError { kind: .Timeout, detail: if n.pool_of(c).peer is .Target | .Unchecked && n.tls.big_hello() is .Some(why) { "TLS handshake timeout: $why" } else { "TLS handshake timeout" }, code: .TlsTimeout, phase: .Tls, place: n.place(c) }, now)
+            }
+            _ => {
+                if n.ping_due(c, now) || n.busy(c) { n.pump(c, now); continue }
+                n.conns[c].left_by = n.conns[c].why
+                n.drop_conn(c)
+            }
+        }
+    }
+}
+
+fn Net.on_ready(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if n.conns[c].link is .Dialing { .. } {
+        match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+            .Dialing { fd } => n.dialed(c, move fd, now)
+            other => close_link(move other)
+        }
+        return
+    }
+    if n.conns[c].link is .Shaking { .. } {
+        n.shake(c, now)
+        return
+    }
+    if n.conns[c].link is .Tunnel { .. } {
+        match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+            .Tunnel { fd } => n.tunnel_step(c, move fd, now)
+            other => close_link(move other)
+        }
+        return
+    }
+    n.pump(c, now)
+}
+
+/// Текущая попытка отходит в сторону, следующий адрес начинает рядом с ней.
+priv fn Net.yield_to_next(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        .Dialing { fd } => {
+            n.unwatch(c, fd.borrow())
+            std.sys.Poll.register_fd(mut n.poller, fd.borrow(), std.sys.Token { raw: conn_token(c, n.conns[c].gen) | RIVAL_TOKEN }, std.sys.Interest.of(.Writable)) ?? ()
+            close_link(std.mem.replace<Link>(mut n.conns[c].rival, .Dialing { fd }))
+            n.conns[c].rival_at = n.conns[c].addr_now
+        }
+        other => close_link(move other)
+    }
+    n.connect(c, "connect timeout", .ConnectTimeout, now)
+}
+
+priv fn Net.back_to_rival(mut n: Net, c: u64) {
+    n.conns[c].addr_now = n.conns[c].rival_at
+    n.conns[c].spot = 0
+}
+
+priv fn Net.drop_rival(mut n: Net, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if n.conns[c].rival is .Dialing { fd } { std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? () }
+    close_link(std.mem.replace<Link>(mut n.conns[c].rival, .None))
+}
+
+/// Прежняя попытка решилась: открылась — победила, отказ — её место свободно для следующего адреса.
+priv fn Net.rival_ready(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Link>(mut n.conns[c].rival, .None) {
+        .Dialing { fd } => {
+            std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? ()
+            let open = try { std.sys.Net.connect_finish(fd)?; true } catch { _ => false }
+            if !open {
+                std.sys.Net.close_quiet(move fd)
+                // Дозвон со своего адреса ещё ждёт [[Net.tend]]: уступать пока нечему, дальше решит его срок.
+                let ahead = n.bound.any(|b| b.conn == c && b.gen == n.conns[c].gen)
+                if !ahead && n.conns[c].addr_at < n.conns[c].addrs.len() { n.yield_to_next(c, now) }
+                return
+            }
+            n.drop_link(c)
+            n.back_to_rival(c)
+            n.connected(c, move fd, now)
+        }
+        other => close_link(move other)
+    }
+}
+
+priv fn Net.dialed(mut n: Net, c: u64, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.unwatch(c, fd.borrow())
+    let done: Option<std.sys.IoError> = try {
+        std.sys.Net.connect_finish(fd)?
+        .None
+    } catch { e => .Some(e) }
+    if done is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        n.count_missed(c, io_fault(e, .Unreachable))
+        n.connect(c, "connect: $e", io_fault(e, .Unreachable), now)
+        return
+    }
+    n.connected(c, move fd, now)
+}
+
+@derive(Copy, std.Eq)
+priv enum Io { More, Blocked, Closed }
+
+/// Дописывает, дочитывает и разбирает, пока сокет не заблокируется.
+priv fn Net.pump(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let gen = n.conns[c].gen
+    let trouble: Option<NetError> = .None
+    let writes = n.conns[c].tx_at < n.conns[c].tx.len()
+    // Сервер мог ответить отказом и закрыть соединение, не дочитав тело: ответ читается и после неудачной записи.
+    let ok = n.push(c, now, mut trouble)
+    // Близкая цель отвечает сразу после записи: со временем отправки ответ занял бы ноль.
+    let now = if writes { std.sys.Clock.now() } else { now }
+    if n.conns[c].rx.len() == 0 { std.mem.swap(mut n.conns[c].rx, mut n.spare) }
+    while true {
+        let failure: Option<NetError> = .None
+        let got = n.read(c, mut failure)
+        n.digest(c, got is .Closed && failure is .None, now)
+        // Разбор мог закрыть соединение или отдать его слот другому.
+        if !n.conns[c].used || n.conns[c].gen != gen { return }
+        if got is .Closed {
+            let cause = if trouble is .Some(_) { trouble } else { failure }
+            n.broken(c, cause ?? NetError { kind: .NoAnswer, detail: "connection closed by the server", code: .Closed }, now)
+            return
+        }
+        if got is .Blocked {
+            if !ok { break }
+            // Прочитанное могло открыть окно: тело идёт дальше. Неудачная запись даёт прочесть ответ ещё раз.
+            ok = n.push(c, now, mut trouble)
+            if !n.conns[c].used || n.conns[c].gen != gen { return }
+            if ok { break }
+        }
+    }
+    if n.conns[c].rx.len() == 0 { std.mem.swap(mut n.conns[c].rx, mut n.spare) }
+    if !ok {
+        n.broken(c, trouble ?? NetError { kind: .NoAnswer, detail: "write failed", code: .Closed }, now)
+        return
+    }
+    n.watch(c)
+}
+
+/// Докладывает порции тел в очередь соединения и пишет её, пока сокет, окна и [[BODY_TURN]] позволяют.
+priv fn Net.push(mut n: Net, c: u64, now: u64, mut trouble: Option<NetError>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let given: u64 = 0
+    let at = now
+    while true {
+        let fed = if n.conns[c].sending && n.conns[c].up_at <= at { n.feed(c, at) } else { 0 }
+        if fed > 0 && n.conns[c].shape.on() { n.conns[c].up_at = shape_next(n.conns[c].up_at, n.conns[c].shape.up, fed, at) }
+        if !n.flush(c, at, mut trouble) { return false }
+        given += fed
+        if fed == 0 || given >= BODY_TURN || n.conns[c].tx_at < n.conns[c].tx.len() { return true }
+        at = std.sys.Clock.now()
+    }
+    true
+}
+
+/// Кладёт в очередь порции тел, пока она короче порции; потоки HTTP/2 — по кругу. Сколько положено.
+priv fn Net.feed(mut n: Net, c: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if n.conns[c].tx_at >= BODY_PART {
+        let written = n.conns[c].tx_at
+        n.conns[c].tx.consume(written)
+        n.conns[c].tx_at = 0
+    }
+    let fed: u64 = 0
+    let turn = if n.conns[c].shape.on() { shape_part(n.conns[c].shape.up) } else { BODY_PART }
+    if n.conns[c].h2 is .None {
+        let i = n.conns[c].call & 0xffff_ffff
+        while n.conns[c].call != NO_CALL && n.body_left(i) > 0 && n.queued(c) < turn {
+            let size: u64 = 0
+            let files = std.sync.Shared.share<Vec<Vec<u8>>>(n.files)
+            std.sync.Shared.with<Vec<Vec<u8>>, ()>(files) { lent =>
+                let part = n.calls[i].req.body.part(lent, n.calls[i].body_at, turn)
+                size = part.len()
+                n.conns[c].tx.push_bytes(part)
+            }
+            std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+            n.calls[i].body_at += size
+            fed += size
+        }
+        n.conns[c].sending = n.conns[c].call != NO_CALL && n.body_left(i) > 0
+        return fed
+    }
+    // Подряд обойдённые потоки, которым нечего или некуда слать.
+    let idle: u64 = 0
+    let left = false
+    while idle < n.conns[c].h2_calls.len() && n.queued(c) < turn {
+        n.conns[c].turn += 1
+        let i = n.conns[c].h2_calls[n.conns[c].turn % n.conns[c].h2_calls.len()] & 0xffff_ffff
+        idle += 1
+        if n.body_left(i) == 0 { continue }
+        left = true
+        let size = n.feed_stream(c, i, turn, now)
+        if size > 0 { idle = 0 }
+        fed += size
+    }
+    if !left && idle > 0 { n.conns[c].sending = false }
+    fed
+}
+
+/// Порция тела в поток HTTP/2, если окна открыты; ошибка библиотеки кончает запрос.
+priv fn Net.feed_stream(mut n: Net, c: u64, i: u64, turn: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let stream = n.calls[i].stream
+    let held = std.mem.replace<Option<http.H2Conn>>(mut n.conns[c].h2, .None)
+    let .Some(h) = move held else { return 0 }
+    let credit = if n.calls[i].req.open_body { open_credit(h, stream) } else { h.send_credit(stream) }
+    let before = n.conns[c].tx.len()
+    let size: u64 = 0
+    let why = ""
+    if credit > 0 {
+        let files = std.sync.Shared.share<Vec<Vec<u8>>>(n.files)
+        std.sync.Shared.with<Vec<Vec<u8>>, ()>(files) { lent =>
+            let part = n.calls[i].req.body.part(lent, n.calls[i].body_at, std.num.min(turn, credit.to_u64()))
+            size = part.len()
+            let last = n.calls[i].body_at + size == n.calls[i].req.body.len && (!n.calls[i].req.open_body || n.calls[i].shut)
+            try { h.send_data(stream, part, last, mut n.conns[c].tx)? } catch { e => why = variant_name("${e.code}") }
+        }
+        std.sync.Shared.release<Vec<Vec<u8>>>(move files)
+    }
+    n.conns[c].h2 = .Some(move h)
+    if why != "" {
+        n.end_stream(c, stream, .Some(NetError { kind: .NoAnswer, detail: "HTTP/2 body refused: $why", code: .H2Protocol }), now)
+        return 0
+    }
+    n.calls[i].body_at += size
+    n.calls[i].traffic.body_out += size
+    n.calls[i].traffic.wire_out += n.conns[c].tx.len() - before
+    size
+}
+
+/// Окно открытого тела. До SETTINGS сервера оно неизвестно, а сервер с окном меньше обычного рвёт поток за лишнее.
+priv fn open_credit(h: http.H2Conn, stream: u32) -> i64 { if h.frames_received() == 0 { 0 } else { h.send_credit(stream) } }
+
+/// Сервер согласился или молчит: тело уходит.
+priv fn Net.free_body(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let c = n.calls[i].conn.to_u64()
+    n.let_body(i, c)
+    n.pump(c, now)
+}
+priv fn Net.let_body(mut n: Net, i: u64, c: u64) {
+    if !n.calls[i].held { return }
+    n.calls[i].held = false
+    n.arm(i, 0)
+    n.conns[c].sending = true
+}
+
+priv fn Net.body_left(n: Net, i: u64) -> u64 { if n.calls[i].quit || n.calls[i].held { 0 } else { n.calls[i].req.body.len - n.calls[i].body_at } }
+
+fn Net.queued(n: Net, c: u64) -> u64 { n.conns[c].tx.len() - n.conns[c].tx_at }
+
+/// Есть ли порция, которую соединение примет прямо сейчас: [[Net.push]] остановился на [[BODY_TURN]].
+priv fn Net.can_feed(n: Net, c: u64) -> bool {
+    if !n.conns[c].sending { return false }
+    let .Some(h) = n.conns[c].h2 else { return true }
+    for id in n.conns[c].h2_calls {
+        let i = id & 0xffff_ffff
+        if n.body_left(i) > 0 && (if n.calls[i].req.open_body { open_credit(h, n.calls[i].stream) } else { h.send_credit(n.calls[i].stream) }) > 0 { return true }
+    }
+    false
+}
+
+priv fn Net.flush(mut n: Net, c: u64, now: u64, mut trouble: Option<NetError>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ok = true
+    // Открытый сокет из слота не вынимаем: перенос дороже самой записи.
+    if n.conns[c].link is .Clear { fd } {
+        while n.conns[c].tx_at < n.conns[c].tx.len() {
+            let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, n.conns[c].tx, n.conns[c].tx_at)?) } catch { e => .Err(e) }
+            match sent {
+                .Ok(k) => { n.conns[c].tx_at += k; n.count_sent(c, k) }
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.WouldBlock) {
+                        trouble = .Some(NetError { kind: .NoAnswer, detail: "write: $e", code: io_fault(e, .Closed) })
+                        ok = false
+                    }
+                    break
+                }
+            }
+        }
+    } else { match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        .Secure { stream } => {
+            let was = n.prof.enter(PART_TLS)
+            let .Some(cur) = stream.try_pop() else { close_link(.Secure { stream }); return ok }
+            if n.conns[c].tx_at < n.conns[c].tx.len() {
+                while ok && n.conns[c].tx_at < n.conns[c].tx.len() {
+                    let (next, flow) = cur.write(n.conns[c].tx.view_of()[n.conns[c].tx_at..])
+                    cur = next
+                    match flow {
+                        vtls.io.Flow.Moved { n: k } => { n.conns[c].tx_at += k; n.count_sent(c, k) }
+                        vtls.io.Flow.Blocked => break
+                        vtls.io.Flow.Ended => ok = false
+                        vtls.io.Flow.Failed { error } => {
+                            trouble = .Some(tls_error(error, .Closed))
+                            ok = false
+                        }
+                    }
+                }
+            } else if cur.wants_write() && cur.flush() is vtls.io.Flush.Failed { error } {
+                trouble = .Some(tls_error(error, .Closed))
+                ok = false
+            }
+            let _ = n.prof.enter(was)
+            stream.push_linear(move cur)
+            n.put_link(c, .Secure { stream })
+        }
+        other => n.put_link(c, move other)
+    } }
+    if n.conns[c].half == 1 && ok && n.conns[c].tx_at == n.conns[c].tx.len() {
+        n.conns[c].half = 2
+        if n.conns[c].link is .Clear { fd } { std.sys.Net.shutdown_write(fd) ?? () }
+    }
+    if n.conns[c].tx_at > 0 && n.conns[c].tx_at == n.conns[c].tx.len() {
+        n.conns[c].tx.clear()
+        n.conns[c].tx_at = 0
+        if n.conns[c].call != NO_CALL { n.stamp_written(n.conns[c].call & 0xffff_ffff, now) }
+        for k in 0..n.conns[c].h2_calls.len() { n.stamp_written(n.conns[c].h2_calls[k] & 0xffff_ffff, now) }
+    }
+    ok
+}
+
+/// Очередь соединения пуста: запрос записан, если и тело отдано целиком.
+priv fn Net.stamp_written(mut n: Net, i: u64, now: u64) {
+    if n.calls[i].wrote_at == 0 && n.calls[i].body_at == n.calls[i].req.body.len {
+        n.calls[i].wrote_at = now
+        n.calls[i].tail = n.conns[n.calls[i].conn.to_u64()].up_at.saturating_sub(now)
+        if n.calls[i].req.limits.first_byte > 0 && n.calls[i].phase is .Head { n.arm(i, now + n.calls[i].req.limits.first_byte) }
+    }
+}
+
+/// Заводит срок этапа запроса; 0 — остаётся общий.
+priv fn Net.arm(mut n: Net, i: u64, until: u64) {
+    n.calls[i].until = until
+    let end = n.calls[i].deadline
+    n.timers.set(call_timer(i), if until == 0 { end } else if end is .Some(d) { .Some(std.num.min(d, until)) } else { .Some(until) })
+}
+
+/// От ответа пришла ещё часть: молчание считается заново.
+priv fn Net.heard(mut n: Net, i: u64, now: u64) {
+    let idle = n.calls[i].req.limits.idle
+    if idle > 0 && !(n.calls[i].req.sink is .Stream) { n.arm(i, now + idle) }
+}
+
+/// Порция с медленной линии, если она свободна.
+priv fn Net.read(mut n: Net, c: u64, mut trouble: Option<NetError>) -> Io needs { std.sys.Net, std.sys.Clock } {
+    if n.room.tight && n.conns[c].h2 is .None && n.conns[c].call != NO_CALL && n.must_stall(n.conns[c].call) { return .Blocked }
+    if !n.conns[c].shape.on() || !n.busy(c) { return n.read_part(c, WIRE_CHUNK, mut trouble) }
+    let now = std.sys.Clock.now()
+    n.conns[c].dry = n.conns[c].down_at > now
+    if n.conns[c].dry { return .Blocked }
+    let before = n.conns[c].rx.len()
+    let out = n.read_part(c, shape_part(n.conns[c].shape.down), mut trouble)
+    let got = n.conns[c].rx.len() - before
+    if got > 0 { n.conns[c].down_at = shape_next(n.conns[c].down_at, n.conns[c].shape.down, got, now) }
+    out
+}
+
+/// По соединению идёт запрос: его таймер — не простоя, а медленной линии.
+priv fn Net.busy(n: Net, c: u64) -> bool { n.conns[c].call != NO_CALL || n.conns[c].h2_calls.len() > 0 }
+
+priv fn Net.read_part(mut n: Net, c: u64, most: u64, mut trouble: Option<NetError>) -> Io needs { std.sys.Net, std.sys.Clock } {
+    let before = n.conns[c].rx.len()
+    let out: Io = .Blocked
+    if n.conns[c].link is .Clear { fd } {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut n.conns[c].rx, most)?) } catch { e => .Err(e) }
+        match got {
+            // Неполный кусок — сокет пуст: лишний системный вызов не нужен.
+            .Ok(k) => out = if k == 0 { .Closed } else if k < most { .Blocked } else { .More }
+            .Err(e) => if !(e.kind is std.sys.IoKind.WouldBlock) {
+                trouble = .Some(NetError { kind: .NoAnswer, detail: "read: $e", code: io_fault(e, .Closed) })
+                out = .Closed
+            }
+        }
+    } else { match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        .Secure { stream } => {
+            let was = n.prof.enter(PART_TLS)
+            let .Some(own) = stream.try_pop() else { close_link(.Secure { stream }); return out }
+            let (next, flow) = own.read(mut n.conns[c].rx)
+            let _ = n.prof.enter(was)
+            match flow {
+                vtls.io.Flow.Moved { .. } => out = .More
+                vtls.io.Flow.Blocked => ()
+                vtls.io.Flow.Ended => out = .Closed
+                vtls.io.Flow.Failed { error } => {
+                    trouble = .Some(tls_error(error, .Closed))
+                    out = .Closed
+                }
+            }
+            n.keep_tickets(c, mut next)
+            stream.push_linear(move next)
+            n.put_link(c, .Secure { stream })
+        }
+        other => n.put_link(c, move other)
+    } }
+    n.count_got(c, n.conns[c].rx.len() - before)
+    out
+}
+
+/// Разбирает прочитанное. `ended` — сервер закрыл соединение чисто: тело без длины на этом кончилось.
+priv fn Net.digest(mut n: Net, c: u64, ended: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if n.conns[c].h2 is .Some(_) {
+        n.digest_h2(c, now)
+        return
+    }
+    let id = n.conns[c].call
+    if id == NO_CALL {
+        // Ответ, которого не просили (например, 408 перед закрытием), достался бы следующему запросу.
+        if n.conns[c].rx.len() > 0 { n.drop_conn(c) }
+        return
+    }
+    let i = id & 0xffff_ffff
+    let rx = std.mem.replace<std.bytes.Bytes>(mut n.conns[c].rx, std.bytes.Bytes.new())
+    if rx.len() > 0 && n.calls[i].first_at == 0 { n.calls[i].first_at = now }
+    while n.calls[i].phase is .Head {
+        let parsed: Result<Option<ReplyStart>, BadHead> = try { .Ok(parse_reply_start(rx.view_of())?) } catch { e => .Err(e) }
+        match move parsed {
+            .Err(e) => {
+                n.conns[c].call = NO_CALL
+                n.drop_conn(c)
+                n.finish(id, .Some(NetError { kind: .NoAnswer, detail: e.detail, code: .BadResponse }), now)
+                return
+            }
+            .Ok(.None) => {
+                n.conns[c].rx = move rx
+                return
+            }
+            .Ok(.Some(start)) => {
+                rx.consume(start.size)
+                if start.status >= 100 && start.status < 200 && start.status != 101 {
+                    if start.status == 100 { n.let_body(i, c) }
+                    continue
+                }
+                if start.status == 407 && n.conns[c].detour.len() > 0 && !n.conns[c].detour[0].tunnel {
+                    let error = NetError { kind: .NoAnswer, detail: detour_schemes(start.headers, n.conns[c].detour[0].server.login.len() > 0), code: .ProxyAuth, phase: .Connect, place: n.conns[c].detour[0].server.place() }
+                    n.conns[c].call = NO_CALL
+                    n.drop_conn(c)
+                    n.finish(id, .Some(move error), now)
+                    return
+                }
+                if start.status == 417 && n.calls[i].req.expect_ns > 0 && n.calls[i].resent.expect == 0 {
+                    n.conns[c].call = NO_CALL
+                    n.drop_conn(c)
+                    n.lost(id, .Rejected, NetError { kind: .NoAnswer, detail: "expectation failed", code: .Closed }, NO_CONN, now)
+                    return
+                }
+                n.begin_body(id, start, false, now)
+            }
+        }
+    }
+    if n.calls[i].phase is .Raw {
+        if rx.len() > 0 {
+            n.events.push(.Data { call: id, bytes: rx, at: now })
+        }
+        return
+    }
+    let done = n.eat_body(i, mut rx, ended, now)
+    if done is .Some(error) {
+        // Обещали закрыть — закрываем, даже если сервер согласен продолжать: так же и net/http.
+        let own = has_header_token(n.calls[i].req.headers, "Connection", "close")
+        let keep = !own && n.calls[i].keep_alive && n.calls[i].body_at == n.calls[i].req.body.len && error is .None && !ended && rx.len() == 0 && !n.calls[i].reply.truncated
+        n.conns[c].call = NO_CALL
+        n.conns[c].clean = error is .None && !ended
+        if keep && !n.pool_of(c).per_request {
+            n.conns[c].rx = move rx
+            n.conns[c].rx.clear()
+            n.settle(c, now)
+        } else {
+            if ended || (error is .None && !n.calls[i].keep_alive && !own) { n.conns[c].end = .Remote }
+            n.drop_conn(c)
+        }
+        n.finish(id, error, now)
+        return
+    }
+    n.conns[c].rx = move rx
+}
+
+priv fn Net.begin_body(mut n: Net, id: u64, move start: ReplyStart, h2: bool, now: u64) {
+    let i = id & 0xffff_ffff
+    let ReplyStart { status, headers, keep_alive, chunked, length, .. } = move start
+    n.calls[i].head_at = now
+    if n.calls[i].until > 0 { n.arm(i, 0) }
+    n.heard(i, now)
+    n.calls[i].keep_alive = keep_alive
+    if !h2 && n.conns[n.calls[i].conn.to_u64()].rules.on && header_value(headers, "Keep-Alive") is .Some(v) { n.heed_keep_alive(n.calls[i].conn.to_u64(), v) }
+    n.calls[i].reply.status = status
+    if n.calls[i].req.follow && status >= 300 && status < 400 && !(n.calls[i].req.sink is .Stream) && is_redirect(status.to_u64(), headers) {
+        n.calls[i].req.sink = .Discard
+        n.calls[i].req.count_all = false
+        n.calls[i].req.sums = 0
+        n.calls[i].req.body_limit = HOP_BODY
+    }
+    n.calls[i].keeps_head = n.calls[i].req.sink is .Discard && n.calls[i].req.quiet.len() > 0 && !n.calls[i].req.quiet.contains(status.to_u64())
+    n.calls[i].phase = .Body
+    // Отказ раньше конца тела: дослать его некому. При успехе сервер может читать и отвечать одновременно.
+    n.calls[i].quit = (status >= 300 || n.calls[i].held) && n.calls[i].body_at < n.calls[i].req.body.len
+    n.calls[i].held = false
+    let bare = n.calls[i].req.method == "HEAD" || status == 204 || status == 304
+    n.calls[i].chunks = if chunked && !bare { .Some(http.ChunkedDecoder.new()) } else { .None }
+    n.calls[i].left = if bare { .Some(0) } else { length }
+    n.calls[i].size = std.num.min(n.calls[i].left ?? 0, n.calls[i].req.body_limit)
+    if n.calls[i].req.unpack && !bare && n.calls[i].left != .Some(0) {
+        let encoding = body_encoding(headers)
+        if encoding != "" {
+            let req = n.calls[i].req
+            let head = n.calls[i].keeps_head
+            if req.sink is .Keep || req.count_all || head { n.calls[i].decoder.push(BodyDecoder.new(encoding, if req.sink is .Keep { req.body_limit } else if head { ERROR_BODY_BYTES + 1 } else { 0 }, req.count_all || head, req.lenient || head)) }
+            n.calls[i].reply.unpacked = .Some(Unpacked { encoding })
+        }
+    }
+    let want = n.calls[i].req.sums
+    if want != 0 {
+        if n.calls[i].decoder.len() > 0 { n.calls[i].decoder[0].with_sums(want & SUM_ALL) }
+        // Без распаковки тело одно и то же с обеих сторон.
+        let raw = if n.calls[i].decoder.len() > 0 { want >> SUM_WIRE } else { (want >> SUM_WIRE) | (want & SUM_ALL) }
+        n.calls[i].sums = if raw != 0 { [BodySums.new(raw)] } else { [] }
+    }
+    if n.calls[i].req.sink is .Stream { n.give_wire(i); n.events.push(.Head { call: id, status, h2, headers, at: now }) } else { n.calls[i].reply.headers = headers }
+}
+
+/// Съедает тело из `rx`; `Some` — ответ кончился, внутри — ошибка тела.
+priv fn Net.eat_body(mut n: Net, i: u64, mut rx: std.bytes.Bytes, ended: bool, now: u64) -> Option<Option<NetError>> {
+    if rx.len() > 0 { n.heard(i, now) }
+    if n.calls[i].chunks is .Some(decoder) {
+        let d = decoder
+        let plain = std.bytes.Bytes.new()
+        let used: Option<u64> = try { .Some(d.feed(rx.view_of(), mut plain)?) } catch { _ => .None }
+        let .Some(k) = used else { return .Some(.Some(NetError { kind: .NoAnswer, detail: "malformed chunked encoding", code: .BadResponse })) }
+        rx.consume(k)
+        n.calls[i].chunks = .Some(d)
+        if n.take_body(i, move plain, now) || d.is_done() { return .Some(.None) }
+        if ended { return .Some(.Some(NetError { kind: .NoAnswer, detail: "unexpected EOF", code: .BodyCut })) }
+        return .None
+    }
+    let take = if n.calls[i].left is .Some(left) { std.num.min(left, rx.len()) } else { rx.len() }
+    if take > 0 {
+        let part = std.bytes.Bytes.new()
+        if take == rx.len() { std.mem.swap(mut part, mut rx) } else {
+            part.push_bytes(rx.view_of()[..take])
+            rx.consume(take)
+        }
+        if n.calls[i].left is .Some(left) { n.calls[i].left = .Some(left - take) }
+        if n.take_body(i, move part, now) { return .Some(.None) }
+    }
+    if n.calls[i].left == .Some(0) { return .Some(.None) }
+    if ended { return .Some(if n.calls[i].left is .None { .None } else { .Some(NetError { kind: .NoAnswer, detail: "unexpected EOF", code: .BodyCut }) }) }
+    .None
+}
+
+priv fn Call.head_room(c: Call, bytes: u64) -> u64 { if c.keeps_head { std.num.min((ERROR_BODY_BYTES + 1).saturating_sub(c.reply.body.len()), bytes) } else { 0 } }
+
+/// Кладёт кусок тела; `true` — предел превышен и дальше читать незачем.
+priv fn Net.take_body(mut n: Net, i: u64, move part: std.bytes.Bytes, now: u64) -> bool {
+    let full = n.take_part(i, move part, now)
+    n.weigh(i, now)
+    full
+}
+
+priv fn Net.take_part(mut n: Net, i: u64, move part: std.bytes.Bytes, now: u64) -> bool {
+    if part.len() == 0 { return false }
+    if n.calls[i].sums.len() > 0 { n.calls[i].sums[0].feed(part.view_of()) }
+    let limit = n.calls[i].req.body_limit
+    if n.calls[i].decoder.len() == 0 && n.calls[i].req.peek is .Some(max) && n.calls[i].wire.len() > 0 {
+        let have = n.calls[i].wire[0].body.len()
+        n.calls[i].wire[0].body.push_bytes(part.view_of()[..std.num.min(max - std.num.min(have, max), part.len())])
+    }
+    if n.calls[i].req.sink is .Stream {
+        n.calls[i].reply.bytes_in += part.len()
+        n.events.push(.Data { call: (n.calls[i].gen.to_u64() << 32) | i, bytes: part, at: now })
+        return false
+    }
+    if n.calls[i].decoder.len() > 0 {
+        // Сжатое ограничено тем же числом, что и то, что из него выйдет.
+        let room = if n.calls[i].req.count_all { part.len() } else { std.num.min(limit - n.calls[i].reply.bytes_in, part.len()) }
+        n.calls[i].reply.bytes_in += room
+        let over = n.calls[i].decoder[0].feed(part.view_of()[..room], mut n.calls[i].reply.body)
+        n.calls[i].reply.truncated = over || room < part.len()
+        return n.calls[i].reply.truncated
+    }
+    if n.calls[i].req.count_all {
+        let kept = if n.calls[i].req.sink is .Keep { std.num.min(limit - n.calls[i].reply.body.len(), part.len()) } else { n.calls[i].head_room(part.len()) }
+        n.calls[i].reply.body.push_bytes(part.view_of()[..kept])
+        n.calls[i].reply.bytes_in += part.len()
+        return false
+    }
+    let room = std.num.min(limit - n.calls[i].reply.bytes_in, part.len())
+    n.calls[i].reply.bytes_in += room
+    if n.calls[i].req.sink is .Keep { n.calls[i].reply.body.push_bytes(part.view_of()[..room]) }
+    else if n.calls[i].keeps_head { let kept = n.calls[i].head_room(room); n.calls[i].reply.body.push_bytes(part.view_of()[..kept]) }
+    n.calls[i].reply.truncated = room < part.len()
+    if n.calls[i].req.frame_limit > 0 && grpc_speaks(n.calls[i].reply.headers) && grpc_length(n.calls[i].reply.body.view_of()) is .Some(size) && size > n.calls[i].req.frame_limit { n.calls[i].reply.truncated = true }
+    n.calls[i].reply.truncated
+}
+
+priv fn Net.digest_h2(mut n: Net, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let rx = std.mem.replace<std.bytes.Bytes>(mut n.conns[c].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let gen = n.conns[c].gen
+    if n.conns[c].h2_only && !n.conns[c].spoke && rx.len() > 0 {
+        if std.bytes.starts_with(rx.view_of(), "HTTP/") {
+            n.broken(c, not_h2(), now)
+            return
+        }
+        n.conns[c].spoke = true
+    }
+    while true {
+        let event: Option<http.H2StreamEvent> = .None
+        let from = at
+        let fatal = false
+        let reset: u32 = 0
+        let why = ""
+        with_h2(mut n.conns[c]) { mut h, mut out =>
+            let got: Result<Option<http.H2StreamEvent>, http.H2Error> = try { .Ok(h.receive_stream(rx.view_of(), mut at, mut out)?) } catch { e => .Err(e) }
+            match move got {
+                .Ok(e) => event = move e
+                .Err(e) => {
+                    why = variant_name("${e.code}")
+                    if e.stream == 0 { fatal = true } else { reset = e.stream }
+                }
+            }
+        }
+        if fatal {
+            n.broken(c, NetError { kind: .NoAnswer, detail: "HTTP/2 protocol error: $why", code: .H2Protocol }, now)
+            return
+        }
+        if reset != 0 {
+            n.end_stream(c, reset, .Some(NetError { kind: .NoAnswer, detail: "HTTP/2 stream error: $why", code: .H2Protocol }), now)
+            continue
+        }
+        let size = at - from + n.conns[c].carry
+        let .Some(e) = move event else {
+            n.conns[c].carry = size
+            break
+        }
+        n.conns[c].carry = 0
+        match move e {
+            .Headers { stream, headers, end_stream } => {
+                let .Some(id) = n.stream_call(c, stream) else { continue }
+                let i = id & 0xffff_ffff
+                n.calls[i].traffic.wire_in += size
+                let start = h2_start(headers)
+                if start.status == 417 && n.calls[i].req.expect_ns > 0 && n.calls[i].resent.expect == 0 {
+                    with_h2(mut n.conns[c]) { mut h, mut out => h.cancel(stream, mut out) }
+                    drop_id(mut n.conns[c].h2_calls, id)
+                    if n.conns[c].h2_calls.len() == 0 { n.settle(c, now) }
+                    n.lost(id, .Rejected, NetError { kind: .NoAnswer, detail: "expectation failed", code: .Closed }, NO_CONN, now)
+                    if !n.conns[c].used || n.conns[c].gen != gen { return }
+                    continue
+                }
+                if n.calls[i].first_at == 0 { n.calls[i].first_at = now }
+                n.begin_body(id, move start, true, now)
+                if end_stream || n.calls[i].left == .Some(0) { n.end_stream(c, stream, .None, now) }
+            }
+            .Data { stream, bytes, end_stream } => {
+                let body = bytes.len()
+                let .Some(id) = n.stream_call(c, stream) else { continue }
+                if n.room.tight && n.must_stall(id) { n.calls[id & 0xffff_ffff].owed += body }
+                else { with_h2(mut n.conns[c]) { mut h, mut out => h.release_stream_capacity(stream, body, mut out) ?? () } }
+                n.calls[id & 0xffff_ffff].traffic.wire_in += size
+                n.heard(id & 0xffff_ffff, now)
+                let full = n.take_body(id & 0xffff_ffff, std.bytes.Bytes.from_vec(move bytes), now)
+                if full && !end_stream {
+                    with_h2(mut n.conns[c]) { mut h, mut out => h.cancel(stream, mut out) }
+                }
+                if full || end_stream { n.end_stream(c, stream, .None, now) }
+            }
+            .Trailers { stream, trailers } => {
+                if n.stream_call(c, stream) is .Some(id) { n.calls[id & 0xffff_ffff].reply.trailers = h2_start(trailers).headers }
+                n.end_stream(c, stream, .None, now)
+            }
+            .Informational { stream, .. } => {
+                if n.stream_call(c, stream) is .Some(id) { n.let_body(id & 0xffff_ffff, c) }
+            }
+            .Reset { stream, code } => {
+                let error = NetError { kind: .NoAnswer, detail: "HTTP/2 stream reset: ${h2_code_name(code)}", code: .H2Reset }
+                let id = n.stream_call(c, stream) ?? NO_CALL
+                if code == H2_REFUSED_STREAM && id != NO_CALL && n.calls[id & 0xffff_ffff].first_at == 0 {
+                    drop_id(mut n.conns[c].h2_calls, id)
+                    if n.conns[c].h2_calls.len() == 0 { n.settle(c, now) }
+                    n.lost(id, .Refused, error, c, now)
+                } else { n.end_stream(c, stream, .Some(error), now) }
+            }
+            // Соединение больше не берёт новых потоков; начатые до `last` дорабатывают, остальные сервер не начинал:
+            // библиотека их уже сняла, и событий о них не будет.
+            .GoAway { last, code } => {
+                n.conns[c].end = .Remote
+                if n.conns[c].rules.channels > 0 { n.counts.goaway += 1 }
+                if code != 0 { n.conns[c].goaway = .Some(code) }
+                let error = NetError { kind: .NoAnswer, detail: "HTTP/2 GOAWAY: ${h2_code_name(code)}", code: .H2Goaway }
+                for id in n.conns[c].h2_calls.clone() {
+                    if n.calls[id & 0xffff_ffff].stream <= last { continue }
+                    drop_id(mut n.conns[c].h2_calls, id)
+                    n.lost(id, .Refused, error, c, now)
+                }
+                // Канал новых вызовов не берёт: ждущие потока могут открыть другое соединение, не дожидаясь конца начатых.
+                if n.conns[c].slot > 0 { n.wake_slot(n.conns[c].slot - 1) }
+                if n.conns[c].h2_calls.len() == 0 { n.drop_conn(c) }
+            }
+        }
+        if !n.conns[c].used || n.conns[c].gen != gen { return }
+    }
+    rx.consume(at)
+    n.conns[c].rx = move rx
+}
+
+priv fn h2_start(headers: Vec<http.H2Field>) -> ReplyStart {
+    let out = ReplyStart { status: 0, headers: [], size: 0, keep_alive: true, chunked: false, length: .None }
+    for f in headers {
+        let name = std.text.from_utf8_lossy(f.name.view_of())
+        let value = std.text.from_utf8_lossy(f.value.view_of())
+        if name == ":status" { out.status = (std.num.parse_u64(value) ?? 0).to_u16() } else if !name.starts_with(":") { out.headers.push((name, value)) }
+    }
+    out
+}
+
+priv fn Net.stream_call(n: Net, c: u64, stream: u32) -> Option<u64> {
+    for id in n.conns[c].h2_calls {
+        if n.calls[id & 0xffff_ffff].stream == stream { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Net.end_stream(mut n: Net, c: u64, stream: u32, move error: Option<NetError>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(id) = n.stream_call(c, stream) else { return }
+    drop_id(mut n.conns[c].h2_calls, id)
+    n.conns[c].full = false
+    if n.conns[c].slot > 0 { n.wake_slot(n.conns[c].slot - 1) }
+    n.wake_lease(n.conns[c].lease)
+    n.conns[c].clean = error is .None
+    if n.conns[c].h2_calls.len() == 0 {
+        if n.pool_of(c).per_request { n.drop_conn(c) } else { n.settle(c, now) }
+    }
+    // Ответ кончился раньше тела: поток закрывается и с нашей стороны.
+    let i = id & 0xffff_ffff
+    if n.calls[i].body_at < n.calls[i].req.body.len || (n.calls[i].req.open_body && !n.calls[i].shut) { with_h2(mut n.conns[c]) { mut h, mut out => h.cancel(stream, mut out) } }
+    // Ответ gRPC после нашего срока — уже не ответ, даже если часы сработали позже него.
+    let late = n.calls[i].req.grpc && n.calls[i].deadline is .Some(d) && d <= now
+    if late {
+        n.calls[i].reply.status = 0
+        error = .Some(NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: .Receive, place: n.place(c) })
+    }
+    n.finish(id, move error, now)
+}
+
+/// Соединение осталось без запросов: ждёт следующего не дольше срока простоя.
+priv fn Net.settle(mut n: Net, c: u64, now: u64) {
+    n.wake_lease(n.conns[c].lease)
+    if n.conns[c].rules.on { n.rest(c, now); return }
+    n.timers.set(conn_timer(c), .Some(now + IDLE_CONN_NS))
+}
+
+/// Обрыв соединения: запросы на нём либо повторяются по новому, либо кончаются ошибкой.
+priv fn Net.broken(mut n: Net, c: u64, error: NetError, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ids = std.mem.replace<Vec<u64>>(mut n.conns[c].h2_calls, [])
+    if n.conns[c].call != NO_CALL { ids.push(n.conns[c].call) }
+    n.conns[c].call = NO_CALL
+    let place = n.place(c)
+    // Простаивающее закрыл сервер; обрыв посреди запроса — сброс, если запрос не ушёл по уже закрытому.
+    let idle = ids.all { id => { let k = id & 0xffff_ffff; n.calls[k].phase is .Raw || (n.calls[k].reused && n.calls[k].first_at == 0) } }
+    if n.conns[c].end == .Local && error.code != .H2Protocol { n.conns[c].end = if ids.len() == 0 || (idle && error.code == .Closed) { .Remote } else { .Reset } }
+    let error = if n.conns[c].goaway is .Some(code) { NetError { kind: .NoAnswer, detail: "HTTP/2 GOAWAY: ${h2_code_name(code)}", code: .H2Goaway } }
+        // На преамбулу HTTP/2 закрыли соединение, не сказав ни слова.
+        else if n.conns[c].h2_only && !n.conns[c].secure && !n.conns[c].spoke { not_h2() }
+        else { error.clone() }
+    n.drop_conn(c)
+    for id in ids {
+        let .Some(i) = n.live_call(id) else { continue }
+        n.lost(id, if n.calls[i].reused && n.calls[i].first_at == 0 { .Stale } else { .Final }, NetError { phase: n.phase_of(i), place: place.clone(), ..error.clone() }, NO_CONN, now)
+    }
+}
+
+/// Запрос остался без соединения `c`: уходит заново, но не по нему, или кончается ошибкой. Срок и начало прежние.
+priv fn Net.lost(mut n: Net, id: u64, loss: Loss, error: NetError, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let own = n.pools[n.leases[n.calls[i].lease.to_u64()].pool.to_u64()].peer is .Service
+    // Начатое тело дописывали частями: второй раз его не собрать.
+    if n.calls[i].streamed || (n.calls[i].req.open_body && n.calls[i].body_at > 0) {
+        n.finish(id, .Some(error.clone()), now)
+        return
+    }
+    let .Some(resent) = n.calls[i].resent.again(loss, replayable(n.calls[i].req) && (own || n.stale_retry)) else {
+        n.finish(id, .Some(error.clone()), now)
+        return
+    }
+    n.calls[i].resent = resent
+    if loss == .Rejected {
+        n.calls[i].req.expect_ns = 0
+        n.calls[i].req.headers.retain(|h| !h.0.eq_ignore_ascii_case("Expect"))
+    }
+    if n.calls[i].until > 0 { n.arm(i, 0) }
+    n.calls[i].phase = .Waiting
+    n.route(id, c, now)
+}
+
+/// Лишние отправки запроса, который ещё в полёте.
+pub fn Net.resent(n: Net, id: u64) -> Resent { if n.live_call(id) is .Some(i) { n.calls[i].resent } else { Resent {} } }
+
+/// Соединение не открылось: ошибку получают все, кто его ждал.
+priv fn Net.fail_conn(mut n: Net, c: u64, error: NetError, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    // Не дошли до прокси — цель ни при чём.
+    let near = n.conns[c].detour.len() > 0 && n.conns[c].detour[0].near && !n.conns[c].detour[0].done && error.code.side() != "generator"
+    let error = if near { NetError { kind: .NoAnswer, code: .ProxyUnreachable, phase: .Connect, place: n.conns[c].detour[0].server.place(), certificate: .None, ..error.clone() } } else { error.clone() }
+    let waiting = std.mem.replace<Vec<u64>>(mut n.conns[c].waiting, [])
+    let t = n.conns[c].timing
+    let fields: Vec<(str, str)> = [("host", n.conns[c].host.clone()), ("address", error.place.clone()), ("error", error.code.name()), ("why", error.detail.clone())]
+    if error.phase == .Tls { if n.noted.tls { n.note(.Tls, "handshake failed", move fields) } } else if error.phase == .Connect { if n.noted.net { n.note(.Net, "not connected", move fields) } } else if n.noted.dns { n.note(.Dns, "not resolved", move fields) }
+    n.drop_conn(c)
+    for id in waiting {
+        let .Some(i) = n.live_call(id) else { continue }
+        n.calls[i].reply.timing = NetTiming { dns: t.dns, connect: t.connect }
+        n.finish(id, .Some(error.clone()), now)
+    }
+}
+
+/// Этап запроса на открытом соединении.
+priv fn Net.phase_of(n: Net, i: u64) -> FaultPhase {
+    if n.calls[i].first_at > 0 { return .Receive }
+    if n.calls[i].wrote_at == 0 { .Send } else { .Wait }
+}
+
+/// Этап и место запроса: ждущий соединения стоит там же, где оно.
+pub fn Net.whereabouts(n: Net, id: u64) -> (FaultPhase, str) {
+    let .Some(i) = n.live_call(id) else { return (.Wait, "") }
+    if n.calls[i].slot > 0 { return (.Connect, "${n.calls[i].host}:${n.calls[i].port}") }
+    let c = n.calls[i].conn.to_u64()
+    if !(n.calls[i].phase is .Waiting) { return (n.phase_of(i), n.place(c)) }
+    (match n.conns[c].link { .Resolving => .Dns, .Shaking { .. } => .Tls, _ => .Connect }, n.place(c))
+}
+
+/// Отдаёт итог запроса и освобождает его.
+priv fn Net.finish(mut n: Net, id: u64, move error: Option<NetError>, now: u64) {
+    let i = id & 0xffff_ffff
+    if error is .Some(e) && e.place == "" {
+        error = .Some(NetError { phase: n.phase_of(i), place: n.place(n.calls[i].conn.to_u64()), ..e.clone() })
+    }
+    // Соединение потеряно посреди тела: ответ оборван, а не «не пришёл».
+    if n.calls[i].phase is .Body && error is .Some(e) && (e.code == .Closed || e.code == .Reset) { error = .Some(NetError { code: .BodyCut, ..e.clone() }) }
+    let t = n.calls[i].reply.timing
+    let first = n.calls[i].first_at
+    let began = n.calls[i].began_at
+    if began > 0 {
+        t.blocked = (began - n.calls[i].started).saturating_sub(t.dns + t.connect + t.tls)
+        let from = began
+        if n.calls[i].req.body.len > 0 && !n.calls[i].req.open_body {
+            // Ответ раньше конца тела кончает и отправку.
+            let wrote = n.calls[i].wrote_at
+            t.early = first > 0 && (wrote == 0 || wrote > first)
+            from = if t.early { first } else if wrote > 0 { wrote } else { now }
+            t.send = .Some(from - std.num.min(began, from))
+        }
+        t.ttfb = if first > 0 { first - from } else { 0 }
+    }
+    t.download = if n.calls[i].head_at > 0 { now - first } else { 0 }
+    t.total = now - n.calls[i].started
+    t.detour = n.calls[i].detour
+    t.resent = n.calls[i].resent
+    if n.calls[i].decoder.len() > 0 && error is .None { error = n.unpacked(i) }
+    if n.calls[i].sums.len() > 0 {
+        let own = std.mem.take(mut n.calls[i].sums)
+        let coded = n.calls[i].reply.unpacked is .Some(_)
+        if error is .None && !n.calls[i].reply.truncated {
+            own[0].finish(SUM_WIRE, mut n.calls[i].reply.sums)
+            if !coded { own[0].finish(0, mut n.calls[i].reply.sums) }
+        }
+    }
+    t.traffic = Traffic { body_in: n.calls[i].reply.bytes_in, ..n.calls[i].traffic }
+    // При одном адресе его время — время прогона.
+    if n.spread && first > 0 && n.calls[i].spot > 0 { n.reached[n.calls[i].spot - 1].took.record_ns(t.total) }
+    n.give_wire(i)
+    if n.calls[i].req.shape.on() && n.calls[i].reply.status > 0 && !n.calls[i].req.warm {
+        // Ответ прочитан раньше, чем дошёл бы: оборот на запрос и на открытие, остаток последней порции — по линии.
+        let c = n.calls[i].conn.to_u64()
+        let trips = 1 + if n.calls[i].reused { 0 } else { n.conns[c].trips }
+        t.shape = n.calls[i].req.shape
+        t.added = t.shape.rtt * trips
+        let at = now + t.added + n.conns[c].down_at.saturating_sub(now) + n.calls[i].tail
+        n.calls[i].reply.timing = t
+        n.calls[i].reply.error = move error
+        n.calls[i].phase = .Late
+        n.calls[i].until = at
+        n.timers.set(call_timer(i), .Some(if n.calls[i].deadline is .Some(d) { std.num.min(d, at) } else { at }))
+        return
+    }
+    if n.calls[i].req.sink is .Stream {
+        let trailers = std.mem.take(mut n.calls[i].reply.trailers)
+        n.events.push(.End { call: id, error, timing: t, trailers, at: now })
+    } else {
+        let reply = std.mem.replace<NetReply>(mut n.calls[i].reply, NetReply {})
+        reply.timing = t
+        reply.error = move error
+        n.events.push(.Done { call: id, reply, at: now })
+    }
+    n.free_call(i)
+}
+
+/// Ответ по медленной сети дошёл или не успел к сроку.
+priv fn Net.arrive(mut n: Net, id: u64, now: u64) {
+    let i = id & 0xffff_ffff
+    let reply = std.mem.replace<NetReply>(mut n.calls[i].reply, NetReply {})
+    if n.calls[i].deadline is .Some(d) && d < n.calls[i].until {
+        let late = if n.calls[i].req.quits { NetError { kind: .Timeout, detail: "aborted by the scenario", code: .ClientAbort, phase: .Receive } } else { NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: .Receive } }
+        late.place = n.place(n.calls[i].conn.to_u64())
+        reply = NetReply { timing: reply.timing, error: .Some(move late) }
+        reply.timing.added = 0
+    }
+    let own = now - n.calls[i].started
+    reply.timing.download += own.saturating_sub(reply.timing.total + reply.timing.added)
+    reply.timing.total = own - std.num.min(own, reply.timing.added)
+    n.events.push(.Done { call: id, reply, at: now })
+    n.free_call(i)
+}
+
+/// Кончает распаковку: что вышло — в ответе, что не так — ошибка.
+priv fn Net.unpacked(mut n: Net, i: u64) -> Option<NetError> {
+    let own = std.mem.take(mut n.calls[i].decoder)
+    let d = own.pop() ?? return .None
+    if !n.calls[i].reply.truncated {
+        d.finish(mut n.calls[i].reply.body)
+        n.calls[i].reply.truncated = d.over
+    }
+    if n.calls[i].wire.len() > 0 && n.calls[i].req.peek is .Some(max) {
+        n.calls[i].wire[0].body.push_bytes(n.calls[i].reply.body.view_of()[..std.num.min(max, n.calls[i].reply.body.len())])
+    }
+    if d.sums.len() > 0 && d.why == "" && !n.calls[i].reply.truncated { d.sums[0].finish(0, mut n.calls[i].reply.sums) }
+    if n.calls[i].reply.unpacked is .Some(u) { n.calls[i].reply.unpacked = .Some(Unpacked { encoding: u.encoding.clone(), bytes: .Some(d.total), partial: d.why != "" && d.lenient }) }
+    if d.why == "" || d.lenient { return .None }
+    .Some(NetError { kind: .Encoding, detail: d.why, code: .BadEncoding, phase: .Receive, place: n.place(n.calls[i].conn.to_u64()) })
+}
+
+fn heap_cell<T: ?Discard>(move x: T) -> Vec<T> {
+    let v = Vec.new_linear<T>()
+    v.push_linear(move x)
+    v
+}
+
+fn close_link(move link: Link) needs { std.sys.Net } {
+    match move link {
+        .None | .Resolving => ()
+        .Dialing { fd } => std.sys.Net.close_quiet(move fd)
+        .Tunnel { fd } => std.sys.Net.close_quiet(move fd)
+        .Clear { fd } => std.sys.Net.close_quiet(move fd)
+        .Shaking { hs } => Vec.drain_with<vtls.io.Handshake>(move hs) { move x => x.close() }
+        .Secure { stream } => Vec.drain_with<vtls.io.Stream>(move stream) { move x => x.close() }
+    }
+}
+
+fn Net.pool_of(n: Net, c: u64) -> view LeasePool from { n } { n.pools[n.leases[n.conns[c].lease.to_u64()].pool.to_u64()] }
+
+/// Закрывает сокет, оставляя соединение за его слотом.
+fn Net.drop_link(mut n: Net, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !n.conns[c].watched.is_empty() {
+        match n.conns[c].link {
+            .None | .Resolving => ()
+            .Dialing { fd } => std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? ()
+            .Tunnel { fd } => std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? ()
+            .Clear { fd } => std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? ()
+            .Shaking { hs } => std.sys.Poll.deregister_fd(mut n.poller, hs[0].borrow_fd()) ?? ()
+            .Secure { stream } => std.sys.Poll.deregister_fd(mut n.poller, stream[0].borrow_fd()) ?? ()
+        }
+        n.conns[c].watched = std.sys.Interest.empty()
+    }
+    if n.conns[c].clean && n.pool_of(c).reset {
+        n.resets.push_linear(std.mem.replace<Link>(mut n.conns[c].link, .None))
+        return
+    }
+    match move std.mem.replace<Link>(mut n.conns[c].link, .None) {
+        // close_notify — одна попытка: ждать закрытия на стороне сервера незачем.
+        .Secure { stream } => {
+            Vec.drain_with<vtls.io.Stream>(move stream) { move x => { let _ = x.shutdown_write().close() } }
+        }
+        other => close_link(move other)
+    }
+}
+
+fn Net.drop_conn(mut n: Net, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !n.conns[c].used { return }
+    n.count_closed(c)
+    n.drop_link(c)
+    n.drop_rival(c)
+    n.timers.set(conn_timer(c), .None)
+    let l = n.conns[c].lease.to_u64()
+    drop_conn_id(mut n.leases[l].conns, c.to_u32())
+    n.wake_lease(l.to_u32())
+    n.conns[c].used = false
+    let s = n.conns[c].slot
+    if s > 0 {
+        n.conns[c].slot = 0
+        n.slots[s - 1].open -= 1
+        if n.conns[c].h2 is .Some(_) { drop_conn_id(mut n.slots[s - 1].multi, c.to_u32()) }
+        n.wake_slot(s - 1)
+    }
+    n.conns[c].h2 = .None
+    n.conns[c].tx.clear()
+    n.conns[c].tx_at = 0
+    n.conns[c].rx.clear()
+    n.free_conns.push(c.to_u32())
+}
+
+fn Net.watch(mut n: Net, c: u64) needs { std.sys.Poll, std.sys.Clock } {
+    if (n.conns[c].shape.on() && n.busy(c) || n.stuck(c)) && (n.conns[c].link is .Clear { .. } || n.conns[c].link is .Secure { .. }) { n.watch_slow(c); return }
+    let writable = match n.conns[c].link {
+        .Dialing { .. } => true
+        .Shaking { hs } => hs[0].wants_write()
+        .Secure { stream } => stream[0].wants_write() || n.queued(c) > 0 || n.can_feed(c)
+        _ => n.queued(c) > 0 || n.can_feed(c)
+    }
+    let want = std.sys.Interest.of(.Readable)
+    if writable { want = want.with(.Writable) }
+    let cur = n.conns[c].watched
+    if cur == want { return }
+    let token = std.sys.Token { raw: conn_token(c, n.conns[c].gen) }
+    match n.conns[c].link {
+        .None | .Resolving => return
+        .Dialing { fd } => set_interest(mut n.poller, fd.borrow(), token, cur, want)
+        .Clear { fd } | .Tunnel { fd } => set_interest(mut n.poller, fd.borrow(), token, cur, want)
+        .Shaking { hs } => set_interest(mut n.poller, hs[0].borrow_fd(), token, cur, want)
+        .Secure { stream } => set_interest(mut n.poller, stream[0].borrow_fd(), token, cur, want)
+    }
+    n.conns[c].watched = want
+}
+
+/// Пока линия занята, сокет не слушают: он будил бы цикл впустую. Будит таймер.
+priv fn Net.watch_slow(mut n: Net, c: u64) needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wake: Option<u64> = .None
+    if n.conns[c].dry { wake = .Some(n.conns[c].down_at) }
+    let full = n.conns[c].up_at > now
+    let (queued, feeds) = (n.queued(c) > 0, n.can_feed(c))
+    if feeds && full { wake = .Some(std.num.min(wake ?? n.conns[c].up_at, n.conns[c].up_at)) }
+    let writable = queued || (feeds && !full) || (n.conns[c].link is .Secure { stream } && stream[0].wants_write())
+    let want = if n.conns[c].dry || n.stuck(c) { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+    if writable { want = want.with(.Writable) }
+    n.timers.set(conn_timer(c), wake)
+    let cur = n.conns[c].watched
+    if cur == want { return }
+    let token = std.sys.Token { raw: conn_token(c, n.conns[c].gen) }
+    match n.conns[c].link {
+        .Clear { fd } => if want.is_empty() { std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? () } else { set_interest(mut n.poller, fd.borrow(), token, cur, want) }
+        .Secure { stream } => if want.is_empty() { std.sys.Poll.deregister_fd(mut n.poller, stream[0].borrow_fd()) ?? () } else { set_interest(mut n.poller, stream[0].borrow_fd(), token, cur, want) }
+        _ => return
+    }
+    n.conns[c].watched = want
+}
+
+priv fn set_interest(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token, cur: std.sys.Interest, want: std.sys.Interest) needs { std.sys.Poll } {
+    if cur.is_empty() { std.sys.Poll.register_fd(mut p, fd, token, want) ?? () } else { std.sys.Poll.modify_fd(mut p, fd, token, want) ?? () }
+}
+
+priv fn Net.unwatch(mut n: Net, c: u64, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if n.conns[c].watched.is_empty() { return }
+    std.sys.Poll.deregister_fd(mut n.poller, fd) ?? ()
+    n.conns[c].watched = std.sys.Interest.empty()
+}
+
+priv fn Net.put_link(mut n: Net, c: u64, move link: Link) needs { std.sys.Net } {
+    close_link(std.mem.replace<Link>(mut n.conns[c].link, move link))
+}
+
+fn take_free(mut v: Vec<u32>) -> Option<u32> {
+    if v.len() == 0 { return .None }
+    .Some(v.pop() ?? 0)
+}
+
+priv fn drop_id(mut v: Vec<u64>, id: u64) { v.retain({ w => w != id }) }
+
+fn drop_conn_id(mut v: Vec<u32>, id: u32) { v.retain({ w => w != id }) }
+
+/// TimerHeap держит таблицу по номеру слота, поэтому номера плотные: соединения чётные, запросы нечётные.
+fn conn_timer(c: u64) -> u64 { c * 2 }
+
+priv fn call_timer(i: u64) -> u64 { i * 2 + 1 }

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>What stays stable — CapacityLab</title>
+    <meta name="description" content="Scripts, pipelines and agents may rely on the parts below. Everything else may change in any release." />
+    <link rel="canonical" href="https://capacitylab.dev/docs/stability/" />
+    <link rel="alternate" type="text/markdown" href="/docs/stability.md" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="CapacityLab" />
+    <meta property="og:title" content="What stays stable" />
+    <meta property="og:description" content="Scripts, pipelines and agents may rely on the parts below. Everything else may change in any release." />
+    <meta property="og:url" content="https://capacitylab.dev/docs/stability/" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "What stays stable",
+        "description": "Scripts, pipelines and agents may rely on the parts below. Everything else may change in any release.",
+        "url": "https://capacitylab.dev/docs/stability/",
+        "mainEntityOfPage": "https://capacitylab.dev/docs/stability/",
+        "inLanguage": "en",
+        "publisher": {
+          "@type": "Organization",
+          "name": "CapacityLab",
+          "url": "https://capacitylab.dev/"
+        }
+      }
+    </script>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <p class="name"><a href="/">CapacityLab</a></p>
+      <nav aria-label="Site">
+        <a href="/blog/">Blog</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/docs/" aria-current="page">Docs</a>
+        <a href="/enterprise/">Enterprise</a>
+      </nav>
+      <a class="sign-in" href="https://app.capacitylab.dev/account">Sign in</a>
+    </header>
+
+    <main class="doc">
+      <p><a href="/docs/">← All guides</a> · <a href="/docs/stability.md">Plain Markdown (for AI agents)</a></p>
+      <h1>What stays stable</h1>
+<p>Scripts, pipelines and agents may rely on the parts below. Everything else may change in any release.</p>
+<h2 id="stable">Stable</h2>
+<table>
+<thead>
+<tr><th>Part</th><th>Where it is described</th></tr>
+</thead>
+<tbody>
+<tr><td>Exit codes of <code>capacitylab-load</code></td><td><a href="/docs/ci/#exit-codes">ci.md</a></td></tr>
+<tr><td>The <code>code</code> of an error, in <code>--json</code> and in answers of the API</td><td><a href="/docs/api/">api.md</a></td></tr>
+<tr><td>The envelope of <code>--json</code>, <code>capacitylab.cli/1</code>, with the <code>data</code> of each command</td><td><code>capacitylab-load schema cli</code></td></tr>
+<tr><td>Fields of the summary, <code>capacitylab.summary/2</code></td><td>https://capacitylab.dev/schemas/summary/2.json</td></tr>
+<tr><td>Paths, methods and fields of the API</td><td>https://capacitylab.dev/api/openapi.json</td></tr>
+<tr><td>The folder format <code>load-folder/1</code>: a folder that passes <code>check</code> keeps passing</td><td>https://capacitylab.dev/schemas/load-folder/1/arazzo.json</td></tr>
+</tbody>
+</table>
+<p>New fields, new error codes and new values of an enumeration may appear at any time, so a client passes over what it does not know.</p>
+<h2 id="not-stable">Not stable</h2>
+<ul>
+<li>Whatever a command or a guide calls experimental.</li>
+<li>Texts of messages, tables and progress lines: read <code>code</code> and <code>data</code>, not the words.</li>
+<li>The order of fields, of lines in tables and of warnings.</li>
+</ul>
+<h2 id="how-something-stable-goes-away">How something stable goes away</h2>
+<p>It is announced in the notes of a release and in the <code>warnings</code> of the command that uses it, and keeps working for at least 90 days and one more minor version. A format that loses or changes a field gets a new number, and with it a new address: the file at an old address only grows.</p>
+<h2 id="schemas-for-an-editor">Schemas for an editor</h2>
+<p><code>init</code> and <code>import</code> put this line on top of <code>scenario.arazzo.yaml</code>; add it to an older file yourself:</p>
+<pre><code class="language-yaml"># yaml-language-server: $schema=https://capacitylab.dev/schemas/load-folder/1/arazzo.json
+</code></pre>
+<p>An editor with the YAML language server (VS Code with the YAML extension, Neovim, JetBrains through a plugin) then completes the fields, shows what each one means and underlines a misspelled one. The front matter of <code>README.md</code> has a schema too, but editors do not apply a schema to YAML inside Markdown.</p>
+<table>
+<thead>
+<tr><th>Format</th><th>Address</th><th>Print it</th></tr>
+</thead>
+<tbody>
+<tr><td>Scenario</td><td>https://capacitylab.dev/schemas/load-folder/1/arazzo.json</td><td><code>capacitylab-load schema arazzo</code></td></tr>
+<tr><td>Front matter of <code>LOAD/README.md</code></td><td>https://capacitylab.dev/schemas/load-folder/1/readme.json</td><td><code>capacitylab-load schema manifest</code></td></tr>
+<tr><td>Plan of <code>compile</code></td><td>https://capacitylab.dev/schemas/load-plan/1.json</td><td><code>capacitylab-load schema plan</code></td></tr>
+<tr><td>Summary</td><td>https://capacitylab.dev/schemas/summary/2.json</td><td><code>capacitylab-load schema summary</code></td></tr>
+<tr><td>Lines of <code>run --events</code></td><td>https://capacitylab.dev/schemas/run-events/1.json</td><td><code>capacitylab-load schema events</code></td></tr>
+<tr><td>Output of <code>--json</code></td><td>https://capacitylab.dev/schemas/cli/1.json</td><td><code>capacitylab-load schema cli</code></td></tr>
+</tbody>
+</table>
+<p><code>schema</code> prints the format of the version you have installed, without the network; the site holds that of the newest one. A schema does not know everything: whether every workflow has a weight and whether a named step exists, <code>capacitylab-load check</code> decides.</p>
+<h2 id="a-client-of-the-api">A client of the API</h2>
+<p>https://capacitylab.dev/api/openapi.json is OpenAPI 3.1 and lists every request open to customers; a generator such as <code>openapi-typescript</code> makes a client of it. The key goes into <code>Authorization: Bearer</code>.</p>
+      <p class="doc-next"><a class="button" href="/#request-key">Request a free trial key</a></p>
+    </main>
+
+    <footer>
+      <nav aria-label="More">
+        <a href="/">Home</a>
+        <a href="/blog/">Blog</a>
+        <a href="/docs/">Guides</a>
+        <a href="/docs/stability.md">Markdown version</a>
+        <a href="/llms.txt">For AI agents: llms.txt</a>
+      </nav>
+    </footer>
+  </body>
+</html>

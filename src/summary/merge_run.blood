@@ -1,0 +1,819 @@
+/// Склейка на уровне прогона: ход по секундам, списки с пределами, таблица машин и ужатие под предел сводки.
+namespace loadgen
+
+/// Строк `slo_warned` в общей сводке.
+const MERGE_WARNED: u64 = 8
+
+const MERGE_TIMELINE_MIN: u64 = 100
+const PART_NAME_MAX: u64 = 64
+
+/// Чья сводка: доля плана, прогон и имя машины. По этому блоку `merge` узнаёт части одного прогона.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PartMark {
+    pub segment: str,
+    pub sequence: str,
+    pub plan_digest: str,
+    pub run_id: str,
+    @std.Json(omit_empty: true) pub name: str = "",
+}
+
+/// Часть прогона: `summary` нет — не прислала. `lost_at_s` — секунда нагрузки, на которой она пропала; `at` — её номер, если он не порядковый.
+pub struct MergePart {
+    pub name: str,
+    pub share: f64,
+    pub summary: Option<Val>,
+    pub lost_at_s: Option<f64> = .None,
+    pub at: Option<u64> = .None,
+}
+
+pub struct Merged {
+    pub summary: Val,
+    /// Поля, которых склейка не знает: в итоге их нет.
+    pub unknown: Vec<str>,
+}
+
+/// Общая сводка; `None` — сводок нет ни у одной части. `missing` — доля, о которой не известно ничего. Цифры потерянной части в итог не входят, даже если они есть.
+/// `kept` — прогон пережил потерю: ступени судятся по долям оставшихся, а недосланное потерянными названо.
+pub fn merge_summaries(parts: Vec<MergePart>, missing: f64 = 0.0, kept: bool = false) -> Option<Merged> {
+    let rows: Vec<Val> = []
+    let names: Vec<str> = []
+    let covered = 0.0
+    let all = missing
+    for i in 0..parts.len() {
+        let p = parts[i]
+        all += p.share
+        if p.summary is .Some(s) && p.lost_at_s is .None {
+            rows.push(with_part_number(s, p.at ?? i))
+            names.push(p.name.clone())
+            covered += p.share
+        }
+    }
+    if rows.len() == 0 { return .None }
+    let m = Merger {}
+    let .Obj { value: out } = m.rows(.Run, rows) else { return .None }
+    if merged_stops(out, rows, names) is .Some(stop) { out.set("slo_stop", stop) }
+    if out.index("connections") is .Some(i) && out.get("timeline") is .Some(.List { items }) {
+        let most = nums_of(items, "open_conns").fold(0.0) { a, b => if b > a { b } else { a } }
+        if most > 0.0 { out.vals[i] = with_field(out.vals[i], "open_max", Val.num(most)) }
+    }
+    // Доля плана меньше всей — только у остановки: остальные части остановили сами. Потерянная без остановки часть —
+    // не измерение: ступени судятся по всему плану.
+    let share = if all > 0.0 { covered / all } else { 0.0 }
+    if kept && covered > 0.0 && covered < all && out.index("stages") is .Some(i) && out.vals[i] is .List { items } {
+        let end = if out.get("duration_s") is .Some(d) { d.as_num() ?? 0.0 } else { 0.0 }
+        let from = 0.0
+        let stages: Vec<Val> = []
+        for s in items {
+            let n = 0.0
+            // Ступени сценариев со своим расписанием идут рядом, а не подряд.
+            let start = num_at(s, "start_s") ?? from
+            for p in parts { if p.lost_at_s is .Some(t) { n += p.share / covered * unsent_after(s, t - start, end - start) } }
+            from = start + num_or0(s, "duration_s")
+            let out = with_field(s, "share", Val.num(share))
+            if n >= 0.5 { out = with_field(out, "unsent_part_lost", Val.num(std.f64.floor(n + 0.5))) }
+            stages.push(out)
+        }
+        out.vals[i] = Val.List { items: move stages }
+    } else if (out.has("slo_stop") || out.has("target_stop") || out.has("generator_stop")) && share > 0.0 && share < 1.0 && out.index("stages") is .Some(i) && out.vals[i] is .List { items } {
+        out.vals[i] = Val.List { items: items.map { s => with_field(s, "share", Val.num(share)) } }
+    }
+    let table: Vec<Val> = []
+    for i in 0..parts.len() { table.push(parts[i].row(parts[i].at ?? i, all)) }
+    mark_outliers(mut table)
+    out.set("parts", Val.List { items: move table })
+    .Some(Merged { summary: Val.object(move out), unknown: m.unknown.clone() })
+}
+
+/// Итерации ступени у оставшихся с секунды `lost` до `end`: по ним видно, сколько не отправила потерянная. Частота ступени
+/// меняется линейно; где плана нет (закрытая модель), счёт идёт по сделанному.
+priv fn unsent_after(s: Val, lost: f64, end: f64) -> f64 {
+    let last = std.num.min(num_or0(s, "duration_s"), end)
+    let from = std.num.max(lost, 0.0)
+    if last <= from { return 0.0 }
+    let (a, b, long) = (num_or0(s, "start_rps"), num_or0(s, "target_rps"), num_or0(s, "duration_s"))
+    let all = ramp_area(a, b, long, last)
+    let part = if all > 0.0 { (all - ramp_area(a, b, long, from)) / all } else { (last - from) / last }
+    (num_at(s, "planned") ?? num_or0(s, "business_operations")) * part
+}
+
+priv fn ramp_area(a: f64, b: f64, long: f64, t: f64) -> f64 { a * t + (b - a) * t * t / (2.0 * long) }
+
+priv fn MergePart.row(p: MergePart, i: u64, all: f64) -> Val {
+    let o = Obj.new()
+    o.set("part", Val.num(i.to_f64()))
+    o.set("name", Val.str(p.name))
+    o.set("share", Val.num(if all > 0.0 { p.share / all } else { 0.0 }))
+    if p.summary is .Some(s) {
+        o.set("requests", Val.num(num_or0(s, "requests")))
+        o.set("failed_rate", Val.num(num_or0(s, "failed_rate")))
+        if s.field("latency_ms") is .Some(l) {
+            let few = Obj.new()
+            for name in ["med", "p95", "p99"] { few.set(name, Val.num(num_or0(l, name))) }
+            o.set("latency_ms", Val.object(move few))
+        }
+        if s.field("generator") is .Some(g) { o.set("cpu_peak_pct", Val.num(num_or0(g, "cpu_pct_max"))) }
+    }
+    if p.lost_at_s is .Some(t) { o.set("lost_at_s", Val.num(t)) }
+    Val.object(move o)
+}
+
+fn with_field(v: Val, key: str, move x: Val) -> Val {
+    let .Obj { value: o } = v.clone() else { return v.clone() }
+    o.set(key, move x)
+    Val.object(move o)
+}
+
+/// Кто остановился сам: к нарушению дописывается имя машины; полку судят по всем частям, у неё имени нет.
+priv fn merged_stops(out: Obj, rows: Vec<Val>, names: Vec<str>) -> Option<Val> {
+    let held: Vec<str> = []
+    if out.get("stages") is .Some(.List { items }) {
+        for s in items { if s.field("adaptive_hold") is .Some(h) && row_text(h, "end") == "fail" { held.push(row_text(s, "id")) } }
+    }
+    let lines: Vec<Val> = []
+    let stage: Option<str> = .None
+    let any = false
+    for i in 0..rows.len() {
+        let .Some(stop) = rows[i].field("slo_stop") else { continue }
+        let at = row_text(stop, "stage_id")
+        if !any && at != "" { stage = .Some(at.clone()) }
+        any = true
+        if stop.field("breached") is .Some(.List { items }) {
+            for x in items {
+                let line = if x is .Str { value } { value.clone() } else { "" }
+                if !held.contains(at) { line = "${names[i]}: $line" }
+                if lines.len() < MAX_BREACHED { lines.push(Val.str(line[..line.floor_char_boundary(std.num.min(line.len(), 600))].clone())) }
+            }
+        }
+    }
+    if !any { return .None }
+    let o = Obj.new()
+    if stage is .Some(s) { o.set("stage_id", Val.str(s)) }
+    o.set("breached", Val.List { items: move lines })
+    .Some(Val.object(move o))
+}
+
+fn Merger.own_run(mut m: Merger, key: str, move values: Vec<Val>, rows: [Val]) -> Option<Val> {
+    match key {
+        "schema" => .Some(Val.str(SUMMARY_SCHEMA))
+        // Сумма точной и переведённой гистограмм — при масштабе переведённой: грубая.
+        "precision" => .Some(Val.str(if values.all({ v => v.as_str() == .Some("exact") }) { "exact" } else { "coarse" }))
+        "slo_stop" => .None
+        "addresses" => merged_addresses(joined_rows(values))
+        "tls_connections" => merged_tls(joined_rows(values))
+        "slo_warned" => {
+            let out: Vec<Val> = []
+            for x in joined_rows(values) { if out.len() < MERGE_WARNED && !out.any({ y => y.equal(x) }) { out.push(x.clone()) } }
+            list_or_none(move out)
+        }
+        "scenario_stop" => merged_scenario_stop(values)
+        "auxiliary" => m.auxiliary(joined_rows(values))
+        "dns" => merged_dns(joined_rows(values))
+        "failures" => {
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => row_text(r, "operation") }) { out.push(m.rows(.Failure, g)) }
+            list_or_none(move out)
+        }
+        "cache_hits" => {
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => row_text(r, "operation") }) { out.push(m.rows(.CacheRow, g)) }
+            sort_down(mut out, { r => num_or0(r, "hits") })
+            out.truncate(MAX_CACHE_ROWS)
+            list_or_none(move out)
+        }
+        "timeline_series" => merged_series(rows)
+        "timeline" => m.timeline(rows)
+        "exemplars" => merged_exemplars(joined_rows(values))
+        "iterations" => merged_iterations(joined_rows(values))
+        "labels" => merged_labels(joined_rows(values))
+        "custom" => typed_list(merge_custom_rows(typed_rows<CustomRow>(joined_rows(values))))
+        "server_timing" => typed_list(merge_server_rows(typed_rows<ServerTimingRow>(joined_rows(values))))
+        "hops" => typed_list(merge_hop_rows(typed_rows<HopRow>(joined_rows(values))))
+        "unmeasured_steps" => {
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => "${row_text(r, "workflow")} ${row_text(r, "step")}" }) { out.push(m.rows(.Unmeasured, g)) }
+            out.truncate(MAX_UNMEASURED)
+            list_or_none(move out)
+        }
+        "output_misses" => counted_rows(joined_rows(values), ["operation", "output"], ["defaulted", "absent"], MISS_ROWS_MAX)
+        "expression_failures" => counted_rows(joined_rows(values), ["step", "place", "fn", "kind"], ["count"], EXPRESSION_ROWS_MAX)
+        "naughty" => counted_rows(joined_rows(values), ["step", "input", "string"], ["failed"], NAUGHTY_ROWS_MAX)
+        "samples" => if values.len() == 0 { .None } else { (try parse_val(go_json(merge_raw(typed_rows<RawTotals>(values))))).ok() }
+        "detail" => if values.len() == 0 { .None } else { (try parse_val(go_json(merge_detail(typed_rows<DetailTotals>(values), values.len() == rows.len())))).ok() }
+        "step_logs" => counted_rows(joined_rows(values), ["step"], ["count"], MESSAGE_ROWS_MAX)
+        "warnings" => merged_warnings(joined_rows(values), rows.len())
+        "reduced" => {
+            // По каждому виду — самая ужатая часть.
+            let out: Vec<Val> = []
+            for g in grouped_by(joined_rows(values), { r => row_text(r, "what") }) {
+                let least = g[0].clone()
+                for r in g { if num_or0(r, "level") < num_or0(least, "level") { least = r.clone() } }
+                out.push(least)
+            }
+            list_or_none(move out)
+        }
+        // Разные сборки — общей у прогона нет.
+        "engine" => if values.len() > 0 && values.all({ v => v.equal(values[0]) }) { .Some(values[0].clone()) } else { .None }
+        "started_at" | "ended_at" => {
+            let best: Option<(i64, Val)> = .None
+            for v in values {
+                let t = utc_ms(v.as_str() ?? "")
+                if best is .None || (best is .Some(b) && (if key == "started_at" { t < b.0 } else { t >= b.0 })) { best = .Some((t, v.clone())) }
+            }
+            best.map { move b => b.1 }
+        }
+        _ => .None
+    }
+}
+
+/// Причина — первой остановившейся части; срабатывания того же действия складываются.
+priv fn merged_scenario_stop(stops: Vec<Val>) -> Option<Val> {
+    if stops.len() == 0 { return .None }
+    let first = stops[stops.find_index({ s => row_text(s, "mode") != "mark" }) ?? 0].clone()
+    let (workflow, action) = (row_text(first, "workflow"), row_text(first, "action"))
+    let same = stops.filter { s => row_text(s, "workflow") == workflow && row_text(s, "action") == action }
+    let failed = stops.any { s => row_text(s, "verdict") == "fail" }
+    .Some(with_field(with_field(first, "verdict", Val.str(if failed { "fail" } else { "inconclusive" })), "count", Val.num(sum_of(nums_of(same, "count")))))
+}
+
+/// Частые строки выше; сверх предела — в `other` своего назначения, место под них оставлено.
+priv fn Merger.auxiliary(mut m: Merger, items: Vec<Val>) -> Option<Val> {
+    let out = m.auxiliary_sum(items)
+    sort_down(mut out, { r => num_or0(r, "requests") })
+    if out.len() > MAX_AUXILIARY { out = m.auxiliary_sum(purpose_rows(out, MAX_AUXILIARY - 8)) }
+    list_or_none(move out)
+}
+
+priv fn Merger.auxiliary_sum(mut m: Merger, items: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for g in grouped_by(items.clone(), { r => MergeKey.Purpose.of(r) }) { out.push(m.rows(.Auxiliary, g)) }
+    out
+}
+
+/// Строки после `kept` теряют имя шага.
+priv fn purpose_rows(items: Vec<Val>, kept: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for i in 0..items.len() { out.push(if i < kept { items[i].clone() } else { with_field(items[i], "operation", Val.str("other")) }) }
+    out
+}
+
+priv fn utc_ms(text: str) -> i64 {
+    let t = std.time.parse_rfc3339(text) catch { _ => return 0 }
+    t.ns / 1_000_000
+}
+
+/// Строки одного адреса складываются; сверх предела — в `other`.
+priv fn merged_addresses(move items: Vec<Val>) -> Option<Val> {
+    if items.len() == 0 { return .None }
+    let rows: Vec<SummaryAddress> = []
+    let rest = SummaryAddress { host: "", address: ADDRESS_OTHER, connections: 0, requests: 0 }
+    let spilled = false
+    for g in grouped_by(move items, { r => if row_text(r, "address") == ADDRESS_OTHER { "" } else { "${row_text(r, "host")} ${row_text(r, "address")}" } }) {
+        let (connections, requests) = (sum_of(nums_of(g, "connections")).to_u64(), sum_of(nums_of(g, "requests")).to_u64())
+        if row_text(g[0], "address") == ADDRESS_OTHER { rest.connections = connections; rest.requests = requests; spilled = true; continue }
+        rows.push(SummaryAddress { host: row_text(g[0], "host"), address: row_text(g[0], "address"), connections, requests })
+    }
+    rows.sort_by { (a: SummaryAddress, b: SummaryAddress) -> Ordering => b.requests.cmp(a.requests) }
+    let kept = if rows.len() + (if spilled { 1u64 } else { 0u64 }) <= MAX_ADDRESS_ROWS { rows.len() } else { MAX_ADDRESS_ROWS - 1 }
+    for i in kept..rows.len() { rest.connections += rows[i].connections; rest.requests += rows[i].requests; spilled = true }
+    rows.truncate(kept)
+    if spilled { rows.push(rest) }
+    .Some(Val.List { items: rows.map { r => address_val(r) } })
+}
+
+/// Частые выше; сверх предела редкие уходят в `other`, как в `src/merge.ts`.
+priv fn merged_tls(items: Vec<Val>) -> Option<Val> {
+    let all: Vec<TlsRow> = []
+    for x in items { tls_row_add(mut all, TlsRow { version: row_text(x, "version"), cipher: row_text(x, "cipher"), group: row_text(x, "group"), connections: num_or0(x, "connections").to_u64() }) }
+    all.sort_by(|a, b| b.connections.cmp(a.connections))
+    let rows: Vec<TlsRow> = []
+    for i in 0..all.len() {
+        let kept = all.len() <= MAX_TLS_ROWS || i + 1 < MAX_TLS_ROWS
+        tls_row_add(mut rows, if kept { all[i].clone() } else { TlsRow { version: "", cipher: ADDRESS_OTHER, group: "", connections: all[i].connections } })
+    }
+    let out: Vec<Val> = []
+    for r in rows {
+        let o = Obj.new()
+        o.set("version", Val.str(r.version))
+        o.set("cipher", Val.str(r.cipher))
+        o.set("group", Val.str(r.group))
+        o.set("connections", Val.num(r.connections.to_f64()))
+        out.push(Val.object(move o))
+    }
+    list_or_none(move out)
+}
+
+priv fn tls_row_add(mut rows: Vec<TlsRow>, x: TlsRow) {
+    for r in mut rows { if r.version == x.version && r.cipher == x.cipher && r.group == x.group { r.connections += x.connections; return } }
+    rows.push(x.clone())
+}
+
+/// Строки `dns` сводки: чаще спрошенные имена первыми.
+fn dns_rows(stats: Vec<DnsStat>) -> Vec<SummaryDns> {
+    let list = stats.clone()
+    list.sort_by { (a: DnsStat, b: DnsStat) -> Ordering => b.lookups.cmp(a.lookups) }
+    list.truncate(DNS_ROWS_MAX)
+    [SummaryDns { host: s.host.clone(), lookups: s.lookups, failures: s.failures, changes: [SummaryDnsChange { at_s: c.0, addresses: c.1.clone() } for c in s.changes] } for s in list]
+}
+
+priv fn merged_dns(items: Vec<Val>) -> Option<Val> {
+    if items.len() == 0 { return .None }
+    let all: Vec<DnsStat> = []
+    for r in items {
+        let changes: Vec<(u64, Vec<str>)> = []
+        if r.field("changes") is .Some(.List { items: list }) {
+            for c in list {
+                let to: Vec<str> = []
+                if c.field("addresses") is .Some(.List { items: names }) { for a in names { to.push((a.as_str() ?? "").to_owned()) } }
+                changes.push((num_or0(c, "at_s").to_u64(), to))
+            }
+        }
+        add_dns_stats(mut all, [DnsStat { host: row_text(r, "host"), lookups: num_or0(r, "lookups").to_u64(), failures: num_or0(r, "failures").to_u64(), changes }])
+    }
+    let out: Vec<Val> = []
+    for r in dns_rows(all) {
+        let o = Obj.new()
+        o.set("host", Val.str(r.host))
+        o.set("lookups", Val.num(r.lookups.to_f64()))
+        o.set("failures", Val.num(r.failures.to_f64()))
+        let changes: Vec<Val> = []
+        for c in r.changes {
+            let x = Obj.new()
+            x.set("at_s", Val.num(c.at_s.to_f64()))
+            x.set("addresses", Val.List { items: [Val.str(a) for a in c.addresses] })
+            changes.push(Val.object(move x))
+        }
+        o.set("changes", Val.List { items: move changes })
+        out.push(Val.object(move o))
+    }
+    .Some(Val.List { items: move out })
+}
+
+priv fn address_val(r: SummaryAddress) -> Val {
+    let o = Obj.new()
+    o.set("host", Val.str(r.host))
+    o.set("address", Val.str(r.address))
+    o.set("connections", Val.num(r.connections.to_f64()))
+    o.set("requests", Val.num(r.requests.to_f64()))
+    Val.object(move o)
+}
+
+priv fn row_key(r: Val, keys: Vec<str>) -> str {
+    let out = ""
+    // Ключ бывает и числом: номер неудобной строки.
+    for k in keys { out.push(if num_at(r, k) is .Some(n) { "$n" } else { row_text(r, k) }); out.push("\n") }
+    out
+}
+priv fn row_sum(r: Val, counts: Vec<str>) -> f64 {
+    let n = 0.0
+    for c in counts { n += num_or0(r, c) }
+    n
+}
+
+/// Строки с одинаковыми `keys` складываются по `counts`: частые выше, не больше `most`.
+priv fn counted_rows(move items: Vec<Val>, keys: Vec<str>, counts: Vec<str>, most: u64) -> Option<Val> {
+    let out: Vec<Val> = []
+    for g in grouped_by(move items, { r => row_key(r, keys) }) {
+        let .Obj { value: o } = g[g.len() - 1].clone() else { continue }
+        for c in counts { o.set(c, Val.num(sum_of(nums_of(g, c)))) }
+        out.push(Val.object(move o))
+    }
+    sort_down(mut out, { r => row_sum(r, counts) })
+    out.truncate(most)
+    list_or_none(move out)
+}
+
+priv fn warning_rank(code: str, order: Vec<str>) -> f64 { (order.find_index({ x => x == code }) ?? order.len()).to_f64() }
+
+/// Чего не случилось ни разу, верно для прогона, только если так у каждой части.
+priv fn merged_warnings(move items: Vec<Val>, parts: u64) -> Option<Val> {
+    let never: Vec<str> = ["no_iterations", "step_never_ran", "requests_identical", "check_never_passed"]
+    let order: Vec<str> = ["no_iterations", "step_never_ran", "requests_identical", "check_never_passed", "certificate_expires", "through_proxy", "clock_skew", "header_ignored", "charset_unknown", "answers_abandoned", "labels_folded"]
+    let out: Vec<Val> = []
+    for g in grouped_by(move items, { r => "${row_text(r, "code")}\n${row_text(r, "workflow")}\n${row_text(r, "step")}" }) {
+        if never.contains(row_text(g[0], "code")) && g.len() < parts { continue }
+        let .Obj { value: o } = g[0].clone() else { continue }
+        let n = nums_of(g, "count")
+        // Расхождение часов — секунды: у частей берётся худшее, а не сумма.
+        if n.len() > 0 {
+            let merged = match row_text(g[0], "code") {
+                "certificate_expires" => n.fold(n[0]) { a, b => std.num.min(a, b) }
+                "clock_skew" => n.fold(n[0]) { a, b => std.num.max(a, b) }
+                _ => sum_of(n)
+            }
+            o.set("count", Val.num(merged))
+        }
+        out.push(Val.object(move o))
+    }
+    sort_down(mut out, { r => 0.0 - warning_rank(row_text(r, "code"), order) })
+    out.truncate(MAX_WARNINGS)
+    list_or_none(move out)
+}
+
+/// Примеры без повторов по `trace_id`: больше предела — сначала ранние ошибки, затем самые медленные.
+priv fn merged_exemplars(move items: Vec<Val>) -> Option<Val> {
+    let seen: Set<str> = Set.new()
+    let all: Vec<Val> = []
+    for x in move items { if seen.insert(row_text(x, "trace_id")) { all.push(x) } }
+    if all.len() > MAX_EXEMPLARS {
+        let errors = all.filter { x => row_text(x, "kind") == "error" }
+        let slow = all.filter { x => row_text(x, "kind") == "slow" }
+        sort_down(mut errors, { x => 0.0 - num_or0(x, "at_s") })
+        sort_down(mut slow, { x => num_or0(x, "ms") })
+        for x in move slow { errors.push(x) }
+        errors.truncate(MAX_EXEMPLARS)
+        all = errors
+    }
+    list_or_none(move all)
+}
+
+// --- Ход по секундам.
+
+/// Заголовок рядов: имена всех частей. У части с точками рядов нет — их нет и у суммы: ряд по части нагрузки — неправда.
+priv fn merged_series(rows: [Val]) -> Option<Val> {
+    let heads: Vec<Val> = []
+    for r in rows {
+        if (r.field("timeline") is .Some(.List { items }) && items.len() > 0) {
+            if r.field("timeline_series") is .Some(h) { heads.push(h.to_owned()) } else { return .None }
+        }
+    }
+    if heads.len() == 0 { return .None }
+    let out = Obj.new()
+    for (name, most) in [("workflows", SERIES_WORKFLOWS_MAX), ("operations", SERIES_STEPS_MAX), ("moves", GAME_MOVES_MAX), ("checks", CHECK_SERIES_MAX), ("metrics", CUSTOM_POINTS)] {
+        let lists = values_of(heads, name)
+        if lists.len() == 0 { continue }
+        let all: Vec<Val> = []
+        for x in joined_rows(lists) { if all.len() < most && !all.any({ y => y.equal(x) }) { all.push(x.clone()) } }
+        out.set(name, Val.List { items: move all })
+    }
+    .Some(Val.object(move out))
+}
+
+/// Точка части на заголовке суммы: ряд переставлен по именам, чего нет у части — 0; без общего заголовка рядов нет.
+priv fn aligned_point(p: Val, from: Option<Val>, to: Option<Val>) -> Val {
+    let .Obj { value: point } = p else { return p.clone() }
+    let out = Obj.new()
+    for i in 0..point.len() {
+        let key = point.keys[i].clone()
+        let names = match key { "tx" => "workflows", "op_sent" | "op_failed" | "op_p95_ms" => "operations", "move_p95_ms" => "moves", "check_failed" => "checks", "metric_n" | "metric_sum" => "metrics", "tx_total" => "-", _ => "" }
+        if names == "" { out.set(key, point.vals[i].clone()); continue }
+        let .Some(head) = to else { continue }
+        if from is .None { continue }
+        if names == "-" { out.set(key, point.vals[i].clone()); continue }
+        let old: Vec<Val> = if from is .Some(f) { list_field(f, names) } else { [] }
+        out.set(key, moved_row(point.vals[i], old, list_field(head, names)))
+    }
+    Val.object(move out)
+}
+
+priv fn list_field(v: Val, key: str) -> Vec<Val> { if v.field(key) is .Some(.List { items }) { items.clone() } else { [] } }
+
+priv fn moved_row(row: Val, old: Vec<Val>, now: Vec<Val>) -> Val {
+    let values: Vec<Val> = if row is .List { items } { items.clone() } else { [] }
+    let out: Vec<Val> = []
+    for name in now {
+        let x = Val.num(0.0)
+        for i in 0..old.len() { if i < values.len() && old[i].equal(name) { x = values[i].clone(); break } }
+        out.push(x)
+    }
+    Val.List { items: out }
+}
+
+/// Каждая машина ложится на общую сетку (шаг — самая грубая точка), затем одинаковые секунды складываются и сжимаются.
+priv fn Merger.timeline(mut m: Merger, rows: [Val]) -> Option<Val> {
+    let to = merged_series(rows)
+    let parts: Vec<Vec<Val>> = []
+    let grid = 1.0
+    for r in rows {
+        let from: Option<Val> = r.field("timeline_series").map { move v => v.to_owned() }
+        let points: Vec<Val> = []
+        if r.field("timeline") is .Some(.List { items }) { for p in items { points.push(aligned_point(p, from, to)) } }
+        // Секунда с опозданием отправки, но без отметки, при сжатии потерялась бы.
+        let watched = r.field("generator") is .Some(_) || points.any({ p => p.field("invalid_seconds") is .Some(_) })
+        for p in mut points {
+            let seconds = num_or0(p, "seconds")
+            if seconds > grid { grid = seconds }
+            if watched && p.field("invalid_seconds") is .None {
+                p = with_field(p, "invalid_seconds", Val.num(if seconds <= 1.0 && num_or0(p, "dispatch_delay_p99_ms") > INVALID_SECOND_MS { seconds } else { 0.0 }))
+            }
+        }
+        parts.push(points)
+    }
+    let cells: Vec<Val> = []
+    for points in move parts {
+        for g in grouped_by(points, { p => js_number(std.f64.floor(num_or0(p, "t_s") / grid)) }) {
+            let t = std.f64.floor(num_or0(g[0], "t_s") / grid) * grid
+            cells.push(with_field(m.rows(.Adjacent, g), "t_s", Val.num(t)))
+        }
+    }
+    if cells.len() == 0 { return .None }
+    let out: Vec<Val> = []
+    for g in grouped_by(move cells, { p => js_number(num_or0(p, "t_s")) }) { out.push(m.rows(.Parallel, g)) }
+    sort_down(mut out, { p => 0.0 - num_or0(p, "t_s") })
+    let points = m.squeeze(move out, MAX_TIMELINE)
+    .Some(Val.List { items: points.map { p => point_of_run(p) } })
+}
+
+/// Соседние точки попарно в одну, пока их больше `most`.
+priv fn Merger.squeeze(mut m: Merger, move points: Vec<Val>, most: u64) -> Vec<Val> {
+    while points.len() > most {
+        let half: Vec<Val> = []
+        let i: u64 = 0
+        while i < points.len() {
+            half.push(m.rows(.Adjacent, points.view_of()[i..std.num.min(i + 2, points.len())]))
+            i += 2
+        }
+        points = half
+    }
+    points
+}
+
+// --- Ужатие.
+
+/// Текст сводки не больше `limit`: тот же порядок, что у сводки одной машины ([[Scales]]). `None` — не помещается и самая малая.
+pub fn Merged.fit(m: Merged, limit: u64) -> Option<str> {
+    let text = m.summary.json()
+    if text.len() <= limit { return .Some(text) }
+    let scales = Scales {}
+    while scales.next() is .Some(next) {
+        scales = next
+        let few = squeezed(m.summary, scales)
+        let reduced = squeezed_names(m.summary, few, scales)
+        let out = with_field(few, "reduced", Val.List { items: move reduced }).json()
+        if out.len() <= limit { return .Some(out) }
+    }
+    .None
+}
+
+/// Гистограммы под `v` на масштабе `scale` (−1 — убраны); `timing_hist` живёт на своём.
+priv fn coarser(v: Val, scale: i64, timing: i64) -> Val {
+    match v {
+        .List { items } => Val.List { items: items.map { x => coarser(x, scale, timing) } }
+        .Obj { value } => {
+            let out = Obj.new()
+            for i in 0..value.len() {
+                let key = value.keys[i]
+                if key.ends_with("_hist") {
+                    let to = if key == "timing_hist" { timing } else { scale }
+                    if to < 0 { continue }
+                    out.set(key, coarser_hist(value.vals[i], to))
+                    continue
+                }
+                out.set(key, coarser(value.vals[i], scale, timing))
+            }
+            Val.object(move out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn coarser_hist(v: Val, scale: i64) -> Val {
+    if hist_of(v) is .Some(h) {
+        if h.scale <= scale { return v.clone() }
+        return if add_hists([h, Hist { scale }]) is .Some(x) { hist_val(x) } else { v.clone() }
+    }
+    // `timing_hist` держит по гистограмме на фазу.
+    let .Obj { value } = v else { return v.clone() }
+    let out = Obj.new()
+    for i in 0..value.len() { out.set(value.keys[i], coarser_hist(value.vals[i], scale)) }
+    Val.object(move out)
+}
+
+priv fn kept_of(v: Val, names: Vec<str>) -> Val {
+    let out = Obj.new()
+    for n in names { if v.field(n) is .Some(x) { out.set(n, x.to_owned()) } }
+    Val.object(move out)
+}
+
+priv fn without(v: Val, names: Vec<str>) -> Val {
+    let .Obj { value } = v else { return v.clone() }
+    let out = Obj.new()
+    for i in 0..value.len() { if !names.contains(value.keys[i]) { out.set(value.keys[i], value.vals[i].clone()) } }
+    Val.object(move out)
+}
+
+priv fn each_item(v: Val, f: (Val) -> Val) -> Val {
+    let .List { items } = v else { return v.clone() }
+    let out: Vec<Val> = Vec.with_capacity(items.len())
+    for x in items { out.push(f(x)) }
+    Val.List { items: out }
+}
+
+priv fn squeezed(full: Val, sc: Scales) -> Val {
+    let .Obj { value } = full else { return full.clone() }
+    let out = Obj.new()
+    let gone: Vec<str> = []
+    if !sc.series { gone.push("timeline_series") }
+    if !sc.misses { gone.push("output_misses") }
+    if !sc.flow_nodes { gone.push("flow_nodes") }
+    if !sc.expressions { gone.push("expression_failures"); gone.push("naughty"); gone.push("step_logs") }
+    if !sc.extra_rows { gone.push("server_timing"); gone.push("hops") }
+    if sc.exemplars == 0 { gone.push("exemplars") }
+    if sc.iterations == 0 { gone.push("iterations") }
+    // Шаги с `measure: full` ужимаются последними.
+    let detailed: Vec<str> = []
+    if full.field("operations") is .Some(.List { items }) { for o in items { if row_text(o, "measure") == "full" { detailed.push(row_text(o, "operation")) } } }
+    for i in 0..value.len() {
+        let key = value.keys[i]
+        let v = value.vals[i]
+        if gone.contains(key) { continue }
+        out.set(key, match key {
+            "stages" => each_item(v, { s => squeezed_stage(s, sc, detailed) })
+            "workflows" => coarser(v, sc.workflow_hist, -1)
+            "soak_quarters" => coarser(v, sc.stage, -1)
+            "labels" => each_item(v, { s => squeezed_labels(s, sc) })
+            "custom" => typed_list(typed_rows<CustomRow>(if v is .List { items } { items.clone() } else { [] }).map({ x => x.coarser(sc.label_hist, sc.extra_rows) })) ?? Val.Undefined
+            "server_timing" | "hops" => each_item(v, { x => {
+                let .Some(h) = x.field("hist") else { return x.clone() }
+                if sc.label_hist < 0 { without(x, ["hist"]) } else { with_field(x, "hist", coarser_hist(h, sc.label_hist)) }
+            } })
+            "timeline" => {
+                let points: Vec<Val> = if v is .List { items } { items.clone() } else { [] }
+                if !sc.custom_points { points = points.map { p => without(p, ["metric_n", "metric_sum"]) } }
+                if !sc.timeline_more { points = points.map { p => without(p, ["more"]) } }
+                if !sc.series { points = points.map { p => without(p, ["tx_total", "tx", "op_sent", "op_failed", "op_p95_ms", "move_p95_ms", "check_failed", "metric_n", "metric_sum"]) } }
+                let m = Merger {}
+                points = m.squeeze(points, std.num.max(sc.timeline, MERGE_TIMELINE_MIN))
+                coarser(Val.List { items: points }, sc.timeline_hist, -1)
+            }
+            "iterations" => {
+                let rows: Vec<Val> = if v is .List { items } { items.clone() } else { [] }
+                rows.truncate(sc.iterations)
+                Val.List { items: rows }
+            }
+            "exemplars" => {
+                let rows: Vec<Val> = if v is .List { items } { items.clone() } else { [] }
+                rows.truncate(sc.exemplars)
+                if sc.details { Val.List { items: rows } } else { Val.List { items: rows.map { x => without(x, ["check"]) } } }
+            }
+            "failures" => each_item(if sc.texts { v } else { each_item(v, { f => without(f, ["texts", "texts_other"]) }) }, { f => if f.field("reasons") is .Some(r) { with_field(f, "reasons", merged_counts([r.to_owned()], sc.reasons) ?? Val.Null) } else { f.clone() } })
+            "operations" => each_item(v, { o => {
+                let (run, _, timing) = sc.of_step(if detailed.contains(row_text(o, "operation")) { .Full } else { .Plain })
+                let few = coarser(if sc.checks_rows { o.clone() } else { failing_checks(o) }, run, timing)
+                if timing < 0 { without(few, ["connection"]) } else { few }
+            } })
+            "groups" => coarser(v, sc.groups_hist, -1)
+            "auxiliary" => {
+                let rows: Vec<Val> = if v is .List { items } { items.clone() } else { [] }
+                if sc.auxiliary == 0 { let m = Merger {}; rows = m.auxiliary_sum(purpose_rows(rows, 0)) }
+                Val.List { items: if sc.auxiliary < 2 { rows.map { x => without(x, ["reasons"]) } } else { rows } }
+            }
+            "measured" => { let x = coarser(v, sc.run, sc.timing_hist); if x.field("workflows") is .Some(w) { with_field(x, "workflows", coarser(w, sc.workflow_hist, -1)) } else { x } }
+            "timing_hist" => { if sc.timing_hist < 0 { Val.Undefined } else { coarser_hist(v, sc.timing_hist) } }
+            "part" => v.clone()
+            // Таблица машин уходит раньше строк ступеней; о пропавшей и выбившейся сказано до конца.
+            "parts" => if sc.rows != .All { list_or_none(noted_parts(v)) ?? Val.Undefined } else { v.clone() }
+            _ => {
+                if key.ends_with("_hist") { if sc.run < 0 { Val.Undefined } else { coarser_hist(v, sc.run) } } else { coarser(v, sc.run, sc.timing_hist) }
+            }
+        })
+    }
+    let all = Val.object(move out)
+    if !sc.minimal { return all }
+    let few = kept_of(all, [
+        "schema", "precision", "requests", "failed_rate", "rps_actual", "duration_s", "latency_ms", "statuses", "business_operations", "slo_stop", "slo_warned", "slo_skipped_windows",
+        "target_stop", "scenario_stop", "generator_stop", "planned", "unsent_dispatch", "unsent_slot", "resent", "ports", "response_memory", "tls_handshakes", "certificates", "traffic", "connections", "generator", "generator_errors", "proxies", "setup", "teardown", "setups", "teardowns", "workflows_dropped", "control", "setup_reused", "stages", "client_retry", "warnings", "measured",
+        "groups", "unmeasured_steps", "engine", "started_at", "ended_at", "parts", "seed", "stop", "iteration_budget", "request_rate", "gathers", "throttle", "target_addresses", "custom",
+    ])
+    if few.field("connections") is .Some(x) { few = with_field(few, "connections", without(x, ["by_address"])) }
+    if few.field("measured") is .Some(x) { few = with_field(few, "measured", without(x, ["operations", "workflows", "latency_hist"])) }
+    if few.field("groups") is .Some(x) { few = with_field(few, "groups", coarser(x, -1, -1)) }
+    few
+}
+
+fn typed_rows<T: std.Json>(items: Vec<Val>) -> Vec<T> {
+    let out: Vec<T> = []
+    for v in items { if (try std.json.decode<T>(v.json())) is .Ok(x) { out.push(x) } }
+    out
+}
+
+fn typed_list<T: std.Json>(rows: Vec<T>) -> Option<Val> {
+    let out: Vec<Val> = []
+    for r in rows { if (try parse_val(go_json(r))) is .Ok(v) { out.push(v) } }
+    list_or_none(move out)
+}
+
+priv fn squeezed_labels(v: Val, sc: Scales) -> Val {
+    let set: LabelSet = std.json.decode<LabelSet>(v.json()) catch { _ => return v.clone() }
+    let few = merge_label_sets([set, LabelSet { limit: sc.label_rows, ..set.clone() }.bare()])
+    for r in mut few.rows { r = r.coarser(sc.label_hist) }
+    if few.other is .Some(o) { few.other = .Some(o.coarser(sc.label_hist)) }
+    parse_val(go_json(few)) catch { _ => v.clone() }
+}
+
+fn LabelRow.coarser(r: LabelRow, scale: i64) -> LabelRow { LabelRow { hist: coarser_label(r.hist, scale), value: if r.value is .Some(x) { .Some(x.coarser(scale)) } else { .None }, ..r.clone() } }
+
+fn coarser_label(h: Option<Hist>, scale: i64) -> Option<Hist> {
+    let .Some(x) = h else { return .None }
+    if scale < 0 { .None } else if x.scale <= scale { .Some(x.clone()) } else { add_hists([x.clone(), Hist { scale }]) }
+}
+
+priv fn failing_checks(o: Val) -> Val {
+    let .Some(.List { items }) = o.field("checks") else { return o.clone() }
+    let rows = items.filter { c => num_or0(c, "failed") > 0.0 }
+    if rows.len() == 0 { without(o, ["checks"]) } else { with_field(o, "checks", Val.List { items: rows }) }
+}
+
+priv fn squeezed_stage(s: Val, sc: Scales, detailed: Vec<str>) -> Val {
+    if sc.minimal {
+        return without(coarser(s, -1, -1), ["steps", "groups", "stream", "websocket", "media", "voice", "timing_ms", "checks", "new_conns", "bytes_in", "traffic", "connections"])
+    }
+    let few = coarser(without(s, if sc.checks_stage_rows { ["steps", "groups"] } else { ["steps", "groups", "checks"] }), sc.stage, sc.timing_hist)
+    if sc.groups_stage_rows && s.field("groups") is .Some(rows) { few = with_field(few, "groups", coarser(rows, sc.groups_stage_hist, -1)) }
+    let .Some(steps) = s.field("steps") else { return few }
+    with_field(few, "steps", each_item(steps, { x => {
+        let (_, own, _) = sc.of_step(if detailed.contains(row_text(x, "operation")) { .Full } else { .Plain })
+        coarser(if sc.stage_transport { x.clone() } else { without(x, ["transport"]) }, own, -1)
+    } }))
+}
+
+priv fn rows_in(v: Val, key: str) -> u64 { if v.field(key) is .Some(.List { items }) { items.len() } else { 0 } }
+
+priv fn rows_under(v: Val, list: str, key: str) -> u64 { if v.field(list) is .Some(.List { items }) { items.fold(0) { n, x => n + rows_in(x, key) } } else { 0 } }
+priv fn stage_groups(v: Val) -> u64 { rows_under(v, "stages", "groups") }
+priv fn label_rows_in(v: Val) -> u64 { rows_under(v, "labels", "rows") }
+
+/// Чем ужатая сумма отличается от полной; виды, что ужала сама часть, остаются, если они грубее.
+priv fn squeezed_names(full: Val, few: Val, sc: Scales) -> Vec<Val> {
+    let top = Scales {}
+    let out: Vec<Reduced> = []
+    if !sc.custom_points && full.field("timeline_series") is .Some(x) && x.field("metrics") is .Some(_) { out.push(Reduced { what: "custom_points", level: 0 }) }
+    if !sc.timeline_more && full.field("timeline") is .Some(.List { items }) && items.any({ p => p.field("more") is .Some(_) }) { out.push(Reduced { what: "timeline_more", level: 0 }) }
+    if !sc.series && full.field("timeline_series") is .Some(_) { out.push(Reduced { what: "series", level: 0 }) }
+    for (what, was, now) in [
+        ("timing_hist", top.timing_hist, sc.timing_hist), ("timeline_hist", top.timeline_hist, sc.timeline_hist), ("workflow_hist", top.workflow_hist, sc.workflow_hist),
+        ("stage_step_hist", top.stage_step, sc.stage_step), ("stage_hist", top.stage, sc.stage), ("run_hist", top.run, sc.run),
+    ] { if now < was || sc.minimal { out.push(Reduced { what: what.clone(), level: if sc.minimal { -1 } else { now } }) } }
+    let detailed = full.field("operations") is .Some(.List { items }) && items.any({ o => row_text(o, "measure") == "full" })
+    for (what, had, was, now) in [
+        ("labels_hist", rows_in(full, "labels") > 0, top.label_hist, sc.label_hist), ("custom_hist", rows_in(full, "custom") > 0, top.label_hist, sc.label_hist), ("server_timing_hist", rows_in(full, "server_timing") > 0, top.label_hist, sc.label_hist), ("hops_hist", rows_in(full, "hops") > 0, top.label_hist, sc.label_hist), ("groups_stage_hist", stage_groups(full) > 0, top.groups_stage_hist, sc.groups_stage_hist),
+        ("groups_hist", rows_in(full, "groups") > 0, top.groups_hist, sc.groups_hist), ("auxiliary", rows_in(full, "auxiliary") > 0, top.auxiliary, sc.auxiliary),
+        ("scopes_hist", rows_under(full, "stages", "scopes") > 0, top.stage, sc.stage), ("full_steps_hist", detailed, 2, sc.full.to_i64()),
+    ] { if had && (now < was || sc.minimal) { out.push(Reduced { what: what.clone(), level: if sc.minimal { -1 } else { now } }) } }
+    for (what, was, now) in [("labels", label_rows_in(full), label_rows_in(few)), ("groups_stage_rows", stage_groups(full), stage_groups(few)), ("custom_stages", rows_under(full, "custom", "stages"), rows_under(few, "custom", "stages"))] {
+        if now < was { out.push(Reduced { what: what.clone(), level: now.to_i64(), was: .Some(was) }) }
+    }
+    for name in ["server_timing", "hops", "flow_nodes", "output_misses", "expression_failures", "step_logs", "iterations", "exemplars", "timeline", "parts"] {
+        let (was, now) = (rows_in(full, name), rows_in(few, name))
+        if now < was { out.push(Reduced { what: name.clone(), level: now.to_i64(), was: .Some(was) }) }
+    }
+    if !sc.stage_transport { out.push(Reduced { what: "stage_transport", level: 0 }) }
+    if !sc.checks_stage_rows { out.push(Reduced { what: "checks_stage_rows", level: 0 }) }
+    if !sc.checks_rows { out.push(Reduced { what: "checks_rows", level: 0 }) }
+    if !sc.texts { out.push(Reduced { what: "error_texts", level: 0 }) }
+    if !sc.details { out.push(Reduced { what: "check_details", level: 0 }) }
+    if sc.reasons < top.reasons { out.push(Reduced { what: "reasons", level: sc.reasons.to_i64() }) }
+    if sc.minimal { out.push(Reduced { what: "minimal", level: 0 }) }
+    let all: Vec<Val> = []
+    for r in out { if (try parse_val(go_json(r))) is .Ok(v) { all.push(v) } }
+    if full.field("reduced") is .Some(.List { items }) {
+        for x in items {
+            let what = row_text(x, "what")
+            if all.find_index({ y => row_text(y, "what") == what }) is .Some(i) { if num_or0(x, "level") < num_or0(all[i], "level") { all[i] = x.clone() } } else { all.push(x.clone()) }
+        }
+    }
+    all
+}
+
+/// Строки адресов: предел и выбор — как у [[connection_rows]].
+/// Адреса шага: самые нагруженные, остальные — в `other`.
+fn Merger.link_rows(mut m: Merger, move items: Vec<Val>) -> Option<Val> {
+    let other: Vec<Val> = []
+    let out: Vec<Val> = []
+    for g in grouped_by(move items, { r => row_text(r, "address") }) { if row_text(g[0], "address") == ADDRESS_OTHER { other.push(m.rows(.LinkAddress, g)) } else { out.push(m.rows(.LinkAddress, g)) } }
+    out.sort_by { (a: Val, b: Val) -> Ordering => {
+        let (x, y) = (num_or0(a, "requests"), num_or0(b, "requests"))
+        if x > y { .Less } else if x < y { .Greater } else { row_text(a, "address").cmp(row_text(b, "address")) }
+    } }
+    if out.len() + other.len() > MAX_CONNECTION_ROWS {
+        for i in MAX_CONNECTION_ROWS - 1..out.len() { other.push(with_field(out[i], "address", Val.str(ADDRESS_OTHER))) }
+        out.truncate(MAX_CONNECTION_ROWS - 1)
+    }
+    if other.len() > 0 { out.push(m.rows(.LinkAddress, other)) }
+    list_or_none(move out)
+}
+
+fn Merger.address_rows(mut m: Merger, move items: Vec<Val>) -> Option<Val> {
+    let rows: Vec<(u64, Val)> = []
+    let rest: Vec<Val> = []
+    for g in grouped_by(move items, { r => "${row_text(r, "host")} ${row_text(r, "address")}" }) {
+        let row = m.rows(.AddressRow, g)
+        if row_text(row, "address") == "_other" { rest.push(move row) } else { rows.push((address_place(row_text(row, "host"), row_text(row, "address")), move row)) }
+    }
+    rows.sort_by { (a: (u64, Val), b: (u64, Val)) -> Ordering => a.0.cmp(b.0) }
+    let room = if rows.len() + rest.len() > MAX_CONNECTION_ROWS { MAX_CONNECTION_ROWS - 1 } else { rows.len() }
+    let out: Vec<Val> = []
+    for i in 0..rows.len() { if i < room { out.push(rows[i].1.clone()) } else { rest.push(rows[i].1.clone()) } }
+    out.sort_by { (a: Val, b: Val) -> Ordering => {
+        let (x, y) = (num_or0(a, "requests"), num_or0(b, "requests"))
+        if x > y { .Less } else if x < y { .Greater } else { "${row_text(a, "host")} ${row_text(a, "address")}".cmp("${row_text(b, "host")} ${row_text(b, "address")}") }
+    } }
+    if rest.len() > 0 { out.push(with_field(with_field(m.rows(.AddressRow, rest), "address", Val.str("_other")), "host", Val.str(""))) }
+    list_or_none(move out)
+}
+
+/// В точке целого прогона причин меньше, чем в точке части.
+priv fn point_of_run(p: Val) -> Val {
+    let .Some(more) = p.field("more") else { return p.clone() }
+    let .Some(reasons) = more.field("reasons") else { return p.clone() }
+    with_field(p, "more", with_field(more, "reasons", merged_counts([reasons.to_owned()], POINT_REASONS) ?? Val.Null))
+}

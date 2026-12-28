@@ -1,0 +1,458 @@
+/// Проверки поведения из `internal/summary/*_test.go`, которых нет в сверке с Go ([[replay_file]]).
+namespace loadgen
+
+const SUMMARY_MS: u64 = 1_000_000
+
+fn one_step(stages: Vec<SummaryStage>, stop: Option<StopConditions>, timeout: u64) -> Collector {
+    Collector.new(SummaryConfig { stages: stages.clone(), steps: [SummaryStep { name: "x" }], stop: stop.clone(), request_timeout: timeout })
+}
+
+fn latency_stop(percentile: u64, max_ms: f64) -> Option<StopConditions> {
+    .Some(StopConditions { window_seconds: 10, conditions: [StopCondition { label: "c", bounds: [Bound { metric: .Latency, percentile, max_ms }] }] })
+}
+
+fn minute() -> Vec<SummaryStage> { [SummaryStage { id: "a", duration: 60 * SECOND_NS }] }
+
+/// Ответ на отправку, отмеченную `record_sent`.
+fn answer(at: u64, actual: u64) -> SummaryRequest { SummaryRequest { at: at * SECOND_NS, actual, status: 200, sent: true } }
+
+test "summary: a stage with measure false stays out of measured" {
+    let stages: Vec<SummaryStage> = [SummaryStage { id: "warmup", duration: 10 * SECOND_NS, measure: false }, SummaryStage { id: "hold", start: 10 * SECOND_NS, duration: 20 * SECOND_NS }]
+    let c = one_step(stages, .None, 0)
+    for k in 0u64..10 { c.record(SummaryRequest { stage: 0, failed: true, reason: "5xx", ..answer(k, 900 * SUMMARY_MS) }) }
+    for k in 10u64..30 { c.record(SummaryRequest { stage: 1, ..answer(k, 100 * SUMMARY_MS) }) }
+    let s = c.build([Stage { id: "warmup", planned: 10, sent: 10 }, Stage { id: "hold", planned: 20, sent: 20 }], 30 * SECOND_NS)?.summary
+    let .Some(m) = s.measured else { assert false; return }
+    assert s.requests == 30 && m.requests == 20 && m.excluded == Excluded { stages: ["warmup"], seconds: 10.0, requests: 10 }
+    // Медленные и неудачные ответы разогрева не видны ни в общем итоге, ни в строке операции.
+    assert m.seconds == 20.0 && m.rps_actual == 1.0 && m.failed_rate == 0.0 && m.latency_ms.p95 < 110.0 && s.latency_ms.p95 > 800.0
+    assert m.operations.len() == 1 && m.operations[0].requests == 20 && m.operations[0].latency_ms.p95 < 110.0
+}
+
+test "summary: a compact fixture prints as Go does" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("LOADGEN_TESTDATA") ?? ".oracle/edge/generator/engine/testdata"
+        for name in ["summary2-sample.json", "summary2-realtime.json"] {
+            let text = std.sys.Fs.read_text("$dir/../internal/summary/testdata/$name")?
+            let raw = parse_val(text)?.json().replace("<", "\\u003c").replace(">", "\\u003e")
+            let again = go_json(std.json.decode<Summary>(text)?)
+            if again != raw { assert "$name ${first_diff(again, raw)}" == "" }
+        }
+    }
+}
+
+test "summary: the realtime run gives Go's fixture" {
+    let steps: Vec<SummaryStep> = [SummaryStep { name: "ask", method: "POST", path: "/chat" }, SummaryStep { name: "ws", method: "GET", path: "/ws" }, SummaryStep { name: "page", method: "GET", path: "/" }]
+    let c = Collector.new(SummaryConfig {
+        stages: [SummaryStage { id: "soak", duration: 1200 * SECOND_NS, start_rps: 1.0, target_rps: 1.0 }],
+        steps, capabilities: ["steps.stream", "steps.websocket"],
+    })
+    for k in 0u64..1200 {
+        let at = k * SECOND_NS
+        let lat = (800 + k / 2) * SUMMARY_MS
+        c.record(SummaryRequest { workflow: "llm", at, actual: lat, intended: lat, status: 200,
+            stream: .Some(StreamResult { first_event: lat / 8, has_first: true, events: 40, tokens: 40, end: END_DONE.clone() }) })
+        let end = if k % 100 == 0 { END_CLOSED_EARLY } else { END_DONE }
+        let moves: Map<str, Move> = Map.new()
+        moves.insert("vote", Move { sent: 2, unanswered: k % 2, replies: [60 * SUMMARY_MS] })
+        c.record(SummaryRequest { step: 1, workflow: "chat", at, actual: 30 * SUMMARY_MS, intended: 30 * SUMMARY_MS, status: 101,
+            failed: end != END_DONE, reason: session_failure(end),
+            ws: .Some(WsResult { status: 101, connect: 30 * SUMMARY_MS, upgraded: true, received: 12, replies: [45 * SUMMARY_MS, 60 * SUMMARY_MS],
+                session: 600 * SECOND_NS, end: end.clone(), step: "ws", moves }) })
+        c.record(SummaryRequest { step: 2, workflow: "llm", at, actual: 20 * SUMMARY_MS, intended: 20 * SUMMARY_MS, status: 200, cache: if k % 3 == 0 { "cloudflare" } else { "" } })
+        c.record_iteration(0)
+        if k % 10 == 0 {
+            c.record_background("poller", 15 * SUMMARY_MS, k % 50 == 0)
+            c.record_background_iteration("poller")
+        }
+    }
+    c.set_roles(.Some(RoleResult { ok: true }), .Some(RoleResult { ok: true }))
+    let got = without_fields(c.build([Stage { id: "soak", planned: 1200, sent: 1200 }], 1200 * SECOND_NS)?.json, ["more"])
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("LOADGEN_TESTDATA") ?? ".oracle/edge/generator/engine/testdata"
+        let want = parse_val(std.sys.Fs.read_text("$dir/../internal/summary/testdata/summary2-realtime.json")?)?.json()
+        if got != want { assert first_diff(got, want) == "" }
+    }
+}
+
+test "summary: SLO windows start with their stage" {
+    let stages: Vec<SummaryStage> = [SummaryStage { id: "a", duration: 7 * SECOND_NS }, SummaryStage { id: "b", start: 7 * SECOND_NS, duration: 20 * SECOND_NS }]
+    let c = one_step(stages, .Some(StopConditions { window_seconds: 5, conditions: [StopCondition { label: "errors", error_ratio: 0.5 }] }), 0)
+    for s in 7u64..12 { c.record(SummaryRequest { stage: 1, at: s * SECOND_NS, actual: SUMMARY_MS, status: 200 }) }
+    c.record_second(11, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .None
+    c.record(SummaryRequest { stage: 1, at: 12 * SECOND_NS, actual: SUMMARY_MS, failed: true })
+    c.record_second(16, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .Some(s) && s.stage_id == "b"
+}
+
+test "summary: a straggler counts in its own SLO window" {
+    let c = one_step(minute(), latency_stop(50, 100.0), 10 * SECOND_NS)
+    for at in [1u64, 11, 12] {
+        c.record_sent(0, at * SECOND_NS, 0, "")
+        c.record(answer(at, SUMMARY_MS))
+    }
+    for _i in 0..3 { c.record_sent(0, 9 * SECOND_NS, 0, "") }
+    c.record_second(13, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .None
+    for _i in 0..3 { c.record(answer(9, 6 * SECOND_NS)) }
+    c.record_second(14, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .Some(s) && s.breached.len() == 1
+}
+
+test "summary: an SLO window waits no longer than the request timeout" {
+    let c = one_step(minute(), latency_stop(50, 100.0), 10 * SECOND_NS)
+    c.record_sent(0, 5 * SECOND_NS, 0, "")
+    c.record_sent(0, 12 * SECOND_NS, 0, "")
+    c.record(answer(12, SECOND_NS))
+    c.record_second(18, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .None
+    c.record_second(19, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .Some(s) && s.breached[0] == "c: p50 1000 ms > 100 ms"
+}
+
+test "summary: a session does not hide a pending request" {
+    let c = one_step(minute(), latency_stop(95, 100.0), 10 * SECOND_NS)
+    c.record_sent(0, 2 * SECOND_NS, 0, "")
+    c.record(SummaryRequest { at: 8 * SECOND_NS, actual: SUMMARY_MS, status: 101, ws: .Some(WsResult {}) })
+    c.record_second(10, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .None
+    c.record(answer(2, 9 * SECOND_NS))
+    c.record_second(11, SelfSample {}, 0, .None)
+    assert c.slo_stop() is .Some(_)
+}
+
+fn replies_break(unanswered: u64, slow: u64) -> bool {
+    let c = one_step(minute(), .Some(StopConditions { window_seconds: 10, conditions: [StopCondition { label: "reply", bounds: [Bound { metric: .Reply, percentile: 95, max_ms: 100.0 }] }] }), SECOND_NS)
+    for k in 0u64..100 {
+        let st = StreamResult { end: END_DONE.clone() }
+        if k < unanswered { st.reply_unanswered = 1 } else { st.replies = [if k < unanswered + slow { 200 * SUMMARY_MS } else { 20 * SUMMARY_MS }] }
+        c.record(SummaryRequest { at: k * 50 * SUMMARY_MS, actual: 50 * SUMMARY_MS, status: 200, stream: .Some(st) })
+    }
+    for s in 0u64..15 { c.record_second(s, SelfSample {}, 0, .None) }
+    c.slo_stop() is .Some(_)
+}
+
+test "summary: missing replies and slow ones break a bound together" {
+    assert replies_break(3, 4) && !replies_break(3, 2)
+}
+
+test "summary: seconds after the last stage are nobody's" {
+    let c = one_step([SummaryStage { id: "a", duration: 10 * SECOND_NS }], .None, 0)
+    for s in 0u64..15 {
+        c.record_tick(s * SECOND_NS, 9 * SUMMARY_MS, 0, 1)
+        c.record_second(s, SelfSample { sched_p99_ms: 20.0 }, 0, .None)
+    }
+    let s = c.build([], 15 * SECOND_NS)?.summary
+    assert s.stages[0].seconds == 10 && s.stages[0].invalid_seconds == 10 && s.stages[0].lateness_ms == .Some(20.0)
+}
+
+test "summary: generator reliability limits" {
+    assert !stage_unreliable(100, 5, 1000, 10) && stage_unreliable(100, 6, 1000, 0)
+    assert stage_unreliable(100, 0, 1000, 11) && !stage_unreliable(0, 0, 0, 0)
+}
+
+/// Недостоверных секунд из пяти, если в секундах `late` один тик из четырёх опоздал.
+fn late_seconds(late: Vec<u64>) -> u64 fails { SummaryTooLarge } {
+    let c = one_step([SummaryStage { id: "a", duration: 10 * SECOND_NS }], .None, 0)
+    for s in 0u64..5 {
+        for k in 0u64..4 { c.record_tick(s * SECOND_NS + k, if k == 0 && late.contains(s) { 9 * SUMMARY_MS } else { SUMMARY_MS / 10 }, 0, 1) }
+        c.record_second(s, SelfSample {}, 0, .None)
+    }
+    c.build([], 10 * SECOND_NS)?.summary.stages[0].invalid_seconds
+}
+
+test "summary: one late tick in a sparse window is noise" {
+    assert late_seconds([])? == 0 && late_seconds([2])? == 0 && late_seconds([1, 3])? == 2
+}
+
+test "summary: encoding keeps every count at any scale" {
+    let h = Histogram {}
+    for us in [0.1f64, 1.0, 1000.0, 1e13, 0.0] { h.record_us(us) }
+    for scale in [7i64, 4, 0] {
+        let .Some(e) = h.encode(scale) else { assert false; return }
+        assert e.total() == 5 && e.zero == .Some(1)
+        assert e.offset >= -(1i64 << scale) && e.offset + e.counts.len().to_i64() <= 40i64 << scale
+    }
+    let coarse = Hist { scale: 0, offset: 19, counts: [100], zero: .Some(5) }
+    assert coarse.count_at_most(800.0) == 65 && coarse.count_at_most(0.0) == 5
+}
+
+test "summary: finish reasons keep the 15 most frequent" {
+    let m: Map<str, u64> = Map.new()
+    for i in 0u64..20 { m.insert("r${i + 10}", i + 1) }
+    m.insert("other", 7)
+    let out = fold_finish(m)
+    assert out.len() == 16 && out.lookup("other") == .Some(7 + 1 + 2 + 3 + 4 + 5) && out.lookup("r15") == .Some(6)
+}
+
+test "summary: stop conditions reject what bounds nothing" {
+    let good = "{\"windowSeconds\":10,\"conditions\":[{\"label\":\"a\",\"bounds\":[{\"metric\":\"first_event\",\"percentile\":95,\"maxMs\":500}],\"errorRatio\":0.01}]}"
+    assert parse_stop_conditions(good)? is .Some(s) && s.window_seconds == 10 && s.conditions[0].bounds[0].metric == .FirstEvent
+    assert parse_stop_conditions("")? is .None && parse_stop_conditions("null")? is .None
+    let nulls = "{\"windowSeconds\":10,\"conditions\":[{\"label\":\"a\",\"bounds\":null,\"errorRatio\":0.01,\"workflows\":null}]}"
+    assert parse_stop_conditions(nulls)? is .Some(s) && s.conditions[0].bounds.len() == 0 && s.conditions[0].workflows is .None
+    for bad in [
+        "{\"windowSeconds\":10,\"conditions\":[{\"label\":\"a\",\"bounds\":[]}]}",
+        "{\"windowSeconds\":10,\"conditions\":[{\"label\":\"a\",\"p95\":3}]}",
+        "{\"conditions\":[{\"label\":\"a\",\"bounds\":[{\"metric\":\"speed\",\"percentile\":95,\"maxMs\":500}]}]}",
+        "{\"conditions\":[{\"label\":\"a\",\"bounds\":[{\"metric\":\"latency\",\"percentile\":95}]}]}",
+        "{\"conditions\":[{\"label\":\"a\",\"bounds\":[{\"metric\":\"latency\",\"percentile\":100,\"maxMs\":5}]}]}",
+        "{\"conditions\":[{\"label\":\"a\",\"bounds\":[{\"metric\":\"latency\",\"percentile\":95,\"maxMs\":5},{\"metric\":\"latency\",\"percentile\":50,\"maxMs\":5}]}]}",
+    ] { assert (try parse_stop_conditions(bad)) is .Err(_) }
+}
+
+test "summary: parts numbered on their own keep one order after a merge" {
+    let single = one_step(minute(), .None, 0)
+    let parts: Vec<Collector> = Vec.from_fn(3) { _i => one_step(minute(), .None, 0) }
+    for k in 0u64..60 {
+        let r = SummaryRequest { at: k * SUMMARY_MS, actual: (k * 37 % 50 + 1) * SUMMARY_MS, status: 500, failed: true, reason: "r${k % 40}" }
+        single.record(r)
+        parts[k / 20].record(r)
+    }
+    let all = one_step(minute(), .None, 0)
+    for i in 0..3 { all.merge(std.mem.replace(mut parts[i], all.part())) }
+    assert all.build([], SECOND_NS)?.json == single.build([], SECOND_NS)?.json
+}
+
+/// План у пределов: 64 ступени, `steps` операций с именами по 128 знаков, провалы с примерами, 1300 секунд.
+fn wide_run(steps: u64) -> Collector {
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let c = Collector.new(SummaryConfig {
+        stages: Vec.from_fn(64) { i => SummaryStage { id: "${100 + i}-$long", start: i * 20 * SECOND_NS, duration: 20 * SECOND_NS, start_rps: 1000.5, target_rps: 1000.5 } },
+        steps: Vec.from_fn(steps) { i => SummaryStep { name: "${100 + i}-$long", method: "GET", path: "/${100 + i}-$long" } },
+    })
+    let rng = Pcg.new(1, 2)
+    for i in 0..64u64 {
+        for j in 0..steps {
+            for k in 0..12u64 {
+                let took = (1.0 + rng.float64() * 900.0) * 1e6
+                let failed = k % 4 == 0
+                c.record(SummaryRequest { stage: i, step: j, workflow: "w${j % 8}", at: (i * 20 + k) * SECOND_NS, actual: took.to_u64(), intended: took.to_u64(),
+                    status: if failed { 500 } else { 200 }, failed, reason: if failed { "r${rng.below(12)}" } else { "" } })
+            }
+        }
+    }
+    c
+}
+
+fn reduced_text(s: Summary) -> str { s.reduced.fold("") { t, r => "$t${r.what}:${r.level}${if r.was is .Some(n) { "/$n" } else { "" }} " } }
+
+test "summary: the limit names what it removed" {
+    let small = one_step(minute(), .None, 0)
+    small.record(SummaryRequest { at: 0, actual: SUMMARY_MS, status: 200 })
+    assert !small.build([], SECOND_NS)?.json.contains("reduced")
+
+    let c = wide_run(100)
+    let full = c.build_within([], 1280 * SECOND_NS, 1 << 40)?.summary
+    assert full.reduced.len() == 0
+    let b = c.build([], 1280 * SECOND_NS)?
+    let s = b.summary
+    assert b.json.len() <= SUMMARY_MAX_BYTES && !b.minimal && s.requests == full.requests && s.reduced.len() > 0
+    assert reduced_text(s) == "timeline_more:0 timeline_hist:-1 stage_step_hist:0 stage_hist:0 run_hist:0 exemplars:0/600 timeline:98/255 reasons:1/12 stage_rows:0/6400 "
+    // Точность p95 — шаг гистограммы.
+    let step = s.latency_hist is .Some(h) && std.f64.abs(s.latency_ms.p95 / full.latency_ms.p95 - 1.0) < 0.7 / (1u64 << h.scale.to_u64()).to_f64()
+    assert step && s.latency_ms.p95 == full.latency_ms.p95
+    // Каждая строка — настоящее отличие, и отличия не названного нет.
+    for r in s.reduced {
+        let same = match r.what {
+            "exemplars" => s.exemplars.len() == full.exemplars.len()
+            "timeline" => s.timeline.len() == full.timeline.len()
+            "stage_rows" => s.stages == full.stages
+            _ => false
+        }
+        assert !same
+    }
+    assert (s.exemplars.len() != full.exemplars.len()) == s.reduced.any({ r => r.what == "exemplars" })
+}
+
+test "summary: the minimal summary always fits" {
+    let c = wide_run(100)
+    let b = c.build_within([], 1280 * SECOND_NS, 20_000)?
+    assert b.minimal && b.json.len() < 64 * 1024 && b.summary.requests == 64 * 100 * 12 && b.summary.stages.len() == 64 && b.summary.stages[0].requests == 1200
+    assert b.summary.reduced.any({ r => r.what == "minimal" }) && b.summary.reduced.len() <= 12 && b.summary.reduced.any({ r => r.what == "run_hist" && r.level == -1 })
+    // Блоки полок и поиска больше предела: уходят они, а не сводка.
+    let s = b.summary
+    s.search = .Some(SummarySearch { end: std.text.from_utf8_lossy(Vec.filled(600_000, 120u8)) })
+    for x in mut s.stages { x.adaptive_hold = .Some(StageHold { end: "pass" }) }
+    let text = s.drop_blocks(SUMMARY_MAX_BYTES)
+    assert text.len() <= SUMMARY_MAX_BYTES && s.search is .None && text.contains("adaptive_hold")
+}
+
+fn slow_first(move conditions: Vec<StopCondition>, delay_seconds: u64, min_samples: u64) -> Collector {
+    let c = one_step(minute(), .Some(StopConditions { window_seconds: 10, conditions, delay_seconds, min_samples }), 0)
+    // Первые 20 с цель отвечает за 5 с, потом за 1 мс.
+    for s in 0u64..40 { c.record(answer(s, if s < 20 { 5 * SECOND_NS } else { SUMMARY_MS })) }
+    for s in 0u64..40 { c.record_second(s, SelfSample {}, 0, .None) }
+    c
+}
+
+test "summary: a delayed stop ignores the windows before it" {
+    let p95 = Bound { metric: .Latency, percentile: 95, max_ms: 1000.0 }
+    let hard = StopCondition { label: "hard", bounds: [p95] }
+    for (delay, few, stops) in [(0u64, 1u64, true), (30, 1, false), (0, 10, true)] {
+        let c = slow_first([hard.clone()], delay, few)
+        assert (c.slo_stop() is .Some(_)) == stops
+    }
+    let few = slow_first([hard.clone()], 0, 11)
+    assert few.slo_stop() is .None
+    let s = few.build([], 40 * SECOND_NS)?.summary
+    assert s.slo_skipped_windows == .Some(4) && s.slo_warned.len() == 0
+}
+
+test "summary: a warning is told once and stops nothing" {
+    let p95 = Bound { metric: .Latency, percentile: 95, max_ms: 1000.0 }
+    let c = slow_first([StopCondition { label: "trend", bounds: [p95], severity: .Warn }], 0, 1)
+    assert c.slo_stop() is .None
+    let s = c.build([], 40 * SECOND_NS)?.summary
+    std.test.assert_eq("warned", std.text.join(s.slo_warned, "; "), "trend: p95 5000 ms > 1000 ms")
+}
+
+test "summary: each operation has its own stop window" {
+    let steps: Vec<SummaryStep> = Vec.from_fn(14) { i => SummaryStep { name: "op$i" } }
+    let names: Vec<str> = steps.map { s => s.name.clone() }
+    let bounds: Vec<Bound> = [Bound { metric: Metric.Latency, percentile: 95, max_ms: 800.0 }]
+    for each in [false, true] {
+        let cond = StopCondition { label: "any step", bounds: bounds.clone(), operations: .Some(names.clone()), each: if each { .Some(.Operation) } else { .None } }
+        let c = Collector.new(SummaryConfig { stages: minute(), steps: steps.clone(), stop: .Some(StopConditions { window_seconds: 10, conditions: [cond] }) })
+        // op3 медленная; у op5 медленны все ответы, но их меньше выборки p95.
+        for i in 0u64..14 {
+            let n: u64 = if i == 5 { 31 } else { 100 }
+            for k in 0..n { c.record(SummaryRequest { step: i, at: k * 50 * SUMMARY_MS, actual: if i == 3 || i == 5 { 912 * SUMMARY_MS } else { 300 * SUMMARY_MS }, status: 200 }) }
+        }
+        c.record_second(9, SelfSample {}, 0, .None)
+        c.record_second(10, SelfSample {}, 0, .None)
+        if each { assert c.slo_stop() is .Some(s) && s.breached.len() == 1 && s.breached[0].starts_with("any step (op3): p95 9") }
+    }
+}
+
+/// Ответ без статуса с таким сбоем.
+fn broken_answer(at: u64, code: FaultCode, phase: FaultPhase, sample: str) -> SummaryRequest {
+    SummaryRequest { at: at * SECOND_NS, actual: 1000, status: 0, sent: true, failed: true, reason: "no_response", fault: .Some(NetFault { code, phase, sample: sample.clone() }) }
+}
+
+test "summary: network faults are counted by code and stage, the first one is quoted" {
+    let c = one_step(minute(), .None, 0)
+    c.record(broken_answer(1, .Closed, .Wait, "first"))
+    for i in 2..5 { c.record(broken_answer(i, .ConnectRefused, .Connect, "a:$i")) }
+    let other = one_step(minute(), .None, 0)
+    other.record(broken_answer(1, .Closed, .Wait, "second"))
+    other.record(broken_answer(1, .Closed, .Send, "third"))
+    c.merge(other)
+    let s = std.json.decode<Summary>(c.build([], 60 * SECOND_NS)?.json)?
+    let rows = s.failures[0].transport
+    assert rows.map { t => "${t.code}/${t.phase}/${t.side}/${t.count}/${t.sample}" } == ["connect_refused/connect/target/3/a:2", "closed/wait/target/2/first", "closed/send/target/1/third"]
+    assert s.stages[0].steps[0].transport.map { t => "${t.code}/${t.count}${t.sample}" } == ["connect_refused/3", "closed/2", "closed/1"]
+    assert s.exemplars.any { e => e.error is .Some(x) && x.code == "closed" && x.phase == "wait" }
+}
+
+test "summary: forty kinds of faults leave thirty two rows" {
+    let c = one_step(minute(), .None, 0)
+    let codes: Vec<FaultCode> = [.DnsNotFound, .DnsFailed, .DnsTimeout, .ConnectRefused, .Closed, .Reset, .Timeout, .H2Reset]
+    let phases: Vec<FaultPhase> = [.Dns, .Connect, .Tls, .Send, .Wait]
+    for code in codes { for phase in phases { c.record(broken_answer(1, code, phase, "")) } }
+    let row = std.json.decode<Summary>(c.build([], 60 * SECOND_NS)?.json)?.failures[0]
+    assert row.failed == 40 && row.transport.len() == 32
+}
+
+fn check_mark(slot: u64, bad: bool) -> CheckMark { CheckMark { slot, end: if bad { .Failed } else { .Passed } } }
+fn check_run_of(shards: u64) -> Collector {
+    let rows: Vec<CheckName> = [CheckName { name: "first" }, CheckName { name: "second" }, CheckName { name: "soft", warn: true }]
+    let c = Collector.new(SummaryConfig { stages: minute(), steps: [SummaryStep { name: "open", checks: rows }], series_steps: [0] })
+    let parts = Vec.from_fn(shards) { _i => c.part() }
+    for k in 0..1000u64 {
+        let (a, b) = (k < 100, k >= 90 && k < 140)
+        parts[k % shards].record(SummaryRequest {
+            at: k * 50 * SUMMARY_MS, actual: SUMMARY_MS, status: 200, failed: a || b, reason: if a || b { "check" } else { "" }, order: k + 1,
+            checks: [check_mark(0, a), check_mark(1, b), check_mark(2, true)], blamed: if a { .Some(0) } else if b { .Some(1) } else { .None },
+        })
+    }
+    for p in move parts { c.merge(move p) }
+    c
+}
+
+test "summary: checks count alike on one and four threads" {
+    let single = check_run_of(1)
+    let one = single.build([], 60 * SECOND_NS)?.summary
+    let rows = one.operations[0].checks
+    assert rows.len() == 3 && rows[0].failed == 100 && rows[1].failed == 50 && rows[0].blamed == .Some(100) && rows[1].blamed == .Some(40)
+    assert rows[2].severity == "warn" && rows[2].failed == 1000 && rows[2].blamed is .None
+    assert one.failures[0].reasons.lookup("check") == .Some(140) && one.stages[0].checks.len() == 3
+    let .Some(series) = one.timeline_series else { assert false; return }
+    assert series.checks.len() == 3 && series.checks[0].name == "soft"
+    assert one.timeline.fold(0) { n, p => n + p.check_failed[1] } == 100
+    let split = check_run_of(4)
+    let four = split.build([], 60 * SECOND_NS)?.summary
+    assert four.operations[0].checks == rows && four.stages[0].checks == one.stages[0].checks
+    assert four.timeline.map { p => p.check_failed.clone() } == one.timeline.map { p => p.check_failed.clone() }
+}
+
+test "summary: the largest set of checks still fits" {
+    let steps = Vec.from_fn(256) { i => SummaryStep { name: "operation-number-$i", method: "GET", path: "/$i", checks: Vec.from_fn(50) { k => CheckName { name: "a check with a long enough name $i $k" } } } }
+    let c = Collector.new(SummaryConfig { stages: minute(), steps })
+    for i in 0..256u64 {
+        c.record(SummaryRequest { step: i, at: 0, actual: SUMMARY_MS, status: 200, failed: true, reason: "check", blamed: .Some(0),
+            checks: Vec.from_fn(50) { k => CheckMark { slot: k, end: if k <= i % 7 { .Failed } else { .Passed } } } })
+    }
+    let full = c.build_within([], SECOND_NS, 1 << 40)?.summary
+    assert check_rows_of(full) <= 500 && stage_check_rows_of(full) == 200
+    assert full.operations.all { o => o.checks[o.checks.len() - 1].name == "other" }
+    let b = c.build([], SECOND_NS)?
+    assert b.json.len() <= SUMMARY_MAX_BYTES
+}
+
+test "summary: steps with measure full keep their histograms when the rest is cut" {
+    let c = Collector.new(SummaryConfig {
+        stages: Vec.from_fn(10) { i => SummaryStage { id: "s$i", start: i * 20 * SECOND_NS, duration: 20 * SECOND_NS } },
+        steps: Vec.from_fn(100) { i => SummaryStep { name: "operation-$i", measure: if i == 3 || i == 70 { StepMeasure.Full } else if i == 5 { .Basic } else { .Plain } } },
+    })
+    let rng = Pcg.new(1, 2)
+    for i in 0..10u64 { for j in 0..100u64 { for _k in 0..40 {
+        let took = ((1.0 + rng.float64() * 900.0) * 1e6).to_u64()
+        c.record(SummaryRequest { stage: i, step: j, at: i * 20 * SECOND_NS, actual: took, intended: took, status: 200 })
+    } } }
+    let s = c.build([], 200 * SECOND_NS)?.summary
+    for j in 0..100 {
+        let h = s.operations[j].latency_hist
+        let scale = if h is .Some(x) { x.scale } else { -1 }
+        let want = if j == 3 || j == 70 { 7 } else if j == 5 { -1 } else { scale }
+        std.test.assert_eq("операция $j", scale, want)
+        for st in s.stages {
+            let own = if st.steps[j].latency_hist is .Some(x) { x.scale } else { -1 }
+            std.test.assert_eq("ступень, операция $j", own, if j == 3 || j == 70 { 4 } else if j == 5 { -1 } else { own })
+        }
+    }
+    assert reduced_text(s).contains("stage_step_hist") && !reduced_text(s).contains("full_steps_hist")
+    let tiny = c.build_within([], 200 * SECOND_NS, 40_000)?.summary
+    assert reduced_text(tiny).contains("full_steps_hist") || tiny.operations.len() == 0
+}
+
+fn group_collector(groups: u64, stages: u64) -> Collector {
+    let list = Vec.from_fn(stages) { i => SummaryStage { id: "s$i", duration: SECOND_NS } }
+    Collector.new(SummaryConfig { stages: move list })
+}
+
+test "summary groups: parts add up to the whole, rows are sorted" {
+    let whole = group_collector(2, 2)
+    let halves = [group_collector(2, 2), group_collector(2, 2)]
+    for i in 0..40u64 {
+        let end: GroupEnd = if i % 8 == 0 { .Failed } else if i == 10 { .Cut } else { .Completed }
+        let path = if i % 3 == 0 { "b" } else { "a/x" }
+        whole.record_group("buy", path, i % 2, end, i * 1_000_000, .Some(i * 500_000))
+        halves[i % 2].record_group("buy", path, i % 2, end, i * 1_000_000, .Some(i * 500_000))
+    }
+    let sum = group_collector(2, 2)
+    for h in move halves { sum.merge(move h) }
+    let (a, b) = (whole.build([], SECOND_NS)?.summary, sum.build([], SECOND_NS)?.summary)
+    assert a.groups == b.groups && a.stages[1].groups == b.stages[1].groups
+    assert [g.path.clone() for g in a.groups] == ["a/x", "b"] && a.groups.fold(0) { n, g => n + g.runs } == 40
+    assert a.groups[0].cut == .Some(1) && a.stages[0].groups[0].failed_duration_ms is .None
+}
+
+test "summary groups: 64 groups in 64 stages fit and the loss is named" {
+    let c = group_collector(64, 64)
+    for g in 0..64u64 { for s in 0..64u64 { for i in 1..30u64 { c.record_group("workflow_name", "group_name_$g/inner", s, .Completed, i * 7_000_000, .Some(i * 3_000_000)) } } }
+    let b = c.build([], SECOND_NS)?
+    assert b.json.len() <= SUMMARY_MAX_BYTES && b.summary.groups.len() == 64
+    assert b.summary.reduced.any { r => r.what == "groups_stage_rows" && r.was == .Some(4096) }
+}

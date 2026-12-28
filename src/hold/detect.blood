@@ -1,0 +1,144 @@
+/// Правила устойчивости полки: стабильные окна, рост очереди, разбег очереди и живой срыв. Чистые функции от замеров.
+/// Те же выводы обязан давать TS: testdata/golden/{early-unstable,queue-buildup}.json.
+namespace loadgen
+
+const HOLD_BAND: f64 = 0.10
+const HOLD_WINDOWS: u64 = 3
+
+/// Окно полки: `p95` — мкс.
+@derive(Copy)
+pub struct HoldWindow {
+    pub p95: f64,
+    pub rps: f64,
+    pub in_flight_avg: f64,
+}
+
+/// Секунда полки после перехода.
+@derive(Copy)
+pub struct HoldSecond {
+    pub sent: f64 = 0.0,
+    pub answered: f64 = 0.0,
+    pub in_flight_avg: f64 = 0.0,
+    pub invalid: bool = false,
+}
+
+pub struct ThrashOptions {
+    pub hold_min_s: f64 = 0.0,
+    pub transition_s: f64 = 5.0,
+    pub max_pause_s: f64 = 0.0,
+    pub slo_latency_s: f64 = 0.0,
+    /// Потоки и сессии живут долго: у них ответов меньше отправленного и без срыва.
+    pub long_lived: bool = false,
+    /// 0 — длина ряда секунд.
+    pub elapsed_s: f64 = 0.0,
+    pub has_answer: bool = false,
+}
+
+/// Последние `n` значений; короче — сколько есть.
+fn newest<T>(v: [T], n: u64) -> [T] { v[v.len() - std.num.min(v.len(), n)..v.len()] }
+
+priv fn mean(v: [f64]) -> f64 {
+    let sum = 0.0
+    for x in v { sum += x }
+    sum / v.len().to_f64()
+}
+
+priv fn spread(v: [f64]) -> f64 {
+    let lo = v[0]
+    let hi = v[0]
+    for x in v {
+        lo = std.f64.min(lo, x)
+        hi = std.f64.max(hi, x)
+    }
+    hi - lo
+}
+
+/// Все значения не дальше `band`·среднее (и не уже `floor`) от среднего.
+fn within_band(v: [f64], band: f64, floor: f64) -> bool {
+    let m = mean(v)
+    for x in v { if std.f64.abs(x - m) > std.f64.max(band * m, floor) { return false } }
+    true
+}
+
+/// Ранговая корреляция Кендалла (tau-a).
+pub fn kendall_tau(v: [f64]) -> f64 {
+    let n = v.len()
+    if n < 2 { return 0.0 }
+    let score: i64 = 0
+    for i in 0..n {
+        for j in i + 1..n { if v[j] > v[i] { score += 1 } else if v[j] < v[i] { score -= 1 } }
+    }
+    score.to_f64() / (n * (n - 1) / 2).to_f64()
+}
+
+/// Три последних окна согласны по p95 (полоса не уже `floor`, мкс) и по частоте, и очередь не растёт.
+pub fn windows_stable(windows: [HoldWindow], floor: f64) -> bool {
+    if windows.len() < HOLD_WINDOWS { return false }
+    let last = newest(windows, HOLD_WINDOWS).to_vec()
+    within_band(last.map { w => w.p95 }, HOLD_BAND, floor) && within_band(last.map { w => w.rps }, HOLD_BAND, 0.0) &&
+        queue_buildup("", windows, floor) is .None
+}
+
+/// Монотонный рост p95 по последним 3–4 окнам полки `id`.
+pub fn queue_buildup(id: str, windows: [HoldWindow], floor: f64) -> Option<QueueBuildup> {
+    let w = newest(windows, 4).to_vec()
+    let m = w.len()
+    if m < 3 { return .None }
+    let p95 = w.map { x => x.p95 }
+    let in_flight = w.map { x => x.in_flight_avg }
+    // Три окна: растут все пары. Четыре: из 6 пар растут не меньше 5, а шестая не падает.
+    if kendall_tau(p95) < (if m == 4 { 0.669 } else { 0.999 }) { return .None }
+    let first = w[0]
+    let last = w[m - 1]
+    let rise = last.p95 - first.p95
+    if rise <= std.f64.max(floor, 0.05 * first.p95) { return .None }
+    if first.in_flight_avg >= 5.0 {
+        let rps = w.map { x => x.rps }
+        let steady = mean(rps) > 0.0 && spread(rps) <= 0.20 * mean(rps)
+        if !steady || kendall_tau(in_flight) <= 0.0 || last.in_flight_avg <= first.in_flight_avg * 1.05 { return .None }
+    }
+    let more = first.in_flight_avg > 0.0 && last.in_flight_avg > first.in_flight_avg
+    .Some(QueueBuildup {
+        stage_id: id.clone(),
+        windows: m,
+        p95_rise_ms: rise / 1000.0,
+        p95_rise_pct: if first.p95 > 0.0 { rise / first.p95 * 100.0 } else { 0.0 },
+        in_flight_rise_pct: if more { .Some((last.in_flight_avg / first.in_flight_avg - 1.0) * 100.0) } else { .None },
+    })
+}
+
+/// Устойчивый разбег очереди на последних 5 окнах; `floor_ms` — пол полосы p95.
+pub fn queue_runaway(windows: [HoldWindow], floor_ms: f64) -> bool {
+    if windows.len() < 5 { return false }
+    let w = newest(windows, 5).to_vec()
+    let p95 = w.map { x => x.p95 / 1000.0 }
+    let rps = w.map { x => x.rps }
+    let in_flight = w.map { x => x.in_flight_avg }
+    if kendall_tau(p95) < 0.80 || !(mean(rps) > 0.0 && spread(rps) <= 0.20 * mean(rps)) { return false }
+    let delta = p95[4] - p95[0]
+    if in_flight[0] >= 5.0 {
+        return delta >= std.f64.max(30.0, std.f64.max(0.30 * p95[0], 3.0 * floor_ms)) &&
+            kendall_tau(in_flight) >= 0.80 && in_flight[4] >= in_flight[0] * 1.50
+    }
+    delta >= std.f64.max(50.0, std.f64.max(0.50 * p95[0], 5.0 * floor_ms))
+}
+
+/// Живой срыв: 10 достоверных секунд, ответов меньше 70 % отправленного, очередь растёт.
+pub fn live_thrashing(seconds: [HoldSecond], opts: ThrashOptions) -> bool {
+    if opts.long_lived || seconds.len() < 10 { return false }
+    let settled = opts.transition_s + opts.max_pause_s + std.f64.min(30.0, opts.slo_latency_s) + 10.0
+    let elapsed = if opts.elapsed_s == 0.0 { seconds.len().to_f64() } else { opts.elapsed_s }
+    if elapsed < std.f64.max(opts.hold_min_s, settled) { return false }
+    let w = newest(seconds, 10)
+    let answered = opts.has_answer
+    let busy: u64 = 0
+    for s in w {
+        if s.invalid { return false }
+        if s.answered > 0.0 { answered = true }
+        if s.sent >= 5.0 && s.answered < 0.70 * s.sent { busy += 1 }
+    }
+    if !answered || busy < 8 { return false }
+    let head = (w[0].in_flight_avg + w[1].in_flight_avg + w[2].in_flight_avg) / 3.0
+    let tail = (w[7].in_flight_avg + w[8].in_flight_avg + w[9].in_flight_avg) / 3.0
+    tail >= std.f64.max(10.0, 1.50 * head)
+}

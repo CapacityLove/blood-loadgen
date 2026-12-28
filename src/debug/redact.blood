@@ -1,0 +1,757 @@
+/// Маскировка: единственный выход любого текста наружу — в журнал, сводку, stderr и OTLP. Скрывает по значению (секреты
+/// прогона во всех кодировках) и по месту (заголовки, поля и параметры с именами вроде `token`). Отключателя нет.
+namespace loadgen
+
+/// Короче — скрывается только по месту: иначе секрет `1` съел бы все единицы.
+pub const REDACT_MIN_BYTES: u64 = 6
+/// Сколько значений из ответов помнит одна итерация.
+pub const REDACT_LEARNED_MAX: u64 = 64
+/// На столько текст просматривается дальше предела: секрет на границе не должен остаться половиной.
+pub const REDACT_AHEAD_BYTES: u64 = 4096
+/// Предел имён `redact` плана и длины имени.
+const REDACT_NAMES_MAX: u64 = 50
+const REDACT_NAME_BYTES: u64 = 64
+/// Длиннее имя поля не бывает: дальше назад не ищем.
+const PLACE_NAME_BYTES: u64 = 128
+const PLACE_TAG_BYTES: u64 = 4096
+const PLACE_USER_BYTES: u64 = 512
+/// Доля неверного UTF-8, с которой тело считается двоичным: одна десятая.
+const BINARY_BAD_SHARE: u64 = 10
+const JWT_TEXT_MIN: u64 = 32
+const PATTERN_BUCKETS: u64 = 1024
+const PATTERN_MANY: u64 = 512
+const PATTERN_WIDE_BITS: u64 = 17
+const PATTERN_NONE: u64 = 0xffff_ffff
+
+/// Заголовки, что скрываются целиком по имени.
+const REDACT_HEADERS: [str; 7] = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token", "x-amz-security-token"]
+/// Имя с таким словом внутри — секрет. Тем же списком `send.blood` закрывает `$request.header.*`.
+pub const REDACT_WORDS: [str; 6] = ["token", "secret", "password", "apikey", "api-key", "api_key"]
+
+/// Скрытый кусок `[from, to)`; `quote` — на его месте нужна строка JSON в кавычках (скрыто число или ветка).
+@derive(Copy, Eq, std.Show)
+priv struct Hidden { from: u64, to: u64, quote: bool = false }
+
+/// Поиск многих образцов одним проходом: сдвиг по паре байтов (Ву — Манбер), образцы не короче [[REDACT_MIN_BYTES]].
+priv struct PatternSet {
+    items: Vec<Vec<u8>> = [], shift: Vec<u8> = [], heads: Vec<u64> = [], next: Vec<u64> = [],
+    /// От [[PATTERN_MANY]] образцов сдвиги бесполезны: корзины — по хешу первых шести байтов.
+    wide: bool = false,
+}
+
+priv fn pair_of(a: u8, b: u8) -> u64 { a.to_u64() * 256 + b.to_u64() }
+
+/// Скользящее окно в шесть байтов и его корзина.
+priv fn window_next(w: u64, c: u8) -> u64 { ((w << 8) | c.to_u64()) & 0xffff_ffff_ffff }
+priv fn wide_bucket(w: u64) -> u64 { std.u64.wrapping_mul(w, 0x9e37_79b9_7f4a_7c15) >> (64 - PATTERN_WIDE_BITS) }
+
+priv fn PatternSet.add(mut p: PatternSet, move bytes: Vec<u8>) {
+    if bytes.len() < REDACT_MIN_BYTES { return }
+    if p.wide {
+        let w: u64 = 0
+        for i in 0..REDACT_MIN_BYTES { w = window_next(w, bytes[i]) }
+        let bucket = wide_bucket(w)
+        let k = p.heads[bucket]
+        while k != PATTERN_NONE { if p.items[k] == bytes { return }; k = p.next[k] }
+        p.next.push(p.heads[bucket])
+        p.heads[bucket] = p.items.len()
+        p.items.push(move bytes)
+        return
+    }
+    for have in p.items { if have == bytes { return } }
+    if p.items.len() >= PATTERN_MANY {
+        let old = std.mem.replace<Vec<Vec<u8>>>(mut p.items, [])
+        p.wide = true
+        p.heads = [PATTERN_NONE for _ in 0..1u64 << PATTERN_WIDE_BITS]
+        p.next = []
+        p.shift = []
+        for x in old { p.add(x.clone()) }
+        p.add(move bytes)
+        return
+    }
+    if p.shift.is_empty() {
+        p.shift = [(REDACT_MIN_BYTES - 1).to_u8() for _ in 0..65536]
+        p.heads = [PATTERN_NONE for _ in 0..PATTERN_BUCKETS]
+    }
+    let last = REDACT_MIN_BYTES - 2
+    for j in 0..=last {
+        let at = pair_of(bytes[j], bytes[j + 1])
+        let jump = (last - j).to_u8()
+        if p.shift[at] > jump { p.shift[at] = jump }
+    }
+    let bucket = pair_of(bytes[last], bytes[last + 1]) % PATTERN_BUCKETS
+    p.next.push(p.heads[bucket])
+    p.heads[bucket] = p.items.len()
+    p.items.push(move bytes)
+}
+
+/// Ключ PEM — построчно: так он находится и с `\\n` вместо перевода строки. Первая строка у ключей одного вида общая, сертификат не секрет.
+priv fn PatternSet.add_pem(mut p: PatternSet, text: str) {
+    let line: Option<u64> = .None
+    for x in text.split("\n") {
+        let one = x.trim()
+        if one.starts_with("-----BEGIN ") { line = if one.contains("PRIVATE KEY") { .Some(0) } else { .None }; continue }
+        if one.starts_with("-----END ") { line = .None; continue }
+        let n = line ?? continue
+        if n > 0 { p.add(std.bytes.of_str(one)) }
+        line = .Some(n + 1)
+    }
+}
+
+/// Секрет и его base64 во всех трёх сдвигах: `Basic` из `имя:секрет` — один из них. Проценты и JSON раскрывает [[unescape]], hex — [[unhex]].
+priv fn PatternSet.add_secret(mut p: PatternSet, secret: str) {
+    let raw = std.bytes.of_str(secret)
+    if raw.len() < REDACT_MIN_BYTES { return }
+    if secret.contains("-----BEGIN ") {
+        p.add_pem(secret)
+        // Тысячи ключей начинаются одинаково: целиком они легли бы в одну корзину.
+        if p.wide || !secret.contains("PRIVATE KEY") { return }
+    }
+    for lead in 0..3 {
+        let bytes: Vec<u8> = [0 for _ in 0..lead]
+        bytes.push_bytes(raw)
+        let text = std.enc.base64_str(bytes, .Standard)
+        // Крайние символы делят биты с соседями секрета.
+        let from = (lead * 8 + 5) / 6
+        let to = bytes.len() * 8 / 6
+        let piece = text[from..to].clone()
+        p.add(std.bytes.of_str(piece))
+        if piece.contains("+") || piece.contains("/") { p.add(std.bytes.of_str(piece.replace("+", "-").replace("/", "_"))) }
+    }
+    // В форме пробел — плюс.
+    if secret.contains(" ") { p.add(std.bytes.of_str(secret.replace(" ", "+"))) }
+    p.add(move raw)
+}
+
+priv fn PatternSet.find(p: PatternSet, t: [u8], mut out: Vec<Hidden>) {
+    if p.items.is_empty() { return }
+    let n = t.len()
+    if p.wide {
+        let w: u64 = 0
+        for at in 0..n {
+            w = window_next(w, t[at])
+            if at + 1 < REDACT_MIN_BYTES { continue }
+            let k = p.heads[wide_bucket(w)]
+            while k != PATTERN_NONE {
+                let from = at + 1 - REDACT_MIN_BYTES
+                if bytes_at(t, from, p.items[k]) { out.push(Hidden { from, to: from + p.items[k].len() }) }
+                k = p.next[k]
+            }
+        }
+        return
+    }
+    let i: u64 = 0
+    while i + REDACT_MIN_BYTES <= n {
+        let at = pair_of(t[i + REDACT_MIN_BYTES - 2], t[i + REDACT_MIN_BYTES - 1])
+        let jump = p.shift[at].to_u64()
+        if jump > 0 { i += jump; continue }
+        let k = p.heads[at % PATTERN_BUCKETS]
+        while k != PATTERN_NONE {
+            if bytes_at(t, i, p.items[k]) { out.push(Hidden { from: i, to: i + p.items[k].len() }) }
+            k = p.next[k]
+        }
+        i += 1
+    }
+}
+
+priv fn bytes_at(t: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len() > t.len() { return false }
+    for i in 0..want.len() { if t[at + i] != want[i] { return false } }
+    true
+}
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `word` — в нижнем регистре.
+priv fn word_at(t: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > t.len() { return false }
+    for i in 0..word.len() { if low(t[at + i]) != word.byte(i) { return false } }
+    true
+}
+
+priv fn next_byte(t: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < t.len() && t[i] != c { i += 1 }
+    i
+}
+
+/// Текст с раскрытыми `%XX` или `\x` и места, где он расходится с исходным: `(в раскрытом, в исходном)`.
+priv struct Unescaped { bytes: Vec<u8>, marks: Vec<(u64, u64)> }
+
+priv fn hex4(t: [u8], at: u64) -> Option<u32> {
+    if at + 4 > t.len() { return .None }
+    let v: u32 = 0
+    for i in at..at + 4 {
+        let d = std.enc.hex_nibble(t[i]) ?? return .None
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// `sign` — `%` или `\`. `None` — раскрывать нечего.
+priv fn unescape(t: [u8], sign: u8) -> Option<Unescaped> {
+    let first = next_byte(t, 0, sign)
+    if first == t.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(t.len())
+    out.push_bytes(t[0..first])
+    let marks: Vec<(u64, u64)> = []
+    let i = first
+    while i < t.len() {
+        let c = t[i]
+        if c != sign || i + 1 >= t.len() { out.push(c); i += 1; continue }
+        let from = i
+        let at = out.len()
+        if sign == '%' {
+            if i + 2 < t.len() && std.enc.hex_nibble(t[i + 1]) is .Some(a) && std.enc.hex_nibble(t[i + 2]) is .Some(b) { out.push(a * 16 + b); i += 3 }
+            else { out.push(c); i += 1; continue }
+        } else if t[i + 1] == 'u' && hex4(t, i + 2) is .Some(v) {
+            i += 6
+            let code = v
+            if v >= 0xd800 && v < 0xdc00 && i + 1 < t.len() && t[i] == '\\' && t[i + 1] == 'u' && hex4(t, i + 2) is .Some(w) && w >= 0xdc00 && w < 0xe000 {
+                code = 0x10000 + (v - 0xd800) * 1024 + (w - 0xdc00)
+                i += 6
+            }
+            out.push_scalar(code)
+        } else {
+            let x = t[i + 1]
+            out.push(match x { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'f' => 12, _ => x })
+            i += 2
+        }
+        marks.push((at, from))
+        marks.push((out.len(), i))
+    }
+    .Some(Unescaped { bytes: move out, marks: move marks })
+}
+
+/// Байты пар шестнадцатеричных цифр; лишняя цифра в конце отбрасывается.
+priv fn unhex(t: [u8]) -> Vec<u8> { [(std.enc.hex_nibble(t[i * 2]) ?? 0) * 16 + (std.enc.hex_nibble(t[i * 2 + 1]) ?? 0) for i in 0..t.len() / 2] }
+
+/// Место раскрытого текста в исходном; `end` — это конец куска: внутри замены он уходит вправо.
+priv fn Unescaped.source(u: Unescaped, at: u64, end: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = u.marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u.marks[mid].0 <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return at }
+    let m = u.marks[lo - 1]
+    // Чётная метка — начало замены: место внутри неё своего адреса не имеет.
+    if (lo - 1) % 2 == 0 && at > m.0 { return if end { u.marks[lo].1 } else { m.1 } }
+    m.1 + (at - m.0)
+}
+
+pub struct Redactor {
+    priv values: PatternSet,
+    /// Свои имена плана, в нижнем регистре: скрывают любое значение и всю ветку.
+    priv names: Vec<str>,
+    /// Найденное по месту в ответах этой итерации.
+    priv learned: PatternSet = PatternSet {},
+    priv learned_count: u64 = 0,
+}
+
+pub fn Redactor.new(secrets: Vec<str>, names: Vec<str>) -> Redactor {
+    let values = PatternSet {}
+    for s in secrets { values.add_secret(s) }
+    Redactor { values: move values, names: [n.lower() for n in names] }
+}
+
+/// Ещё одно значение, известное до прогона.
+pub fn Redactor.hide(mut r: Redactor, secret: str) { r.values.add_secret(secret) }
+
+/// Значение этой итерации: подпись или токен.
+pub fn Redactor.hide_here(mut r: Redactor, value: str) {
+    for have in r.learned.items { if have == std.slice.to_vec(std.bytes.of_str(value)) { return } }
+    if r.learned_count >= REDACT_LEARNED_MAX { return }
+    r.learned.add_secret(value)
+    r.learned_count += 1
+}
+
+/// Ещё одно имя, значение которого скрывается целиком.
+pub fn Redactor.hide_name(mut r: Redactor, name: str) { if !r.hides(name) { r.names.push(name.lower()) } }
+
+/// Имена `redact` плана.
+pub fn check_redact_names(names: Vec<str>) fails { BadPlan } {
+    if names.len() > REDACT_NAMES_MAX { fail BadPlan { detail: "plan: redact names ${names.len()} fields, at most $REDACT_NAMES_MAX" } }
+    for n in names {
+        if n.is_empty() || n.len() > REDACT_NAME_BYTES { fail BadPlan { detail: "plan: a name in redact has 1 to $REDACT_NAME_BYTES characters" } }
+    }
+}
+
+/// Новая итерация: выученное в прежней больше не ищется.
+pub fn Redactor.forget(mut r: Redactor) {
+    if r.learned_count == 0 { return }
+    r.learned = PatternSet {}
+    r.learned_count = 0
+}
+
+@derive(Copy, Eq)
+priv enum PlaceName { Open, Word, Own }
+
+priv fn Redactor.name_kind(r: Redactor, t: [u8], from: u64, to: u64) -> PlaceName {
+    for n in r.names { if n.len() == to - from && word_at(t, from, n) { return .Own } }
+    for h in REDACT_HEADERS { if h.len() == to - from && word_at(t, from, h) { return .Word } }
+    if secret_word_in(t, from, to) { .Word } else { .Open }
+}
+
+priv fn secret_word_in(t: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = low(t[i])
+        if c != 't' && c != 's' && c != 'p' && c != 'a' { continue }
+        for w in REDACT_WORDS { if w.byte(0) == c && i + w.len() <= to && word_at(t, i, w) { return true } }
+    }
+    false
+}
+
+/// Имя поля, параметра или заголовка называет секрет.
+pub fn secret_name(name: str) -> bool {
+    let t = std.bytes.of_str(name)
+    for h in REDACT_HEADERS { if h.len() == t.len() && word_at(t, 0, h) { return true } }
+    secret_word_in(t, 0, t.len())
+}
+pub fn Redactor.hides(r: Redactor, name: str) -> bool { r.name_kind(std.bytes.of_str(name), 0, name.len()) != .Open }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn place_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == '%' || c == '[' || c == ']' }
+
+/// Число обратных черт прямо перед `at`.
+priv fn slashes_before(t: [u8], at: u64) -> u64 {
+    let k: u64 = 0
+    while k < at && t[at - 1 - k] == '\\' { k += 1 }
+    k
+}
+
+/// Конец строки, открытой кавычкой с `depth` чертами: JSON внутри строки JSON экранирован ещё раз.
+priv fn close_quote(t: [u8], from: u64, depth: u64) -> u64 {
+    let i = from
+    while i < t.len() {
+        if t[i] == '"' {
+            let k = slashes_before(t[from..], i - from)
+            if k < depth || k % (2 * (depth + 1)) == depth { return i - depth }
+        }
+        i += 1
+    }
+    t.len()
+}
+
+/// Просмотр по байтам без разбора: испорченное и обрезанное тело не лазейка.
+priv fn Redactor.places(r: Redactor, t: [u8], mut out: Vec<Hidden>) {
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        let c = t[i]
+        if c == ':' { r.at_colon(t, i, mut out) }
+        else if c == '=' { r.at_equals(t, i, mut out) }
+        else if c == '<' { r.at_tag(t, i, mut out) }
+        else if c == 'e' { jwt_place(t, i, mut out) }
+        i += 1
+    }
+}
+
+/// Токен JWT виден сам: заголовок `{"` даёт `eyJ`, дальше три части через точку.
+priv fn jwt_place(t: [u8], from: u64, mut out: Vec<Hidden>) {
+    if from + 3 > t.len() || t[from + 1] != 'y' || t[from + 2] != 'J' || (from > 0 && jwt_byte(t[from - 1])) { return }
+    let at = from
+    let dots: u64 = 0
+    while at < t.len() && (jwt_byte(t[at]) || (t[at] == '.' && dots < 2)) { if t[at] == '.' { dots += 1 }; at += 1 }
+    if dots == 2 && at - from >= JWT_TEXT_MIN { out.push(Hidden { from, to: at }) }
+}
+
+priv fn jwt_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+priv fn Redactor.at_colon(r: Redactor, t: [u8], i: u64, mut out: Vec<Hidden>) {
+    if i + 2 < t.len() && t[i + 1] == '/' && t[i + 2] == '/' { user_info(t, i + 3, mut out); return }
+    let e = i
+    while e > 0 && blank(t[e - 1]) { e -= 1 }
+    if e == 0 { return }
+    let quoted_name = t[e - 1] == '"' || t[e - 1] == '\''
+    let depth: u64 = 0
+    let to = e
+    if quoted_name {
+        depth = slashes_before(t, e - 1)
+        to = e - 1 - depth
+    } else if e != i { return }
+    let from = to
+    while from > 0 && to - from < PLACE_NAME_BYTES && (if quoted_name { t[from - 1] != t[e - 1] } else { place_name_byte(t[from - 1]) }) { from -= 1 }
+    if from == to { return }
+    let kind = r.name_kind(t, from, to)
+    if kind == .Open { return }
+    let v = i + 1
+    while v < t.len() && blank(t[v]) { if !quoted_name && t[v] == '\n' { return }; v += 1 }
+    if v >= t.len() { return }
+    let scheme = word_at(t, from, "authorization") || word_at(t, from, "proxy-authorization")
+    if quoted_name || t[v] == '"' || t[v] == '\'' { hide_value(t, v, kind == .Own, depth, scheme, mut out); return }
+    // `Имя: значение` в обычном тексте: у заголовка — до конца строки, у прочих — слово.
+    let header = false
+    for h in REDACT_HEADERS { header = header || (h.len() == to - from && word_at(t, from, h)) }
+    let end = v
+    while end < t.len() && t[end] != '\n' && t[end] != '\r' && (header || (!blank(t[end]) && t[end] != ',' && t[end] != '}')) { end += 1 }
+    if scheme { v = after_scheme(t, v, end) }
+    if end > v { out.push(Hidden { from: v, to: end }) }
+}
+
+/// Место после схемы `Bearer `; схемы нет — само `from`.
+priv fn after_scheme(t: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && std.text.is_ascii_alpha(t[i]) { i += 1 }
+    if i > from && i + 1 < to && t[i] == ' ' { i + 1 } else { from }
+}
+
+priv fn hide_value(t: [u8], v: u64, own: bool, depth: u64, scheme: bool, mut out: Vec<Hidden>) {
+    let at = v
+    while at < t.len() && at - v < depth && t[at] == '\\' { at += 1 }
+    if at >= t.len() { return }
+    if t[at] == '"' || t[at] == '\'' {
+        let s = at + 1
+        let e = if t[at] == '"' { close_quote(t, s, at - v) } else { next_byte(t, s, '\'') }
+        if scheme { s = after_scheme(t, s, e) }
+        if e > s { out.push(Hidden { from: s, to: e }) }
+        return
+    }
+    let c = t[v]
+    if own {
+        let e = if c == '[' || c == '{' { branch_end(t, v) } else { scalar_end(t, v) }
+        if e > v { out.push(Hidden { from: v, to: e, quote: true }) }
+        return
+    }
+    if c == '[' {
+        // Список токенов: скрываются строки, что стоят прямо в нём.
+        let i = v + 1
+        while i < t.len() {
+            while i < t.len() && (blank(t[i]) || t[i] == ',') { i += 1 }
+            let q = i
+            while q < t.len() && q - i < depth && t[q] == '\\' { q += 1 }
+            if q >= t.len() || t[q] != '"' { return }
+            let e = close_quote(t, q + 1, q - i)
+            if e > q + 1 { out.push(Hidden { from: q + 1, to: e }) }
+            i = e + (q - i) + 1
+        }
+        return
+    }
+    // Числа и булевы видны: `max_tokens`, `usage.input_tokens`.
+    if c == '{' || c == '-' || std.text.is_ascii_digit(c) || word_at(t, v, "true") || word_at(t, v, "false") || word_at(t, v, "null") { return }
+    let e = scalar_end(t, v)
+    if e > v { out.push(Hidden { from: v, to: e }) }
+}
+
+priv fn scalar_end(t: [u8], from: u64) -> u64 {
+    let i = from
+    while i < t.len() && !blank(t[i]) && t[i] != ',' && t[i] != '}' && t[i] != ']' { i += 1 }
+    i
+}
+
+/// Конец ветки со скобки `from`; обрезанная — до конца текста.
+priv fn branch_end(t: [u8], from: u64) -> u64 {
+    let open: u64 = 0
+    let i = from
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' { i = close_quote(t, i + 1, slashes_before(t, i)) + slashes_before(t, i) + 1; continue }
+        if c == '[' || c == '{' { open += 1 }
+        if c == ']' || c == '}' { open -= 1; if open == 0 { return i + 1 } }
+        i += 1
+    }
+    t.len()
+}
+
+/// `имя:пароль@` в адресе; без двоеточия — всё до `@`.
+priv fn user_info(t: [u8], from: u64, mut out: Vec<Hidden>) {
+    let i = from
+    let colon: Option<u64> = .None
+    while i < t.len() && i - from < PLACE_USER_BYTES {
+        let c = t[i]
+        if c == '/' || c == '?' || c == '#' || c == '"' || c == '\\' || blank(c) { return }
+        if c == ':' && colon is .None { colon = .Some(i) }
+        if c == '@' {
+            let s = if colon is .Some(k) { k + 1 } else { from }
+            if i > s { out.push(Hidden { from: s, to: i }) }
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn Redactor.at_equals(r: Redactor, t: [u8], i: u64, mut out: Vec<Hidden>) {
+    let from = i
+    while from > 0 && i - from < PLACE_NAME_BYTES && place_name_byte(t[from - 1]) { from -= 1 }
+    if from == i || i + 1 >= t.len() { return }
+    if i - from == 4 && word_at(t, from, "name") { r.form_part(t, i + 1, mut out); return }
+    if r.name_kind(t, from, i) == .Open { return }
+    let v = i + 1
+    let depth: u64 = 0
+    while v + depth < t.len() && t[v + depth] == '\\' { depth += 1 }
+    if v + depth < t.len() && (t[v + depth] == '"' || t[v + depth] == '\'') { hide_value(t, v, false, depth, false, mut out); return }
+    let e = v
+    while e < t.len() {
+        let c = t[e]
+        if c == '&' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '#' || c == '\\' || blank(c) { break }
+        if c == ';' && (e + 1 == t.len() || blank(t[e + 1])) { break }
+        e += 1
+    }
+    if e > v { out.push(Hidden { from: v, to: e }) }
+}
+
+/// Часть multipart с именем секрета: `name="password"`, пустая строка, значение, `\r\n--`.
+priv fn Redactor.form_part(r: Redactor, t: [u8], q: u64, mut out: Vec<Hidden>) {
+    if t[q] != '"' { return }
+    let e = close_quote(t, q + 1, 0)
+    if r.name_kind(t, q + 1, e) == .Open { return }
+    let i = e
+    while i < t.len() && i - e < PLACE_TAG_BYTES && !(t[i] == '\n' && (word_at(t, i + 1, "\n") || word_at(t, i + 1, "\r\n"))) {
+        if t[i] == '<' || t[i] == '>' { return }
+        i += 1
+    }
+    if i >= t.len() || t[i] != '\n' { return }
+    let s = i + (if t[i + 1] == '\r' { 3 } else { 2 })
+    let to = s
+    while to < t.len() && !(t[to] == '\n' && word_at(t, to + 1, "--")) { to += 1 }
+    if to > s && to < t.len() && t[to - 1] == '\r' { to -= 1 }
+    if to > s { out.push(Hidden { from: s, to }) }
+}
+
+/// `value` у `<input>` и `content` у `<meta>` с именем секрета.
+priv fn Redactor.at_tag(r: Redactor, t: [u8], i: u64, mut out: Vec<Hidden>) {
+    if !word_at(t, i + 1, "input") && !word_at(t, i + 1, "meta") { return }
+    let at = i + 5
+    let end = std.num.min(t.len(), i + PLACE_TAG_BYTES)
+    let secret = false
+    let value: Option<Hidden> = .None
+    while at < end && t[at] != '>' {
+        let from = at
+        while at < end && place_name_byte(t[at]) { at += 1 }
+        if at == from || at >= end || t[at] != '=' { if at == from { at += 1 }; continue }
+        let name_to = at
+        at += 1
+        if at >= end { break }
+        let s = at
+        if t[at] == '"' || t[at] == '\'' {
+            s = at + 1
+            at = next_byte(t, s, t[at])
+        } else { while at < end && !blank(t[at]) && t[at] != '>' { at += 1 } }
+        if name_to - from == 4 && word_at(t, from, "name") { secret = r.name_kind(t, s, at) != .Open }
+        else if at > s && ((name_to - from == 5 && word_at(t, from, "value")) || (name_to - from == 7 && word_at(t, from, "content"))) { value = .Some(Hidden { from: s, to: at }) }
+        if at < end { at += 1 }
+    }
+    if secret && value is .Some(h) { out.push(h) }
+}
+
+/// Всё, что скрыть в `t`, по порядку и без наложений.
+priv fn Redactor.hidden(r: Redactor, t: [u8], move places: Vec<Hidden>) -> Vec<Hidden> {
+    let all = move places
+    r.values.find(t, mut all)
+    r.learned.find(t, mut all)
+    if !r.values.items.is_empty() || !r.learned.items.is_empty() {
+        let signs: [u8; 2] = ['%', '\\']
+        for sign in signs {
+            let .Some(u) = unescape(t, sign) else { continue }
+            let found: Vec<Hidden> = []
+            r.values.find(u.bytes, mut found)
+            r.learned.find(u.bytes, mut found)
+            for h in found { all.push(Hidden { from: u.source(h.from, false), to: u.source(h.to, true) }) }
+        }
+        let at: u64 = 0
+        while at < t.len() {
+            let from = at
+            while at < t.len() && std.enc.hex_nibble(t[at]) is .Some(_) { at += 1 }
+            if at - from >= REDACT_MIN_BYTES * 2 {
+                // Нечётный сдвиг: перед секретом стоит чужая цифра.
+                for start in from..from + 2 {
+                    let bytes = unhex(t[start..at])
+                    let found: Vec<Hidden> = []
+                    r.values.find(bytes, mut found)
+                    r.learned.find(bytes, mut found)
+                    for h in found { all.push(Hidden { from: start + h.from * 2, to: start + h.to * 2 }) }
+                }
+            }
+            at += 1
+        }
+    }
+    if all.len() < 2 { return all }
+    all.sort_by { (a: Hidden, b: Hidden) -> Ordering => a.from.cmp(b.from) }
+    let out: Vec<Hidden> = []
+    for h in all {
+        if out.len() > 0 && h.from < out[out.len() - 1].to {
+            let last = out.len() - 1
+            out[last] = Hidden { from: out[last].from, to: std.num.max(out[last].to, h.to), quote: out[last].quote || (h.quote && h.from == out[last].from) }
+            continue
+        }
+        out.push(h)
+    }
+    out
+}
+
+pub fn redacted_label(bytes: u64) -> str { "[redacted:$bytes]" }
+
+/// Текст с метками; `limit` — предел в байтах исходного: режется после маскировки.
+priv fn cover(t: [u8], hidden: Vec<Hidden>, limit: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(t.len(), limit) + 64)
+    let at: u64 = 0
+    let end = std.num.min(t.len(), limit)
+    for h in hidden {
+        if h.from >= end { break }
+        out.push_bytes(t[at..h.from])
+        let label = redacted_label(h.to - h.from)
+        out.push_str(if h.quote { "\"$label\"" } else { label })
+        at = h.to
+    }
+    if at < end { out.push_bytes(t[at..end]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Кусок `[from, to)` текста: место судится по окрестности, скрытое на границе заменяется меткой целиком.
+pub fn Redactor.window(r: Redactor, bytes: [u8], from: u64, to: u64) -> str {
+    if binary_body(bytes) { return binary_label(bytes) }
+    let start = from.saturating_sub(NEAR_MASK_BYTES)
+    let t = bytes[start..std.num.min(bytes.len(), to + NEAR_MASK_BYTES)]
+    let places: Vec<Hidden> = []
+    r.places(t, mut places)
+    let hidden: Vec<Hidden> = []
+    let first = from - start
+    let begin = first
+    for h in r.hidden(t, move places) {
+        if h.to <= first || h.from >= to - start { continue }
+        if h.from < begin { begin = h.from }
+        hidden.push(h)
+    }
+    let end = to - start
+    cover(t[begin..t.len()], hidden.map { h => Hidden { from: h.from - begin, to: h.to - begin, quote: h.quote } }, end - begin)
+}
+
+priv fn binary_label(bytes: [u8]) -> str { "[binary: ${bytes.len()} bytes, sha256:${std.enc.hex_32(std.crypto.sha256(bytes))}]" }
+
+/// Начало двоичного сообщения шестнадцатерично; байты секретов — меткой.
+pub fn Redactor.hex(r: Redactor, bytes: [u8], limit: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    let end = std.num.min<u64>(bytes.len(), limit)
+    for h in r.hidden(bytes, []) {
+        if h.from >= end { break }
+        if h.from > at { out.push(std.enc.hex_str(bytes[at..h.from])) }
+        out.push(redacted_label(h.to - h.from))
+        at = h.to
+    }
+    if at < end { out.push(std.enc.hex_str(bytes[at..end])) }
+    out
+}
+
+/// Любая строка: сообщение, адрес, имя, причина.
+pub fn Redactor.text(r: Redactor, s: str) -> str {
+    let t = std.bytes.of_str(s)
+    let places: Vec<Hidden> = []
+    r.places(t, mut places)
+    let hidden = r.hidden(t, move places)
+    if hidden.is_empty() { return s.clone() }
+    cover(t, hidden, t.len())
+}
+
+/// Адрес: параметры и `имя:пароль@` по месту, путь — по значению.
+pub fn Redactor.url(r: Redactor, s: str) -> str { r.text(s) }
+
+/// Значение переменной; `secret` — признак слота.
+pub fn Redactor.value(r: Redactor, secret: bool, v: Val) -> str {
+    let shown = if v.as_str() is .Some(s) { s.to_owned() } else { v.json() }
+    if secret && !v.is_absent() { return redacted_label(shown.len()) }
+    r.text(if v is .Str { .. } { shown } else { v.json() })
+}
+
+/// Тело до `limit` байт. `learn` — тело ответа: найденное по месту дальше ищется и по значению.
+pub fn Redactor.body(mut r: Redactor, bytes: [u8], limit: u64, learn: bool) -> str {
+    if binary_body(bytes) { return binary_label(bytes) }
+    let t = bytes[0..std.num.min(bytes.len(), limit + REDACT_AHEAD_BYTES)]
+    let places: Vec<Hidden> = []
+    r.places(t, mut places)
+    if learn { r.learn(t, places) }
+    let hidden = r.hidden(t, move places)
+    cover(t, hidden, limit)
+}
+
+priv fn Redactor.learn(mut r: Redactor, t: [u8], places: Vec<Hidden>) {
+    for h in places {
+        if h.quote || h.to - h.from < REDACT_MIN_BYTES { continue }
+        let piece = t[h.from..h.to]
+        let plain = if unescape(piece, '\\') is .Some(u) { u.bytes.clone() } else if unescape(piece, '%') is .Some(u) { u.bytes.clone() } else { piece.to_vec() }
+        r.know(plain.view_of())
+    }
+}
+
+/// Запоминает значение до конца итерации; короткое искать нельзя: совпадёт с чем угодно.
+pub fn Redactor.know(mut r: Redactor, plain: [u8]) {
+    if plain.len() < REDACT_MIN_BYTES || r.learned_count >= REDACT_LEARNED_MAX { return }
+    for have in r.learned.items { if have.view_of() == plain { return } }
+    r.learned.add_secret(std.text.from_utf8_lossy(plain))
+    r.learned_count += 1
+}
+
+/// Есть нулевой байт или неверного UTF-8 больше десятой доли.
+pub fn binary_body(bytes: [u8]) -> bool {
+    if next_byte(bytes, 0, 0) < bytes.len() { return true }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(_) { return false }
+    let bad: u64 = 0
+    let shown = std.text.from_utf8_lossy(bytes)
+    for c in shown.chars() { if c == 0xfffd { bad += 1 } }
+    bad * BINARY_BAD_SHARE > bytes.len()
+}
+
+/// Заголовки: у учётных скрыто значение, видны схема, имена и атрибуты cookie.
+pub fn Redactor.headers(mut r: Redactor, list: Vec<(str, str)>, learn: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in list {
+        let name = h.0.lower()
+        let t = std.bytes.of_str(h.1)
+        let places: Vec<Hidden> = []
+        match name {
+            "cookie" => cookie_places(t, false, mut places)
+            "set-cookie" => cookie_places(t, true, mut places)
+            "authorization" | "proxy-authorization" => {
+                let s = after_scheme(t, 0, t.len())
+                if t.len() > s { places.push(Hidden { from: s, to: t.len() }) }
+            }
+            _ => if r.hides(name) { if t.len() > 0 { places.push(Hidden { from: 0, to: t.len() }) } } else { r.places(t, mut places) }
+        }
+        if learn { r.learn(t, places) }
+        let hidden = r.hidden(t, move places)
+        out.push((h.0.clone(), cover(t, hidden, t.len())))
+    }
+    out
+}
+
+/// Значения cookie; у `Set-Cookie` — только первой пары: дальше атрибуты.
+priv fn cookie_places(t: [u8], first: bool, mut out: Vec<Hidden>) {
+    let i: u64 = 0
+    while i < t.len() {
+        let end = next_byte(t, i, ';')
+        let eq = next_byte(t[0..end], i, '=')
+        if eq + 1 < end { out.push(Hidden { from: eq + 1, to: end }) } else if eq == end && !first && end > i { out.push(Hidden { from: i, to: end }) }
+        if first { return }
+        i = end + 1
+        while i < t.len() && blank(t[i]) { i += 1 }
+    }
+}
+
+/// Убирает значения секретов из текста ошибки плана: метка здесь прежняя, без длины, и секрет скрывается любой длины.
+pub fn redact(text: str, secrets: Map<str, str>) -> str {
+    let out = text.clone()
+    let values = secret_texts(secrets)
+    // Ячейки таблиц короче предела не ищутся: одна буква испортила бы весь текст.
+    for s in secrets.keys() { if !s.starts_with(SECRET_TABLE_SLOT) && secrets.get_view_str(s) is .Some(x) && !x.is_empty() { out = out.replace(x, "[redacted]") } }
+    let r = Redactor.new(values, [])
+    if r.values.items.is_empty() { return out }
+    let t = std.bytes.of_str(out)
+    let hidden = r.hidden(t, [])
+    if hidden.is_empty() { out } else { cover(t, hidden, t.len()) }
+}
+
+test "redact: a PEM key is hidden by lines, a certificate is not a secret" {
+    let key = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49\nQnJvd25Gb3hKdW1wcw00\nT3ZlckxhenlEb2dzMTIz\n-----END PRIVATE KEY-----\n"
+    let cert = "-----BEGIN CERTIFICATE-----\nMIIBpublicpublicpub1\nQUJDREVGR0hJSktMTU5P\n-----END CERTIFICATE-----\n"
+    let set = PatternSet {}
+    for i in 0..600 { set.add_secret("filler-secret-$i") }
+    set.add_secret(key)
+    set.add_secret(cert)
+    let hits: Vec<Hidden> = []
+    set.find(std.bytes.of_str("{\"k\":\"QnJvd25Gb3hKdW1wcw00\\nT3ZlckxhenlEb2dzMTIz\\n\"}")[..], mut hits)
+    assert hits.len() == 2
+    let none: Vec<Hidden> = []
+    set.find(std.bytes.of_str(cert)[..], mut none)
+    assert none.is_empty()
+}

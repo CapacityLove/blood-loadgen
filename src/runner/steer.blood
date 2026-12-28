@@ -1,0 +1,170 @@
+/// Команды на ходу: главный поток решает, с какой секунды, все потоки переписывают расписание одинаково.
+namespace loadgen
+
+/// Почему этим прогоном на ходу не управляют; пусто — управляют.
+pub fn RunInfo.steer_refusal(info: RunInfo) -> str {
+    if info.search is .Some(_) { return "a capacity search sets the rate itself" }
+    if info.plan.adaptive_hold is .Some(_) { return "a run with adaptive holds decides itself how long a stage lasts" }
+    if info.stages.any({ s => s.workflow != "" }) || info.scenarios.any({ s => s.after is .Some(_) }) { return "its workflows have schedules of their own" }
+    for w in info.plan.workflows {
+        if w.arrivals.kind == "once" { return "it runs one iteration" }
+        if w.arrivals.total > 0 || w.arrivals.per_user > 0 || w.phases.any({ p => p.count > 0 }) { return "it has a number of iterations to run" }
+        if w.phases.any({ p => p.burst > 0 }) { return "it sends bursts" }
+    }
+    if info.scenarios.any({ s => s.room_size > 0 }) { return "it plays in rooms" }
+    ""
+}
+
+/// Расписание сценария в единицах команды: у закрытой модели — люди.
+priv fn steer_phases(w: Workflow) -> Vec<Phase> {
+    if w.arrivals.kind != "closed" { return w.phases.clone() }
+    if w.arrivals.stages.len() > 0 {
+        return Vec.from_fn(w.phases.len()) { i => Phase { start_rate_milli: w.arrivals.stages[i].start_users, rate_milli: w.arrivals.stages[i].users, ..w.phases[i].clone() } }
+    }
+    let users = std.num.max(w.max_in_flight, 1)
+    let ramp = w.arrivals.ramp_up_seconds
+    let out: Vec<Phase> = []
+    if ramp > 0 { out.push(Phase { id: w.phases[0].id.clone(), duration_s: ramp, start_rate_milli: 0, rate_milli: users, measure: w.phases[0].measure }) }
+    let last = w.phases[w.phases.len() - 1]
+    if w.arrivals.hold_seconds > 0 { out.push(Phase { id: last.id.clone(), starts_after_s: ramp, duration_s: w.arrivals.hold_seconds, start_rate_milli: users, rate_milli: users, measure: last.measure }) }
+    out
+}
+
+priv fn highest(phases: Vec<Phase>) -> u64 { phases.fold(0) { n, p => std.num.max(n, std.num.max(p.start_rate_milli, p.rate_milli)) } }
+
+/// Расписания всех сценариев плана; доли — по пикам нагрузочных.
+priv fn RunInfo.steerings(info: RunInfo) -> Vec<Steering> {
+    let all: u64 = 0
+    for w in info.plan.workflows { if w.role != "background" { all += highest(steer_phases(w)) } }
+    let before: u64 = 0
+    let out: Vec<Steering> = []
+    for sc in info.scenarios {
+        for w in info.plan.workflows {
+            if w.id != sc.id { continue }
+            let phases = steer_phases(w)
+            let own = if sc.background { 0 } else { highest(phases) }
+            out.push(Steering.new(phases, SteerShare { before, own, all }, sc.background))
+            before += own
+        }
+    }
+    out
+}
+
+/// Подходит ли команда плану: `rate` в единицах расписания и отказ.
+pub fn RunInfo.check_control(info: RunInfo, c: ControlCommand) -> (u64, str) {
+    let why = info.steer_refusal()
+    if why != "" { return (0, "this run cannot be controlled: $why") }
+    if c.what != .Rate { return (0, "") }
+    let closed = info.is_closed()
+    let peak: u64 = 0
+    for w in info.plan.workflows { if w.role != "background" { peak += highest(steer_phases(w)) } }
+    let amount = if closed { c.rate.to_u64() } else { std.f64.round(c.rate * 1000.0).to_u64() }
+    if amount == 0 { return (0, "rate: above 0; to send nothing use pause") }
+    if amount > peak { return (0, if closed { "$amount users are above the plan's peak of $peak" } else { "rate ${steer_rate(amount)} is above the plan's peak of ${steer_rate(peak)}" }) }
+    (amount, "")
+}
+
+priv fn RunInfo.is_closed(info: RunInfo) -> bool { info.scenarios.any { s => s.closed is .Some(_) && !s.background } }
+
+/// Команда главному потоку: секунда, с которой она действует, и отказ. Повтор с тем же `id` ничего не меняет.
+fn Runner.control(mut r: Runner, info: RunInfo, c: ControlCommand, at: Option<u64>, crew: Crew, now: u64) -> (u64, str) needs { std.sys.Stdio } {
+    r.control_seen = c.id.clone()
+    for (id, at_s) in r.controls { if id == c.id && c.id != "" { return (at_s, "") } }
+    let (amount, why) = info.check_control(c)
+    if why != "" { return (0, why) }
+    if r.start == 0 { return (0, "the load has not started yet") }
+    if r.stopped_at is .Some(_) { return (0, "the load is stopping") }
+    if r.controls.len() >= CONTROLS_MAX { return (0, "at most $CONTROLS_MAX commands a run") }
+    if r.steering.len() == 0 { r.steering = info.steerings() }
+    let end: u64 = 0
+    for s in r.steering { if !s.background { end = std.num.max(end, schedule_end_s(s.live)) } }
+    let ahead = if at is .Some(t) { (t.saturating_sub(r.start) + SECOND_NS / 2) / SECOND_NS } else { (now.saturating_sub(r.start) + SHARD_LEAD + SECOND_NS - 1) / SECOND_NS }
+    // Две команды одной секунды: вторая — следующей.
+    if r.controls.len() > 0 { ahead = std.num.max(ahead, r.controls[r.controls.len() - 1].1 + 1) }
+    ahead = std.num.max(std.num.max(ahead, c.at_s), 1)
+    if ahead >= end { return (0, "the load ends before the command could apply") }
+    let own = ControlCommand { amount, at_s: ahead, ..c.clone() }
+    for ch in crew.orders { let _ = ch.send(.Control { command: own.clone() }) }
+    r.steer(info, own, now)
+    (ahead, "")
+}
+
+fn steer_rate(milli: u64) -> str { js_number(milli.to_f64() / 1000.0) }
+
+/// Переписывает расписания и ступени с секунды `c.at_s`; у каждого потока одинаково.
+fn Runner.steer(mut r: Runner, info: RunInfo, c: ControlCommand, now: u64) needs { std.sys.Stdio } {
+    if r.stopped_at is .Some(_) { return }
+    if r.steering.len() == 0 { r.steering = info.steerings() }
+    r.controls.push((c.id.clone(), c.at_s))
+    let n = r.controls.len()
+    let closed = info.is_closed()
+    let rate: Option<f64> = if c.what != .Rate { .None } else if closed { .Some(c.amount.to_f64()) } else { .Some(c.amount.to_f64() / 1000.0) }
+    r.col.role_rows.control.push(ControlRow { at_s: c.at_s.to_f64(), command: c.what.name().clone(), rate })
+    if c.what == .Pause { if r.paused_s is .None { r.paused_s = .Some(c.at_s) } } else { r.paused_s = .None }
+    if r.shard == 0 {
+        let to = if rate is .Some(x) { " ${js_number(x)}${if closed { " users" } else { "/s" }}${if c.over_s > 0 { " over ${c.over_s} s" } else { "" }}" } else { "" }
+        r.say(.Info, .Run, "engine: ${c.what.name()}$to from second ${c.at_s}")
+    }
+    let changed: Vec<bool> = []
+    for s in mut r.steering { changed.push(s.steer(c, n)) }
+    r.place_stages(closed)
+    for d in 0..r.open.len() {
+        let sc = r.open_of[d]
+        if !changed[sc] { continue }
+        let s = r.steering[sc]
+        r.open[d].steer(s.live, c.at_s, s.end_s().saturating_sub(schedule_end_s(s.live)))
+        r.open_rows[d] = r.rows_of(info, sc)
+    }
+    for k in 0..r.closed.len() {
+        let sc = r.closed_of[k]
+        if !changed[sc] { continue }
+        r.closed[k].steer(r.steering[sc].live, now)
+        r.closed_rows[k] = r.rows_of(info, sc)
+    }
+}
+
+/// Ступень прогона по номеру фазы.
+priv fn Runner.rows_of(r: Runner, info: RunInfo, sc: u64) -> Vec<u64> {
+    if info.scenarios[sc].background { return Vec.filled(r.steering[sc].live.len(), NO_STAGE) }
+    r.steering[sc].live.map { p => r.col.stages().find_index({ s => s.id == p.id }) ?? NO_STAGE }
+}
+
+/// Ступени сводки по расписаниям: границы и сумма частот нагрузочных сценариев.
+priv fn Runner.place_stages(mut r: Runner, closed: bool) {
+    let want: Vec<SummaryStage> = []
+    for s in r.steering {
+        if s.background { continue }
+        let last = Phase { id: "", duration_s: 0, start_rate_milli: 0, rate_milli: 0 }
+        for p in s.live {
+            let (from, to) = (p.starts_after_s * SECOND_NS, (p.starts_after_s + p.duration_s) * SECOND_NS)
+            let i = want.find_index({ x => x.id == p.id }) ?? {
+                want.push(SummaryStage { id: p.id.clone(), start: from, manual: true, users: if closed { .Some(PlanUsers { start_users: 0, users: 0 }) } else { .None } })
+                want.len() - 1
+            }
+            want[i].duration = std.num.max(want[i].start + want[i].duration, to) - want[i].start
+            // Разгон и удержание одной ступени: начало — от первого, конец — от второго.
+            let again = last.id == p.id && last.duration_s > 0
+            let (a, b) = (if again { 0 } else { p.start_rate_milli }, p.rate_milli)
+            if want[i].users is .Some(u) { want[i].users = .Some(PlanUsers { start_users: u.start_users + a, users: u.users + b - (if again { last.rate_milli } else { 0 }) }) } else {
+                want[i].start_rps += a.to_f64() / 1000.0
+                want[i].target_rps += b.to_f64() / 1000.0
+            }
+            last = p.clone()
+        }
+    }
+    let cap = r.col.stages().fold(0.0) { n, s => std.f64.max(n, s.target_rps) }
+    for i in 0..r.col.stages().len() {
+        if want.find_index({ x => x.id == r.col.stages()[i].id }) is .None { r.col.place_stage(i, SummaryStage { id: "", target_rps: r.col.stages()[i].target_rps }) }
+    }
+    for x in want {
+        if r.col.stages().find_index({ s => s.id == x.id }) is .Some(i) {
+            r.col.place_stage(i, x)
+            continue
+        }
+        let own = x.clone()
+        // Частота ступени закрытой модели — потолок плана.
+        if closed { own.start_rps = cap; own.target_rps = cap }
+        let _i = r.col.push_stage(own)
+        r.stage_cancelled.push(false)
+    }
+}

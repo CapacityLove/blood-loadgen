@@ -1,0 +1,213 @@
+/// Подготовка и прощание пользователя: общие правила закрытой модели и пула сеансов открытой.
+namespace loadgen
+
+/// Обновлений подряд без успешной итерации, после которых человек выбывает.
+pub const RENEWALS_MAX: u64 = 3
+/// Роли итераций вне нагрузки.
+pub const USER_SETUP: str = "user_setup"
+pub const USER_TEARDOWN: str = "user_teardown"
+pub const USER_SETUP_FAILED: str = "user_setup_failed"
+pub const USER_SETUP_TIMEOUT: str = "user_setup_timeout"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UserPart { Iteration, Setup, Teardown }
+
+/// Что станет с местом после ухода: на подъёме займут снова, закрыто, сразу новый человек.
+@derive(Copy, std.Eq)
+pub enum AfterUser { Leave, Gone, Again }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct UserCare {
+    pub setup: bool = false,
+    pub teardown: bool = false,
+    pub retries: u64 = 0,
+    /// Пауза перед повтором.
+    pub delay: u64 = 0,
+}
+
+pub fn user_care(w: Workflow) -> UserCare {
+    let o = w.user_options.clone()
+    UserCare { setup: w.user_setup is .Some(_), teardown: w.user_teardown is .Some(_), retries: o.retry_times, delay: o.retry_delay_ms * 1_000_000 }
+}
+
+/// Как кончилась итерация человека.
+@derive(Copy)
+pub struct UserEnd {
+    pub ok: bool = true,
+    /// Ответ просит войти заново.
+    pub renew: bool = false,
+    /// Следующую итерацию проводит новый человек.
+    pub fresh: bool = false,
+}
+
+@derive(Copy)
+pub struct UserTries {
+    /// Неудачных подготовок подряд; `setups` — всего начатых до успеха.
+    pub failed: u64 = 0,
+    pub setups: u64 = 0,
+    pub renewals: u64 = 0,
+}
+
+/// `true` — обновления кончились.
+pub fn UserTries.iteration(mut t: UserTries, how: UserEnd) -> bool {
+    if how.renew {
+        t.renewals += 1
+        return t.renewals > RENEWALS_MAX
+    }
+    if how.ok { t.renewals = 0 }
+    false
+}
+
+/// `true` — повторы кончились.
+pub fn UserTries.setup(mut t: UserTries, ok: bool, care: UserCare) -> bool {
+    t.setups += 1
+    t.failed = if ok { 0 } else { t.failed + 1 }
+    t.failed > care.retries
+}
+
+pub struct CrowdConfig {
+    /// Доля машины и потока в `total` сеансах всего прогона.
+    pub own: Segment = Segment {},
+    /// Подготовки начинаются ровно с `start` по `start + over`.
+    pub total: u64,
+    pub start: u64,
+    pub over: u64,
+    pub care: UserCare,
+}
+
+@derive(Copy, std.Eq)
+priv enum SessionWait { Setup, Free, Busy, Closing, Gone }
+
+priv struct CrowdSession { wait: SessionWait = .Setup, tries: UserTries = UserTries {}, iter: u64 = 0, entered: bool = false, again: bool = false }
+
+/// Пул подготовленных сеансов открытой модели: итерация берёт свободный по очереди и возвращает.
+pub struct Crowd {
+    priv cfg: CrowdConfig,
+    priv people: Vec<CrowdSession>,
+    priv timers: std.sys.TimerHeap,
+    priv free: std.VecDeque<u64>,
+    priv closing: std.VecDeque<u64>,
+    /// Подготовок и прощаний в полёте.
+    priv running: u64 = 0,
+    priv busy: u64 = 0,
+    pub stopped: bool = false,
+    priv shut: bool = false,
+    pub missed: u64 = 0,
+    /// Места, где прежнего человека больше нет.
+    pub left: Vec<u64> = [],
+}
+
+pub fn Crowd.new(move cfg: CrowdConfig) -> Crowd {
+    let timers = std.sys.TimerHeap.new()
+    let size = cfg.own.owned_below(cfg.total)
+    for u in 0..size { timers.set(u, .Some(cfg.start + cfg.over * cfg.own.nth(u) / std.num.max(cfg.total, 1))) }
+    Crowd { people: Vec.from_fn(size) { _u => CrowdSession {} }, cfg, timers, free: std.VecDeque.new(), closing: std.VecDeque.new() }
+}
+
+/// Сколько итераций разом выдержат живые сеансы.
+pub fn Crowd.room(c: Crowd) -> u64 { c.free.len() + c.busy }
+
+pub fn Crowd.over(c: Crowd) -> bool { c.stopped && c.running == 0 && c.busy == 0 && c.closing.len() == 0 }
+
+pub fn Crowd.next_due(c: Crowd) -> Option<u64> { if c.closing.len() > 0 { .Some(0) } else { c.timers.next() } }
+
+priv fn Crowd.start_of(c: Crowd, u: u64, iter: u64, part: UserPart, now: u64) -> ClosedStart {
+    ClosedStart { user: u, who: c.cfg.own.nth(u), iter, part, tick: Tick { stage: 0, index: 0, intended: now, sent: now, dispatch_delay: 0, slot_wait: 0 } }
+}
+
+/// Готовая подготовка или прощание.
+pub fn Crowd.step(mut c: Crowd, now: u64) -> Option<ClosedStart> {
+    if c.closing.pop_front() is .Some(u) {
+        c.running += 1
+        return .Some(c.start_of(u, 0, UserPart.Teardown, now))
+    }
+    if c.stopped { return .None }
+    let .Some(u) = c.timers.pop_due(now) else { return .None }
+    c.running += 1
+    c.people[u].entered = false
+    .Some(c.start_of(u, c.people[u].tries.setups, UserPart.Setup, now))
+}
+
+/// Свободный сеанс под итерацию: тот, что ждёт дольше всех.
+pub fn Crowd.take(mut c: Crowd, now: u64) -> Option<ClosedStart> {
+    let .Some(u) = c.free.pop_front() else { return .None }
+    c.busy += 1
+    c.people[u].wait = .Busy
+    let iter = c.people[u].iter
+    c.people[u].iter += 1
+    .Some(c.start_of(u, iter, UserPart.Iteration, now))
+}
+
+priv fn Crowd.depart(mut c: Crowd, u: u64, now: u64, again: bool) {
+    c.people[u].again = again
+    if c.cfg.care.teardown && c.people[u].entered {
+        c.people[u].entered = false
+        if !c.shut {
+            c.people[u].wait = .Closing
+            c.closing.push_back(u)
+            return
+        }
+        c.missed += 1
+    }
+    c.settle(u, now)
+}
+
+priv fn Crowd.settle(mut c: Crowd, u: u64, now: u64) {
+    c.left.push(u)
+    c.people[u] = CrowdSession { iter: c.people[u].iter, wait: if c.people[u].again && !c.stopped { .Setup } else { .Gone } }
+    if c.people[u].wait == .Setup { c.timers.set(u, .Some(now)) }
+}
+
+/// Итерация кончилась. `true` — сеанс выбыл.
+pub fn Crowd.finish(mut c: Crowd, u: u64, now: u64, how: UserEnd) -> bool {
+    c.busy -= 1
+    let lost = c.people[u].tries.iteration(how)
+    if lost || c.stopped || (how.fresh && !how.renew) {
+        c.depart(u, now, !lost && how.fresh)
+        return lost
+    }
+    if how.renew { c.people[u].wait = .Setup; c.timers.set(u, .Some(now)) } else { c.people[u].wait = .Free; c.free.push_back(u) }
+    false
+}
+
+pub fn Crowd.finish_setup(mut c: Crowd, u: u64, now: u64, ok: bool) -> bool {
+    c.running -= 1
+    c.people[u].entered = ok
+    let lost = c.people[u].tries.setup(ok, c.cfg.care)
+    if lost || c.stopped {
+        c.depart(u, now, false)
+        return lost
+    }
+    if ok { c.people[u].wait = .Free; c.free.push_back(u) } else { c.timers.set(u, .Some(now + c.cfg.care.delay)) }
+    false
+}
+
+pub fn Crowd.finish_teardown(mut c: Crowd, u: u64, now: u64) {
+    c.running -= 1
+    c.settle(u, now)
+}
+
+/// Сеанс, чья итерация только что кончилась, больше не нужен.
+pub fn Crowd.retire(mut c: Crowd, u: u64, now: u64) {
+    if c.people[u].wait == .Closing { c.people[u].again = false }
+    if c.people[u].wait != .Free { return }
+    let rest = std.VecDeque.new<u64>()
+    while c.free.pop_front() is .Some(x) { if x != u { rest.push_back(x) } }
+    c.free = move rest
+    c.depart(u, now, false)
+}
+
+/// Итераций больше не будет: свободные прощаются сразу, занятые — после своей.
+pub fn Crowd.stop(mut c: Crowd, now: u64) {
+    c.stopped = true
+    for u in 0..c.people.len() { c.timers.set(u, .None) }
+    while c.free.pop_front() is .Some(u) { c.depart(u, now, false) }
+}
+
+pub fn Crowd.shut(mut c: Crowd, now: u64) {
+    c.shut = true
+    while c.closing.pop_front() is .Some(u) {
+        c.missed += 1
+        c.settle(u, now)
+    }
+}

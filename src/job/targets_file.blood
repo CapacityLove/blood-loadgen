@@ -1,0 +1,65 @@
+/// Файл владельца машины: куда ей можно слать, сколько итераций в секунду и соединений. Администратора машины он не
+/// ограничивает: тот правит и файл, и движок. В облаке не читается.
+namespace loadgen
+
+pub const TARGETS_FILE: str = "/etc/loadgen/targets.json"
+
+/// `path` пуст — [[TARGETS_FILE]], если он есть; `flags` — `--allow-target`, они только сужают.
+pub fn machine_guard(path: str, flags: Vec<str>) -> TargetGuard needs { std.sys.Fs } fails { UsageError } {
+    let g = TargetGuard {}
+    let from = if path == "" { TARGETS_FILE.clone() } else { path.clone() }
+    let real = std.sys.Fs.resolve(from) ?? from
+    let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(real)?) } catch { e => {
+        // Файла по умолчанию может не быть; не прочесть тот, что есть, — отказ.
+        if path != "" || e.kind != .NotFound { fail UsageError { detail: "targets: ${file_error("open", e)}" } }
+        .None
+    } }
+    if found is .Some(st) {
+        if st.mode & 0o022 != 0 { fail UsageError { detail: "targets: $from can be changed by others than its owner: chmod 644 it" } }
+        let raw = std.sys.Fs.read(real) catch { e => fail UsageError { detail: "targets: ${file_error("open", e)}" } }
+        g.read_file(from, raw)?
+    }
+    if flags.len() > 0 { g.narrow("--allow-target", flags) catch { e => fail UsageError { detail: "allow-target: ${e.detail}" } } }
+    g
+}
+
+fn TargetGuard.read_file(mut g: TargetGuard, from: str, raw: [u8]) fails { UsageError } {
+    let v = parse_val_bytes(raw) catch { _ => fail UsageError { detail: "targets: $from is not JSON" } }
+    let .Obj { value } = v else { fail UsageError { detail: "targets: $from must be a JSON object" } }
+    for k in value.keys { if k != "allow" && k != "maxRps" && k != "maxConnections" { fail UsageError { detail: "targets: $from: unknown key ${quoted(k)}" } } }
+    let rules: Vec<str> = []
+    let .Some(.List { items }) = v.field("allow") else { fail UsageError { detail: "targets: $from: allow must be a list" } }
+    for x in items { rules.push((x.as_str() ?? fail UsageError { detail: "targets: $from: allow must be a list of strings" }).to_owned()) }
+    g.narrow(from, rules) catch { e => fail UsageError { detail: "targets: $from: ${e.detail}" } }
+    for key in ["maxRps", "maxConnections"] {
+        let .Some(x) = v.field(key) else { continue }
+        let n = x.as_num() ?? 0.0
+        if n < 1.0 || n > 1e9 || n != std.f64.floor(n) { fail UsageError { detail: "targets: $from: $key must be a whole number from 1" } }
+        if key == "maxRps" { g.max_rps = n.to_u64() } else { g.max_connections = n.to_u64() }
+    }
+}
+
+/// Чем план не подходит этой машине; `None` — подходит. Проверяется до первого соединения и до DNS.
+pub fn RunInfo.guard_refusal(info: RunInfo, g: TargetGuard) -> Option<str> {
+    if !g.on() { return .None }
+    let places: Vec<(str, bool)> = [(t.base.clone(), false) for t in info.engine.targets.values()]
+    for t in info.plan.receivers() { places.push((t.otlp.endpoint.clone(), true)); if t.events.url != "" { places.push((t.events.url.clone(), true)) } }
+    // Протоколы не по HTTP: адреса уже разобраны, в том числе взятые из секрета.
+    for ep in info.engine.endpoints {
+        let bare = ep.addr.host.replace("[", "").replace("]", "")
+        let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(bare)?) } catch { _ => .None }
+        if g.stop_list(bare, ep.addr.port, ip) is .Some(why) { return .Some("target_not_allowed: ${ep.addr.host}:${ep.addr.port} is not allowed on this machine: $why") }
+    }
+    for (text, receiver) in places {
+        let u = http.parse_url(text) catch { _ => continue }
+        let bare = u.host.replace("[", "").replace("]", "")
+        let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(bare)?) } catch { _ => .None }
+        if g.stop_list(bare, u.port, ip, info.engine.detours.blind(bare, u.port, u.scheme is http.Scheme.Https, receiver)) is .Some(why) { return .Some("target_not_allowed: ${u.host}:${u.port} is not allowed on this machine: $why") }
+    }
+    // У поиска частоты фаз — заглушка: выше `to` он не поднимется.
+    let peak = info.peak_milli()
+    if info.search is .Some(s) && !s.rooms { peak = std.num.max(peak, s.to) }
+    let own = peak.to_f64() / 1000.0 * info.segment.share()
+    if g.max_rps > 0 && own > g.max_rps.to_f64() { return .Some("target_limit: this machine would start ${js_number(r3(own))} it/s, and maxRps is ${g.max_rps}") }
+    .None
+}

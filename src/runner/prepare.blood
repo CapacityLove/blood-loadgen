@@ -1,0 +1,442 @@
+/// Подготовка прогона: план, развёрнутый поиск, ступени, сценарии с долей этой части. После неё всё здесь только читается.
+namespace loadgen
+
+pub const NO_STAGE: u64 = 0xffff_ffff_ffff_ffff
+/// Столько байт тела читается, если операция не задала свой предел.
+const DEFAULT_BODY_LIMIT: u64 = 10_485_760
+/// Строк `data` в сводке.
+pub const DATA_TABLES_MAX: u64 = 64
+/// Срок запроса, если шаг своего не задал, и самый большой, какой он может задать.
+const REQUEST_TIMEOUT: u64 = 60_000_000_000
+/// Сколько самое большее идёт разовый прогон с подготовкой пользователя.
+const ONCE_USER_MAX: u64 = 3_600_000_000_000
+const MAX_REQUEST_TIMEOUT: u64 = 600_000_000_000
+
+/// Строк `data_skew` в сводке.
+const DATA_SKEW_MAX: u64 = 8
+const FORCED_PASS_RATE: u64 = 10
+
+pub struct RunScenario {
+    pub id: str,
+    pub in_flight: u64,
+    /// once не в первой части: итераций нет.
+    pub skip: bool = false,
+    /// Вне смеси: своя частота, учёт отдельно.
+    pub background: bool,
+    pub connections: str,
+    /// Своё закрытие — RST.
+    pub reset: bool = false,
+    pub per_host: u64 = 0,
+    /// Шагов с запросами: при `per-request` столько соединений открывает итерация.
+    pub steps: u64 = 0,
+    pub phases: Vec<Phase>,
+    /// Ступень прогона по номеру фазы; у фона — `NO_STAGE`.
+    pub stage_of: Vec<u64> = [],
+    pub closed: Option<ClosedConfig> = .None,
+    pub skip_busy: bool = false,
+    /// Миг обрыва итераций от начала нагрузки; `None` — их ждут.
+    pub cut_at: Option<u64> = .None,
+    /// Тиков открытой модели не больше; 0 — сколько даст частота.
+    pub limit: u64 = 0,
+    /// Сколько итераций положено этой машине; 0 — числа нет.
+    pub budget: u64 = 0,
+    /// Подготовка и прощание пользователя, срок того и другого, ответы, после которых входят заново.
+    pub care: UserCare = UserCare {},
+    pub side_timeout: u64 = 0,
+    pub renew: Vec<u64> = [],
+    pub returning: f64 = 1.0,
+    /// Сеансов пула у этой машины и за сколько до начала они готовятся.
+    pub pool: u64 = 0,
+    pub pool_over: u64 = 0,
+    /// Кого ждёт и сколько сверх его расписания.
+    pub after: Option<(u64, u64)> = .None,
+    /// Длина своего расписания.
+    pub length: u64 = 0,
+    /// Людей у этой машины: выбыли все — прогон окончен.
+    pub people: u64 = 0,
+    pub poisson: bool = false,
+    pub seed: u64 = 0,
+    /// Участников в комнате; 0 — без комнаты.
+    pub room_size: u64 = 0,
+    pub barriers: Map<str, u64> = Map.new(),
+    /// Шаг → его номер в `RunInfo.watched`; у фона пусто.
+    pub watch: Map<str, u64> = Map.new(),
+    pub gather_base: u64 = 0,
+}
+
+pub struct RunInfo {
+    pub plan: Plan,
+    pub engine: Engine,
+    pub scenarios: Vec<RunScenario>,
+    pub stages: Vec<SummaryStage>,
+    pub step_index: Map<str, u64>,
+    pub watched: Vec<WatchedStep> = [],
+    pub body_limit: Vec<u64>,
+    /// Номер помощника операции.
+    pub helper_of: Vec<Option<u64>> = [],
+    pub segment: Segment,
+    pub slo: Option<StopConditions>,
+    pub search: Option<SearchConfig>,
+    pub run_id: str,
+    /// Зерно случайности: из плана или id прогона.
+    pub seed: str,
+    pub part_name: str,
+    /// Случайная соль трасс: без неё прогоны одного плана слали бы цели одни и те же трассы.
+    pub salt: str,
+    pub coordinated: bool,
+    /// Кто судит полки: этот поток один, ведущий или кто-то другой.
+    pub role: HoldRole,
+    /// Поток нагрузки и сколько их: `segment` — доля машины, `ticks` — доля потока внутри неё.
+    pub shard: u64,
+    pub shard_count: u64,
+    pub ticks: Segment,
+    /// Длина плана нагрузки, нс: для `$run.progress`.
+    pub length: u64 = 0,
+    pub sets: LabelSets = LabelSets {},
+    /// Точки сбора всех сценариев подряд; у сценария они с `gather_base`.
+    pub gathers: Vec<GatherPoint> = [],
+}
+
+pub fn RunInfo.prepare(job: JobPayload, salt: str, data: DataTables, coordinated: bool = false, leads: bool = false, shard: u64 = 0, shards: u64 = 1) -> RunInfo fails { BadPlan } {
+    let plan = Plan.from_val(job.plan)?
+    let place = RunPlace { id: job.run_id.clone(), site: job.site.clone(), search: plan.search is .Some(_) }
+    if plan.execution_segment_sequence != "" {
+        let (at, of) = segment_place(plan.execution_segment, plan.execution_segment_sequence)?
+        place.machine = at
+        place.machines = of
+    }
+    let engine = Engine.load(plan, EngineOptions { load_run_id: job.run_id.clone(), secrets: job.secrets.clone(), place: move place, branches: job.branches.clone(), all_branches: job.all_branches, proxy_env: job.proxy_env.clone() }, data)?
+    let engine_seed = engine.seed.clone()
+    let slo: Option<StopConditions> = if plan.stop_conditions.is_absent() { .None } else {
+        parse_stop_conditions(plan.stop_conditions.json()) catch { e => fail BadPlan { detail: "plan: ${e.detail}" } }
+    }
+    if slo is .Some(s) && s.conditions.any({ c => c.time_share is .Some(_) }) && (plan.search is .Some(_) || plan.adaptive_hold is .Some(_)) {
+        fail BadPlan { detail: "plan: stopConditions: timeShare does not combine with a search or adaptive holds" }
+    }
+    if slo is .Some(s) {
+        let slices: u64 = 0
+        for c in s.conditions { if c.time_share is .Some(t) { for w in plan.workflows { for p in w.phases { slices += p.duration_s / t.slice_seconds } } } }
+        if slices > TIME_SLICES_MAX * std.num.max(plan.workflows.len(), 1) { fail BadPlan { detail: "plan: stopConditions: timeShare gives $slices slices, at most $TIME_SLICES_MAX per workflow" } }
+    }
+    let search: Option<SearchConfig> = .None
+    if plan.search is .Some(s) {
+        let spec = s.clone()
+        let min: Option<u64> = if plan.adaptive_hold is .Some(a) { .Some(a.min_seconds) } else { .None }
+        // Поиск разворачивает полку каждого workflow в ступени s1…sN до того, как по фазам построятся ступени.
+        search = .Some(SearchConfig.expand(spec, min, mut plan.workflows)?)
+    }
+    let segment = Segment.parse(plan.execution_segment, plan.execution_segment_sequence)?
+    let info = RunInfo {
+        segment, ticks: Segment { shard, shards, ..segment }, shard, shard_count: shards,
+        plan, engine, scenarios: [], stages: [], step_index: Map.new(), body_limit: [], slo, search,
+        run_id: job.run_id.clone(), part_name: job.part_name.clone(), seed: engine_seed, salt: salt.clone(), coordinated,
+        role: if shard > 0 || (coordinated && !leads) { .Follow } else if coordinated || shards > 1 { .Leads } else { .Alone },
+    }
+    info.plan.pool.max = pool_share(segment, info.plan.pool.max, shard, shards)?
+    info.plan.pool.channels = pool_share(segment, info.plan.pool.channels, shard, shards, "channels")?
+    for t in mut info.engine.pools {
+        t.rules.max = pool_share(segment, t.rules.max, shard, shards)?
+        t.rules.channels = pool_share(segment, t.rules.channels, shard, shards, "channels")?
+    }
+    // Пул делится между машинами, затем между потоками, и у каждого своя доля.
+    for ep in mut info.engine.endpoints {
+        if ep.pool == 0 { continue }
+        let mine = segment.portion(ep.pool)
+        if mine == 0 && ep.kind == .Sql { fail BadPlan { detail: "plan: endpoint ${quoted(ep.id)}: the pool of ${ep.pool} has fewer connections than machines" } }
+        ep.pool = wire_share(std.num.max(mine, 1), shard, shards)
+    }
+    for i in 0..info.plan.operations.len() {
+        info.step_index.insert(info.plan.operations[i].id.clone(), i)
+        info.helper_of.push(info.plan.helpers.find_index({ h => h.name == info.plan.operations[i].deployment_id }))
+        let max = info.plan.operations[i].max_response_bytes
+        // На байт больше предела: интерпретатор сам видит, что тело длиннее, и проваливает шаг.
+        info.body_limit.push(if max > 0 { max + 1 } else { DEFAULT_BODY_LIMIT })
+    }
+    for i in 0..info.plan.workflows.len() {
+        let w = info.plan.workflows[i].clone()
+        let sc = info.scenario(w)?
+        sc.length = w.phases.fold(0) { n, p => std.num.max(n, p.starts_after_s + p.duration_s) } * SECOND_NS
+        if !sc.background {
+            for s in info.engine.watched(info.plan, sc.id) {
+                sc.watch.insert(s.step.clone(), info.watched.len())
+                let one = s.clone()
+                if info.step_index.get_cloned(s.operation) is .Some(k) && info.helper_of[k] is .Some(_) { one.measure = .Off; one.helper = true }
+                info.watched.push(move one)
+            }
+        }
+        info.scenarios.push(sc)
+    }
+    info.link_scenarios()?
+    info.find_gathers()?
+    info.check_caps()?
+    // У единственного сценария и у общих ступеней хозяина не называют.
+    if info.scenarios.filter({ s => !s.background }).len() < 2 { for s in mut info.stages { s.workflow = "" } }
+    if segment.partial() && info.scenarios.all({ s => s.background || (s.closed is .Some(_) && s.in_flight == 0) }) { fail BadPlan { detail: "plan: this machine gets no user of the closed model: use fewer machines" } }
+    if info.watched.len() > 0 && info.watched.all({ w => w.measure == .Off }) { fail BadPlan { detail: "plan: every step has measure: off or asks a helper, nothing is left to measure" } }
+    for op in info.plan.operations {
+        let _level = info.level_of(op.id) ?? fail BadPlan { detail: "plan: steps of operation ${op.id} have different measure" }
+    }
+    info.sets = info.label_sets()?
+    if info.stages.any({ s => !s.measure }) {
+        if info.search is .Some(_) { fail BadPlan { detail: "plan: measure: false does not combine with the search for the limit" } }
+        if !info.stages.any({ s => s.measure }) { fail BadPlan { detail: "plan: every stage has measure: false, nothing is left to measure" } }
+    }
+    info
+}
+
+priv fn RunInfo.check_caps(info: RunInfo) fails { BadPlan } {
+    if info.plan.request_caps.len() == 0 { return }
+    for c in info.plan.request_caps {
+        if c.scope is .Workflow { id } && !info.scenarios.any({ s => s.id == id }) { fail BadPlan { detail: "plan: requestCaps: there is no workflow ${quoted(id)}" } }
+    }
+    for s in info.scenarios { if info.engine.scenario(s.id) is .Some(p) && p.voice_specs.len() > 0 { fail BadPlan { detail: "engine_feature: workflow ${s.id}: a request cap does not count voice calls" } } }
+}
+
+priv fn RunInfo.find_gathers(mut info: RunInfo) fails { BadPlan } {
+    let found: Vec<GatherPoint> = []
+    let bases: Vec<u64> = []
+    for i in 0..info.scenarios.len() {
+        let id = info.scenarios[i].id.clone()
+        bases.push(found.len())
+        for role in [USER_SETUP, USER_TEARDOWN] { if info.engine.side(role, id) is .Some(q) && q.gathers.len() > 0 { fail BadPlan { detail: "plan: workflow $id: a gather does not go into $role" } } }
+        let .Some(p) = info.engine.scenario(id) else { continue }
+        for g in p.gathers {
+            let place = "plan: workflow $id: gather ${g.step}"
+            if info.scenarios[i].background || info.plan.workflows[i].room is .Some(_) { fail BadPlan { detail: "$place does not combine with the background role or a room" } }
+            // Одна итерация пробы и отладки никого не ждёт.
+            let once = info.plan.workflows[i].arrivals.kind == "once"
+            if !once && g.users == 0 && info.plan.workflows[i].arrivals.kind != "closed" { fail BadPlan { detail: "$place: users: all needs the closed model" } }
+            let most = info.plan.workflows[i].max_in_flight
+            if !once && g.users > most && most > 0 { fail BadPlan { detail: "$place waits for ${g.users}, and the workflow holds at most $most iterations at once" } }
+            // Партию на всех машинах сразу никто не считает.
+            if info.segment.partial() { fail BadPlan { detail: "engine_feature: workflow $id: a gather works on one machine only" } }
+            found.push(GatherPoint { workflow: id.clone(), step: if g.workflow == p.wfs[p.entry].id { g.step.clone() } else { "${g.workflow}/${g.step}" }, users: if once { 1 } else { g.users }, timeout: g.timeout, scenario: i })
+        }
+    }
+    if found.len() > MAX_GATHERS { fail BadPlan { detail: "plan: ${found.len()} gathers in one run, at most $MAX_GATHERS" } }
+    for i in 0..info.plan.setups.len() { if info.engine.setup_at(i).gathers.len() > 0 { fail BadPlan { detail: "plan: a gather does not go into setup" } } }
+    for i in 0..info.plan.teardowns.len() { if info.engine.teardown_at(i).gathers.len() > 0 { fail BadPlan { detail: "plan: a gather does not go into teardown" } } }
+    for i in 0..bases.len() { info.scenarios[i].gather_base = bases[i] }
+    info.gathers = move found
+}
+
+/// Кто за кем идёт, и длина самой долгой цепочки.
+priv fn RunInfo.link_scenarios(mut info: RunInfo) fails { BadPlan } {
+    for i in 0..info.scenarios.len() {
+        let .Some(a) = info.plan.workflows[i].after.clone() else { continue }
+        let place = "plan: workflow ${info.scenarios[i].id}: after"
+        let .Some(on) = info.scenarios.find_index({ s => s.id == a.workflow }) else { fail BadPlan { detail: "$place: there is no workflow ${quoted(a.workflow)}" } }
+        if info.scenarios[i].background || info.scenarios[on].background { fail BadPlan { detail: "$place does not combine with the background role" } }
+        if a.max_wait_s == 0 { fail BadPlan { detail: "$place needs maxWaitSeconds" } }
+        if info.search is .Some(_) || info.plan.adaptive_hold is .Some(_) { fail BadPlan { detail: "$place does not combine with a search or adaptive holds" } }
+        // Конец сценария на всех машинах сразу никто не считает.
+        if info.segment.partial() { fail BadPlan { detail: "engine_feature: workflow ${info.scenarios[i].id}: after works on one machine only" } }
+        info.scenarios[i].after = .Some((on, a.max_wait_s * SECOND_NS))
+    }
+    for i in 0..info.scenarios.len() {
+        let total = info.scenarios[i].length
+        let at = i
+        let steps: u64 = 0
+        while info.scenarios[at].after is .Some(x) {
+            at = x.0
+            total += info.scenarios[at].length
+            steps += 1
+            if steps > info.scenarios.len() { fail BadPlan { detail: "plan: workflow ${info.scenarios[i].id}: after goes in a circle" } }
+        }
+        info.length = std.num.max(info.length, total)
+        if steps > 0 { for s in mut info.stages { if s.workflow == info.scenarios[i].id { s.waits = true } } }
+    }
+}
+
+/// Уровень операции — общий у её шагов, `Off` — только если `off` все; `None` — шаги разошлись.
+priv fn RunInfo.level_of(info: RunInfo, operation: str) -> Option<StepMeasure> {
+    let found: Option<StepMeasure> = .None
+    let off = false
+    for w in info.watched {
+        if w.operation != operation { continue }
+        if w.measure == .Off { off = true; continue }
+        if found is .Some(have) && have != w.measure { return .None }
+        found = .Some(w.measure)
+    }
+    .Some(found ?? if off { StepMeasure.Off } else { .Plain })
+}
+
+priv fn RunInfo.scenario(mut info: RunInfo, w: Workflow) -> RunScenario fails { BadPlan } {
+    let kind = w.arrivals.kind.clone()
+    // Комната занимает свои места разом: предел делится целыми комнатами.
+    let unit = if w.room is .Some(x) { std.num.max(x.size, 1) } else { 1 }
+    let in_flight = w.max_in_flight
+    // Доля тиков части неровная: одно место про запас.
+    if kind == "closed" { in_flight = info.segment.owned_below(std.num.max(in_flight, 1)) } else if info.segment.partial() && in_flight > 0 { in_flight = (info.segment.most((in_flight + unit - 1) / unit) + 1) * unit }
+    if info.shard_count > 1 && in_flight > 0 && kind != "closed" { in_flight = (std.num.max(in_flight / unit, 1) + info.shard_count - 1 - info.shard) / info.shard_count * unit }
+    let sc = RunScenario { id: w.id.clone(), in_flight, background: w.role == "background", connections: w.connections.clone(), reset: w.sockets.reset, per_host: w.sockets.per_host, steps: w.program.steps.len(), phases: w.phases.clone() }
+    if w.room is .Some(room) {
+        if (kind != "open" && kind != "once") || sc.background {
+            fail BadPlan { detail: "engine_feature: workflow ${w.id}: rooms need open arrivals in the mix" }
+        }
+        sc.room_size = room.size
+        if info.engine.scenario(w.id) is .Some(p) { sc.barriers = p.barriers(room.size) }
+    }
+    sc.skip_busy = w.arrivals.skip_busy
+    if sc.skip_busy && kind != "open" { fail BadPlan { detail: "plan: workflow ${w.id}: arrivals.onBusy needs open arrivals" } }
+    if w.arrivals.pace_max_ms > 0 && kind != "closed" { fail BadPlan { detail: "plan: workflow ${w.id}: arrivals.paceMinMs needs the closed model" } }
+    if w.arrivals.pace_min_ms > w.arrivals.pace_max_ms { fail BadPlan { detail: "plan: workflow ${w.id}: paceMinMs is above paceMaxMs" } }
+    if w.hard_drain_seconds is .Some(d) {
+        if kind == "once" || info.plan.search is .Some(_) { fail BadPlan { detail: "plan: workflow ${w.id}: hardDrainSeconds needs a schedule: neither one iteration nor a search has it" } }
+        sc.cut_at = .Some((w.phases.fold(0) { n, p => std.num.max(n, p.starts_after_s + p.duration_s) } + d) * SECOND_NS)
+    }
+    if w.arrivals.start_after_s > 0 {
+        if kind != "closed" { fail BadPlan { detail: "plan: workflow ${w.id}: arrivals.startAfterSeconds needs the closed model: phases of the open one have startsAfterSeconds" } }
+        if w.phases.any({ p => p.starts_after_s < w.arrivals.start_after_s }) { fail BadPlan { detail: "plan: workflow ${w.id}: a phase starts before arrivals.startAfterSeconds" } }
+    }
+    for ph in w.phases { sc.stage_of.push(if sc.background { NO_STAGE } else { info.add_stage(ph, w.id)? }) }
+    info.population(w, mut sc)?
+    if w.arrivals.intervals == "poisson" {
+        if kind != "open" {
+            fail BadPlan { detail: "engine_feature: workflow ${w.id}: poisson intervals need open arrivals, not ${quoted(kind)}" }
+        }
+        sc.poisson = true
+        // Все части строят один поток и берут из него свои тики.
+        sc.seed = schedule_seed([info.seed.clone(), w.id.clone()])
+    } else if w.arrivals.intervals != "" && w.arrivals.intervals != "uniform" {
+        fail BadPlan { detail: "engine_feature: arrival intervals ${quoted(w.arrivals.intervals)} are not supported by this engine" }
+    }
+    if kind == "open" && info.engine.scenario(w.id) is .Some(p) && p.wfs.any({ x => x.inputs.any({ g => g is .Some(y) && (y.kind is .User || y.kind is .UserIteration) }) }) {
+        fail BadPlan { detail: "workflow ${w.id}: user exists only in the closed model" }
+    }
+    let sided = w.user_setup is .Some(_) || w.user_teardown is .Some(_)
+    if sided {
+        if info.plan.search is .Some(_) || info.plan.adaptive_hold is .Some(_) { fail BadPlan { detail: "plan: workflow ${w.id}: userSetup does not combine with a search or adaptive holds" } }
+        sc.care = user_care(w)
+        sc.side_timeout = w.user_options.timeout_s * SECOND_NS
+        sc.renew = w.user_options.renew_statuses.clone()
+        if w.user is .Some(u) { sc.returning = u.returning }
+    }
+    if kind == "open" {
+        sc.pool = w.user_options.pool
+        sc.pool_over = w.user_options.pool_over_s * SECOND_NS
+        sc.people = info.segment.owned_below(sc.pool)
+        return sc
+    }
+    if kind != "once" && kind != "closed" {
+        fail BadPlan { detail: "engine_feature: arrivals ${quoted(kind)} are not supported by this engine" }
+    }
+    if sc.phases.len() == 0 { fail BadPlan { detail: "plan: workflow ${w.id} has no phases" } }
+    if kind == "once" && sided {
+        // Разовый прогон с подготовкой — один человек закрытой модели с одной итерацией.
+        let one = ClosedConfig { users: 1, interval: 1, think_min: 0, think_max: 0, ramp_up: 0, end: ONCE_USER_MAX, drain: w.drain_seconds * SECOND_NS, total: 1, care: sc.care }
+        sc.people = 1
+        sc.closed = .Some(one)
+        sc.phases = [Phase { id: sc.phases[0].id.clone(), starts_after_s: 0, duration_s: ONCE_USER_MAX / SECOND_NS, start_rate_milli: 1000, rate_milli: 1000, measure: sc.phases[0].measure }]
+        sc.skip = !info.ticks.first()
+        return sc
+    }
+    if kind == "closed" {
+        sc.people = in_flight
+        sc.closed = .Some(ClosedConfig.of(w, info.ticks))
+        sc.skip = in_flight == 0
+        return sc
+    }
+    // Одна итерация в начале первой фазы: фаза в 1 с с частотой 1/с даёт ровно один тик.
+    sc.phases = [Phase { id: sc.phases[0].id.clone(), starts_after_s: sc.phases[0].starts_after_s, duration_s: 1, start_rate_milli: 1000, rate_milli: 1000, measure: sc.phases[0].measure }]
+    // Отладка редких веток: проход на каждую, не чаще `FORCED_PASS_RATE` в секунду.
+    let passes = info.engine.forced_count(w.id)
+    if passes > 1 && w.room is .None {
+        sc.in_flight = std.num.max(sc.in_flight, passes)
+        sc.limit = passes
+        sc.phases[0].duration_s = (passes + FORCED_PASS_RATE - 1) / FORCED_PASS_RATE
+        let rate = std.num.min(passes, FORCED_PASS_RATE) * 1000
+        sc.phases[0].start_rate_milli = rate
+        sc.phases[0].rate_milli = rate
+    }
+    sc.skip = !info.ticks.first()
+    sc
+}
+
+/// Население по ступеням и число итераций.
+priv fn RunInfo.population(mut info: RunInfo, w: Workflow, mut sc: RunScenario) fails { BadPlan } {
+    let a = w.arrivals.clone()
+    if a.stages.len() > 0 {
+        if a.kind != "closed" { fail BadPlan { detail: "plan: workflow ${w.id}: user stages need the closed model" } }
+        if a.stages.len() != w.phases.len() { fail BadPlan { detail: "plan: workflow ${w.id}: ${a.stages.len()} user stages and ${w.phases.len()} phases" } }
+        if a.total > 0 || a.per_user > 0 { fail BadPlan { detail: "plan: workflow ${w.id} has either user stages or iterations, not both" } }
+        for i in 0..a.stages.len() {
+            if w.phases[i].duration_s == 0 { fail BadPlan { detail: "plan: phase ${w.phases[i].id} needs a duration" } }
+            if std.num.max(a.stages[i].users, a.stages[i].start_users) > w.max_in_flight { fail BadPlan { detail: "plan: workflow ${w.id}: more users than maxInFlight" } }
+            if !sc.background { info.stages[sc.stage_of[i]].add_users(a.stages[i]) }
+        }
+    }
+    if a.total == 0 && a.per_user == 0 { return }
+    if a.total > 0 && a.per_user > 0 { fail BadPlan { detail: "plan: workflow ${w.id}: iterations is either total or perUser" } }
+    if a.max_duration_s == 0 { fail BadPlan { detail: "plan: workflow ${w.id}: iterations needs maxDurationSeconds" } }
+    if info.plan.search is .Some(_) || info.plan.adaptive_hold is .Some(_) || sc.background { fail BadPlan { detail: "plan: workflow ${w.id}: a number of iterations does not combine with a search, adaptive holds or the background role" } }
+    if a.kind == "closed" {
+        if a.total > 0 && a.total < w.max_in_flight { fail BadPlan { detail: "plan: workflow ${w.id}: ${a.total} iterations are fewer than its ${w.max_in_flight} users" } }
+        sc.budget = if a.total > 0 { info.segment.owned_below(a.total) } else { a.per_user * sc.in_flight }
+        return
+    }
+    if a.kind != "open" || a.per_user > 0 { fail BadPlan { detail: "plan: workflow ${w.id}: perUser needs the closed model" } }
+    sc.limit = a.total
+    sc.budget = info.segment.owned_below(a.total)
+}
+
+/// Ступень по id с частотой всего плана; одинаковые ступени разных сценариев складывают частоты.
+priv fn RunInfo.add_stage(mut info: RunInfo, ph: Phase, workflow: str) -> u64 fails { BadPlan } {
+    let from = ph.start_rate_milli.to_f64() / 1000.0
+    let to = ph.rate_milli.to_f64() / 1000.0
+    for i in 0..info.stages.len() {
+        if info.stages[i].id == ph.id {
+            if info.stages[i].measure != ph.measure { fail BadPlan { detail: "plan: phase ${ph.id} is measured in one workflow and not in another" } }
+            if info.stages[i].shape != ph.shape { fail BadPlan { detail: "plan: phase ${ph.id} has one shape in one workflow and another in the next" } }
+            info.stages[i].burst += ph.burst
+            info.stages[i].bursts = std.num.max(info.stages[i].bursts, ph.bursts())
+            info.stages[i].start_rps += from
+            info.stages[i].target_rps += to
+            if info.stages[i].workflow != workflow { info.stages[i].workflow = "" }
+            return i
+        }
+    }
+    info.stages.push(SummaryStage { id: ph.id.clone(), workflow: workflow.clone(), start: ph.starts_after_s * SECOND_NS, duration: ph.duration_s * SECOND_NS, start_rps: from, target_rps: to, measure: ph.measure, shape: ph.shape.clone(), burst: ph.burst, bursts: ph.bursts() })
+    info.stages.len() - 1
+}
+
+pub fn RunInfo.collector(info: RunInfo) -> Collector {
+    let load: Vec<str> = []
+    for sc in info.scenarios { if !sc.background { load.push(sc.id.clone()) } }
+    // В поиске SLO судит ступень, а не окна стоп-условия: провал ступени прогон не останавливает.
+    // Провал полки у части решает координатор над сложенными секундами.
+    let stop = if info.search is .None && !(info.coordinated && info.plan.adaptive_hold is .Some(_)) { info.slo.clone() } else { Option<StopConditions>.None }
+    let kept: Map<str, Vec<str>> = Map.new()
+    for sc in info.scenarios { if info.engine.scenario(sc.id) is .Some(p) && p.user.len() > 0 { kept.insert(sc.id.clone(), p.user[0].kept()) } }
+    let tables: Vec<DataTable> = []
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) { for u in p.rows { if tables.len() < DATA_TABLES_MAX { tables.push(DataTable { workflow: sc.id.clone(), input: u.input.clone(), rows: u.rows }) } } }
+    }
+    let skewed: Vec<DataSkew> = []
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) { for x in p.skewed { if skewed.len() < DATA_SKEW_MAX { skewed.push(DataSkew { workflow: sc.id.clone(), input: x.0.clone(), rows: x.1, top10_share: r3(x.2) }) } } }
+    }
+    let longest = REQUEST_TIMEOUT
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) { p.each_request() { r => longest = std.num.max(longest, std.num.min(r.timeout, MAX_REQUEST_TIMEOUT)) } }
+    }
+    let steps: Vec<SummaryStep> = []
+    for i in 0..info.plan.operations.len() {
+        let op = info.plan.operations[i]
+        steps.push(SummaryStep { name: op.id.clone(), method: op.method.clone(), path: op.path.clone(), checks: info.engine.ops[i].check_names.clone(), measure: info.level_of(op.id) ?? .Plain, slice: info.sets.step_sets[i] })
+    }
+    let networks: Vec<(NetShape, str)> = []
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) { p.each_request() { r => for x in r.http.network { networks.push((x.shape, x.name.clone())) } } }
+    }
+    let notes = false
+    for sc in info.scenarios { if info.engine.scenario(sc.id) is .Some(p) { p.each_request() { r => notes = notes || r.metadata.len() > 0 } } }
+    Collector.new(SummaryConfig {
+        pause_factor: info.plan.pause_factor, part: info.segment.partial(), variables: sorted_map(info.plan.variables), environment: info.plan.environment.clone(), request_rate: info.plan.request_rate, spots: info.engine.spot_names(), caps: info.plan.request_caps.map { c => c.scope.text() }, preview: info.plan.preview.clone(),
+        budget: info.scenarios.fold(0) { n, s => n + s.budget },
+        stages: info.stages.clone(), steps, networks, helpers: info.plan.helpers.map { h => h.name.clone() }, stop, slo: if info.slo is .Some(s) { s.conditions.clone() } else { [] },
+        request_timeout: longest, dns_select: info.plan.dns_select, family_named: info.plan.dns_family is .Some(_), overrides: overrides_of(info.plan.hosts), capabilities: capabilities_of(info.plan), workflows: load, kept: move kept, tables: move tables, skewed: move skewed, series_steps: series_steps_of(info.plan), watched: info.watched.clone(), arrivals: info.coordinated, detail: info.plan.detail,
+        slices: info.sets.specs.clone(), metrics: info.sets.metrics.clone(), notes,
+        count_delay: if info.search is .None && info.slo is .Some(s) { .Some(s.delay_seconds * SECOND_NS) } else { .None },
+    })
+}

@@ -1,0 +1,242 @@
+/// Строки таблицы для входа `row`: чей номер берётся, без повтора ли, сколько строк и когда они кончаются.
+namespace loadgen
+
+const ROW_BLOCK_MAX: u64 = 10000
+const ROW_COUNT_MAX: u64 = 100
+const ROW_ALL_MAX: u64 = 1000
+/// Раундов сети Фейстеля.
+const SHUFFLE_ROUNDS: u64 = 6
+
+@derive(Copy, Eq)
+pub enum RowOrder { Random, Sequential, Once, Shuffle }
+@derive(Copy, Eq)
+pub enum RowsEnd { Stop, Repeat, Skip }
+@derive(Copy, Eq)
+pub enum RowScope { Iteration, User, Step }
+
+pub struct RowPlan {
+    pub data: str,
+    pub order: RowOrder,
+    pub end: RowsEnd,
+    pub scope: RowScope,
+    /// Строк (групп) подряд одному пользователю.
+    pub block: u64,
+    /// Строк за раз; `list` — значение входа список.
+    pub count: u64,
+    pub list: bool,
+    /// Строк или групп в таблице.
+    pub rows: u64,
+    pub all: bool,
+    /// Строки, собранные по столбцу; пусто — таблица как есть.
+    pub groups: Vec<RowGroup>,
+    pub seed: u64,
+    /// Накопленные веса; пусто — строки равны.
+    pub sums: Vec<f64> = [],
+}
+
+/// Строки с одним значением столбца — номерами.
+pub struct RowGroup { key: Val, rows: Vec<u64> = [] }
+
+/// Как вход тратит таблицу: для учёта и для начала итерации.
+pub struct RowUse { pub input: str, pub rows: u64, pub count: u64, pub limit: Option<u64>, pub stop: bool, pub scope: RowScope, pub block: u64 }
+
+fn bad_rows(at_where: str, why: str) -> BadPlan { BadPlan { detail: "$at_where: $why" } }
+
+/// Есть ли у входа `row` что-то сверх старых `random` и `sequential`.
+fn row_extended(def: Val) -> bool {
+    for k in ["onExhausted", "scope", "block", "count", "all", "groupBy", "skew", "weight"] { if def.field(k) is .Some(_) { return true } }
+    let o = field_str(def, "order")
+    o == "once" || o == "shuffle"
+}
+
+fn RowPlan.of(e: Engine, at_where: str, def: Val, name: str, no_user: bool) -> RowPlan fails { BadPlan } {
+    let data = field_str(def, "data")
+    let .Some(table) = e.data.get(data) else { fail bad_rows(at_where, "no table ${quoted(data)}") }
+    let order: RowOrder = match field_str(def, "order") {
+        "random" => .Random, "sequential" => .Sequential, "once" => .Once, "shuffle" => .Shuffle
+        x => fail bad_rows(at_where, "order ${quoted(x)}")
+    }
+    let end: RowsEnd = match field_str(def, "onExhausted") {
+        "" => if order == .Once { .Stop } else { .Repeat }
+        "stop" => .Stop, "repeat" => .Repeat, "skip" => .Skip
+        x => fail bad_rows(at_where, "onExhausted ${quoted(x)}")
+    }
+    let scope: RowScope = match field_str(def, "scope") {
+        "" | "iteration" => .Iteration, "user" => .User, "step" => .Step
+        x => fail bad_rows(at_where, "scope ${quoted(x)}")
+    }
+    if e.secret_tables.any(|t| t.name == data) {
+        for k in ["count", "all", "groupBy"] { if def.field(k) is .Some(_) { fail bad_rows(at_where, "$k does not go with the secret table ${quoted(data)}") } }
+    }
+    let block = row_num(at_where, def, "block", ROW_BLOCK_MAX)?
+    let count = row_num(at_where, def, "count", ROW_COUNT_MAX)?
+    let all = def.field("all") is .Some(.Bool { value: true })
+    let by = field_str(def, "groupBy")
+    let groups: Vec<RowGroup> = if by == "" { [] } else { grouped_rows(table, by)? }
+    let rows = if by == "" { table.len() } else { groups.len() }
+    if rows == 0 { fail bad_rows(at_where, "table ${quoted(data)} is empty") }
+    if all && rows > ROW_ALL_MAX { fail bad_rows(at_where, "all takes at most $ROW_ALL_MAX rows, not $rows") }
+    if (count ?? 1) > rows { fail bad_rows(at_where, "count ${count ?? 1} is more than $rows rows") }
+    if block is .Some(_) && scope != .User { fail bad_rows(at_where, "block needs scope user") }
+    if scope == .User && no_user { fail bad_rows(at_where, "scope user exists only in the closed model") }
+    if scope == .Step && end != .Repeat { fail bad_rows(at_where, "scope step cannot run out of rows") }
+    let skew = Skew.of(at_where, def)?
+    let sums: Vec<f64> = if skew is .Some(s) {
+        if order != .Random || all { fail bad_rows(at_where, "skew and weight need order random") }
+        if by != "" && s is .Weight { .. } { fail bad_rows(at_where, "weight does not go with groupBy") }
+        let sums = s.sums(if s is .Weight { field } { table.weights(field) } else { Vec.filled(rows, 1.0) }) catch { BadWeight { row } => fail bad_rows(at_where, if row == 0 { "every weight of ${quoted(data)} is 0" } else { "row $row of ${quoted(data)}: the weight must be a number, 0 or more" }) }
+        let alive: u64 = 0
+        for i in 0..sums.len() { if weight_at(sums, i) > 0.0 { alive += 1 } }
+        if (count ?? 1) > alive { fail bad_rows(at_where, "count ${count ?? 1} is more than $alive rows with a weight") }
+        sums
+    } else { [] }
+    RowPlan {
+        sums: move sums, data: data.clone(), order, end, scope, block: block ?? 1, count: count ?? 1, list: all || count is .Some(_), rows, all, groups: move groups,
+        seed: schedule_seed([e.seed.clone(), "rows", name.clone()]),
+    }
+}
+
+fn row_num(at_where: str, def: Val, key: str, most: u64) -> Option<u64> fails { BadPlan } {
+    let .Some(v) = def.field(key) else { return .None }
+    if v.as_num() is .Some(n) && n >= 1.0 && n <= most.to_f64() && std.f64.floor(n) == n { return .Some(n.to_u64()) }
+    fail bad_rows(at_where, "$key must be 1 to $most")
+}
+
+/// `{key, rows}` в порядке первого появления значения.
+fn grouped_rows(table: RowTable, by: str) -> Vec<RowGroup> fails { BadPlan } {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<RowGroup> = []
+    // Проверка плана без файла: групп столько, сколько строк.
+    if !table.loaded() { return [RowGroup { key: Val.Null, rows: [n] } for n in 0..std.num.min(table.len(), ROW_COUNT_MAX)] }
+    for n in 0..table.len() {
+        let row = table.row(n) catch { x => fail BadPlan { detail: x.code } }
+        let key = if row.field(by) is .Some(v) { v.to_owned() } else { Val.Null }
+        let i = at.ensure(key.json(), out.len())
+        if i == out.len() { out.push(RowGroup { key: move key }) }
+        out[i].rows.push(n)
+    }
+    out
+}
+
+fn RowGroup.value(g: RowGroup, table: RowTable) -> Val fails { Fault } {
+    let one = Obj.new()
+    one.set("key", g.key.clone())
+    one.set("rows", Val.List { items: [table.row(i)? for i in g.rows] })
+    Val.object(move one)
+}
+
+/// Сколько номеров хватает таблицы; `None` — она не кончается.
+fn RowPlan.limit(r: RowPlan) -> Option<u64> {
+    if r.all || r.order == .Random || r.end == .Repeat { return .None }
+    .Some(if r.scope == .User { r.block } else { r.rows / r.count })
+}
+
+/// Учитывать можно только то, что берётся по порядку и на всю итерацию.
+fn RowPlan.usage(r: RowPlan, input: str) -> Option<RowUse> {
+    if r.all || r.order == .Random || r.scope == .Step { return .None }
+    .Some(RowUse { input: input.clone(), rows: r.rows, count: r.count, limit: r.limit(), stop: r.end == .Stop, scope: r.scope, block: r.block })
+}
+
+/// Номер выборки: итерация, место пользователя или заход в шаг.
+fn RowPlan.turn(r: RowPlan, iteration: u64, user: (u64, u64), visit: u64) -> u64 {
+    match r.scope { .Iteration => iteration, .User => user.0 * r.block + user.1 % r.block, .Step => iteration + visit }
+}
+
+/// Номера строк выборки `turn`; внутри одной они разные.
+fn RowPlan.picks(r: RowPlan, turn: u64, mut rng: Pcg) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(r.count)
+    for i in 0..r.count {
+        match r.order {
+            .Sequential | .Once => out.push((turn * r.count + i) % r.rows)
+            // Круг — только целые выборки: остаток строк у каждого круга свой.
+            .Shuffle => {
+                let whole = r.rows - r.rows % r.count
+                let at = turn * r.count + i
+                out.push(shuffled(r.rows, r.seed, at / whole, at % whole))
+            }
+            .Random => {
+                if r.sums.len() > 0 {
+                    let x: u64 = 0
+                    let k = i
+                    loop {
+                        let at = if r.scope == .User { (shuffle_mix(r.seed ^ shuffle_mix(turn), k) >> 11).to_f64() / 9007199254740992.0 } else { rng.float64() }
+                        x = skewed_index(r.sums, at)
+                        k += r.count
+                        if !out.contains(x) || k > r.count * SPREAD_TRIES { break }
+                    }
+                    // Тяжёлые кончились: ближайшая свободная с весом.
+                    while out.contains(x) || weight_at(r.sums, x) <= 0.0 { x = (x + 1) % r.rows }
+                    out.push(x)
+                    continue
+                }
+                let x = if r.scope == .User { shuffle_mix(r.seed ^ shuffle_mix(turn), i) % r.rows } else { std.f64.floor(rng.float64() * r.rows.to_f64()).to_u64() }
+                while out.contains(x) { x = (x + 1) % r.rows }
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn shuffle_mix(x: u64, k: u64 = 0) -> u64 {
+    let z = x + (k + 1) * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Место `x` в перестановке `0..n` круга `round`: сеть Фейстеля, лишние значения обходятся. Таблица номеров не нужна.
+fn shuffled(n: u64, seed: u64, round: u64, x: u64) -> u64 {
+    if n < 2 { return 0 }
+    let half: u64 = 1
+    while (1 << (2 * half)) < n { half += 1 }
+    let mask: u64 = (1 << half) - 1
+    let key = shuffle_mix(seed ^ shuffle_mix(round))
+    let at = x
+    loop {
+        let (l, r) = (at >> half, at & mask)
+        for k in 0..SHUFFLE_ROUNDS {
+            let next = l ^ (shuffle_mix(key ^ r, k) & mask)
+            l = r
+            r = next
+        }
+        at = (l << half) | r
+        if at < n { return at }
+    }
+}
+
+fn Flow.take_rows(mut f: Flow, e: Engine, r: RowPlan) -> Val fails { Fault } {
+    f.row_taken = .None
+    let .Some(table) = e.data.get(r.data) else { fail plain_fault("input_unavailable") }
+    if r.all && r.groups.len() > 0 { return Val.List { items: [g.value(table)? for g in r.groups] } }
+    if r.all { return Val.List { items: [table.row(i)? for i in 0..table.len()] } }
+    let turn = r.turn(if !f.once() { f.start.iteration_in_instance } else { 0 }, f.start.user ?? (0, 0), f.row_visits.saturating_sub(1))
+    let picks = r.picks(turn, mut f.rng)
+    f.row_taken = if picks.len() > 0 { .Some(picks[0]) } else { .None }
+    let items = [if r.groups.len() > 0 { r.groups[i].value(table)? } else { table.row(i)? } for i in picks]
+    if r.list { Val.List { items } } else { items.try_pop() ?? Val.Undefined }
+}
+
+/// Входы, которые меняются с каждым шагом: сами и составленные из них.
+fn step_inputs(inputs: Vec<Option<InputGen>>) -> Vec<u64> {
+    let first = [g is .Some(x) && ((x.kind is .Rows { plan } && plan.scope == .Step) || (x.kind is .Counter { plan: c } && c.scope == .Iteration)) for g in inputs]
+    let grown = grow_inputs(inputs, first, false)
+    let out: Vec<u64> = []
+    for i in 0..grown.len() { if grown[i] { out.push(i) } }
+    out
+}
+
+/// Новый заход в шаг: строки `scope: step` берутся заново.
+pub fn Flow.fresh_rows(mut f: Flow, p: Program, frame: u64) {
+    let slots = p.wfs[f.frames[frame].wf].step_inputs
+    if slots.len() == 0 { return }
+    f.row_visits += 1
+    // Кадр прохода цикла видит и значения снаружи: стираются все.
+    let at = f.frames[frame].scope
+    loop {
+        for s in slots { f.frames[at].ins[s] = Val.Undefined }
+        let .Some(up) = f.frames[at].parent else { return }
+        at = f.frames[up].scope
+    }
+}

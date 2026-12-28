@@ -1,0 +1,98 @@
+/// Пределы контейнера: ядра и память его группы cgroup и урезание по квоте. Разбор — от текста файлов.
+namespace loadgen
+
+@derive(std.Eq, std.Show)
+pub struct MachineLimits {
+    /// Меньшее из маски ядер и квоты, дробное.
+    pub cpus: f64,
+    /// МБ (МиБ, как у RSS); 0 — предела нет.
+    pub memory_mb: f64 = 0.0,
+    /// `cgroup2`, `cgroup1` или `machine` — группа ничего не ограничивает.
+    pub source: str = "machine",
+    /// Файл счётчика урезания той группы, чья квота строже; пусто — квоты нет.
+    pub cpu_stat: str = "",
+}
+
+/// Больше этого предел памяти v1 означает «без предела»: ядро пишет почти 2^63.
+const MEMORY_UNLIMITED: f64 = 1.1529215046068469e18
+const BYTES_PER_MB: f64 = 1048576.0
+
+/// Пределы процесса на машине с маской в `mask` ядер; `read` отдаёт текст файла, пустой — файла нет.
+pub fn MachineLimits.find(mask: f64, read: |str| -> str) -> MachineLimits {
+    let out = MachineLimits { cpus: mask }
+    let groups = read("/proc/self/cgroup")
+    for line in read("/proc/self/mountinfo").split("\n") {
+        let halves = line.split(" - ")
+        if halves.len() != 2 { continue }
+        let left = halves[0].split(" ")
+        let right = halves[1].split(" ")
+        if left.len() < 5 || right.len() < 3 { continue }
+        let v2 = right[0] == "cgroup2"
+        if !v2 && right[0] != "cgroup" { continue }
+        let options = right[2].split(",")
+        let cpu = v2 || options.any { o => o == "cpu" }
+        let memory = v2 || options.any { o => o == "memory" }
+        if !cpu && !memory { continue }
+        let top = left[4].clone()
+        let dir = "$top${group_under(groups, if v2 { "" } else if cpu { "cpu" } else { "memory" }, left[3])}"
+        // Предок может быть строже: от своей группы до корня.
+        loop {
+            if cpu { out.take_cpu(dir, v2, read) }
+            if memory { out.take_memory(dir, v2, read) }
+            if dir.len() <= top.len() { break }
+            dir = std.path.parent(dir) ?? break
+        }
+    }
+    out
+}
+
+/// Путь группы контроллера относительно точки монтирования, которая показывает `root`.
+priv fn group_under(groups: str, controller: str, root: str) -> str {
+    for line in groups.split("\n") {
+        let parts = line.split(":")
+        if parts.len() < 3 || !parts[1].split(",").any({ c => c == controller }) { continue }
+        let path = parts[2].clone()
+        if root != "/" { path = if path.starts_with(root) { path[root.len()..].clone() } else { "" } }
+        // Группа вне видимого дерева: остаётся корень.
+        return if path == "/" || path.contains("..") { "" } else { path }
+    }
+    ""
+}
+
+priv fn MachineLimits.take_cpu(mut m: MachineLimits, dir: str, v2: bool, read: |str| -> str) {
+    let text = if v2 { read("$dir/cpu.max") } else { "${read("$dir/cpu.cfs_quota_us").trim()} ${read("$dir/cpu.cfs_period_us")}" }
+    let texts = text.trim().split(" ")
+    if texts.len() < 2 { return }
+    let quota = std.num.parse_u64(texts[0]) ?? return
+    let period = std.num.parse_u64(texts[1]) ?? return
+    if quota == 0 || period == 0 { return }
+    let cpus = quota.to_f64() / period.to_f64()
+    // Квота шире маски ничего не ограничивает.
+    if cpus >= m.cpus { return }
+    m.cpus = cpus
+    m.source = if v2 { "cgroup2" } else { "cgroup1" }
+    m.cpu_stat = "$dir/cpu.stat"
+}
+
+priv fn MachineLimits.take_memory(mut m: MachineLimits, dir: str, v2: bool, read: |str| -> str) {
+    let bytes = (std.num.parse_u64(read(if v2 { "$dir/memory.max" } else { "$dir/memory.limit_in_bytes" }).trim()) ?? return).to_f64()
+    if bytes == 0.0 || bytes >= MEMORY_UNLIMITED { return }
+    let mb = r3(bytes / BYTES_PER_MB)
+    if m.memory_mb > 0.0 && mb >= m.memory_mb { return }
+    m.memory_mb = mb
+    m.source = if v2 { "cgroup2" } else { "cgroup1" }
+}
+
+/// Сколько всего группу держали по квоте, мс, из текста `cpu.stat` (v2 — мкс, v1 — нс).
+pub fn throttled_ms(stat: str) -> f64 {
+    for line in stat.split("\n") {
+        let f = line.trim().split(" ")
+        if f.len() != 2 { continue }
+        if f[0] == "throttled_usec" { return (std.num.parse_u64(f[1]) ?? 0).to_f64() / 1000.0 }
+        if f[0] == "throttled_time" { return (std.num.parse_u64(f[1]) ?? 0).to_f64() / 1000000.0 }
+    }
+    0.0
+}
+
+/// Потоков нагрузки: целые ядра, но не меньше одного.
+pub fn MachineLimits.threads(m: MachineLimits) -> u64 { std.num.max(m.cpus.to_u64(), 1) }

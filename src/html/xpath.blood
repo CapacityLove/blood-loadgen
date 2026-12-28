@@ -1,0 +1,608 @@
+/// Подмножество XPath 1.0 над [[HtmlPage]] — HTML или XML. Прежний вид с одним атрибутом читает [[XPath]].
+namespace loadgen
+
+const XPATH_QUERY_CHARS: u64 = 1024
+const XPATH_NESTING: u64 = 16
+/// Узлов и сравнений на одно вычисление.
+const XPATH_WORK: u64 = 20_000_000
+/// Узел-документ: родитель корневого элемента.
+const DOCUMENT: u32 = 0xffff_fffe
+
+@derive(Copy, Eq)
+enum XpAxis { Child, Descendants, Parent, Own, Attribute, Following }
+
+enum XpTest { Any, Text, Node, Name { space: Option<str>, name: str } }
+
+struct XpStep { axis: XpAxis, look: XpTest, filters: Vec<XpExpr> }
+
+@derive(Copy, Eq)
+enum XpFunc { Last, Position, Count, Contains, StartsWith, NormalizeSpace, StringLength, Concat, Name, LocalName, Not }
+
+enum XpExpr {
+    Number { value: f64 }
+    Text { value: str }
+    Path { absolute: bool, steps: Vec<XpStep> }
+    Union { items: Vec<XpExpr> }
+    /// `and or = != < <= > >=`; операндов два.
+    Op { op: str, items: Vec<XpExpr> }
+    Call { func: XpFunc, args: Vec<XpExpr> }
+}
+
+/// Какой разбор тела: заданный или по типу ответа.
+@derive(Copy, Eq, std.Show)
+pub enum MarkupKind { Auto, Html, Xml }
+
+/// Селектор `{type: xpath, selector, namespaces?, take?, parse?}`.
+pub struct XPathPick { query: XpExpr, take: HtmlTake, pub parse: MarkupKind }
+
+priv struct XpReader { s: str, at: u64 = 0, depth: u64 = 0, spaces: Vec<(str, str)> }
+
+/// Есть ли у селектора поля, которых не было у прежнего вида.
+pub fn xpath_extended(v: Val) -> bool { v.field("take") is .Some(_) || v.field("namespaces") is .Some(_) || v.field("parse") is .Some(_) }
+
+pub fn XPathPick.of(v: Val, at_where: str) -> XPathPick fails { BadPlan } {
+    let text = field_str(v, "selector")
+    let spaces: Vec<(str, str)> = [("xml", "http://www.w3.org/XML/1998/namespace")]
+    if v.field("namespaces") is .Some(.Obj { value }) { for i in 0..value.len() { spaces.push((value.keys[i].clone(), (value.vals[i].as_str() ?? "").to_owned())) } }
+    let kind: MarkupKind = match field_str(v, "parse") { "" => .Auto, "html" => .Html, "xml" => .Xml, _ => fail BadPlan { detail: "$at_where: parse is html or xml" } }
+    // Пространства имён есть только у XML.
+    let parse: MarkupKind = if kind == .Auto && spaces.len() > 1 { .Xml } else { kind }
+    let query = XpExpr.parse(text, spaces) catch { BadSelector { at, why } => fail BadPlan { detail: "$at_where: XPath selector ${quoted(text)}, character $at: $why" } }
+    let take = HtmlTake.of(v, "xml") ?? fail BadPlan { detail: "$at_where: take is text, xml or attribute:<name>" }
+    if take is .Value { fail BadPlan { detail: "$at_where: take is text, xml or attribute:<name>" } }
+    XPathPick { query, take, parse }
+}
+
+pub fn XpExpr.parse(s: str, spaces: Vec<(str, str)>) -> XpExpr fails { BadSelector } {
+    if char_count(s) > XPATH_QUERY_CHARS { fail BadSelector { at: XPATH_QUERY_CHARS, why: "an XPath selector takes at most $XPATH_QUERY_CHARS characters" } }
+    let r = XpReader { s: s.clone(), spaces: spaces.clone() }
+    let out = r.any_of()?
+    if r.at < r.s.len() { fail r.bad("unexpected character") }
+    out
+}
+
+priv fn XpReader.bad(r: XpReader, why: str) -> BadSelector { BadSelector { at: char_count(r.s[0..r.at]) + 1, why: why.clone() } }
+
+priv fn XpReader.gap(mut r: XpReader) { while r.at < r.s.len() && xml_space(r.s.byte(r.at)) { r.at += 1 } }
+
+/// Берёт знак, если он следующий; пробелы перед ним и за ним не важны.
+priv fn XpReader.takes(mut r: XpReader, what: str) -> bool {
+    r.gap()
+    if !r.s.matches_at(r.at, what) { return false }
+    r.at += what.len()
+    r.gap()
+    true
+}
+
+priv fn XpReader.takes_word(mut r: XpReader, word: str) -> bool {
+    r.gap()
+    let end = r.at + word.len()
+    if !r.s.matches_at(r.at, word) || (end < r.s.len() && xp_name_byte(r.s.byte(end))) { return false }
+    r.at = end
+    r.gap()
+    true
+}
+
+priv fn xp_name_byte(c: u8) -> bool { is_name_byte(c) || c == '.' || c >= 0x80 }
+
+priv fn XpReader.any_of(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    r.depth += 1
+    if r.depth > XPATH_NESTING { fail r.bad("the expression is nested too deep") }
+    let out = r.all_of()?
+    while r.takes_word("or") { out = .Op { op: "or", items: [out, r.all_of()?] } }
+    r.depth -= 1
+    out
+}
+
+priv fn XpReader.all_of(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    let out = r.equality()?
+    while r.takes_word("and") { out = .Op { op: "and", items: [out, r.equality()?] } }
+    out
+}
+
+priv fn XpReader.equality(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    let out = r.relation()?
+    while true {
+        let op = if r.takes("!=") { "!=" } else if r.takes("=") { "=" } else { break }
+        out = .Op { op, items: [out, r.relation()?] }
+    }
+    out
+}
+
+priv fn XpReader.relation(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    let out = r.union()?
+    while true {
+        let op = if r.takes("<=") { "<=" } else if r.takes(">=") { ">=" } else if r.takes("<") { "<" } else if r.takes(">") { ">" } else { break }
+        out = .Op { op, items: [out, r.union()?] }
+    }
+    out
+}
+
+priv fn XpReader.union(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    let from = r.at
+    let first = r.operand()?
+    if !r.takes("|") { return first }
+    let items: Vec<XpExpr> = [first]
+    while true {
+        items.push(r.operand()?)
+        if !r.takes("|") { break }
+    }
+    if items.any(|x| !(x is .Path { .. } | .Union { .. })) { r.at = from; fail r.bad("| joins paths") }
+    .Union { items }
+}
+
+priv fn XpReader.operand(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    r.gap()
+    if r.at >= r.s.len() { fail r.bad("the expression is not finished") }
+    let c = r.s.byte(r.at)
+    if c == '\'' || c == '"' {
+        let end = find_at(r.s, if c == '"' { "\"" } else { "'" }, r.at + 1) ?? fail r.bad("the quote is not closed")
+        let value = r.s[r.at + 1..end].clone()
+        r.at = end + 1
+        return .Text { value }
+    }
+    if std.text.is_ascii_digit(c) || (c == '.' && r.at + 1 < r.s.len() && std.text.is_ascii_digit(r.s.byte(r.at + 1))) {
+        let from = r.at
+        while r.at < r.s.len() && (std.text.is_ascii_digit(r.s.byte(r.at)) || r.s.byte(r.at) == '.') { r.at += 1 }
+        let value = std.num.parse_f64(r.s[from..r.at].clone()) ?? { r.at = from; fail r.bad("not a number") }
+        return .Number { value }
+    }
+    if r.takes("(") {
+        let out = r.any_of()?
+        if !r.takes(")") { fail r.bad(") is expected") }
+        r.gap()
+        if r.s.matches_at(r.at, "[") || r.s.matches_at(r.at, "/") { fail r.bad("a filter or a step after ( ) is not supported: use match") }
+        return out
+    }
+    let from = r.at
+    if xp_name_byte(c) && c != '.' && c != '-' {
+        let end = r.at
+        while end < r.s.len() && xp_name_byte(r.s.byte(end)) { end += 1 }
+        let name = r.s[r.at..end].clone()
+        let next = end
+        while next < r.s.len() && xml_space(r.s.byte(next)) { next += 1 }
+        if r.s.matches_at(next, "(") && name != "text" && name != "node" {
+            let known = xp_function(name) ?? fail r.bad("the function $name( ) is not supported")
+            r.at = next + 1
+            r.gap()
+            let args: Vec<XpExpr> = []
+            if !r.takes(")") {
+                while true {
+                    args.push(r.any_of()?)
+                    if r.takes(")") { break }
+                    if !r.takes(",") { fail r.bad(", or ) is expected") }
+                }
+            }
+            if args.len() < known.1 || args.len() > known.2 { r.at = from; fail r.bad("$name( ) takes another number of arguments") }
+            if (known.0 == .Count || known.0 == .Name || known.0 == .LocalName) && args.any(|x| !(x is .Path { .. } | .Union { .. })) { r.at = from; fail r.bad("$name( ) takes a path") }
+            return .Call { func: known.0, args }
+        }
+    }
+    r.path()?
+}
+
+/// Функция, наименьшее и наибольшее число аргументов.
+priv fn xp_function(name: str) -> Option<(XpFunc, u64, u64)> {
+    match name {
+        "last" => .Some((.Last, 0, 0))
+        "position" => .Some((.Position, 0, 0))
+        "count" => .Some((.Count, 1, 1))
+        "contains" => .Some((.Contains, 2, 2))
+        "starts-with" => .Some((.StartsWith, 2, 2))
+        "normalize-space" => .Some((.NormalizeSpace, 0, 1))
+        "string-length" => .Some((.StringLength, 0, 1))
+        "concat" => .Some((.Concat, 2, 64))
+        "name" => .Some((.Name, 0, 1))
+        "local-name" => .Some((.LocalName, 0, 1))
+        "not" => .Some((.Not, 1, 1))
+        _ => .None
+    }
+}
+
+priv fn XpReader.path(mut r: XpReader) -> XpExpr fails { BadSelector } {
+    let steps: Vec<XpStep> = []
+    let absolute = r.s.matches_at(r.at, "/")
+    if r.takes("//") { steps.push(XpStep { axis: .Descendants, look: .Node, filters: [] }) } else if r.takes("/") {
+        // Один `/` — сам документ.
+        if r.at >= r.s.len() || !r.step_starts() { return .Path { absolute, steps } }
+    }
+    while true {
+        steps.push(r.step()?)
+        if r.takes("//") { steps.push(XpStep { axis: .Descendants, look: .Node, filters: [] }) } else if !r.takes("/") { break }
+    }
+    .Path { absolute, steps }
+}
+
+priv fn XpReader.step_starts(r: XpReader) -> bool { let c = r.s.byte(r.at); xp_name_byte(c) && !std.text.is_ascii_digit(c) && c != '-' || c == '*' || c == '@' }
+
+priv fn XpReader.step(mut r: XpReader) -> XpStep fails { BadSelector } {
+    r.gap()
+    if r.takes("..") { return XpStep { axis: .Parent, look: .Node, filters: r.filters()? } }
+    if r.at >= r.s.len() { fail r.bad("the path is not finished") }
+    if !r.step_starts() { fail r.bad("a name, *, @, . or .. is expected") }
+    if r.takes(".") { return XpStep { axis: .Own, look: .Node, filters: r.filters()? } }
+    let axis: XpAxis = .Child
+    if r.takes("@") { axis = .Attribute } else {
+        let end = r.at
+        while end < r.s.len() && xp_name_byte(r.s.byte(end)) { end += 1 }
+        let next = end
+        while next < r.s.len() && xml_space(r.s.byte(next)) { next += 1 }
+        if r.s.matches_at(next, "::") {
+            axis = match r.s[r.at..end].clone() {
+                "child" => .Child, "descendant-or-self" => .Descendants, "parent" => .Parent, "self" => .Own, "attribute" => .Attribute, "following-sibling" => .Following
+                _ => fail r.bad("the axis is not supported: child, descendant-or-self, parent, self, attribute and following-sibling are")
+            }
+            r.at = next + 2
+            r.gap()
+        }
+    }
+    let look: XpTest = .Any
+    if !r.takes("*") {
+        let from = r.at
+        let name = r.word()?
+        if r.s.matches_at(r.at, ":") && !r.s.matches_at(r.at, "::") {
+            r.at += 1
+            let uri: Option<str> = .None
+            for x in r.spaces { if x.0 == name { uri = .Some(x.1.clone()) } }
+            if uri is .None { r.at = from; fail r.bad("the prefix $name is not in namespaces") }
+            look = .Name { space: uri, name: if r.s.matches_at(r.at, "*") { r.at += 1; "*" } else { r.word()? } }
+        } else if r.takes("(") {
+            if (name != "text" && name != "node") || !r.takes(")") { r.at = from; fail r.bad("text( ) or node( ) is expected") }
+            look = if name == "text" { .Text } else { .Node }
+        } else { look = .Name { space: .None, name } }
+    }
+    XpStep { axis, look, filters: r.filters()? }
+}
+
+priv fn XpReader.word(mut r: XpReader) -> str fails { BadSelector } {
+    let from = r.at
+    while r.at < r.s.len() && xp_name_byte(r.s.byte(r.at)) { r.at += 1 }
+    if r.at == from || std.text.is_ascii_digit(r.s.byte(from)) || r.s.byte(from) == '-' || r.s.byte(from) == '.' { r.at = from; fail r.bad("a name is expected") }
+    r.s[from..r.at].clone()
+}
+
+priv fn XpReader.filters(mut r: XpReader) -> Vec<XpExpr> fails { BadSelector } {
+    let out: Vec<XpExpr> = []
+    while r.takes("[") {
+        out.push(r.any_of()?)
+        if !r.takes("]") { fail r.bad("] is expected") }
+    }
+    out
+}
+
+// --- вычисление ---
+
+/// Узел и номер атрибута; `attr` — `NO_NODE` у самого узла.
+@derive(Copy, Eq)
+priv struct XpNode { node: u32, attr: u32 = NO_NODE }
+
+priv enum XpValue { Nodes { list: Vec<XpNode> }, Number { value: f64 }, Text { value: str }, Truth { value: bool } }
+
+/// Место вычисления: узел, его номер в отборе и размер отбора.
+@derive(Copy)
+priv struct XpSpot { at: XpNode, position: u64 = 1, size: u64 = 1 }
+
+priv struct XpRun { order: Vec<u32>, left: u64 = XPATH_WORK }
+
+priv fn XpRun.spend(mut w: XpRun, n: u64) fails { Fault } {
+    if n > w.left { fail plain_fault("extract_limit") }
+    w.left -= n
+}
+
+/// Найденные значения по порядку документа.
+pub fn XPathPick.values(x: XPathPick, page: HtmlPage) -> Vec<Val> fails { Fault } {
+    let w = XpRun { order: page.document_order() }
+    match move page.xp_value(mut w, x.query, XpSpot { at: XpNode { node: DOCUMENT } })? {
+        .Number { value } => [if value == value && value - value == 0.0 { Val.num(value) } else { Val.str(xp_number_text(value)) }]
+        .Text { value } => [Val.str(value)]
+        .Truth { value } => [Val.boolean(value)]
+        .Nodes { list } => {
+            let out: Vec<Val> = []
+            for n in list { if page.xp_taken(n, x.take) is .Some(v) { out.push(Val.str(v)) } }
+            out
+        }
+    }
+}
+
+priv fn HtmlPage.xp_taken(p: HtmlPage, n: XpNode, take: HtmlTake) -> Option<str> {
+    if n.attr != NO_NODE { return if take is .Attribute { .. } { .None } else { .Some(p.attribute_value(n.attr.to_u64())) } }
+    let id = if n.node == DOCUMENT { 0 } else { n.node }
+    let node = p.nodes[id.to_u64()]
+    if node.kind != NODE_ELEMENT { return if take is .Attribute { .. } { .None } else { .Some(p.node_text(node)) } }
+    match take {
+        .Html => .Some(p.outer(id))
+        .Attribute { name } => p.attribute(id, name)
+        _ => .Some(single_spaced(p.text_of(id)))
+    }
+}
+
+/// Элемент вместе со своими тегами: у XML — как написан.
+pub fn HtmlPage.outer(p: HtmlPage, id: u32) -> str {
+    let node = p.nodes[id.to_u64()]
+    if p.xml { return p.text[node.from.to_u64() - 1..node.close.to_u64()].clone() }
+    let out = "<${p.name(node)}"
+    for a in p.attribute_list(id) { out.push(" ${a.0}=\"${a.1.replace("&", "&amp;").replace("\u{a0}", "&nbsp;").replace("\"", "&quot;")}\"") }
+    out.push(">")
+    if node.tag.void() { return out }
+    out.push(p.inner(id))
+    out.push("</${p.name(node)}>")
+    out
+}
+
+/// Номер каждого узла по порядку документа.
+priv fn HtmlPage.document_order(p: HtmlPage) -> Vec<u32> {
+    let out: Vec<u32> = [0u32 for _i in 0..p.nodes.len()]
+    let at: u32 = 0
+    let n: u32 = 0
+    while at != NO_NODE {
+        n += 1
+        out[at.to_u64()] = n
+        let node = p.nodes[at.to_u64()]
+        at = if node.first != NO_NODE { node.first } else { p.after(at, 0) }
+    }
+    out
+}
+
+priv fn HtmlPage.xp_value(p: HtmlPage, mut w: XpRun, x: XpExpr, here: XpSpot) -> XpValue fails { Fault } {
+    match x {
+        .Number { value } => .Number { value }
+        .Text { value } => .Text { value: value.clone() }
+        .Path { absolute, steps } => {
+            let list: Vec<XpNode> = [if absolute { XpNode { node: DOCUMENT } } else { here.at }]
+            for s in steps {
+                if list.len() == 0 { break }
+                list = p.xp_step(mut w, s, list)?
+            }
+            .Nodes { list }
+        }
+        .Union { items } => {
+            let all: Vec<XpNode> = []
+            for i in items { if move p.xp_value(mut w, i, here)? is .Nodes { list } { for n in list { all.push(n) } } }
+            .Nodes { list: w.sorted(all) }
+        }
+        .Op { op, items } => {
+            let left = p.xp_value(mut w, items[0], here)?
+            if op == "and" { return .Truth { value: xp_true(left) && xp_true(p.xp_value(mut w, items[1], here)?) } }
+            if op == "or" { return .Truth { value: xp_true(left) || xp_true(p.xp_value(mut w, items[1], here)?) } }
+            let right = p.xp_value(mut w, items[1], here)?
+            .Truth { value: p.xp_compare(mut w, op, left, right)? }
+        }
+        .Call { func, args } => p.xp_call(mut w, func, args, here)?
+    }
+}
+
+priv fn XpRun.sorted(w: XpRun, list: Vec<XpNode>) -> Vec<XpNode> {
+    let keyed: Vec<(u64, XpNode)> = []
+    for n in list {
+        let at: u64 = if n.node == DOCUMENT { 0 } else { w.order[n.node.to_u64()].to_u64() }
+        keyed.push((at * 4294967296 + (if n.attr == NO_NODE { 0 } else { n.attr.to_u64() + 1 }), n))
+    }
+    keyed.sort_by { (a: (u64, XpNode), b: (u64, XpNode)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<XpNode> = []
+    for i in 0..keyed.len() { if i == 0 || keyed[i].0 != keyed[i - 1].0 { out.push(keyed[i].1) } }
+    out
+}
+
+priv fn HtmlPage.xp_step(p: HtmlPage, mut w: XpRun, s: XpStep, from: Vec<XpNode>) -> Vec<XpNode> fails { Fault } {
+    let out: Vec<XpNode> = []
+    // Узлы внутри уже пройденного поддерева второй раз не обходятся.
+    let done: u32 = 0
+    for c in from {
+        if s.axis == .Descendants && s.filters.len() == 0 && c.attr == NO_NODE && c.node != DOCUMENT {
+            if w.order[c.node.to_u64()] <= done { continue }
+        }
+        let found: Vec<XpNode> = []
+        p.xp_axis(mut w, s, c, mut found, mut done)?
+        for f in s.filters {
+            let kept: Vec<XpNode> = []
+            for i in 0..found.len() {
+                let v = p.xp_value(mut w, f, XpSpot { at: found[i], position: i + 1, size: found.len() })?
+                if if v is .Number { value } { value == (i + 1).to_f64() } else { xp_true(v) } { kept.push(found[i]) }
+            }
+            found = move kept
+        }
+        for n in found { out.push(n) }
+    }
+    if from.len() > 1 { w.sorted(out) } else { out }
+}
+
+priv fn HtmlPage.xp_axis(p: HtmlPage, mut w: XpRun, s: XpStep, c: XpNode, mut out: Vec<XpNode>, mut done: u32) fails { Fault } {
+    w.spend(1)?
+    if s.axis == .Own { if p.xp_fits(s.look, c, false) { out.push(c) }; return }
+    if s.axis == .Parent {
+        let up = if c.attr != NO_NODE { c.node } else if c.node == DOCUMENT { return } else { p.nodes[c.node.to_u64()].parent }
+        let one = XpNode { node: if up == NO_NODE { DOCUMENT } else { up } }
+        if p.xp_fits(s.look, one, false) { out.push(one) }
+        return
+    }
+    if c.attr != NO_NODE {
+        if s.axis == .Descendants && p.xp_fits(s.look, c, false) { out.push(c) }
+        return
+    }
+    if s.axis == .Attribute {
+        if c.node == DOCUMENT { return }
+        let node = p.nodes[c.node.to_u64()]
+        w.spend(node.attr_count.to_u64())?
+        for i in node.attrs..node.attrs + node.attr_count {
+            let one = XpNode { node: c.node, attr: i }
+            if p.xp_fits(s.look, one, true) { out.push(one) }
+        }
+        return
+    }
+    if s.axis == .Descendants {
+        let root: u32 = if c.node == DOCUMENT { 0 } else { c.node }
+        if c.node == DOCUMENT && p.xp_fits(s.look, c, false) { out.push(c) }
+        let at = root
+        while at != NO_NODE {
+            w.spend(1)?
+            if p.xp_fits(s.look, XpNode { node: at }, false) { out.push(XpNode { node: at }) }
+            done = w.order[at.to_u64()]
+            at = if p.nodes[at.to_u64()].first != NO_NODE { p.nodes[at.to_u64()].first } else { p.after(at, root) }
+        }
+        return
+    }
+    let at = if s.axis == .Following { if c.node == DOCUMENT { NO_NODE } else { p.nodes[c.node.to_u64()].next } } else if c.node == DOCUMENT { 0 } else { p.nodes[c.node.to_u64()].first }
+    while at != NO_NODE {
+        w.spend(1)?
+        if p.xp_fits(s.look, XpNode { node: at }, false) { out.push(XpNode { node: at }) }
+        at = p.nodes[at.to_u64()].next
+    }
+}
+
+/// `attribute` — ось атрибутов: на остальных имя и `*` подходят только элементам.
+priv fn HtmlPage.xp_fits(p: HtmlPage, t: XpTest, n: XpNode, attribute: bool) -> bool {
+    let own = n.attr != NO_NODE
+    match t {
+        .Node => return !own || !p.space_declaration(n.attr)
+        .Text => return !own && n.node != DOCUMENT && p.nodes[n.node.to_u64()].kind != NODE_ELEMENT
+        _ => {}
+    }
+    if n.node == DOCUMENT || own != attribute { return false }
+    let from: u64 = 0
+    let to: u64 = 0
+    let space: u32 = 0
+    if own {
+        if p.space_declaration(n.attr) { return false }
+        let a = p.attrs[n.attr.to_u64()]
+        from = a.name.to_u64()
+        to = a.name_to.to_u64()
+        space = a.space
+    } else {
+        let node = p.nodes[n.node.to_u64()]
+        if node.kind != NODE_ELEMENT { return false }
+        if t is .Name { name, .. } && node.to == 0 { return implied_name(node.tag).eq_ignore_ascii_case(name) }
+        from = node.from.to_u64()
+        to = node.to.to_u64()
+        space = node.space
+    }
+    match t {
+        .Name { space: want, name } => {
+            if !p.xml { return want is .None && p.text[from..to].eq_ignore_ascii_case(name) }
+            if p.spaces[space.to_u64()] != (if want is .Some(uri) { uri.clone() } else { "" }) { return false }
+            if name == "*" { return true }
+            let i = to
+            while i > from && p.text.byte(i - 1) != ':' { i -= 1 }
+            p.text[i..to] == name
+        }
+        _ => true
+    }
+}
+
+/// `xmlns` — не атрибут, а объявление.
+priv fn HtmlPage.space_declaration(p: HtmlPage, i: u32) -> bool {
+    if !p.xml { return false }
+    let a = p.attrs[i.to_u64()]
+    let at = a.name.to_u64()
+    p.text.matches_at(at, "xmlns") && (a.name_to.to_u64() == at + 5 || p.text.byte(at + 5) == ':')
+}
+
+/// Текст узла, как у функции string( ).
+priv fn HtmlPage.xp_string(p: HtmlPage, n: XpNode) -> str {
+    if n.attr != NO_NODE { return p.attribute_value(n.attr.to_u64()) }
+    let id: u32 = if n.node == DOCUMENT { 0 } else { n.node }
+    let node = p.nodes[id.to_u64()]
+    if node.kind == NODE_ELEMENT { p.text_of(id) } else { p.node_text(node) }
+}
+
+priv fn HtmlPage.xp_text(p: HtmlPage, v: XpValue) -> str {
+    match v {
+        .Nodes { list } => if list.len() > 0 { p.xp_string(list[0]) } else { "" }
+        .Number { value } => xp_number_text(value)
+        .Text { value } => value.clone()
+        .Truth { value } => if value { "true" } else { "false" }
+    }
+}
+
+priv fn xp_number_text(n: f64) -> str { if n != n { "NaN" } else if n - n != 0.0 { if n > 0.0 { "Infinity" } else { "-Infinity" } } else if n == 0.0 { "0" } else { Val.num(n).json() } }
+
+priv fn xp_number(s: str) -> f64 {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && xml_space(s.byte(from)) { from += 1 }
+    while to > from && xml_space(s.byte(to - 1)) { to -= 1 }
+    let t = s[from..to].clone()
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if std.text.is_ascii_digit(c) { digits += 1 } else if c == '.' { dots += 1 } else if c != '-' || i > 0 { return std.f64.NAN }
+    }
+    if digits == 0 || dots > 1 { return std.f64.NAN }
+    let whole = if t.ends_with(".") { "${t}0" } else { t.replace("-.", "-0.") }
+    std.num.parse_f64(if whole.starts_with(".") { "0$whole" } else { whole }) ?? std.f64.NAN
+}
+
+priv fn HtmlPage.xp_num(p: HtmlPage, v: XpValue) -> f64 {
+    match v {
+        .Number { value } => value
+        .Truth { value } => if value { 1.0 } else { 0.0 }
+        _ => xp_number(p.xp_text(v))
+    }
+}
+
+priv fn xp_true(v: XpValue) -> bool {
+    match v {
+        .Nodes { list } => list.len() > 0
+        .Number { value } => value == value && value != 0.0
+        .Text { value } => !value.is_empty()
+        .Truth { value } => value
+    }
+}
+
+priv fn xp_order(op: str, a: f64, b: f64) -> bool { match op { "=" => a == b, "!=" => a != b, "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b } }
+
+/// У набора узлов сравнение верно, если верно хотя бы для одного.
+priv fn HtmlPage.xp_compare(p: HtmlPage, mut w: XpRun, op: str, a: XpValue, b: XpValue) -> bool fails { Fault } {
+    let equal = op == "=" || op == "!="
+    if equal && (a is .Truth { .. } || b is .Truth { .. }) { return (xp_true(a) == xp_true(b)) == (op == "=") }
+    if a is .Truth { .. } || b is .Truth { .. } { return xp_order(op, if a is .Nodes { .. } { if xp_true(a) { 1.0 } else { 0.0 } } else { p.xp_num(a) }, if b is .Nodes { .. } { if xp_true(b) { 1.0 } else { 0.0 } } else { p.xp_num(b) }) }
+    if !(a is .Nodes { .. }) && !(b is .Nodes { .. }) {
+        if equal && !(a is .Number { .. }) && !(b is .Number { .. }) { return (p.xp_text(a) == p.xp_text(b)) == (op == "=") }
+        return xp_order(op, p.xp_num(a), p.xp_num(b))
+    }
+    let left = p.xp_texts(a)
+    let right = p.xp_texts(b)
+    w.spend(left.len() * right.len())?
+    let words = equal && !(a is .Number { .. }) && !(b is .Number { .. })
+    if words {
+        for x in left { for y in right { if (x == y) == (op == "=") { return true } } }
+        return false
+    }
+    let numbers: Vec<f64> = [xp_number(y) for y in right]
+    for x in left { let n = xp_number(x); for m in numbers { if xp_order(op, n, m) { return true } } }
+    false
+}
+
+priv fn HtmlPage.xp_texts(p: HtmlPage, v: XpValue) -> Vec<str> { if v is .Nodes { list } { [p.xp_string(n) for n in list] } else { [p.xp_text(v)] } }
+
+priv fn HtmlPage.xp_call(p: HtmlPage, mut w: XpRun, func: XpFunc, args: Vec<XpExpr>, here: XpSpot) -> XpValue fails { Fault } {
+    match func {
+        .Last => return .Number { value: here.size.to_f64() }
+        .Position => return .Number { value: here.position.to_f64() }
+        _ => {}
+    }
+    let given: Vec<XpValue> = []
+    for a in args { given.push(p.xp_value(mut w, a, here)?) }
+    if given.len() == 0 { given.push(.Nodes { list: [here.at] }) }
+    match func {
+        .Count => .Number { value: if given[0] is .Nodes { list } { list.len().to_f64() } else { 0.0 } }
+        .Contains => .Truth { value: p.xp_text(given[0]).contains(p.xp_text(given[1])) }
+        .StartsWith => .Truth { value: p.xp_text(given[0]).starts_with(p.xp_text(given[1])) }
+        .NormalizeSpace => .Text { value: single_spaced(p.xp_text(given[0])) }
+        .StringLength => .Number { value: char_count(p.xp_text(given[0])).to_f64() }
+        .Concat => .Text { value: std.text.join([p.xp_text(g) for g in given], "") }
+        .Not => .Truth { value: !xp_true(given[0]) }
+        _ => {
+            let name = if given[0] is .Nodes { list } && list.len() > 0 { p.xp_name(list[0]) } else { "" }
+            .Text { value: if func == .LocalName { local_name(name) } else { name } }
+        }
+    }
+}
+
+priv fn HtmlPage.xp_name(p: HtmlPage, n: XpNode) -> str {
+    if n.attr != NO_NODE {
+        let a = p.attrs[n.attr.to_u64()]
+        return if p.xml { p.text[a.name.to_u64()..a.name_to.to_u64()].clone() } else { p.name_at(a.name.to_u64(), a.name_to.to_u64()) }
+    }
+    if n.node == DOCUMENT || p.nodes[n.node.to_u64()].kind != NODE_ELEMENT { "" } else { p.name(p.nodes[n.node.to_u64()]) }
+}

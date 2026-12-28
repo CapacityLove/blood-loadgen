@@ -1,0 +1,54 @@
+/// Digest: векторы RFC 7616, разбор вызовов, счёт nonce и отказы.
+namespace loadgen
+
+const DIGEST: str = "{\"type\":\"digest\",\"username\":\"Mufasa\",\"password\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}}"
+const NONCE: str = "nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""
+
+/// Два ответа подряд на один вызов.
+fn answered(list: Vec<(str, str)>, user: str, password: str, uri: str) -> Vec<str> {
+    let .Some(d) = DigestState.of("s", list, "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ") else { return ["", ""] }
+    [d.answer(user, password, "GET", uri), d.answer(user, password, "GET", uri)]
+}
+
+fn refusal_401(challenge: str) -> HttpAnswer {
+    let a = json_answer(401, "{}")
+    a.header.push(("WWW-Authenticate", challenge.clone()))
+    a
+}
+
+test "auth.digest: RFC 7616 3.9.1, the strongest known challenge wins" {
+    let md5 = "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=MD5, $NONCE"
+    let sha = "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, $NONCE"
+    assert answered([("WWW-Authenticate", md5.clone())], "Mufasa", "Circle of Life", "/dir/index.html")[0].contains("response=\"8ca523f5e9506fed4657c9700eebdbec\"")
+    let lists: Vec<Vec<(str, str)>> = [[("www-authenticate", md5.clone()), ("www-authenticate", sha.clone())], [("www-authenticate", "Basic realm=\"x, y\", $sha, $md5")]]
+    for list in lists {
+        let both = answered(list, "Mufasa", "Circle of Life", "/dir/index.html")
+        let text = both[0]
+        assert text.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"")
+        assert text.contains("algorithm=SHA-256, opaque=\"FQhe") && text.contains("qop=auth, nc=00000001")
+        assert both[1].contains("nc=00000002")
+    }
+}
+
+test "auth.digest: a challenge without a known part is no challenge" {
+    for bad in ["Digest", "Digest realm=\"r\"", "Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"", "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256", "Basic realm=\"r\", nonce=\"n\""] {
+        assert DigestState.of("s", [("WWW-Authenticate", bad.clone())], "c") is .None
+    }
+    // Без qop: счётчика в ответе нет; не-ASCII имя — по RFC 5987.
+    let text = answered([("WWW-Authenticate", "Digest realm=r, nonce=n, charset=UTF-8")], "Jäs", "p", "/")[0]
+    assert text.starts_with("Digest username*=UTF-8\'\'J%C3%A4s, realm=\"r\"") && !text.contains("nc=") && !text.contains("algorithm")
+}
+
+test "auth.digest: one extra request, a stale nonce, a wrong password" {
+    let one = "Digest realm=\"r\", qop=\"auth\", nonce=\"one\""
+    let ok = run_secret(simple_plan(auth_step(DIGEST), "")?, "Circle of Life") { c, _n => if header_of(c, "Authorization").contains("nonce=\"two\"") { json_answer(200, "{}") } else if header_of(c, "Authorization") == "" { refusal_401(one) } else { refusal_401("Digest realm=\"r\", qop=\"auth\", nonce=\"two\", stale=TRUE") } }
+    assert ok.outcome.outcome == "completed"
+    assert ok.calls.len() == 3
+    assert ok.calls[1].aside == Purpose.Auth
+    let wrong = run_secret(simple_plan(auth_step(DIGEST), "")?, "Circle of Life") { _c, _n => refusal_401(one) }
+    assert wrong.calls.len() == 2
+    assert wrong.records[0].reason == "digest_rejected"
+    let none = run_secret(simple_plan(auth_step(DIGEST), "")?, "Circle of Life") { _c, _n => refusal_401("Digest") }
+    assert none.calls.len() == 1
+    assert none.records[0].reason == "digest_challenge"
+}

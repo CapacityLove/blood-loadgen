@@ -1,0 +1,45 @@
+/// Печать как у encoding/json: `std.json` пишет `100.0` и не экранирует `<`, `>`, `&`, U+2028 и U+2029.
+namespace loadgen
+
+pub fn go_json<T: std.Json>(value: T) -> str {
+    let src = std.json.encode(value)
+    let b: [u8] = src
+    let out = ""
+    let from: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == '\\' { i += 2; continue }
+            if c == '"' { quoted = false }
+            let escape = if c == '<' { "\\u003c" } else if c == '>' { "\\u003e" } else if c == '&' { "\\u0026" }
+                else if c == 0xe2 && b[i + 1] == 0x80 && b[i + 2] == 0xa8 { "\\u2028" }
+                else if c == 0xe2 && b[i + 1] == 0x80 && b[i + 2] == 0xa9 { "\\u2029" } else { "" }
+            if escape != "" {
+                out.push(src[from..i])
+                out.push(escape)
+                i += if c == 0xe2 { 3 } else { 1 }
+                from = i
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c != '-' && (c < '0' || c > '9') { i += 1; continue }
+        let start = i
+        while i < b.len() && b[i] != ',' && b[i] != ']' && b[i] != '}' { i += 1 }
+        let number: view str = src[start..i]
+        if number.contains("e") || number.contains("0.0000") {
+            out.push(src[from..start])
+            out.push(js_number(std.num.parse_f64(number) ?? 0.0))
+            from = i
+        } else if number.ends_with(".0") {
+            out.push(src[from..i - 2])
+            from = i
+        }
+    }
+    out.push(src[from..src.len()])
+    out
+}

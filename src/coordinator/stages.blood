@@ -1,0 +1,100 @@
+/// Секунды частей → замеры для ведущей; её решения о ступенях → команды всем частям с одним моментом.
+namespace loadgen
+
+/// Команд ступеней на повтор: связь рвётся на секунды, а решение по ступени — не чаще раза в пять секунд.
+const STEPS_KEPT: u64 = 8
+/// Запас от решения до смены ступени: ответ на кадр и повтор потерянного ответа укладываются в него при RTT до 0,4 с.
+const COMMAND_LEAD_MS: i64 = 2_000
+/// Запас команды на ходу: её просит человек, и спешить незачем.
+const CONTROL_LEAD_MS: i64 = 3_000
+
+/// Дольше этого после конца секунды отставшую машину не ждут: решение ведущей не позже двух секунд.
+const LATE_FRAME_MS: i64 = 1_000
+/// Строк операций в сумме: столько не бывает ни у одного плана.
+const SUM_STEPS_MAX: u64 = 4_096
+
+priv fn still_loads(p: Member) -> bool { p.status != .Lost && p.status != .Submitted && p.status != .Drained }
+
+/// Прибавляет секунду части к тому, что уже прислали остальные: у пятидесяти машин хранить их порознь негде.
+fn Coordinator.add_to_second(mut c: Coordinator, part: u64, k: i64, evidence: Val) {
+    if c.open.find_index({ s => s.k == k }) is .None { c.open.push(OpenSecond { k }) }
+    let i = c.open.find_index({ s => s.k == k }) ?? 0
+    if c.open[i].parts.contains(part) { return }
+    c.open[i].parts.push(part)
+    if evidence.is_undefined() { return }
+    let more = Evidence.of_val(evidence, SUM_STEPS_MAX)
+    if c.open[i].evidence is .None { c.open[i].evidence = .Some(move more); return }
+    let sum = std.mem.replace<Option<Evidence>>(mut c.open[i].evidence, .None) ?? Evidence {}
+    sum.join(move more)
+    c.open[i].evidence = .Some(move sum)
+}
+
+/// Закрывает секунды, которые прислали все живые части, и те, чей срок вышел: опоздавшее останется только в итоге.
+fn Coordinator.seal(mut c: Coordinator, now: i64) {
+    let (all, any): (Option<i64>, i64) = (.None, -1)
+    for p in c.parts {
+        if !still_loads(p) { continue }
+        all = .Some(if all is .Some(x) { std.num.min(x, p.watermark) } else { p.watermark })
+        any = std.num.max(any, p.watermark)
+    }
+    let (.Some(every), .Some(t0)) = (all, c.t0) else { return }
+    let past = now - t0 - LATE_FRAME_MS
+    let overdue = if past < 0 { -1i64 } else { past / 1000 - 1 }
+    let last = std.num.max(every, std.num.min(any, overdue))
+    while c.sealed < last {
+        // Пропущенные секунды без замеров проходят разом: после долгой тишины их тысячи.
+        let k = c.sealed + 1
+        let second = if c.open.find_index({ s => s.k == k }) is .Some(i) { c.open.try_remove(i) ?? OpenSecond { k } } else { OpenSecond { k } }
+        let missing: u64 = 0
+        for i in 0..c.parts.len() { if still_loads(c.parts[i]) && !second.parts.contains(i) { missing += 1 } }
+        if missing > 0 { c.short_seconds += 1 }
+        // Ведущая закончила или пропала: судить некому.
+        let judging = c.leader is .Some(l) && c.parts[l].status == .Running
+        if second.evidence is .Some(e) && judging { c.evidence.push(SealedSecond { k, parts: [Evidence { missing, ..e.clone() }.to_val()] }) }
+        c.sealed = k
+    }
+}
+
+/// JSON-ответ части: её команды, а ведущей — и все замеры, которые она не подтвердила: повтор она пропустит.
+pub fn Coordinator.take_commands(mut c: Coordinator, part: u64) -> str {
+    let out: Vec<str> = []
+    for x in move std.mem.replace<Vec<MemberCommand>>(mut c.parts[part].commands, []) { out.push(x.json.clone()) }
+    if c.leader == .Some(part) {
+        for s in c.evidence { out.push("{\"type\":\"evidence\",\"k\":${s.k},\"parts\":${Val.List { items: s.parts.clone() }.json()}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Решение ведущей — всем частям; граница — целая секунда от t0 не раньше запаса.
+fn Coordinator.give_order(mut c: Coordinator, o: StageOrder, now: i64) {
+    let .Some(t0) = c.t0 else { return }
+    let ahead = now + COMMAND_LEAD_MS - t0
+    let at = t0 + if ahead <= 0 { 0i64 } else { (ahead + 999) / 1000 * 1000 }
+    if o.cut != "" {
+        let more = ""
+        if o.end != "" { more.push(",\"end\":${go_json(o.end)}") }
+        if o.cancel_streams { more.push(",\"cancel_streams\":true") }
+        if o.last { more.push(",\"last\":true") }
+        c.queue_step(MemberCommand { kind: "cut_stage", json: "{\"type\":\"cut_stage\",\"stage_id\":${go_json(o.cut)},\"effective_at_ms\":$at$more}" })
+    }
+    if o.next is .Some(n) {
+        c.queue_step(MemberCommand { kind: "stage", json: "{\"type\":\"stage\",\"index\":${n.index},\"total_rate_milli\":${n.rate_milli},\"effective_at_ms\":$at}" })
+    }
+}
+
+/// Команда на ходу — всем частям с одним мигом; повтор с тем же `id` ничего не меняет.
+fn Coordinator.steer(mut c: Coordinator, x: ControlCommand, now: i64) {
+    let .Some(t0) = c.t0 else { return }
+    if c.status != .Running || c.controls.len() >= CONTROLS_MAX || c.controls.any({ r => r.0 == x.id }) { return }
+    let at = t0 + std.num.max((now + CONTROL_LEAD_MS - t0 + 999) / 1000 * 1000, 1000)
+    if c.controls.len() > 0 { at = std.num.max(at, c.controls[c.controls.len() - 1].1 + 1000) }
+    c.controls.push((x.id.clone(), at))
+    let more = if x.what == .Rate { ",\"rate\":${js_number(x.rate)},\"over\":${x.over_s}" } else { "" }
+    c.queue_step(MemberCommand { kind: "control", json: "{\"type\":\"control\",\"id\":${go_json(x.id)},\"do\":\"${x.what.name()}\"$more,\"effective_at_ms\":$at}" })
+}
+
+priv fn Coordinator.queue_step(mut c: Coordinator, x: MemberCommand) {
+    c.steps.push(x.clone())
+    if c.steps.len() > STEPS_KEPT { let _ = try c.steps.remove(0) }
+    for p in mut c.parts { if p.working() { p.commands.push(x.clone()) } }
+}

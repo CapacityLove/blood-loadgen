@@ -1,0 +1,6 @@
+https fresh 300 7 blood:0,go:0,go:0-3,go-nopq:0-3
+https keep 3000 7 blood:0,go:0,go:0-3
+https fresh 1000 7 blood:0,go:0,go:0-3,go-nopq:0-3
+https keep 8000 7 blood:0,go:0,go:0-3
+https fresh 2000 7 blood:0,go:0-3,go-nopq:0-3
+http fresh 1000 7 blood:0,go:0-3

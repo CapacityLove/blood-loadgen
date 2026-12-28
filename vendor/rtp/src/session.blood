@@ -1,0 +1,262 @@
+/// All media of one connection: SRTP, tracks in both directions, reports every second, NACK retransmission.
+///
+/// Order: [[RtpSession.new]], `add_sender`, `set_remote` for every peer description, `set_keys` after DTLS; then
+/// `audio`/`vp8` at the codec's pace, `receive` for every packet that is not STUN or DTLS, `poll` no later than `next_deadline`.
+namespace rtp
+
+/// SR and RR interval, same as pion's default.
+priv const REPORT_NS: u64 = 1000000000
+/// NACK interval, same as pion's default.
+priv const NACK_NS: u64 = 100000000
+/// Distinct incoming SSRCs per connection: a LiveKit room has one per track.
+priv const RECEIVERS: u64 = 1024
+/// Sending again takes no more bytes than sending did, and this many on top: a whole history of one track.
+priv const SPARE: u64 = RTP_HISTORY * RTP_MTU
+
+priv struct RtpKeys { priv tx: Srtp, priv rx: Srtp }
+
+/// Incoming track: its place in the peer's description and its counters.
+pub struct RtpTrack { pub line: u64, pub video: bool, pub stats: RtpReceiver }
+
+/// What the packet held.
+@derive(Copy)
+pub enum RtpEvent {
+    /// Duplicate, not ours, corrupted, or received before the keys.
+    Dropped
+    /// A packet of track `tracks[track]`; the payload is `header.payload(plain)`.
+    Media { track: u64, header: RtpHeader }
+    /// An RTCP packet; its messages are in `control`.
+    Control
+}
+
+pub struct RtpSession {
+    pub senders: Vec<RtpSender>
+    pub tracks: Vec<RtpTrack>
+    /// Messages of the latest RTCP packet. The session has already handled reports and NACKs; the caller cares about BYE and PLI.
+    pub control: Vec<RtcpItem>
+    /// Number of incoming packets dropped.
+    pub dropped: u64
+    priv cname: str
+    priv reporter: u32
+    /// Empty until DTLS completes, then exactly one pair.
+    priv keys: Vec<RtpKeys>
+    priv demux: RtpDemux
+    priv again: Vec<(u64, u16)>
+    /// Bytes that may be sent again now.
+    priv spare: u64 = SPARE
+    priv report_at: u64
+    priv nack_at: u64
+    priv nacks: bool
+    priv scratch: std.bytes.Bytes
+}
+
+/// Session without tracks. `reporter` is a random SSRC that RRs and NACKs are sent from.
+pub fn RtpSession.new(cname: str, reporter: u32) -> RtpSession requires cname.len() <= 255 {
+    RtpSession { senders: [], tracks: [], control: [], dropped: 0, cname: cname.clone(), reporter, keys: [], demux: RtpDemux.new(), again: [],
+        report_at: std.u64.MAX, nack_at: std.u64.MAX, nacks: false, scratch: std.bytes.Bytes.new() }
+}
+
+/// Adds an outgoing track and returns its index.
+pub fn RtpSession.add_sender(mut s: RtpSession, move sender: RtpSender) -> u64 {
+    s.senders.push(move sender)
+    s.senders.len() - 1
+}
+
+/// New peer description: an offer to a subscriber or an answer to ours; `video` is the same value given to [[sdp_answer]].
+pub fn RtpSession.set_remote(mut s: RtpSession, remote: Sdp, video: bool) { s.demux.update(remote, video) }
+
+/// Keys from DTLS: `profile.material_len()` bytes of material; `client` means we were the DTLS client.
+pub fn RtpSession.set_keys(mut s: RtpSession, profile: SrtpProfile, material: [u8], client: bool, now_ns: u64) requires material.len == profile.material_len() {
+    let (tx, rx) = Srtp.from_dtls(profile, material, client)
+    s.keys.clear()
+    s.keys.push(RtpKeys { tx: move tx, rx: move rx })
+    s.report_at = now_ns.saturating_add(REPORT_NS)
+}
+
+/// Appends a ready-to-send packet with an Opus frame to `out`. `false` means no keys yet; the track's time does not advance.
+pub fn RtpSession.audio(mut s: RtpSession, sender: u64, frame: [u8], ticks: u32, now_ns: u64, mut out: std.bytes.Bytes) -> bool requires sender < s.senders.len() {
+    if s.keys.is_empty() { return false }
+    s.scratch.clear()
+    s.senders[sender].audio(frame, ticks, now_ns, mut s.scratch)
+    if s.scratch.is_empty() { return true }
+    s.earn()
+    (try s.keys[0].tx.protect(s.scratch, mut out)) is .Ok(_)
+}
+
+/// Appends the packets of a VP8 frame to `out`, and the end of each to `ends`. `false` means no keys yet.
+pub fn RtpSession.vp8(mut s: RtpSession, sender: u64, frame: [u8], ticks: u32, now_ns: u64, mut out: std.bytes.Bytes, mut ends: Vec<u64>) -> bool requires sender < s.senders.len() {
+    if s.keys.is_empty() { return false }
+    s.scratch.clear()
+    let cuts: Vec<u64> = []
+    s.senders[sender].vp8(frame, ticks, now_ns, mut s.scratch, mut cuts)
+    s.earn()
+    let from: u64 = 0
+    for cut in cuts {
+        if (try s.keys[0].tx.protect(s.scratch.view_range(from, cut), mut out)) is .Err(_) { return false }
+        ends.push(out.len())
+        from = cut
+    }
+    true
+}
+
+/// Appends a packet of someone else's track, sent on as `sender`; see [[RtpSender.forward]]. `false`: nothing to send.
+pub fn RtpSession.forward(mut s: RtpSession, sender: u64, from: RtpFields, payload: [u8], now_ns: u64, mut out: std.bytes.Bytes) -> bool requires sender < s.senders.len() {
+    if s.keys.is_empty() { return false }
+    s.scratch.clear()
+    if !s.senders[sender].forward(from, payload, now_ns, mut s.scratch) { return false }
+    s.earn()
+    (try s.keys[0].tx.protect(s.scratch, mut out)) is .Ok(_)
+}
+
+/// What is in `scratch` goes out for the first time.
+priv fn RtpSession.earn(mut s: RtpSession) { s.spare = std.num.min(s.spare + s.scratch.len(), SPARE) }
+
+/// Appends a key frame request for the incoming track `tracks[track]`.
+pub fn RtpSession.ask_key_frame(mut s: RtpSession, track: u64, mut out: std.bytes.Bytes, mut ends: Vec<u64>) requires track < s.tracks.len() {
+    if s.keys.is_empty() { return }
+    s.scratch.clear()
+    rtcp_write_pli(s.reporter, s.tracks[track].stats.ssrc, mut s.scratch)
+    s.seal_control(mut out, mut ends)
+}
+
+/// Handles an incoming SRTP or SRTCP packet. `plain` is cleared and receives the decrypted packet.
+pub fn RtpSession.receive(mut s: RtpSession, d: [u8], now_ns: u64, mut plain: std.bytes.Bytes) -> RtpEvent {
+    plain.clear()
+    let event = if s.keys.is_empty() { RtpEvent.Dropped } else if rtp_is_rtcp(d) { s.receive_rtcp(d, now_ns, mut plain) } else { s.receive_rtp(d, now_ns, mut plain) }
+    if event is .Dropped { s.dropped += 1 }
+    event
+}
+
+priv fn RtpSession.receive_rtp(mut s: RtpSession, d: [u8], now_ns: u64, mut plain: std.bytes.Bytes) -> RtpEvent requires s.keys.len() == 1 {
+    if (try s.keys[0].rx.unprotect(d, mut plain)) is .Err(_) { return .Dropped }
+    let h = try { rtp_parse(plain)? } catch { RtpMalformed {} => return .Dropped }
+    let i: u64 = 0
+    while i < s.tracks.len() && s.tracks[i].stats.ssrc != h.ssrc { i += 1 }
+    // The description may have changed, so look up the track for every packet: it is a scan over the SSRC list.
+    let hit = s.demux.find(h, plain) ?? return .Dropped
+    if i == s.tracks.len() {
+        if i == RECEIVERS { return .Dropped }
+        s.tracks.push(RtpTrack { line: hit.line, video: hit.codec.video, stats: RtpReceiver.new(h.ssrc, hit.codec.clock, s.reporter, hit.codec.nack) })
+        if hit.codec.nack && !s.nacks {
+            s.nacks = true
+            s.nack_at = now_ns.saturating_add(NACK_NS)
+        }
+    }
+    s.tracks[i].line = hit.line
+    s.tracks[i].stats.add(h, plain.len(), now_ns)
+    .Media { track: i, header: h }
+}
+
+priv fn RtpSession.receive_rtcp(mut s: RtpSession, d: [u8], now_ns: u64, mut plain: std.bytes.Bytes) -> RtpEvent requires s.keys.len() == 1 {
+    s.control.clear()
+    if (try s.keys[0].rx.unprotect_rtcp(d, mut plain)) is .Err(_) { return .Dropped }
+    if (try rtcp_parse(plain, mut s.control)) is .Err(_) { return .Dropped }
+    for item in s.control {
+        match item {
+            .SenderReport { ssrc, ntp, .. } => {
+                for i in 0..s.tracks.len() { if s.tracks[i].stats.ssrc == ssrc { s.tracks[i].stats.sender_report(ntp, now_ns) } }
+            }
+            .Report { block, .. } => {
+                for i in 0..s.senders.len() { if s.senders[i].ssrc == block.ssrc { s.senders[i].remote = .Some(block) } }
+            }
+            .Nack { media, seq, more } => {
+                for i in 0..s.senders.len() {
+                    if s.senders[i].ssrc != media { continue }
+                    for bit: u16 in 0..17 {
+                        // The queue is no longer than the sender's history: anything beyond is forgotten anyway.
+                        let asked = bit == 0 || more >> (bit - 1) & 1 == 1
+                        if asked && s.again.len() < RTP_HISTORY { s.again.push((i, seq.wrapping_add(bit))) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    .Control
+}
+
+/// When to call [[RtpSession.poll]]; `u64.MAX` means there is no need.
+pub fn RtpSession.next_deadline(s: RtpSession) -> u64 {
+    if !s.again.is_empty() { return 0 }
+    std.num.min(s.report_at, s.nack_at)
+}
+
+/// Appends everything due for sending to `out`: retransmissions, reports, NACKs; the end of each packet goes to `ends`.
+/// `unix_ns` is wall-clock time since 1970.
+pub fn RtpSession.poll(mut s: RtpSession, now_ns: u64, unix_ns: u64, mut out: std.bytes.Bytes, mut ends: Vec<u64>) {
+    if s.keys.is_empty() { return }
+    for (sender, seq) in s.again {
+        s.scratch.clear()
+        if s.spare < RTP_MTU { break }
+        if !s.senders[sender].resend(seq, now_ns, mut s.scratch) { continue }
+        s.spare -= std.num.min(s.spare, s.scratch.len())
+        if (try s.keys[0].tx.protect(s.scratch, mut out)) is .Err(_) { continue }
+        ends.push(out.len())
+    }
+    s.again.clear()
+    s.scratch.clear()
+    if now_ns >= s.report_at {
+        s.report_at = now_ns.saturating_add(REPORT_NS)
+        for i in 0..s.senders.len() {
+            if s.senders[i].report(now_ns, rtcp_ntp(unix_ns), mut s.scratch) { rtcp_write_sdes(s.senders[i].ssrc, s.cname, mut s.scratch) }
+            s.seal_control(mut out, mut ends)
+        }
+        // Each RR goes in its own packet without SDES, as in pion: a pion server drops the whole compound packet if one of its
+        // tracks is already closed, and for an SDES from an unknown SSRC it creates a stream that nobody reads.
+        for i in 0..s.tracks.len() {
+            if !s.demux.knows(s.tracks[i].stats.ssrc) { continue }
+            let _ = s.tracks[i].stats.report(now_ns, mut s.scratch)
+            s.seal_control(mut out, mut ends)
+        }
+    }
+    if now_ns >= s.nack_at {
+        s.nack_at = now_ns.saturating_add(NACK_NS)
+        for i in 0..s.tracks.len() {
+            if !s.tracks[i].stats.nacks || !s.demux.knows(s.tracks[i].stats.ssrc) { continue }
+            let _ = s.tracks[i].stats.nack(mut s.scratch)
+            s.seal_control(mut out, mut ends)
+        }
+    }
+}
+
+/// Appends a goodbye for all our tracks; call before closing DTLS.
+pub fn RtpSession.bye(mut s: RtpSession, mut out: std.bytes.Bytes, mut ends: Vec<u64>) {
+    if s.senders.is_empty() { return }
+    s.part([s.senders[i].ssrc for i in 0..std.num.min(s.senders.len(), 31)], mut out, mut ends)
+}
+
+/// Ends one outgoing track: appends its goodbye and puts `next` in its place, silent until something is sent on it. The old SSRC must
+/// not come back on this connection.
+pub fn RtpSession.replace_sender(mut s: RtpSession, sender: u64, move next: RtpSender, mut out: std.bytes.Bytes, mut ends: Vec<u64>) requires sender < s.senders.len() {
+    let old = s.senders[sender].ssrc
+    if s.senders[sender].packets > 0 { s.part([old], mut out, mut ends) }
+    if !s.keys.is_empty() { s.keys[0].tx.forget(old) }
+    s.senders[sender] = move next
+}
+
+priv fn RtpSession.part(mut s: RtpSession, ssrcs: [u32], mut out: std.bytes.Bytes, mut ends: Vec<u64>) requires ssrcs.len > 0 && ssrcs.len <= 31 {
+    if s.keys.is_empty() { return }
+    s.scratch.clear()
+    // A compound packet starts with a report; an empty RR exists for exactly this (RFC 3550, 6.1).
+    s.scratch.push_u32_be(0x80C90001)
+    s.scratch.push_u32_be(ssrcs[0])
+    rtcp_write_sdes(ssrcs[0], s.cname, mut s.scratch)
+    rtcp_write_bye(ssrcs, mut s.scratch)
+    s.seal_control(mut out, mut ends)
+}
+
+/// Encrypts and emits the accumulated RTCP.
+priv fn RtpSession.seal_control(mut s: RtpSession, mut out: std.bytes.Bytes, mut ends: Vec<u64>) {
+    if s.scratch.is_empty() { return }
+    if (try s.keys[0].tx.protect_rtcp(s.scratch, mut out)) is .Ok(_) { ends.push(out.len()) }
+    s.scratch.clear()
+}
+
+/// Erases the connection keys.
+pub fn RtpSession.wipe(mut s: RtpSession) {
+    for k in mut s.keys {
+        k.tx.wipe()
+        k.rx.wipe()
+    }
+    s.keys.clear()
+}

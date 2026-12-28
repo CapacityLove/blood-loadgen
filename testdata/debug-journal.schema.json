@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Запись журнала capacitylab.debug-journal/1: одна строка JSON Lines; читатель пропускает незнакомый type и незнакомые поля",
+  "type": "object",
+  "required": ["type", "seq", "t_ms"],
+  "properties": {"type": {"type": "string"}, "seq": {"type": "integer"}, "t_ms": {"type": "number"}, "iter": {"type": "integer"}},
+  "$defs": {
+    "headers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "body": {"type": "object", "required": ["bytes"], "additionalProperties": false, "properties": {
+      "type": {"type": "string"}, "bytes": {"type": "integer"}, "decoded_bytes": {"type": "integer"}, "text": {"type": "string"},
+      "truncated": {"type": "boolean"}, "omitted": {"enum": ["mode", "binary", "unread"]}, "sha256": {"type": "string"}}},
+    "failure": {"type": "object", "required": ["condition", "why"], "additionalProperties": false, "properties": {
+      "name": {"type": "string"}, "selector": {"type": "string"}, "condition": {"type": "string"}, "expected": {"type": "string"},
+      "actual": {"type": "string"}, "near": {"type": "string"}, "why": {"type": "string"}, "actual_type": {"type": "string"}}},
+    "journal": {"required": ["schema", "engine", "run_id", "mode", "started_at", "limits"], "properties": {
+      "schema": {"enum": ["capacitylab.debug-journal/1"]}, "engine": {"type": "string"}, "run_id": {"type": "string"},
+      "plan_digest": {"type": "string"}, "mode": {"enum": ["headers", "full"]}, "started_at": {"type": "string"},
+      "limits": {"type": "object", "required": ["body_bytes", "journal_bytes"], "additionalProperties": false,
+        "properties": {"body_bytes": {"type": "integer"}, "journal_bytes": {"type": "integer"}}}}},
+    "iteration_start": {"required": ["iter", "workflow", "role", "trace_id"], "properties": {
+      "workflow": {"type": "string"}, "role": {"enum": ["load", "setup", "teardown"]}, "trace_id": {"type": "string"},
+      "seat": {"type": "integer"}, "user": {"type": "integer"}}},
+    "request": {"required": ["iter", "step", "operation", "call", "attempt", "purpose", "method", "url", "timing", "outcome"], "properties": {
+      "step": {"type": "string"}, "operation": {"type": "string"}, "call": {"type": "integer"}, "attempt": {"type": "integer"},
+      "purpose": {"enum": ["step", "hop", "auth", "warmup"]}, "for_call": {"type": "integer"},
+      "method": {"type": "string"}, "url": {"type": "string"}, "template": {"type": "string"},
+      "sent": {"type": "object", "required": ["headers"], "additionalProperties": false, "properties": {"headers": {"$ref": "#/$defs/headers"}, "body": {"$ref": "#/$defs/body"}}},
+      "status": {"type": "integer"},
+      "received": {"type": "object", "required": ["headers", "body"], "additionalProperties": false, "properties": {"headers": {"$ref": "#/$defs/headers"}, "body": {"$ref": "#/$defs/body"}}},
+      "timing": {"type": "object", "required": ["wait", "dns", "connect", "tls", "ttfb", "download", "total"], "additionalProperties": false, "properties": {
+        "wait": {"type": "number"}, "dns": {"type": "number"}, "connect": {"type": "number"}, "tls": {"type": "number"}, "send": {"type": "number"},
+        "ttfb": {"type": "number"}, "download": {"type": "number"}, "total": {"type": "number"}}},
+      "conn": {"type": "object", "required": ["reused", "protocol"], "additionalProperties": false, "properties": {
+        "reused": {"type": "boolean"}, "protocol": {"enum": ["h2", "http/1.1"]}, "remote": {"type": "string"}, "tls": {"type": "string"}, "cert_until_s": {"type": "integer"}}},
+      "bytes_in": {"type": "integer"}, "trace_id": {"type": "string"}, "trace_sent": {"enum": [false]}, "span_id": {"type": "string"},
+      "outcome": {"enum": ["ok", "failed", "refused", "interrupted"]}, "reason": {"type": "string"},
+      "checks": {"type": "array", "items": {"type": "object", "required": ["name", "outcome"], "additionalProperties": false, "properties": {
+        "name": {"type": "string"}, "outcome": {"enum": ["passed", "failed", "skipped", "not_run"]}, "severity": {"enum": ["warn"]}, "failure": {"$ref": "#/$defs/failure"}}}},
+      "error": {"type": "object", "required": ["kind", "detail"], "additionalProperties": false, "properties": {"kind": {"type": "string"}, "detail": {"type": "string"}}}}},
+    "wait": {"required": ["iter", "why", "ms"], "properties": {"step": {"type": "string"}, "why": {"enum": ["pause", "retry", "gate", "room"]}, "ms": {"type": "number"}}},
+    "resources": {"required": ["iter", "step", "requests", "failed", "bytes", "filtered", "over_limit", "foreign"], "properties": {
+      "step": {"type": "string"}, "requests": {"type": "integer"}, "failed": {"type": "integer"}, "bytes": {"type": "integer"}, "filtered": {"type": "integer"}, "over_limit": {"type": "integer"},
+      "foreign": {"type": "array", "items": {"type": "string"}}}},
+    "step_end": {"required": ["iter", "step", "outcome"], "properties": {
+      "step": {"type": "string"}, "outcome": {"enum": ["ok", "failed", "refused", "skipped", "not_run"]}, "reason": {"type": "string"},
+      "failure": {"$ref": "#/$defs/failure"}, "outputs": {"type": "object"},
+      "action": {"type": "object", "required": ["type"], "additionalProperties": false, "properties": {"type": {"type": "string"}, "name": {"type": "string"}, "target": {"type": "string"}}}}},
+    "vars": {"required": ["iter", "set", "unset"], "properties": {
+      "step": {"type": "string"}, "unset": {"type": "array", "items": {"type": "string"}},
+      "set": {"type": "array", "items": {"type": "object", "required": ["name", "type", "value", "origin"], "additionalProperties": false, "properties": {
+        "name": {"type": "string"}, "type": {"enum": ["string", "number", "boolean", "null", "array", "object"]}, "value": {}, "origin": {"type": "string"}, "row": {"type": "integer"}}}}}},
+    "message": {"required": ["iter", "step", "kind"], "additionalProperties": false, "properties": {"type": {"type": "string"}, "seq": {"type": "integer"}, "t_ms": {"type": "number"}, "iter": {"type": "integer"}, "step": {"type": "string"}, "call": {"type": "integer"}, "dir": {"enum": ["in", "out"]}, "kind": {"enum": ["text", "binary", "message", "event", "command", "close", "status", "timeout", "beats", "omitted"]}, "bytes": {"type": "integer"}, "count": {"type": "integer"}, "name": {"type": "string"}, "text": {"type": "string"}, "hex": {"type": "string"}, "value": {}, "truncated": {"type": "boolean"}, "omitted": {"enum": ["mode"]}, "headers": {"$ref": "#/$defs/headers"}, "matched": {"type": "string"}, "missed": {"type": "object", "required": ["waits", "test"], "additionalProperties": false, "properties": {"waits": {"type": "string"}, "test": {"type": "string"}, "found": {}}}}},
+    "log": {"required": ["iter", "step", "text"], "properties": {"step": {"type": "string"}, "text": {"type": "string"}}},
+    "iteration_end": {"required": ["iter", "outcome", "duration_ms"], "properties": {
+      "outcome": {"enum": ["completed", "failed", "refused", "interrupted"]}, "failed_step": {"type": "string"}, "reason": {"type": "string"}, "duration_ms": {"type": "number"}}},
+    "end": {"required": ["records", "dropped", "truncated", "outcome"], "properties": {
+      "records": {"type": "integer"}, "dropped": {"type": "integer"}, "truncated": {"type": "boolean"}, "outcome": {"enum": ["completed", "self_stop", "stopped", "aborted"]}}}
+  }
+}

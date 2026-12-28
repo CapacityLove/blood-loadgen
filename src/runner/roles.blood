@@ -1,0 +1,182 @@
+/// Подготовки и уборки прогона: очередь, сроки, итоги. Единственные `setup` и `teardown` идут тем же путём.
+namespace loadgen
+
+/// Столько подготовок идёт сразу.
+const SETUPS_AT_ONCE: u64 = 4
+
+/// В плане списки, а не единственные setup и teardown.
+pub fn RunInfo.role_lists(info: RunInfo) -> bool { info.plan.setups.len() + info.plan.teardowns.len() > 0 }
+
+/// Сценарии, чья подготовка не прошла, не начинаются; частота остальных прежняя.
+fn RunInfo.drop_workflows(mut info: RunInfo) -> Vec<DroppedWorkflow> {
+    let dropped = info.engine.dropped_workflows()
+    for i in 0..info.scenarios.len() {
+        let id = info.scenarios[i].id.clone()
+        if dropped.any({ d => d.workflow == id }) { info.scenarios[i].skip = true }
+    }
+    dropped
+}
+
+priv fn Runner.roles_busy(r: Runner) -> u64 { r.roles.fold(0) { n, x => if x.state == .Running { n + 1 } else { n } } }
+
+/// Обрывает идущие; `only` — одну.
+priv fn Runner.cut_roles(mut r: Runner, only: Option<u64>) {
+    for i in 0..r.iters.len() {
+        if r.iters[i].live && (only is .None || only == .Some(r.iters[i].role_at)) { r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: true }) }
+    }
+}
+
+priv fn Runner.launch_role(mut r: Runner, info: RunInfo, role: str, k: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let slot = if role == "setup" { info.engine.setups[k] } else { info.engine.teardowns[k] }
+    let seed = "${info.salt}:${info.plan.load_plan_digest}:$role${if slot.id.is_empty() { "" } else { ":${slot.id}" }}"
+    r.roles[k].state = .Running
+    r.roles[k].began = now
+    r.launch(info, Iter { live: true, role: role.clone(), role_at: k, begin: now, intended: now }, IterationStart { role: role.clone(), role_id: slot.id.clone(), trace_id: "", trace_seed: seed, deadline: now + slot.limit }, now)
+}
+
+/// Итог строки `setups` или `teardowns` по исходу её итерации.
+priv fn RoleRun.result(x: RoleRun, slot: RoleSlot, missing: str) -> RoleResult {
+    let .Some(o) = x.outcome else { return RoleResult { workflow: slot.id.clone(), outcome: "skipped", required: if slot.required { .None } else { .Some(false) } } }
+    let done = !o.interrupted && o.outcome == "completed" && x.stop == ""
+    let ok = done && missing == ""
+    RoleResult {
+        ok, step: if ok { .None } else { .Some(if done { "" } else { o.breaking_step.clone() }) }, status: if done { .None } else { nonzero(x.status) },
+        output_limit: if done { .None } else { x.limit() },
+        workflow: slot.id.clone(), outcome: if ok { "ok" } else if !done && x.ended >= x.began + slot.limit { "timeout" } else { "failed" },
+        duration_ms: .Some(r3((x.ended - x.began).to_f64() / 1_000_000.0)), required: if slot.required { .None } else { .Some(false) },
+    }
+}
+
+priv fn RoleRun.limit(x: RoleRun) -> Option<SummaryOutputLimit> {
+    if x.too_large is .Some(l) { .Some(SummaryOutputLimit { step: l.step.clone(), output: l.output.clone(), bytes: l.bytes, limit: l.limit }) } else { .None }
+}
+
+/// Все подготовки; ответ — причина, по которой нагрузка не начнётся.
+pub fn Runner.run_setups(mut r: Runner, mut info: RunInfo, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+{
+    let slots = info.engine.setups.clone()
+    if slots.len() == 0 { return .None }
+    let rows: Vec<RoleResult> = [RoleRun {}.result(s, "") for s in slots]
+    let why: Option<str> = .None
+    let cut = false
+    r.roles = [RoleRun {} for _ in slots]
+    while !r.stop_twice {
+        let now = std.sys.Clock.now()
+        for k in 0..slots.len() {
+            if r.roles[k].state != .Running { continue }
+            if r.roles[k].outcome is .None {
+                if now >= r.roles[k].began + slots[k].limit { r.cut_roles(.Some(k)) }
+                continue
+            }
+            r.roles[k].state = .Done
+            let failed = r.keep_role(mut info, slots[k], k, mut rows)
+            if failed is .None { continue }
+            if slots[k].required && why is .None { why = failed }
+            else if failed is .Some(text) { r.say(.Error, .Workflow, "engine: $text") }
+        }
+        // Команда stop обрывает подготовку сразу.
+        if !cut && (why is .Some(_) || r.expired || r.stop_asked) {
+            cut = true
+            r.cut_roles(.None)
+        }
+        for k in 0..slots.len() {
+            if r.roles[k].state != .Waiting { continue }
+            let lost = slots[k].after.any({ d => r.roles[d].state == .Done && !rows[d].ok })
+            if cut || lost {
+                r.roles[k].state = .Done
+                info.engine.keep_setup(slots[k].id, "skipped", Obj.new())
+                if !cut && slots[k].required { why = .Some("setup ${slots[k].id} failed: a setup it needs failed") }
+                continue
+            }
+            if r.roles_busy() < SETUPS_AT_ONCE && slots[k].after.all({ d => rows[d].ok }) { r.launch_role(info, "setup", k, now) }
+        }
+        r.drain(info, now)
+        if r.roles.all({ x => x.state == .Done }) { break }
+        if !r.roles.any({ x => x.state == .Running && x.outcome is .Some(_) }) { r.turn(info, desk, crew, signals)? }
+    }
+    if info.plan.setups.len() > 0 { r.col.role_rows.setups = move rows }
+    if why is .Some(_) { return why }
+    if cut || r.stop_twice { return .Some("setup failed: context canceled") }
+    let dropped = info.engine.dropped_workflows()
+    if dropped.len() > 0 && info.scenarios.all({ s => s.background || dropped.any({ d => d.workflow == s.id }) }) {
+        r.col.role_rows.dropped = dropped
+        return .Some("setup failed: every workflow of the load lost its setup")
+    }
+    .None
+}
+
+/// Разбирает исход подготовки `k`: выходы — остальным, итог — в сводку. Ответ — причина провала.
+priv fn Runner.keep_role(mut r: Runner, mut info: RunInfo, slot: RoleSlot, k: u64, mut rows: Vec<RoleResult>) -> Option<str> {
+    let .Some(o) = std.mem.replace<Option<IterationOutcome>>(mut r.roles[k].outcome, .None) else { return .None }
+    let missing = if !o.interrupted && o.outcome == "completed" { info.engine.missing_setup_output(o, slot.id) } else { "" }
+    r.roles[k].outcome = .Some(o.clone())
+    let row = r.roles[k].result(slot, missing)
+    r.roles[k].outcome = .None
+    if row.ok {
+        info.engine.keep_setup(slot.id, "ok", o.outputs)
+        rows[k] = row
+        if slot.id.is_empty() { r.setup = .Some(RoleResult { ok: true }) }
+        return .None
+    }
+    if !slot.id.is_empty() { info.engine.keep_setup(slot.id, row.outcome, Obj.new()) }
+    rows[k] = row.clone()
+    let head = if slot.id.is_empty() { "setup failed" } else { "setup ${slot.id} failed" }
+    if o.interrupted {
+        if slot.id.is_empty() { r.setup = .Some(RoleResult { step: .Some("") }) }
+        return .Some("$head: ${if row.outcome == "timeout" && !slot.id.is_empty() { "no result in ${slot.limit / SECOND_NS} s" } else if o.error == "" { "context canceled" } else { o.error }}")
+    }
+    if slot.id.is_empty() {
+        r.setup = .Some(if missing != "" { RoleResult { step: .Some("") } } else {
+            RoleResult { step: .Some(o.breaking_step.clone()), status: row.status, output_limit: if r.roles[k].stop == "" { row.output_limit.clone() } else { .None } }
+        })
+    }
+    if r.roles[k].stop != "" { return .Some("$head: ${r.roles[k].stop}") }
+    if missing != "" { return .Some("$head: $missing was not produced: its step did not run") }
+    .Some("$head: ${if row.outcome == "timeout" && !slot.id.is_empty() { "no result in ${slot.limit / SECOND_NS} s" } else if o.breaking_step == "" && o.error != "" { o.error } else { "${o.outcome} at ${o.breaking_step}" }}")
+}
+
+/// Подготовка начиналась; о прогоне без её итогов судить нечем — уборка идёт.
+priv fn RunInfo.setup_began(info: RunInfo, id: str) -> bool { info.engine.setup_mark(id) != "skipped" }
+
+/// После нагрузки, вне сводки, исход прогона не меняет: в обратном порядке, по одной.
+pub fn Runner.run_teardowns(mut r: Runner, mut info: RunInfo, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+{
+    let slots = info.engine.teardowns.clone()
+    if slots.len() == 0 { return }
+    let rows: Vec<RoleResult> = [RoleRun {}.result(s, "") for s in slots]
+    let setups = info.engine.setups.clone()
+    let hurry = r.halted == .Some(STOP_COMMAND) || (r.stop_asked && info.role_lists())
+    // После команды stop — один короткий срок на все.
+    let until = if hurry { std.sys.Clock.now() + TEARDOWN_ON_STOP } else { std.u64.MAX }
+    r.roles = [RoleRun {} for _ in slots]
+    for n in 0..slots.len() {
+        let k = slots.len() - 1 - n
+        let slot = slots[k]
+        let began = if slot.after.len() > 0 { slot.after.any({ d => info.setup_began(setups[d].id) }) } else { setups.len() == 0 || setups.any({ s => info.setup_began(s.id) }) }
+        let now = std.sys.Clock.now()
+        if !began || now >= until || r.stop_twice { continue }
+        let end = std.num.min(until, now + slot.limit)
+        r.launch_role(info, "teardown", k, now)
+        r.drain(info, now)
+        let cut = false
+        while r.roles[k].outcome is .None && !r.stop_twice {
+            r.turn(info, desk, crew, signals)?
+            let at = std.sys.Clock.now()
+            if !cut && (at >= end || (r.expired && !info.role_lists())) {
+                cut = true
+                r.cut_roles(.Some(k))
+                r.drain(info, at)
+            }
+        }
+        rows[k] = r.roles[k].result(slot, "")
+        if slot.id.is_empty() {
+            r.teardown = .Some(if rows[k].ok { RoleResult { ok: true } } else { RoleResult { step: if r.roles[k].outcome is .Some(o) && !o.interrupted { .Some(o.breaking_step.clone()) } else { .Some("") } } })
+        }
+        if !rows[k].ok { r.say(.Warn, .Workflow, "engine: teardown${if slot.id.is_empty() { "" } else { " ${slot.id}" }} did not complete") }
+    }
+    if info.plan.teardowns.len() > 0 { r.col.role_rows.teardowns = move rows }
+}

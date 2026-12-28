@@ -1,0 +1,6 @@
+/// DTLS 1.2 for WebRTC: a sans-I/O state machine.
+Package {
+    name: "dtls"
+    src: "src"
+    deps: [Dep { name: "vtls", caps: [.Fs] }]
+}

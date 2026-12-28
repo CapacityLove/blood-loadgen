@@ -1,0 +1,18 @@
+namespace loadgen
+
+test "browser: Referer по политике" {
+    let page = "https://shop.example.com/cart?id=1#top"
+    let near = "https://shop.example.com/api"
+    let far = "https://api.example.com:8443/v1"
+    let open = "http://api.example.com/v1"
+    assert referrer("", page, near) == .Some("https://shop.example.com/cart?id=1")
+    assert referrer("", page, far) == .Some("https://shop.example.com/")
+    assert referrer("", page, open) == .None
+    assert referrer("origin", page, open) == .Some("https://shop.example.com/")
+    assert referrer("unsafe-url", page, open) == .Some("https://shop.example.com/cart?id=1")
+    assert referrer("same-origin", page, far) == .None
+    assert referrer("no-referrer-when-downgrade", page, far) == .Some("https://shop.example.com/cart?id=1")
+    assert referrer("no-referrer", page, near) == .None
+    assert referrer("", page, "http://127.0.0.1:80/") == .Some("https://shop.example.com/")
+    assert referrer_policy([("Referrer-Policy", "no-referrer, unknown, Strict-Origin")], "") == "strict-origin"
+}

@@ -1,0 +1,86 @@
+/// Assigns incoming packets to tracks: SSRC from the description, the sdes:mid extension, payload type.
+namespace rtp
+
+/// How many SSRCs not announced in the description one track may pick up.
+priv const DEMUX_GUESSED: u64 = 16
+
+pub struct RtpDemux {
+    priv mid_exts: Vec<u8>
+    priv lines: Vec<DemuxLine>
+}
+
+/// A codec we receive: Opus or VP8.
+@derive(Copy)
+pub struct DemuxType { pub payload_type: u8, pub clock: u32, pub video: bool, pub nack: bool }
+
+priv struct DemuxLine { priv mid: str, priv ssrcs: Vec<u32>, priv guessed: Vec<u32>, priv types: Vec<DemuxType> }
+
+/// Where a packet belongs: the index of the `m=` line in the peer's description, and the codec.
+@derive(Copy)
+pub struct DemuxHit { pub line: u64, pub codec: DemuxType }
+
+pub fn RtpDemux.new() -> RtpDemux { RtpDemux { mid_exts: [], lines: [] } }
+
+/// Takes a new peer description; `video`: do we accept VP8, as in [[sdp_answer]]. Guessed SSRCs live while their track is on.
+pub fn RtpDemux.update(mut d: RtpDemux, remote: Sdp, video: bool) {
+    let old = std.mem.take(mut d.lines)
+    d.mid_exts.clear()
+    for i in 0..remote.media.len() {
+        let line = DemuxLine { mid: remote.media[i].mid.clone(), ssrcs: [], guessed: [], types: [] }
+        let sends = remote.media[i].dir == .SendRecv || remote.media[i].dir == .SendOnly
+        if sends && !remote.media[i].rejected() {
+            line.ssrcs = remote.media[i].ssrcs.clone()
+            for c in remote.media[i].codecs {
+                let vp8 = std.text.eq_ignore_ascii_case(c.name, "VP8")
+                if !(vp8 && video) && !std.text.eq_ignore_ascii_case(c.name, "opus") { continue }
+                line.types.push(DemuxType { payload_type: c.payload_type, clock: c.clock, video: vp8, nack: vp8 && c.feedback.contains("nack") })
+            }
+            if i < old.len() && old[i].mid == line.mid { line.guessed = old[i].guessed.clone() }
+            if remote.media[i].ext(SDP_MID_URI) is .Some(id) { if !d.mid_exts.contains(id) { d.mid_exts.push(id) } }
+        }
+        d.lines.push(move line)
+    }
+}
+
+/// The packet's track, or `.None` if it belongs to none or uses a codec we do not take. A guessed SSRC is remembered, so call
+/// this only for packets that passed SRTP authentication.
+pub fn RtpDemux.find(mut d: RtpDemux, h: RtpHeader, packet: [u8]) -> Option<DemuxHit> {
+    for i in 0..d.lines.len() {
+        if d.lines[i].ssrcs.contains(h.ssrc) || d.lines[i].guessed.contains(h.ssrc) { return d.hit(i, h.payload_type) }
+    }
+    let line = d.by_mid(h, packet) ?? d.by_type(h.payload_type) ?? return .None
+    let hit = d.hit(line, h.payload_type)
+    if hit is .Some(_) { if d.lines[line].guessed.len() < DEMUX_GUESSED { d.lines[line].guessed.push(h.ssrc) } }
+    hit
+}
+
+/// Whether the SSRC belongs to an enabled track of the latest description.
+pub fn RtpDemux.knows(d: RtpDemux, ssrc: u32) -> bool {
+    for i in 0..d.lines.len() { if d.lines[i].ssrcs.contains(ssrc) || d.lines[i].guessed.contains(ssrc) { return true } }
+    false
+}
+
+priv fn RtpDemux.hit(d: RtpDemux, line: u64, payload_type: u8) -> Option<DemuxHit> requires line < d.lines.len() {
+    for t in d.lines[line].types { if t.payload_type == payload_type { return .Some(DemuxHit { line, codec: t }) } }
+    .None
+}
+
+priv fn RtpDemux.by_mid(d: RtpDemux, h: RtpHeader, packet: [u8]) -> Option<u64> {
+    for id in d.mid_exts {
+        if h.extension(packet, id) is .Some(mid) {
+            for i in 0..d.lines.len() { if d.lines[i].mid.len() > 0 && std.slice.eq(std.bytes.of_str(d.lines[i].mid), mid) { return .Some(i) } }
+        }
+    }
+    .None
+}
+
+/// The only track with this payload type that has no SSRC in the description; if there are several, guessing is not allowed.
+priv fn RtpDemux.by_type(d: RtpDemux, payload_type: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..d.lines.len() {
+        if !d.lines[i].ssrcs.is_empty() || d.hit(i, payload_type) is .None { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}

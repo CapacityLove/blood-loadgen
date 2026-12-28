@@ -1,0 +1,1476 @@
+/// Одна итерация программы как автомат без ввода-вывода: драйвер исполняет `FlowAction` и возвращает `FlowEvent`.
+///
+/// Ветки (`FlowTask`) идут по одной, до отправки, паузы или очереди за местом; у каждой — стек продолжений.
+namespace loadgen
+
+const RUN_ONCE_MIN_STEP: u64 = 1_000_000_000
+const RUN_ONCE_MARGIN: u64 = 500_000_000
+const RUN_ONCE_STEP_TIMEOUT: u64 = 15_000_000_000
+const RUN_ONCE_DEADLINE: u64 = 45_000_000_000
+
+/// Что разбудило верхнее продолжение ветки.
+pub enum FlowSignal {
+    Go
+    /// Пауза кончилась или место за запросом получено; `fault` — нет.
+    Woke { fault: Option<Fault> }
+    Answer { answer: Box<HttpAnswer> }
+    Voice { result: VoiceResult }
+    Page { failed: u64, answers: Vec<PageAnswer> }
+    Unsent
+    Room
+    Token { text: Option<str>, why: str }
+    Claimed { go: bool, values: Vec<Val> }
+    Joined
+    Res { res: StepRes }
+    Err { fault: Fault }
+}
+
+@derive(Copy, Eq)
+pub enum FlowMove {
+    Next
+    End
+    Step { node: u64 }
+    /// Хвостовой вызов: действие `act` узла `node` — после восстановления это не узел обхода.
+    Workflow { node: u64, success: bool, act: u64 }
+    /// Кончить цикл с этим счётчиком заходов или только его проход.
+    Break { visit_at: u64 }
+    Continue { visit_at: u64 }
+    /// Выйти из блока, считая его доведённым до конца.
+    Leave { visit_at: u64 }
+    Bad
+}
+
+/// Итог узла, вызова или шага.
+pub struct StepRes {
+    pub ok: bool = false,
+    pub refused: bool = false,
+    pub outputs: Obj = Obj.new(),
+    /// Пусто — ответа нет.
+    pub answer: Option<Box<StepAnswer>> = .None,
+    /// Ответ этого итога уже лежит в кадре узла.
+    pub answer_kept: bool = false,
+    pub breaking: str = "",
+    /// Провалилась сама программа, а не запрос.
+    pub business: bool = false,
+    /// Причина такого провала, если она названа.
+    pub code: str = "",
+    pub tail: bool = false,
+    /// Запрос не ушёл: не хватило значения.
+    pub not_run: bool = false,
+    pub move_to: FlowMove = FlowMove.Next,
+}
+
+pub enum FlowCont {
+    Walk { next: u64 }
+    /// В куче: ветка перекладывается на каждом ходу, а запрос в ней вдесятеро больше прочего.
+    Request { run: Box<RequestRun> }
+    Node { at: NodeRun }
+    Each { at: EachRun }
+    Controlled { at: ControlledRun }
+    Repeat { at: RepeatRun }
+    Attempt { at: AttemptRun }
+    Called { frame: u64, wf: u64 }
+    Loop { at: LoopRun }
+    Fork { at: ForkRun }
+    Pool { at: PoolRun }
+    Orbit { side: u64 }
+}
+
+pub struct FlowTask {
+    pub stack: Vec<FlowCont> = [],
+    pub parent: Option<u64> = .None,
+    /// Сколько веток ещё ждёт развилка.
+    pub pending: u64 = 0,
+    pub result: Option<FlowSignal> = .None,
+    /// Законченные ветки параллельного foreach, которых он ещё не видел.
+    pub ended: Vec<u64> = [],
+    /// Корень спутника: номер в [[Flow]].sides.
+    pub side: Option<u64> = .None,
+    /// С какого момента ветка ждёт места за запросом.
+    pub queued_at: u64 = 0,
+    /// Когда ушёл последний запрос ветки.
+    pub sent_at: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum WaitKind { Sleep, Late, Send, Room, Tail, Claim, Gather, Store }
+@derive(Copy)
+priv struct Waiting { id: u64, task: u64, kind: WaitKind, since: u64 }
+
+pub struct Flow {
+    pub start: IterationStart,
+    /// Заходов в шаги, если есть строки `scope: step`.
+    pub row_visits: u64,
+    pub begun: u64,
+    pub now: u64,
+    /// От зерна прогона: `random` и выбор строк.
+    pub rng: Pcg,
+    /// От соли процесса: то, что не должно повториться в другом прогоне.
+    pub unique: Pcg,
+    /// Поток чисел для `match`; заводится при первой нужде.
+    /// Элементы открытых повторов тела и их номера, ближний последний.
+    pub items: Vec<(Val, u64)> = [],
+    /// Жребий сети: один на итерацию, брошен при первой нужде.
+    pub lane: Option<f64> = .None,
+    pub extract_rng: Vec<Pcg> = [],
+    pub check_rng: Vec<Pcg> = [],
+    /// Операция и путь последнего отвеченного запроса: от них считаются ссылки и cookie выходов.
+    pub sent_op: u64 = 0,
+    pub sent_path: str = "",
+    pub sent_bank: u64 = 0,
+    /// Источник и адрес последнего ответа, если он пришёл после переходов.
+    pub sent_from: Option<Origin> = .None,
+    pub sent_url: str = "",
+    pub jar: CookieJar,
+    pub cache: BrowserCache = BrowserCache {},
+    tab: BrowserTab = BrowserTab {},
+    /// Банки по именам программы и последней — пустая.
+    pub banks: Vec<CookieJar>,
+    /// Выписанные этой итерацией.
+    pub tokens: Vec<JwtToken> = [],
+    pub digests: Vec<DigestState> = [],
+    /// Запрос GraphQL уходит с текстом: сейчас просит его, а до конца итерации — если сервер не хранит запросов.
+    pub whole_query: bool = false,
+    pub persisted_off: bool = false,
+    /// Готовые подписи и токены итерации: в подробностях и журнале их быть не должно.
+    pub kept: Vec<str> = [],
+    /// Ноль или одна память пользователя; её cookie пока в `jar`.
+    pub user: Vec<UserState> = [],
+    /// Засев и номер броска, пока собирается запрос.
+    pub dice: Option<(u64, u64)> = .None,
+    /// Чтения счётчиков `scope: iteration`: workflow, вход, номер.
+    pub counted: Vec<(u64, u64, u64)> = [],
+    pub frames: Vec<FlowFrame>,
+    pub free_frames: Vec<u64>,
+    pub tasks: Vec<FlowTask>,
+    pub free_tasks: Vec<u64>,
+    pub ready: std.VecDeque<(u64, FlowSignal)>,
+    pub out: Vec<FlowAction>,
+    /// Выходы шагов других мест комнаты: шаг, имя, значение (`Undefined` — не дождались).
+    pub room_values: Vec<(str, str, Val)>,
+    pub room_need: Option<(str, str)>,
+    /// Ветка, чей ход идёт; ответы хранилищ, которых ждут, и кто ждёт их вместе с просившим.
+    task: u64 = 0,
+    store_waits: Vec<StoreWait> = [],
+    store_join: Vec<(u64, u64)> = [],
+    store_held: Vec<StoreHeld> = [],
+    pub outputs: Obj,
+    pub budget: FlowBudget,
+    /// Провалы, после которых итерация пошла дальше, но остаётся проваленной.
+    pub spoils: Vec<Spoil>,
+    /// Повторяемые блоки: родитель каждого; 0 — вся итерация.
+    pub zones: Vec<u64>,
+    pub groups: Vec<GroupRun> = [],
+    /// Запросы итерации в полёте, начало отрезка и сумма прошлых.
+    pub wire_active: u64 = 0,
+    pub wire_since: u64 = 0,
+    pub wire_total: u64 = 0,
+    pub sides: Vec<Side> = [],
+    /// Исход, пока спутники дожидаются начатых запросов.
+    pub closing: Option<IterationOutcome> = .None,
+    /// Собирается запрос программы с пропусками: неопределённый выход его отменяет.
+    pub building: bool,
+    pub user_leaves: bool,
+    /// Срок setup и teardown.
+    pub run_once: Option<u64>,
+    priv waits: Vec<Waiting>,
+    priv next_id: u64,
+    priv sent: bool,
+    pub cancelled: bool,
+    priv done: bool,
+    /// Нужны ли подробности провала и что их даёт: номер критерия или выход, на котором остановился `accept`.
+    priv explain: bool = false,
+    priv detail: Option<CheckDetail> = .None,
+    /// Текст ошибки текущего ответа; ещё не укорочен.
+    priv error_text: str = "",
+    /// Необязательные выходы текущего шага, которых в ответе не нашлось.
+    priv misses: Vec<OutputMiss> = [],
+    /// Самый большой выход шага, если пределы свои.
+    priv largest: u64 = 0,
+    /// Провалы `$fn` итерации: где и почему.
+    pub fn_failures: Vec<FnFailure> = [],
+    /// Неудобные строки собираемого запроса: вход и номер.
+    naughty: Vec<(str, u64)> = [],
+    /// Почему тело не закодировалось.
+    pub encode_fail: str = "",
+    /// Для журнала: первая строка последней выборки и выходы, взятые из `default` (`шаг\nимя`).
+    pub row_taken: Option<u64> = .None,
+    pub defaulted: Vec<str> = [],
+}
+
+/// `group` — ближайшая группа вокруг, которая ещё не кончилась.
+pub struct Spoil { pub zone: u64, pub step: str, pub code: str, pub group: Option<u64> = .None }
+
+pub const TRANSITIONS_IN_A_ROW: u64 = 64
+
+/// Общие пределы корневой итерации структурной программы.
+pub struct FlowBudget {
+    pub deadline: u64 = 0,
+    pub transitions: u64 = 0,
+    /// Переходов подряд без отправки и паузы.
+    pub streak: u64 = 0,
+    pub requests: u64 = 0,
+    pub output_bytes: u64 = 0,
+    pub active: u64 = 0,
+    pub queue: Vec<u64> = [],
+    pub fatal: str = "",
+    /// Выполнения шага и его заходы с настройками клиента, по leaf id.
+    pub leaves: Map<str, u64> = Map.new(),
+    pub paced: Map<str, u64> = Map.new(),
+}
+
+const PRIVATE_KEPT: u64 = 24
+
+@derive(Copy, Eq)
+priv enum RequestStage { Start, Paced, Entered, Building, Sent, Cached, Voice, Page, Retry, After }
+
+/// Шаг-запрос: пауза, место, запрос и его повторы, суд, учёт, пауза.
+pub struct RequestRun {
+    wf: u64,
+    node: u64,
+    frame: u64,
+    stage: RequestStage = RequestStage.Start,
+    seed: str = "",
+    before: u64 = 0,
+    after: u64 = 0,
+    attempt: u64 = 1,
+    target: Option<Box<StepTarget>> = .None,
+    sent: SentRequest = SentRequest {},
+    token: AuthToken = AuthToken.Unknown,
+    id: u64 = 0,
+    res: StepRes = StepRes {},
+    fault: Option<Fault> = .None,
+    /// Звонок: заголовки и cookies запроса, ответ и предел выхода, которые учтутся после него.
+    headers: Vec<(str, str)> = [],
+    cookies: Vec<(str, str)> = [],
+    naughty: Vec<(str, u64)> = [],
+    /// Ресурсы принятой страницы и миг, когда за ней пошли; пусто — запрашивать нечего или уже запрошены.
+    page: Vec<PageLoad> = [],
+    page_at: u64 = 0,
+    answer: Option<Box<HttpAnswer>> = .None,
+    /// Проверка или критерий шага ложны.
+    unmet: bool = false,
+    /// Закодированное значение ответа прячет секрет.
+    veiled: bool = false,
+    graphql: Option<GraphqlCount> = .None,
+    /// Исходы проверок для учёта.
+    marks: Vec<CheckMark> = [],
+    blamed: Option<u64> = .None,
+    chain: Option<Box<HopChain>> = .None,
+    redirects: RedirectCount = RedirectCount {},
+    /// Digest: последний отправленный запрос попытки, его начало и число ответов на вызовы.
+    last: Option<Box<HttpCall>> = .None,
+    /// Первая отправка шага, чьи повторы идут теми же байтами.
+    first: Option<Box<HttpCall>> = .None,
+    /// Браузер: заголовки попытки и запрос, который ждёт разрешения, с мигом вопроса.
+    look: BrowserLook = BrowserLook {},
+    ahead: Vec<HttpCall> = [],
+    ahead_at: u64 = 0,
+    began: u64 = 0,
+    logins: u64 = 0,
+    /// OAuth: отправленный токен и запрос, чей 401 повторяется с новым.
+    used: str = "",
+    /// Токен, на который цель ответила 401: его надо заменить.
+    refused: str = "",
+    again: Option<u64> = .None,
+    /// GraphQL: сервер не знает хеша, вторая отправка — с текстом.
+    whole: bool = false,
+    /// Кеш: чем был запрос, взят ли ответ из него, ожил ли по `304` и уходила ли попытка в сеть.
+    ask: Option<CacheAsk> = .None,
+    hit: bool = false,
+    renewed: bool = false,
+    wired: bool = false,
+    /// Cookie ответа не влезли в память пользователя.
+    overfull: bool = false,
+    /// Действия шага уже выполнены.
+    effected: bool = false,
+    /// Засев случайного в значениях `fresh`: на повторе то же.
+    dice: u64 = 0,
+    built: u64 = 0,
+    /// Метки первой попытки.
+    labels: Option<Vec<(str, str)>> = .None,
+}
+
+pub fn Flow.start(e: Engine, p: Program, move it: IterationStart, now: u64, mut out: Vec<FlowAction>) -> Flow {
+    let run_once: Option<u64> = if it.role.is_empty() { .None } else if it.deadline > 0 { .Some(it.deadline) } else { .Some(now + RUN_ONCE_DEADLINE) }
+    let user = std.mem.take(mut it.memory)
+    if user.len() == 0 && p.user.len() > 0 { user.push(p.user[0].fresh()) }
+    let jar = if user.len() > 0 { std.mem.replace<CookieJar>(mut user[0].jar, CookieJar {}) } else { CookieJar {} }
+    let cache = if user.len() > 0 { std.mem.replace<BrowserCache>(mut user[0].cache, BrowserCache {}) } else { BrowserCache {} }
+    let tab = if user.len() > 0 { std.mem.replace<BrowserTab>(mut user[0].tab, BrowserTab {}) } else { BrowserTab {} }
+    let f = Flow {
+        cache: move cache, tab: move tab, user: move user, rng: Pcg.new(it.seed, 0x9e37_79b9_7f4a_7c15), unique: Pcg.new(it.unique, 0x9e37_79b9_7f4a_7c15), start: move it, begun: now, now, jar: move jar, banks: [CookieJar {} for _ in 0..p.banks.len() + 1], frames: [], free_frames: [],
+        tasks: [FlowTask {}], free_tasks: [], ready: std.VecDeque.new(), out: [], room_values: [], room_need: .None, outputs: Obj.new(),
+        budget: FlowBudget {}, row_visits: 0, spoils: [], zones: [0], building: false, user_leaves: false, run_once, waits: [], next_id: 1, sent: false, cancelled: false, done: false,
+    }
+    if p.structured {
+        let end = now + seconds_ns(p.limits.max_duration_seconds)
+        // У подготовки из списка срок свой: предел программы короче его не делает.
+        f.budget.deadline = if run_once is .Some(d) && (d < end || !f.start.role_id.is_empty()) { d } else { end }
+        let first = f.invoke(e, p, 0, p.entry, Obj.new(), 0, 0, .None)
+        if move first is .Some(sig) { f.ready.push_back((0, move sig)) }
+    } else {
+        f.new_frame(p, 0, .None)
+        f.push(0, .Walk { next: 0 })
+        f.ready.push_back((0, .Go))
+    }
+    f.trace_vars(p, "", 0)
+    f.run(e, p, mut out)
+    f
+}
+
+/// Событие с незнакомым или уже отработанным `id` пропускается.
+pub fn Flow.resume(mut f: Flow, e: Engine, p: Program, move ev: FlowEvent, now: u64, mut out: Vec<FlowAction>) {
+    f.now = std.num.max(f.now, now)
+    match move ev {
+        .Answer { id, answer } => if f.take_wait(id) is .Some(w) { f.ready.push_back((w.task, .Answer { answer: move answer })) }
+        .Voice { id, result } => if f.take_wait(id) is .Some(w) { f.stood(w.task, w.since, .Call); f.ready.push_back((w.task, .Voice { result: move result })) }
+        .Page { id, failed, answers } => if f.take_wait(id) is .Some(w) { f.stood(w.task, w.since, .Resources); f.ready.push_back((w.task, .Page { failed, answers: move answers })) }
+        .Unsent { id } => if f.take_wait(id) is .Some(w) { f.ready.push_back((w.task, .Unsent)) }
+        .Woke { id } => if f.take_wait(id) is .Some(w) {
+            if w.kind == .Tail { f.drop_sides(p) } else {
+            f.stood(w.task, w.since, if w.kind == .Gather { .Gather } else { .Pause })
+            f.trace_wait(p, w.task, w.since, if w.kind == .Gather { "gather" } else { "" })
+            if w.kind == .Gather && !f.sent && f.side_of(w.task) is .None { f.out.push(.ShiftIntended { by: f.now - w.since }) }
+            let fault = if w.kind == .Late { Option.Some(plain_fault("context deadline exceeded")) } else { f.budget_fault_now(p) }
+            f.ready.push_back((w.task, .Woke { fault: move fault }))
+            }
+        }
+        .Token { id, text, why } => if f.take_wait(id) is .Some(w) { f.stood(w.task, w.since, .Login); f.ready.push_back((w.task, .Token { text: move text, why: move why })) }
+        .Stored { id, store, got } => f.stored(p, id, store, move got)
+        .Claimed { id, go, values } => if f.take_wait(id) is .Some(w) { f.ready.push_back((w.task, .Claimed { go, values: move values })) }
+        .RoomOutput { id, value } => if f.take_wait(id) is .Some(w) { f.stood(w.task, w.since, .Room); f.trace_wait(p, w.task, w.since, "room"); f.room_arrived(w.task, if move value is .Some(v) { move v } else { Val.Undefined }) }
+        .Cancel => {
+            f.cancelled = true
+            let asleep = std.mem.take(mut f.waits)
+            for w in asleep {
+                if w.kind != .Send { f.trace_wait(p, w.task, w.since, if w.kind == .Room { "room" } else { "" }) }
+                match w.kind {
+                    .Send | .Tail => f.waits.push(Waiting { id: w.id, task: w.task, kind: w.kind, since: w.since })
+                    .Room => f.room_arrived(w.task, Val.Undefined)
+                    .Store => f.store_cancelled(w.id, w.task)
+                    _ => f.ready.push_back((w.task, .Woke { fault: .Some(plain_fault("context canceled")) }))
+                }
+            }
+        }
+    }
+    f.run(e, p, mut out)
+}
+
+/// Итерация кончилась: `Done` уже отдан.
+pub fn Flow.is_done(f: Flow) -> bool { f.done }
+
+pub fn Flow.wall_ms(f: Flow) -> i64 { (f.start.wall_ms + (f.now - f.begun) / 1_000_000).to_i64() }
+
+/// Случайное целое для функции: в запросе — от засева шага, чтобы повтор его не менял.
+pub fn Flow.chance(mut f: Flow) -> f64 {
+    let x = if f.dice is .Some(d) { f.dice = .Some((d.0, d.1 + 1)); shuffle_mix(d.0, d.1) } else { f.rng.next_u64() }
+    (x >> 11).to_f64()
+}
+
+pub fn seconds_ns(s: f64) -> u64 { (s * 1e9).to_u64() }
+
+fn Flow.take_wait(mut f: Flow, id: u64) -> Option<Waiting> {
+    for i in 0..f.waits.len() { if f.waits[i].id == id { return f.waits.try_remove(i) } }
+    .None
+}
+
+fn Flow.wait_for(mut f: Flow, task: u64, kind: WaitKind) -> u64 {
+    let id = f.next_id
+    f.next_id += 1
+    f.waits.push(Waiting { id, task, kind, since: f.now })
+    id
+}
+
+/// Будит спящих и ждущих места: у спутника `side` или у основных шагов.
+fn Flow.wake_all(mut f: Flow, side: Option<u64>, fault: Fault) {
+    let asleep = std.mem.take(mut f.waits)
+    for w in asleep {
+        if (w.kind == .Sleep || w.kind == .Late || w.kind == .Gather) && f.side_of(w.task) == side { f.ready.push_back((w.task, .Woke { fault: .Some(fault.clone()) })) }
+        else { f.waits.push(Waiting { id: w.id, task: w.task, kind: w.kind, since: w.since }) }
+    }
+    let queue = std.mem.take(mut f.budget.queue)
+    for t in queue { if f.side_of(t) == side { f.ready.push_back((t, .Woke { fault: .Some(fault.clone()) })) } else { f.budget.queue.push(t) } }
+}
+
+priv fn Flow.room_arrived(mut f: Flow, task: u64, move value: Val) {
+    let need = std.mem.replace<Option<(str, str)>>(mut f.room_need, .None)
+    if move need is .Some(n) { f.room_values.push((n.0.clone(), n.1.clone(), move value)) }
+    f.ready.push_back((task, .Room))
+}
+
+pub fn Flow.push(mut f: Flow, task: u64, move c: FlowCont) { f.tasks[task].stack.push(move c) }
+
+/// Слоты берутся из освободившегося кадра, если он есть. Кадр прохода просит владельца, кадр блока — сам блок.
+pub fn Flow.new_frame(mut f: Flow, p: Program, wf: u64, parent: Option<u64>) -> u64 {
+    let w = p.wfs[wf]
+    let at = f.free_frames.try_pop() ?? f.frames.len()
+    let base = if parent is .Some(up) { f.frames[up].base } else { at }
+    let own = parent is .None
+    let frame = FlowFrame {
+        wf: w.root, parent, base, over: if parent is .Some(up) { f.frames[up].over } else { at }, scope: if w.block && parent is .Some(up) { f.frames[up].scope } else { at }, ins: [Val.Undefined for _ in w.input_names],
+        outs: if own { Vec.from_fn(w.out_size, |_| Val.Undefined) } else { [] },
+        visits: if own { [0 for _ in 0..w.visit_size] } else { [] },
+        fates: if own { [StepFate.NotRun for _ in 0..w.visit_size] } else { [] },
+        guards: if parent is .Some(up) { f.frames[up].guards.clone() } else { [] },
+        zone: if parent is .Some(up) { f.frames[up].zone } else { 0 },
+        answered: own, answer: StepAnswer {}, cut: if parent is .Some(up) { f.frames[up].cut } else { .None }, group: if parent is .Some(up) { f.frames[up].group } else { .None }, current: Obj.new(),
+    }
+    if at == f.frames.len() { f.frames.push(move frame) } else { f.frames[at] = move frame }
+    at
+}
+
+pub fn Flow.free_frame(mut f: Flow, at: u64) {
+    f.halt_sides(at)
+    f.frames[at].ins = []
+    f.frames[at].outs = []
+    f.frames[at].urls = []
+    f.frames[at].fates = []
+    f.frames[at].answer = StepAnswer {}
+    f.free_frames.push(at)
+}
+
+priv fn Flow.run(mut f: Flow, e: Engine, p: Program, mut out: Vec<FlowAction>) {
+    while f.ready.pop_front() is .Some(next) {
+        let task = next.0
+        let sig: Option<FlowSignal> = .Some(move next.1)
+        while move sig is .Some(s) {
+            if e.stores.len() + e.deliveries.len() > 0 && f.tasks[task].stack.len() > 0 {
+                f.task = task
+                s = f.at_store(e, p, task, move s) ?? { sig = .None; continue }
+            }
+            if f.tasks[task].stack.try_pop() is .Some(top) {
+                sig = f.advance(e, p, task, move top, move s)
+            } else {
+                f.finish_task(e, p, task, move s)
+                sig = .None
+            }
+        }
+    }
+    f.close(mut out)
+}
+
+/// Отдаёт действия; кончившейся итерации — `Done`, как только отработали спутники.
+priv fn Flow.close(mut f: Flow, mut out: Vec<FlowAction>) {
+    if f.closing is .Some(_) {
+        if !f.sides.any({ s => s.live }) {
+            f.done = true
+            if std.mem.replace<Option<IterationOutcome>>(mut f.closing, .None) is .Some(outcome) { f.out.push(.Done { outcome }) }
+        } else if !f.waits.any({ w => w.kind == .Tail }) {
+            if std.mem.replace<Option<IterationOutcome>>(mut f.closing, .None) is .Some(outcome) {
+                outcome.ended = .Some(f.now)
+                f.closing = .Some(move outcome)
+            }
+            let id = f.wait_for(0, .Tail)
+            f.out.push(.Sleep { id, until: f.now + BACKGROUND_TAIL })
+        }
+    }
+    out.append_move(std.mem.take(mut f.out))
+}
+
+priv fn Flow.advance(mut f: Flow, e: Engine, p: Program, task: u64, move top: FlowCont, move sig: FlowSignal) -> Option<FlowSignal> {
+    match move top {
+        .Walk { next } => f.on_walk(p, task, next, move sig)
+        .Request { run } => f.on_request(e, p, task, run.take(), move sig)
+        .Node { at } => f.on_node(e, p, task, move at, move sig)
+        .Each { at } => f.on_each(e, p, task, move at, move sig)
+        .Controlled { at } => f.on_controlled(e, p, task, move at, move sig)
+        .Repeat { at } => f.on_repeat(e, p, task, move at, move sig)
+        .Attempt { at } => f.on_attempt(e, p, task, move at, move sig)
+        .Called { frame, wf } => f.on_called(p, frame, wf, move sig)
+        .Loop { at } => f.on_loop(e, p, task, move at, move sig)
+        .Fork { at } => f.on_fork(e, p, task, move at, move sig)
+        .Pool { at } => f.on_pool(e, p, task, move at, move sig)
+        .Orbit { side } => f.on_orbit(p, task, side, move sig)
+    }
+}
+
+/// Стек ветки пуст: развилка ждёт её итога, а у корня кончилась итерация.
+priv fn Flow.finish_task(mut f: Flow, e: Engine, p: Program, task: u64, move sig: FlowSignal) {
+    if f.tasks[task].parent is .Some(up) {
+        // Соседняя ветка может заменить ответ кадра раньше, чем развилка прочтёт итог.
+        if f.tasks[up].stack[f.tasks[up].stack.len() - 1] is .Fork { at } && sig is .Res { res } && !res.ok {
+            let frame = at.frame
+            sig = f.with_answer(frame, move sig)
+        }
+        f.tasks[task].result = .Some(move sig)
+        if f.tasks[up].stack[f.tasks[up].stack.len() - 1] is .Pool { .. } {
+            f.tasks[up].ended.push(task)
+            if f.tasks[up].ended.len() == 1 { f.ready.push_back((up, .Joined)) }
+            return
+        }
+        f.tasks[up].pending -= 1
+        if f.tasks[up].pending == 0 { f.ready.push_back((up, .Joined)) }
+        return
+    }
+    let outcome = f.finished(e, p, move sig)
+    f.close_groups(if f.cancelled || outcome.interrupted { .Cut } else if outcome.outcome == "refused" { .Refused } else { .Failed })
+    f.closing = .Some(move outcome)
+}
+
+/// Обход простой программы: шаги по порядку до первого провала или отказа.
+priv fn Flow.on_walk(mut f: Flow, p: Program, task: u64, from: u64, move sig: FlowSignal) -> Option<FlowSignal> {
+    let nodes = p.wfs[0].nodes
+    match move sig {
+        .Res { res } => {
+            let .Some(r) = nodes[from - 1].request else { return .None }
+            f.trace_end(p, 0, from - 1, 0, res, res.fate())
+            if !res.ok { return .Some(.Res { res: StepRes { refused: res.refused, breaking: r.id.clone(), code: if res.code.starts_with("data_row_invalid") || res.code.starts_with("store_") || res.code == DELIVERY_LOST || res.code == DELIVERY_TWICE { res.code.clone() } else { "" } } }) }
+            let names = r.outputs.len()
+            if !f.start.room_id.is_empty() && r.seats.len() == 1 { f.out.push(.RoomPublish { step: r.id.clone(), outputs: res.outputs.clone() }) }
+            if !f.start.role.is_empty() && names > 0 { f.outputs.set(r.id, Val.object(move res.outputs)) }
+        }
+        .Err { fault } => {
+            let .Some(r) = nodes[from - 1].request else { return .None }
+            f.trace_end(p, 0, from - 1, 0, StepRes { code: fault.code }, .Failed)
+            return .Some(.Res { res: StepRes { breaking: r.id.clone() } })
+        }
+        _ => {}
+    }
+    for i in from..nodes.len() {
+        let .Some(r) = nodes[i].request else { continue }
+        // Шаг других мест комнаты.
+        if !f.start.room_id.is_empty() && r.seats.len() > 0 && !r.seats.contains(f.start.seat) { continue }
+        f.fresh_rows(p, 0)
+        f.push(task, .Walk { next: i + 1 })
+        f.push(task, .Request { run: Box.new(RequestRun { wf: 0, node: i, frame: 0, seed: r.id.clone() }) })
+        return .Some(.Go)
+    }
+    .Some(.Res { res: StepRes { ok: true } })
+}
+
+/// Пауза ветки. `None` — ветка спит, иначе сразу её итог.
+pub fn Flow.pause(mut f: Flow, p: Program, task: u64, d: u64) -> Option<FlowSignal> {
+    if f.halted(task) { return .Some(.Woke { fault: .Some(plain_fault("context canceled")) }) }
+    if f.budget_fault_now(p) is .Some(fault) { return .Some(.Woke { fault: .Some(fault.clone()) }) }
+    if p.structured && d >= f.budget.deadline - f.now { return .Some(.Woke { fault: .Some(f.exhaust("workflow_duration_exhausted")) }) }
+    if d == 0 { return .Some(.Woke { fault: .None }) }
+    let kind: WaitKind = .Sleep
+    let until = f.now + d
+    if !p.structured && f.run_once is .Some(end) {
+        if end <= f.now { return .Some(.Woke { fault: .Some(plain_fault("context deadline exceeded")) }) }
+        if until >= end { until = end; kind = .Late }
+    }
+    if f.cancelled { return .Some(.Woke { fault: .Some(plain_fault("context canceled")) }) }
+    let id = f.wait_for(task, kind)
+    f.budget.streak = 0
+    f.out.push(.Sleep { id, until })
+    .None
+}
+
+/// Ждёт партию точки сбора `point`; одинокий прогон итерации ждать некого.
+pub fn Flow.gather(mut f: Flow, p: Program, task: u64, point: u64) -> Option<FlowSignal> {
+    if f.halted(task) || f.cancelled { return .Some(.Woke { fault: .Some(plain_fault("context canceled")) }) }
+    if f.budget_fault_now(p) is .Some(fault) { return .Some(.Woke { fault: .Some(fault.clone()) }) }
+    if f.run_once is .Some(_) { return .Some(.Woke { fault: .None }) }
+    let id = f.wait_for(task, .Gather)
+    f.budget.streak = 0
+    f.out.push(.Gather { id, point })
+    .None
+}
+
+/// Пауза перед заходом в узел. Долгий цикл без запросов отдаёт поток другим итерациям и просыпается следующим проходом:
+/// очередь готовых дел опустошается в этом же, поэтому класть итерацию в неё нельзя.
+/// Итерация только спит: ни ответа, ни соседа она не ждёт.
+pub fn Flow.asleep(f: Flow) -> bool { f.waits.all({ w => w.kind == .Sleep || w.kind == .Late }) }
+
+pub fn Flow.pause_before(mut f: Flow, p: Program, task: u64, d: u64) -> Option<FlowSignal> {
+    if d > 0 || f.budget.streak < TRANSITIONS_IN_A_ROW || f.cancelled || f.halted(task) { return f.pause(p, task, d) }
+    f.budget.streak = 0
+    let id = f.wait_for(task, .Sleep)
+    f.out.push(.Sleep { id, until: f.now })
+    .None
+}
+
+/// setup и teardown прогона: одни на всех.
+pub fn Flow.once(f: Flow) -> bool { f.start.role == "setup" || f.start.role == "teardown" }
+
+/// Части засева выборки: зерно, программа, итерация, место, шаг, вид, попытка.
+pub fn Flow.seed_parts(f: Flow, e: Engine, p: Program, step: str, kind: str, attempt: u64) -> Vec<str> {
+    [
+        e.seed.clone(), p.id.clone(), "whole",
+        if !f.once() && !f.start.iteration_key.is_empty() { f.start.iteration_key.clone() } else { "once" },
+        if f.start.room_id.is_empty() { "" } else { "${f.start.seat}" },
+        step.clone(), kind.clone(), "$attempt",
+    ]
+}
+
+priv fn Flow.client_pause(f: Flow, e: Engine, p: Program, step: str, kind: str, min: i64, max: i64) -> u64 {
+    if max <= 0 { 0 } else { sample_ms(f.seed_parts(e, p, step, kind, 0), min, max).to_u64() * 1_000_000 }
+}
+
+/// Пауза распределением или из значения; `None` — значение не годится и нет `default`.
+pub fn Flow.shaped_pause(mut f: Flow, e: Engine, p: Program, wf: u64, node: u64, frame: u64, step: str, kind: str, s: PauseSpec) -> Option<u64> {
+    let .Some(x) = s.value else { return .Some(s.shape.pause(sample_unit(f.seed_parts(e, p, step, kind, 0)), s.min_ms, s.max_ms)) }
+    let v = f.eval(e, p, frame, x.from) catch { Fault { .. } => Val.Undefined }
+    let (d, cut) = s.named(x, v) ?? return .None
+    if cut { f.count_node(p, wf, p.wfs[wf].nodes[node], .Limit, 1) }
+    .Some(d)
+}
+
+pub fn pause_invalid(step: str) -> FlowSignal { .Res { res: StepRes { business: true, code: "pause_value_invalid", breaking: step.clone(), answer_kept: true } } }
+
+/// Срок попытки: свой у шага, а у setup и teardown ещё и остаток их общего срока.
+fn Flow.step_timeout(f: Flow, p: Program, r: StepRequest) -> u64 fails { Fault } {
+    let own = r.timeout
+    if f.run_once is .Some(end) && !f.once() {
+        // Подготовке пользователя запас на сводку не нужен: её срок — её собственный.
+        if end <= f.now { fail plain_fault("no_time_left") }
+        own = std.num.min(if own == 0 { std.u64.MAX } else { own }, end - f.now)
+    } else if f.run_once is .Some(end) {
+        // Подготовка из списка назвала срок сама: он её, без запаса на прочие шаги.
+        if !f.start.role_id.is_empty() { return std.num.max(1_000_000, std.num.min(if own == 0 { std.u64.MAX } else { own }, end.saturating_sub(f.now))) }
+        if end < f.now + RUN_ONCE_MIN_STEP { fail plain_fault("no_time_left") }
+        own = std.num.min(if own == 0 { RUN_ONCE_STEP_TIMEOUT } else { own }, end - f.now - RUN_ONCE_MARGIN)
+    }
+    if !p.structured { return own }
+    let left = std.num.max(1, (std.num.max(f.budget.deadline, f.now) - f.now + 999_999) / 1_000_000)
+    std.num.max(1, std.num.min(left, (if own > 0 { own } else { std.u64.MAX }) / 1_000_000)) * 1_000_000
+}
+
+priv fn Flow.on_request(mut f: Flow, e: Engine, p: Program, task: u64, move run: RequestRun, move sig: FlowSignal) -> Option<FlowSignal> {
+    let .Some(r) = p.wfs[run.wf].nodes[run.node].request else { return .None }
+    match run.stage {
+        .Start => {
+            if r.client is .Some(c) && c.pause is .Some(w) {
+                run.before = f.client_pause(e, p, run.seed, "pause.before", w.before_min_ms, w.before_max_ms)
+                run.after = f.client_pause(e, p, run.seed, "pause.after", w.after_min_ms, w.after_max_ms)
+                if r.before is .Some(x) { run.before = f.shaped_pause(e, p, run.wf, run.node, run.frame, run.seed, "pause.before", x) ?? return .Some(pause_invalid(r.id)) }
+                if r.after is .Some(x) { run.after = f.shaped_pause(e, p, run.wf, run.node, run.frame, run.seed, "pause.after", x) ?? return .Some(pause_invalid(r.id)) }
+            }
+            if run.before == 0 { return f.enter(p, task, move run) }
+            let d = run.before
+            let at_frame = run.frame
+            run.stage = .Paced
+            f.push(task, .Request { run: Box.new(move run) })
+            let left = f.within_cut(at_frame, d)
+            f.pause(p, task, left)
+        }
+        .Paced => {
+            if move sig is .Woke { fault: .Some(fault) } { return .Some(.Err { fault: move fault }) }
+            if f.cut_now(run.frame) is .Some(res) { return .Some(.Res { res: move res }) }
+            // Плановое начало двигает пауза перед первым запросом итерации: параллельный шаг мог уйти раньше.
+            if !f.sent && f.side_of(task) is .None { f.out.push(.ShiftIntended { by: run.before }) }
+            f.enter(p, task, move run)
+        }
+        .Entered => {
+            if move sig is .Woke { fault: .Some(fault) } { return f.end_request(e, p, task, move run, .Some(move fault)) }
+            if p.structured {
+                let spent = f.spend_request(p, r, run.attempt)
+                if move spent is .Some(fault) {
+                    f.leave_gate(p)
+                    return f.end_request(e, p, task, move run, .Some(move fault))
+                }
+            }
+            let left = if r.codes.len() > 0 { f.code_wait(p, run.wf, r.codes) } else { 0 }
+            if left > 0 {
+                if !f.sent && f.side_of(task) is .None { f.out.push(.ShiftIntended { by: left }) }
+                run.stage = .Building
+                f.push(task, .Request { run: Box.new(move run) })
+                return f.pause(p, task, left)
+            }
+            f.dispatch(e, p, task, r, move run)
+        }
+        .Building => {
+            match move sig {
+            .Woke { fault: .Some(fault) } => {
+                f.leave_gate(p)
+                return f.end_request(e, p, task, move run, .Some(move fault))
+            }
+            .Token { text, why } => {
+                if text is .None && run.again is .Some(_) {
+                    // Нового токена нет: провалом остаётся отказ цели.
+                    run.again = .None
+                    let kept = run.take_answer()
+                    kept.fault = .Some(NetFault { code: .AuthToken, phase: .Receive, sample: move why })
+                    return f.judge(e, p, task, r, move run, move kept)
+                }
+                run.token = if move text is .Some(s) { .Ready { text: move s } } else { .Missing { why: move why } }
+            }
+            _ => {}
+            }
+            f.dispatch(e, p, task, r, move run)
+        }
+        .Sent => {
+            f.group_wire(run.frame, r, false)
+            match move sig {
+            .Answer { answer } => f.judge(e, p, task, r, move run, answer.take())
+            _ => {
+                f.leave_gate(p)
+                f.end_request(e, p, task, move run, .Some(plain_fault("send_failed")))
+            }
+            }
+        }
+        .Cached => {
+            if move sig is .Woke { fault: .Some(fault) } {
+                f.leave_gate(p)
+                return f.end_request(e, p, task, move run, .Some(move fault))
+            }
+            let answer = run.take_answer()
+            f.judge(e, p, task, r, move run, move answer)
+        }
+        .Voice => match move sig {
+            .Voice { result } => f.hung_up(e, p, task, r, move run, move result)
+            _ => {
+                f.leave_gate(p)
+                f.end_request(e, p, task, move run, .Some(plain_fault("send_failed")))
+            }
+        }
+        .Page => match move sig {
+            .Page { failed, answers } => {
+                f.page_to_cache(p, answers)
+                let broken = failed > 0 && r.resources is .Some(x) && x.fail_step
+                let took = f.now - run.page_at
+                f.out.push(.Group { path: "page ${r.id}", end: if broken { .Failed } else { .Completed }, took, response: .Some(took) })
+                if broken { run.res.ok = false; run.res.code = "resources" }
+                f.end_request(e, p, task, move run, .None)
+            }
+            _ => f.end_request(e, p, task, move run, .Some(plain_fault("send_failed")))
+        }
+        .Retry => {
+            if move sig is .Woke { fault: .Some(fault) } {
+                return f.end_request(e, p, task, move run, if fault.is_budget() { .Some(move fault) } else { .None })
+            }
+            run.attempt += 1
+            run.whole = false
+            f.enter(p, task, move run)
+        }
+        .After => {
+            if move sig is .Woke { fault: .Some(fault) } {
+                if fault.is_budget() { return .Some(.Err { fault: move fault }) }
+                if !run.res.refused { run.res.ok = false }
+            }
+            if move run.fault is .Some(fault) { return .Some(.Err { fault: move fault }) }
+            .Some(.Res { res: move run.res })
+        }
+    }
+}
+
+/// Ответ шага; нет его — пустой.
+fn StepRes.take_answer(mut r: StepRes) -> StepAnswer { if std.mem.replace<Option<Box<StepAnswer>>>(mut r.answer, .None) is .Some(a) { a.take() } else { StepAnswer {} } }
+
+/// Отложенный ответ; не откладывали — пустой.
+priv fn RequestRun.take_answer(mut r: RequestRun) -> HttpAnswer { if std.mem.replace<Option<Box<HttpAnswer>>>(mut r.answer, .None) is .Some(a) { a.take() } else { HttpAnswer {} } }
+
+fn RequestRun.at_door(r: RequestRun) -> Option<(u64, u64, u64)> { if r.stage == .Start { .Some((r.wf, r.node, r.frame)) } else { .None } }
+
+/// Место среди одновременных запросов итерации: паузы и ожидания повтора его не занимают.
+priv fn Flow.enter(mut f: Flow, p: Program, task: u64, move run: RequestRun) -> Option<FlowSignal> {
+    if f.halted(task) { return .Some(.Err { fault: plain_fault("context canceled") }) }
+    run.stage = .Entered
+    f.push(task, .Request { run: Box.new(move run) })
+    if !p.structured { return .Some(.Woke { fault: .None }) }
+    if f.budget_fault_now(p) is .Some(fault) { return .Some(.Woke { fault: .Some(fault.clone()) }) }
+    if f.budget.active >= p.limits.max_concurrency {
+        f.budget.queue.push(task)
+        f.tasks[task].queued_at = f.now
+        return .None
+    }
+    f.budget.active += 1
+    .Some(.Woke { fault: .None })
+}
+
+/// Место переходит первому в очереди.
+priv fn Flow.leave_gate(mut f: Flow, p: Program) {
+    if !p.structured { return }
+    if f.budget.queue.try_remove(0) is .Some(task) {
+        f.trace_wait(p, task, f.tasks[task].queued_at, "gate")
+        f.ready.push_back((task, .Woke { fault: .None }))
+    } else { f.budget.active -= 1 }
+}
+
+/// Предел шага считает его выполнения, предел итерации — все запросы вместе с повторами клиента.
+priv fn Flow.spend_request(mut f: Flow, p: Program, r: StepRequest, attempt: u64) -> Option<Fault> {
+    if f.budget_fault_now(p) is .Some(fault) { return .Some(fault.clone()) }
+    // Запросы команд потока — тоже запросы: цикл агента их не обойдёт.
+    f.budget.requests += 1 + (if r.stream is .Some(at) { p.stream_spec(at).sends() } else { 0 })
+    let used = (f.budget.leaves.lookup_str(r.name) ?? 0) + (if attempt == 1 { 1 } else { 0 })
+    f.budget.leaves.insert(r.name.clone(), used)
+    if f.budget.requests > p.limits.max_requests || used > r.max_executions { return .Some(f.exhaust("workflow_requests_exhausted")) }
+    .None
+}
+
+priv fn Flow.dispatch(mut f: Flow, e: Engine, p: Program, task: u64, r: StepRequest, move run: RequestRun) -> Option<FlowSignal> {
+    f.send(e, p, task, r, mut run) catch { Fault { kind, code } => {
+        if kind == .Room && f.room_need is .Some(need) {
+            if !f.cancelled {
+                run.stage = .Building
+                f.push(task, .Request { run: Box.new(move run) })
+                let id = f.wait_for(task, .Room)
+                f.out.push(.RoomOutput { id, step: need.0.clone(), name: need.1.clone() })
+                return .None
+            }
+        }
+        if kind == .Token && !f.cancelled && run.target is .Some(held) {
+            let t = held.view()
+            run.stage = .Building
+            let key = r.auth.token_key(t.login)
+            let values: Vec<str> = if r.auth is .Oauth { .. } { [(v.as_str() ?? "").to_owned() for v in t.login] } else { [] }
+            let bad = run.refused.clone()
+            f.push(task, .Request { run: Box.new(move run) })
+            let id = f.wait_for(task, .Send)
+            if r.auth is .Oauth { spec } {
+                f.out.push(.FindLogin { id, ident: spec.ident.clone(), values: move values, bad: move bad })
+            } else { f.out.push(.FindToken { id, key: move key }) }
+            return .None
+        }
+        f.room_values.retain(|v| !v.2.is_undefined())
+        f.leave_gate(p)
+        if kind == .Step && (code == "encode_failed" || code.starts_with("data_row_invalid")) { run.res.code = code.clone() }
+        if kind == .Step { return f.end_request(e, p, task, move run, .None) }
+        return f.end_request(e, p, task, move run, .Some(Fault { kind: if kind == .Room || kind == .Token { .Plain } else { kind }, code: move code }))
+    } }
+    f.room_values.retain(|v| !v.2.is_undefined())
+    if run.hit && !f.cancelled { return f.serve_cached(p, task, move run) }
+    run.stage = .Sent
+    f.group_wire(run.frame, r, true)
+    f.push(task, .Request { run: Box.new(move run) })
+    if f.cancelled { .Some(.Unsent) } else { .None }
+}
+
+/// Ответ из кеша: шаг получит его, как из сети.
+priv fn Flow.serve_cached(mut f: Flow, p: Program, task: u64, move run: RequestRun) -> Option<FlowSignal> {
+    run.stage = .Cached
+    f.push(task, .Request { run: Box.new(move run) })
+    f.pause(p, task, CACHE_READ_NS)
+}
+
+/// Собирает запрос (один раз на все попытки) и просит его отправить; остановленная итерация не отправляет.
+priv fn Flow.send(mut f: Flow, e: Engine, p: Program, task: u64, r: StepRequest, mut run: RequestRun) fails { Fault } {
+    if run.target is .None || (r.fresh && run.built != run.attempt) {
+        f.building = p.guarded
+        f.naughty = []
+        if r.fresh {
+            if r.codes.len() > 0 { f.forget_codes(run.frame, r.codes) }
+            if run.target is .None && run.dice == 0 { run.dice = f.rng.next_u64() }
+            f.dice = .Some((run.dice, 0))
+        }
+        let made = try f.build(e, p, run.frame, r)
+        f.building = false
+        run.naughty = std.mem.take(mut f.naughty)
+        f.dice = .None
+        let t = made?
+        if p.structured && run.target is .None { f.admit(e, p, r, t)? }
+        run.target = .Some(Box.new(move t))
+        run.first = .None
+        run.built = run.attempt
+    }
+    if r.labels.len() > 0 && run.labels is .None { run.labels = .Some(f.label_values(e, p, run.frame, r.labels, true)?) }
+    let timeout = f.step_timeout(p, r)?
+    let .Some(aim) = run.target else { return }
+    let t = aim.view()
+    let token = f.auth_token(r, t.login, run.token)?
+    if token is .Asked { fail Fault { kind: .Token, code: "" } }
+    f.whole_query = run.whole
+    let built = f.assemble(e, p, r, t, run.attempt, timeout, token)?
+    if r.sign is .Some(spec) && spec.reuse {
+        if run.first is .Some(first) { built.call.repeat(first.view()) } else { run.first = .Some(Box.new(built.call.clone())) }
+    }
+    if token is .Ready { text } { run.used = text.clone() }
+    if run.whole || (token is .Ready { .. } && r.auth is .Oauth { .. }) || e.ops[r.op].persisted {
+        if run.again is .Some(prev) {
+            built.call.after = .Some(prev)
+            built.call.aside = if run.refused.is_empty() { .Persisted } else { .Auth }
+            built.call.began = run.began
+            if run.whole { built.call.timeout = std.num.max((run.began + built.call.patience()).saturating_sub(f.now), 1_000_000) }
+        } else {
+            run.began = f.now
+            run.logins = 0
+        }
+        run.again = .None
+        run.refused = ""
+    }
+    run.token = .Unknown
+    run.sent = std.mem.replace<SentRequest>(mut built.sent, SentRequest {})
+    if f.cancelled { f.sent = true; return }
+    if r.voice is .Some(_) {
+        run.headers = built.call.header.clone()
+        run.cookies = built.call.cookies.clone()
+    }
+    f.dress(p, mut run.look, mut built.call, t.cookies, .None)
+    run.redirects = RedirectCount {}
+    run.chain = HopChain.start(built.call, t.cookies, f.now)
+    run.last = .None
+    if r.auth is .Digest { .. } && !(t.url is .Some(u) && u.foreign) {
+        run.logins = 0
+        run.began = f.now
+        let known = f.digest_sign(t.login, mut built.call)
+        run.last = .Some(Box.new(built.call.clone()))
+        if !known && built.call.body.len > DIGEST_PROBE_BYTES { built.call.body = NetBody {} }
+    }
+    f.budget.streak = 0
+    run.wired = false
+    if r.cache == .Clear && run.attempt == 1 { f.cache = BrowserCache {} }
+    if f.from_cache(p, r, mut built.call, mut run) { return }
+    run.wired = true
+    f.sent = true
+    f.tasks[task].sent_at = f.now
+    run.id = f.wait_for(task, .Send)
+    let first = f.ahead(e, p, mut run, move built.call)
+    f.out.push(.Send { id: run.id, call: Box.new(move first) })
+}
+
+priv fn Flow.target_url(f: Flow, e: Engine, p: Program, op: OpTemplate, t: StepTarget) -> str {
+    if t.url is .Some(u) { return u.url.clone() }
+    if (try target_of(f.start.spin, e, p, op)) is .Ok(origin) { "${origin.base}${t.path}" } else { "" }
+}
+
+/// Проверка ответа, выходы, учёт — и повтор, если политика его велит.
+priv fn Flow.judge(mut f: Flow, e: Engine, p: Program, task: u64, r: StepRequest, move run: RequestRun, move answer: HttpAnswer) -> Option<FlowSignal> {
+    let op = e.ops[r.op]
+    if run.ahead.len() > 0 {
+        let call = run.ahead.pop() ?? return .None
+        let why = f.preflight_answer(e, p, run.look, call, answer)
+        if why is .None {
+            call.after = .Some(run.id)
+            call.aside = .Preflight
+            call.timeout = std.num.max((run.ahead_at + call.patience()).saturating_sub(f.now), 1_000_000)
+            run.id = f.wait_for(task, .Send)
+            let id = run.id
+            f.group_wire(run.frame, r, true)
+            f.push(task, .Request { run: Box.new(move run) })
+            if f.cancelled { return .Some(.Unsent) }
+            f.out.push(.Send { id, call: Box.new(move call) })
+            return .None
+        }
+        // Сам запрос не ушёл: шаг провален, а ответ на OPTIONS учтён отдельно.
+        if answer.own_fault() is .None { f.out.push(.PreflightRefused { id: run.id, operation: op.id.clone(), why: if why is .Some(x) { x.reason() } else { "" } }) }
+        run.chain = .None
+        run.last = .None
+        run.ask = .None
+        answer = HttpAnswer { fault: move why, timed_out: answer.timed_out, duration: answer.duration, non_retryable: answer.non_retryable, explain: answer.explain, noted: answer.noted }
+    }
+    f.browser_answer(p, run.look, mut answer)
+    if answer.status > 0 && f.takes_cookies(p, run.look) && run.target is .Some(aim) {
+        let t = aim.view()
+        let id = if op.deployment_id.is_empty() { p.deployment_id.clone() } else { op.deployment_id.clone() }
+        let at = f.wall_ms()
+        f.sent_op = r.op
+        f.sent_path = t.path.clone()
+        f.sent_bank = r.cookies.bank
+        f.sent_from = .None
+        if run.chain is .Some(held) && held.view().hops > 0 {
+            let c = held.view()
+            f.sent_path = c.path()
+            f.sent_from = .Some(c.origin.clone())
+            f.sent_url = c.url.clone()
+            let path = f.sent_path.clone()
+            f.keep_at(r.cookies.bank, c.origin.site(), path, answer.header, at)
+        } else if t.url is .Some(u) {
+            f.sent_from = .Some(r.http.origin(u.origin))
+            f.sent_url = if r.http.host.is_empty() { u.url.clone() } else { "${if u.origin.https { "https" } else { "http" }}://${r.http.host}${t.path}" }
+            f.keep_at(r.cookies.bank, site_as(u.origin.site(), r.http), t.path, answer.header, at)
+        } else if (try e.place(id, f.start.spin)) is .Ok(origin) {
+            let kept = r.cookies.bank == 0 && p.user.len() > 0 && p.user[0].cookies && answer.header.any(|h| h.0.eq_ignore_ascii_case("set-cookie"))
+            let was = if kept { f.jar.clone() } else { CookieJar {} }
+            let site = site_as(origin.site, r.http)
+            if !r.http.host.is_empty() { f.sent_from = .Some(r.http.origin(Origin { https: site.https, host: site.host.clone(), port: 0 })); f.sent_url = "${if site.https { "https" } else { "http" }}://${r.http.host}${t.path}" }
+            f.keep_at(r.cookies.bank, site, t.path, answer.header, at)
+            if kept && f.user[0].bytes(at) + f.jar.size(at) > USER_STATE_MAX_BYTES { f.jar = move was; run.overfull = true }
+        }
+    }
+    if op.persisted && !run.whole && !f.persisted_off && answer.own_fault() is .None && persisted_refusal(answer.body) is .Some(never) && !f.cancelled {
+        f.persisted_off = never
+        run.whole = true
+        run.again = .Some(run.id)
+        run.stage = .Building
+        return f.dispatch(e, p, task, r, move run)
+    }
+    if answer.fault is .Some(x) && x.code == .ClientAbort {
+        // Ответа нет и не будет: судить нечего, шаг выполнен, итерация идёт дальше.
+        answer.noted = NoteWant {}
+        return f.settle_request(p, e, task, r, move run, StepRes { ok: true }, move answer, .None, .None, "")
+    }
+    if run.ask is .Some(_) && answer.status != 401 { f.to_cache(e, p, mut run, mut answer) }
+    if answer.status == 401 && r.auth is .Oauth { .. } && run.logins == 0 && r.websocket is .None && r.voice is .None && !op.expected.contains(401) && !f.cancelled && !(run.chain is .Some(c) && c.view().hops > 0) {
+        run.logins = 1
+        run.refused = std.mem.replace<str>(mut run.used, "")
+        run.again = .Some(run.id)
+        run.answer = .Some(Box.new(move answer))
+        run.stage = .Building
+        return f.dispatch(e, p, task, r, move run)
+    }
+    if answer.status > 0 && !run.hit && run.last is .Some(held) && run.target is .Some(aim) {
+        let last = held.view()
+        let t = aim.view()
+        f.digest_next(last.url, answer.header)
+        if answer.status == 401 && !(run.logins > 0 && op.expected.contains(401)) {
+            let next = f.digest_retry(t.login, last, run.logins, answer.header)
+            match move next {
+                .Ok(call) => {
+                    f.resign(mut call)
+                    call.after = .Some(run.id)
+                    call.aside = .Auth
+                    call.began = run.began
+                    if call.kind is .Plain { call.timeout = std.num.max((run.began + call.patience()).saturating_sub(f.now), 1_000_000) }
+                    run.logins += 1
+                    run.last = .Some(Box.new(call.clone()))
+                    run.id = f.wait_for(task, .Send)
+                    let id = run.id
+                    f.group_wire(run.frame, r, true)
+                    f.push(task, .Request { run: Box.new(move run) })
+                    if f.cancelled { return .Some(.Unsent) }
+                    f.out.push(.Send { id, call: Box.new(move call) })
+                    return .None
+                }
+                .Err(code) => answer.fault = .Some(NetFault { code, phase: .Receive, sample: "" })
+            }
+        }
+    }
+    if answer.status > 0 && run.chain is .Some(_) && is_redirect(answer.status, answer.header) {
+        run.redirects.responses += 1
+        let chain = std.mem.replace<Option<Box<HopChain>>>(mut run.chain, .None) ?? return .None
+        let place = chain.view_of_mut()
+        let next = place[0].next(e, answer.status, answer.header, f.jar_at(r.cookies.bank), f.now, f.wall_ms())
+        run.chain = .Some(move chain)
+        match move next {
+            .Ok(call) => {
+                f.resign(mut call)
+                run.redirects.hops += 1
+                if run.wired { call.after = .Some(run.id) }
+                if run.last is .Some(last) && run.target is .Some(t) {
+                    // Ушли с источника шага — пароль дальше не идёт, даже если цепочка вернётся.
+                    let home = same_origin(last.view().url, call.url)
+                    if home { let _ = f.digest_sign(t.view().login, mut call) }
+                    run.last = if home { .Some(Box.new(call.clone())) } else { .None }
+                    run.logins = 0
+                }
+                f.dress(p, mut run.look, mut call, if run.target is .Some(t) { t.view().cookies.clone() } else { [] }, .Some(answer.header.clone()))
+                if f.from_cache(p, r, mut call, mut run) { return f.serve_cached(p, task, move run) }
+                run.wired = true
+                f.sent = true
+                run.id = f.wait_for(task, .Send)
+                let id = run.id
+                call = f.ahead(e, p, mut run, move call)
+                f.group_wire(run.frame, r, true)
+                f.push(task, .Request { run: Box.new(move run) })
+                if f.cancelled { return .Some(.Unsent) }
+                f.out.push(.Send { id, call: Box.new(move call) })
+                return .None
+            }
+            .Err(why) => answer.fault = .Some(NetFault { code: why.code, phase: .Receive, sample: why.host.clone() })
+        }
+    }
+    let unread = !(op.reads_body || r.reads_body || p.reads_body)
+    let wire: Vec<u8> = if r.grpc is .Some(_) { std.mem.take(mut answer.body) } else { [] }
+    let view = StepAnswer {
+        present: true, status: answer.status, header: std.mem.take(mut answer.header), body: if unread { [] } else { std.mem.take(mut answer.body) },
+        unread, length: answer.length(), received: answer.bytes_in, sums: std.mem.take(mut answer.sums), first_byte: answer.first_byte, duration: answer.duration, max_bytes: op.max_response_bytes, request: std.mem.replace<SentRequest>(mut run.sent, SentRequest {}),
+        hops: run.redirects.hops, link: std.mem.replace<Option<LinkFacts>>(mut answer.link, .None),
+        url: if !p.follows { "" } else if run.chain is .Some(c) { c.view().address() } else if run.target is .Some(t) { f.target_url(e, p, op, t.view()) } else { "" },
+    }
+    let told = ""
+    if r.error_text is .Some(spec) && answer.status > 0 && r.wire is .None { told = body_error_text(e.redactor, spec, if unread { answer.body } else { view.body }) ?? "" }
+    answer.body = []
+    if r.protobuf is .None && r.grpc is .None && answer.wire is .None { answer.charset_unknown = !view.recode(r.http.charset) }
+    with_session(mut answer) { mut s => with_some(mut s.stream) { mut st =>
+        view.captured = std.mem.replace<Map<str, Val>>(mut st.captured, Map.new())
+        view.stream_final = std.mem.replace<Val>(mut st.final, Val.Undefined)
+    } }
+    with_session(mut answer) { mut s => with_some(mut s.websocket) { mut w =>
+        view.captured = std.mem.take(mut w.captured)
+        if !w.said.is_empty() { told = short_text(e.redactor.text(w.said), DETAIL_CHARS) }
+    } }
+    with_session(mut answer) { mut s => with_some(mut s.mcp) { mut m =>
+        if !m.said.is_empty() { told = short_text(e.redactor.text(m.said), DETAIL_CHARS) }
+    } }
+    let torn = false
+    let streamed = false
+    with_session(mut answer) { mut s => with_some(mut s.grpc) { mut g =>
+        streamed = true
+        view.captured = std.mem.take(mut g.captured)
+        torn = r.grpc_stream is .Some(at) && p.grpc_spec(at).call.kind == "client" && g.undecoded > 0
+        view.open_stream(e, r.protobuf, std.mem.replace<Val>(mut g.reply, Val.Undefined), std.mem.take(mut g.trailers), g.grpc)
+    } }
+    if streamed { answer.grpc = view.grpc.clone() }
+    else if r.grpc is .Some(g) && (r.protobuf is .Some(_) || !g.codec.is_empty()) && std.mem.replace<Option<GrpcEnd>>(mut answer.grpc, .None) is .Some(end) {
+        torn = !view.open_grpc(e, g, r.protobuf, wire, end.clone(), std.mem.take(mut answer.trailers))
+        answer.grpc = view.grpc.clone()
+    } else if r.protobuf is .Some(want) && !want.response.is_empty() { torn = !view.unpack(e, want, op.expected.contains(answer.status)) }
+    if answer.wire is .Some(w) {
+        // Ответ протокола — готовое значение: разбирать текст заново не нужно, а строка «12» осталась бы числом.
+        view.doc = w.body.clone()
+        view.parsed = true
+        view.captured.insert(WIRE_MESSAGES.clone(), w.messages.clone())
+    }
+    let declined = r.grpc is .Some(g) && answer.grpc is .Some(end) && g.refuses(end.code)
+    let res = StepRes { refused: declined || (!(answer.judged() is .Some(_)) && op.refuses(mut view)) }
+    let limit: Option<OutputLimit> = .None
+    let budget: Option<Fault> = .None
+    let spilled = false
+    let voice: Option<Result<VoiceCall, str>> = .None
+    let uncounted = false
+    let lacking = false
+    let misread: Option<DecodeFault> = .None
+    if r.decode.len() > 0 && !torn && !res.refused && answer.status > 0 && !transport_failed(e, p, r, answer) {
+        let hidden: Vec<str> = []
+        misread = view.decode(e, r.decode, op.max_response_bytes, answer.explain || r.capture is .Some(_) || r.error_text is .Some(_), f.kept, mut hidden)
+        // Образец покажет тело меткой, текст ошибки взят из него же; короткое значение ищется и в других запросах итерации.
+        if hidden.len() > 0 { run.veiled = true; told = "" }
+        for text in hidden { if text.len() <= REDACT_AHEAD_BYTES { f.keep_private(text) } }
+    }
+    let undecoded = misread is .Some(_) || torn && !res.refused && !transport_failed(e, p, r, answer)
+    let broken = undecoded || transport_failed(e, p, r, answer)
+    // Причина шага не по HTTP решает, повторять ли блок.
+    if broken && answer.wire is .Some(w) { res.code = w.reason.clone() }
+    let ran = answer.status > 0 && !res.refused && !undecoded && !(broken && r.grpc is .Some(_))
+    let inputs: Vec<CheckInput> = []
+    if ran && r.checks.any(|c| c.live()) {
+        let old = std.mem.replace<StepAnswer>(mut f.frames[run.frame].answer, move view)
+        let was = f.frames[run.frame].answered
+        f.frames[run.frame].answered = true
+        inputs = f.check_inputs(e, p, run.frame, r)
+        f.frames[run.frame].answered = was
+        view = std.mem.replace<StepAnswer>(mut f.frames[run.frame].answer, move old)
+    }
+    let checked = run_checks(r.checks, inputs, e.schemas, mut view, ran)
+    for k in checked.spent { let _ = f.fn_fail(r.id, "check:${r.checks[k].name}", "json_schema", "budget") }
+    run.marks = std.mem.take(mut checked.marks)
+    with_session(mut answer) { mut s =>
+        with_some(mut s.websocket) { mut w => for m in std.mem.take(mut w.marks) { run.marks.push(m) } }
+        with_some(mut s.grpc) { mut g => for m in g.talk.marks { run.marks.push(m) } }
+    }
+    let graph: Option<GraphqlVerdict> = if ran && !broken && !op.graphql.is_empty() { .Some(view.graphql(op.graphql)) } else { .None }
+    let wrong = if graph is .Some(g) && checked.blamed is .None { g.reason.clone() } else { "" }
+    if op.soap is .Some(rule) && ran && checked.blamed is .None {
+        // Fault обычно приходит с 500: его код говорит больше статуса, а прочий ответ с чужим статусом — нет.
+        let told = if !broken { view.soap(rule) } else if !op.expected.contains(answer.status) && answer.judged() is .None { view.soap(rule) } else { "" }
+        if !broken || told.starts_with(SOAP_FAULT) { wrong = move told }
+    }
+    if op.cloud is .Some(rule) && ran && !broken && checked.blamed is .None && wrong.is_empty() { wrong = view.cloud(rule) }
+    run.graphql = if graph is .Some(g) { .Some(g.count) } else { .None }
+    f.explain = answer.explain && !res.refused && !broken
+    let wordless = told.is_empty() && r.error_text is .Some(_) && op.expected.contains(answer.status) && !res.refused && !broken
+    f.error_text = move told
+    f.explain = f.explain || wordless
+    f.detail = if checked.blamed is .Some(k) && f.explain { .Some(p.explain_check(e.redactor, run.wf, r.checks[k], if inputs.len() > 0 { inputs[k].clone() } else { CheckInput {} }, checked.why, view)) } else { .None }
+    if misread is .Some(x) && answer.explain {
+        f.detail = .Some(CheckDetail { name: "decode ${x.rule}", selector: x.at.clone(), condition: if x.step.is_empty() { "exists" } else { x.step.clone() }, why: x.why.clone() })
+    }
+    run.blamed = if checked.blamed is .Some(k) && !broken { .Some(r.checks[k].slot) } else { .None }
+    run.unmet = !res.refused && !broken && (checked.blamed is .Some(_) || !wrong.is_empty())
+    if !res.refused && !broken && checked.blamed is .None && wrong.is_empty() {
+        // На время проверки ответ виден кадру как текущий.
+        let old = std.mem.replace<StepAnswer>(mut f.frames[run.frame].answer, move view)
+        let was = f.frames[run.frame].answered
+        f.frames[run.frame].answered = true
+        let fault = false
+        res.ok = f.accept(e, p, run, r, mut res.outputs, mut limit, mut spilled) catch { Fault { kind, code } => {
+            fault = true
+            if f.explain && f.detail is .None { f.detail = .Some(CheckDetail { name: code.clone(), condition: "exists", why: CheckWhy.ExpressionFailed.text() }) }
+            uncounted = kind == .Step
+            lacking = code == "output_missing"
+            if kind == .Budget { budget = .Some(Fault { kind, code: move code }) }
+            false
+        } }
+        run.unmet = !res.ok && !fault
+        // Ссылки звонка читают ответ и выходы этого же шага.
+        if res.ok && r.voice is .Some(v) { voice = .Some(f.voice_call(e, p, run, r, v)) }
+        f.frames[run.frame].answered = was
+        res.answer = .Some(Box.new(std.mem.replace<StepAnswer>(mut f.frames[run.frame].answer, move old)))
+    } else {
+        res.answer = .Some(Box.new(move view))
+    }
+    if spilled {
+        with_session(mut answer) { mut s => with_some(mut s.stream) { mut st => st.limit_exceeded = true } }
+    }
+    if move voice is .Some(v) {
+        run.res = move res
+        run.answer = .Some(Box.new(move answer))
+        return match move v {
+            .Ok(call) => {
+                run.stage = .Voice
+                let id = f.wait_for(task, .Send)
+                f.push(task, .Request { run: Box.new(move run) })
+                f.out.push(.Voice { id, call: Box.new(move call) })
+                .None
+            }
+            .Err(why) => f.hung_up(e, p, task, r, move run, VoiceResult { fail_reason: move why })
+        }
+    }
+    run.page = []
+    if res.ok && r.resources is .Some(x) {
+        run.page_at = f.now - std.num.min(f.now, answer.duration)
+        let seen = res.take_answer()
+        run.page = try { [f.page_load(e, p, r, x, run.target, mut seen)?] } catch { _ => [] }
+        res.answer = .Some(Box.new(move seen))
+    }
+    let reason = if misread is .Some(_) { "decode_failed" } else if undecoded { if r.grpc is .Some(g) && !g.codec.is_empty() { "grpc_decode" } else { "decode_error" } } else if !wrong.is_empty() { move wrong } else if uncounted { "expression_failed" } else if lacking { "output_missing" } else if checked.blamed is .Some(k) && !broken && !res.refused && r.checks[k].tests[0].check.kind == "duration" && checked.why == .NotEqual { "too_slow" } else if !res.ok && !res.refused && r.grpc is .Some(_) && !broken { "check" } else if !res.ok && !res.refused { failure_reason(op, answer) } else { "" }
+    f.settle_request(p, e, task, r, move run, move res, move answer, move limit, move budget, move reason)
+}
+
+/// Звонок кончился: его провал — провал шага.
+priv fn Flow.hung_up(mut f: Flow, e: Engine, p: Program, task: u64, r: StepRequest, move run: RequestRun, move result: VoiceResult) -> Option<FlowSignal> {
+    let res = std.mem.replace<StepRes>(mut run.res, StepRes {})
+    let answer = run.take_answer()
+    let reason = result.fail_reason.clone()
+    res.ok = reason.is_empty()
+    if own_shortage_named(reason) is .Some(code) { answer.fault = .Some(NetFault { code, phase: .Connect, sample: "" }) }
+    answer.voice = .Some(move result)
+    f.settle_request(p, e, task, r, move run, move res, move answer, .None, .None, move reason)
+}
+
+/// Готовые значения звонка; ошибка — причина его провала.
+priv fn Flow.voice_call(mut f: Flow, e: Engine, p: Program, run: RequestRun, r: StepRequest, v: StepVoice) -> Result<VoiceCall, str> {
+    let spec = p.voice_specs[v.spec]
+    let call = VoiceCall { spec: v.spec, step: r.name.clone(), headers: run.headers.clone(), cookies: run.cookies.clone() }
+    if spec.transport == .LiveKit {
+        call.token = f.voice_text(e, p, run.frame, v.token) ?? return .Err(FAIL_TOKEN.clone())
+        if call.token.is_empty() { return .Err(FAIL_TOKEN.clone()) }
+        call.url = f.voice_text(e, p, run.frame, v.url) ?? return .Err(FAIL_CONNECT.clone())
+        return if media_url_allowed(call.url, spec.host) { .Ok(call) } else { .Err(FAIL_CONNECT.clone()) }
+    }
+    call.signaling = f.voice_text(e, p, run.frame, v.signaling) ?? return .Err(FAIL_CONNECT.clone())
+    if !media_url_allowed(call.signaling, spec.host) { return .Err(FAIL_CONNECT.clone()) }
+    call.ice_get = f.voice_text(e, p, run.frame, v.ice_get) ?? return .Err(FAIL_ICE.clone())
+    .Ok(call)
+}
+
+/// Текст ссылки или шаблона; `None` — значения нет или это не строка.
+priv fn Flow.voice_text(mut f: Flow, e: Engine, p: Program, frame: u64, t: VoiceText) -> Option<str> {
+    let out = ""
+    for part in t.parts {
+        out.push(part.0)
+        let v = f.eval(e, p, frame, part.1) catch { Fault { .. } => return .None }
+        out.push(v.as_str() ?? return .None)
+    }
+    out.push(t.tail)
+    .Some(out)
+}
+
+/// Учёт шага, повтор или его конец.
+priv fn Flow.settle_request(mut f: Flow, p: Program, e: Engine, task: u64, r: StepRequest, move run: RequestRun, move res: StepRes, move answer: HttpAnswer,
+    move limit: Option<OutputLimit>, move budget: Option<Fault>, move reason: str) -> Option<FlowSignal> {
+    let op = e.ops[r.op]
+    if run.overfull && res.ok { res.ok = false; reason = "user_state_too_large" }
+    let failed = !res.ok && !res.refused
+    if failed { for x in run.naughty { f.fn_failures.push(FnFailure { step: r.name.clone(), place: x.0.clone(), func: NAUGHTY.clone(), kind: "${x.1}" }) } }
+    // Заголовки уходят в учёт; копия нужна, лишь если их ещё прочтут выражения структурной программы.
+    let seen = res.take_answer()
+    answer.header = if p.reads_headers { seen.header.clone() } else { std.mem.take(mut seen.header) }
+    // Ответ целиком из кеша — не запрос: ни учёта, ни повторов.
+    let quiet = run.hit && !run.wired
+    let again: Option<u64> = .None
+    if failed && !quiet && budget is .None && answer.own_fault() is .None && !(answer.fault is .Some(x) && x.code.unsent()) && r.client is .Some(c) && c.retry is .Some(retry) && run.attempt < retry.max_attempts.to_u64() && retry.matches(answer) {
+        again = .Some(retry.delay(run.attempt, answer, f.seed_parts(e, p, run.seed, "retry.jitter", run.attempt), f.wall_ms()))
+    }
+    if again is .None && budget is .None && !p.structured && (r.effects.len() > 0 || r.message is .Some(_)) {
+        run.effected = true
+        let old = std.mem.replace<StepAnswer>(mut f.frames[run.frame].answer, std.mem.replace<StepAnswer>(mut seen, StepAnswer {}))
+        f.apply_effects(e, p, run.frame, r.effects, res.ok, res.refused) catch { Fault { code, .. } => if res.ok {
+            res.ok = false
+            failed = true
+            reason = move code
+        } }
+        f.say_message(e, p, run.frame, r)
+        f.frames[run.frame].answer = move old
+    }
+    let noted = answer.noted.any || (failed && answer.noted.failed)
+    let (records, metadata): (Vec<MetricValue>, Vec<(str, str)>) = if again is .None && budget is .None && answer.status > 0 || noted { f.observe(e, p, run.frame, r, mut seen, res.ok, noted) } else { ([], []) }
+    if p.structured { res.answer = .Some(Box.new(move seen)) }
+    let retries = r.client is .Some(c) && c.retry is .Some(_)
+    let detail: Option<CheckDetail> = if failed { f.clean_detail() } else { .None }
+    let told = std.mem.take(mut f.error_text)
+    if !failed || r.error_text is .None { told = "" }
+    else if told.is_empty() { if op.expected.contains(answer.status) && detail is .Some(d) && r.error_text is .Some(spec) { told = error_shape(d.error_text(spec)) } }
+    else {
+        for s in f.kept { told = told.replace(s, redacted_label(s.len())) }
+        told = error_shape(told)
+    }
+    if run.renewed { answer.status = 304 }
+    let record = CallRecord {
+        id: run.id, operation: op.id.clone(), step: r.name.clone(), failed, reason: move reason, refused: res.refused, veiled: std.mem.replace<bool>(mut run.veiled, false),
+        output_limit: move limit, attempt: if retries { .Some(StepAttempt { n: run.attempt, again: again is .Some(_) }) } else { .None }, unmet: run.unmet, checks: std.mem.take(mut run.marks), blamed: run.blamed,
+        detail: move detail, error_text: move told, misses: std.mem.take(mut f.misses), naughty: run.naughty.clone(), largest: std.mem.replace<u64>(mut f.largest, 0), redirects: run.redirects, labels: run.labels.clone() ?? [], graphql: run.graphql, group: if f.frames[run.frame].group is .Some(g) { f.groups[g].path.clone() } else { "" }, records: move records, metadata: move metadata, node: node_word(run.wf, run.node), branch: branch_word(task), answer: move answer,
+    }
+    if !quiet { f.out.push(.Record { record: Box.new(move record) }) }
+    f.leave_gate(p)
+    run.res = move res
+    if again is .Some(d) {
+        run.stage = .Retry
+        f.push(task, .Request { run: Box.new(move run) })
+        return f.pause(p, task, d)
+    }
+    f.end_request(e, p, task, move run, move budget)
+}
+
+pub fn Flow.keep_private(mut f: Flow, text: str) {
+    if text.len() < REDACT_MIN_BYTES || f.kept.contains(text) { return }
+    if f.kept.len() >= PRIVATE_KEPT { let _ = f.kept.try_remove(0) }
+    f.kept.push(text.clone())
+}
+
+/// Подробности провала без подписей и токенов этой итерации.
+priv fn Flow.clean_detail(mut f: Flow) -> Option<CheckDetail> {
+    let d = std.mem.replace<Option<CheckDetail>>(mut f.detail, .None) ?? return .None
+    for s in f.kept {
+        let label = redacted_label(s.len())
+        d.name = d.name.replace(s, label)
+        if d.expected is .Some(x) { d.expected = .Some(x.replace(s, label)) }
+        if d.actual is .Some(x) { d.actual = .Some(x.replace(s, label)) }
+        if d.near is .Some(x) { d.near = .Some(x.replace(s, label)) }
+    }
+    .Some(d)
+}
+
+/// Критерии и выходы шага; ложь или отказ — шаг провален. Выходы, собранные до отказа, остаются в `outputs`.
+priv fn Flow.accept(mut f: Flow, e: Engine, p: Program, run: RequestRun, r: StepRequest, mut outputs: Obj, mut limit: Option<OutputLimit>, mut spilled: bool) -> bool fails { Fault } {
+    for c in r.criteria {
+        let v = f.eval(e, p, run.frame, c.left) catch { Fault { kind, code } => { f.blame(e, run, c.text, code); fail Fault { kind, code } } }
+        if compare_values(v, c.op, c.right)? { continue }
+        if f.explain {
+            let secret = e.redactor.hides_expression(c.text)
+            let d = CheckDetail { name: short_text(e.redactor.text(c.text), DETAIL_CHARS), condition: c.op.clone(), expected: .Some(e.redactor.shown(secret, c.right)), why: if v.is_undefined() { CheckWhy.NotFound.text() } else { CheckWhy.NotEqual.text() } }
+            d.set_actual(e.redactor, secret, v)
+            f.detail = .Some(move d)
+        }
+        return false
+    }
+    let node = p.wfs[run.wf].nodes[run.node]
+    if f.explain {
+        for i in 0..node.criteria.len() { if !f.criterion_true(e, p, run.frame, node, i)? { return false } }
+    } else if !f.criteria_hold(e, p, run.frame, node.criteria)? { return false }
+    let total = if p.structured { 0 } else { f.budget.output_bytes }
+    if f.start.traced { f.defaulted.retain(|x| !x.starts_with("${r.name}\n")) }
+    for o in r.outputs {
+        let v = f.output_value(e, p, run.frame, o) catch { Fault { kind, code } => { f.blame(e, run, "output:${o.name}", code); fail Fault { kind, code } } }
+        if o.transform.len() > 0 {
+            let at: u64 = 0
+            v = f.transform(e, p, f.frames[f.answer_frame(run.frame)].answer, o.transform, move v, mut at) catch { Fault { kind, code } => {
+                f.blame(e, run, "output:${o.name} transform $at", code)
+                fail Fault { kind, code }
+            } }
+        }
+        if v.is_undefined() && (o.optional || o.fallback is .Some(_)) {
+            f.misses.push(OutputMiss { output: o.name.clone(), defaulted: o.fallback is .Some(_) })
+            let .Some(d) = o.fallback else { continue }
+            v = d.clone()
+            if f.start.traced { f.defaulted.push("${r.name}\n${o.name}") }
+        }
+        let n = v.byte_len() ?? {
+            let why = if r.websocket is .Some(_) { "output_missing" } else { "output_unavailable" }
+            f.blame(e, run, "output:${o.name}", why)
+            fail plain_fault(why)
+        }
+        if o.page is .Some(want) && want.kept() {
+            if page_too_big(v) { f.blame(e, run, "output:${o.name}", "extract_limit"); fail plain_fault("extract_limit") }
+            outputs.set(o.name, move v)
+            continue
+        }
+        if p.sizes { f.largest = std.num.max(f.largest, n) }
+        if n > p.output_max && !f.start.roomy { limit = .Some(OutputLimit { step: r.id.clone(), output: o.name.clone(), bytes: n, limit: p.output_max }) }
+        total += n
+        if (n > p.output_max || total > p.outputs_max) && !f.start.roomy {
+            spilled = true
+            f.blame(e, run, "output:${o.name}", "value_rejected")
+            fail plain_fault("value_rejected")
+        }
+        outputs.set(o.name, move v)
+    }
+    if p.follows {
+        let from = f.frames[run.frame].answer.url.clone()
+        for s in node.slots { f.keep_url(f.frames[run.frame].over, s.1, from) }
+    }
+    if !p.structured { f.budget.output_bytes = total } else if r.voice is .None { return true }
+    // Выход шага не видит соседних выходов этого же захода: в слоты — после всех.
+    for s in node.slots { if outputs.get(s.0) is .Some(v) { f.frames[run.frame].outs[s.1] = v.to_owned() } else { f.frames[run.frame].outs[s.1] = Val.Undefined } }
+    true
+}
+
+/// Запоминает, что значение для `name` не прочиталось; первое — главное.
+priv fn Flow.blame(mut f: Flow, e: Engine, run: RequestRun, name: str, code: str) {
+    if !f.explain || f.detail is .Some(_) { return }
+    let a = f.frames[run.frame].answer
+    let why = read_trouble(a, code)
+    let d = CheckDetail { name: short_text(e.redactor.text("$name${jmes_blamed(code)}"), DETAIL_CHARS), condition: "exists", why: why.text() }
+    if why == .Unparsable || why == .BrokenXml { d.near = .Some(near_text(e.redactor, a.body, 0)) }
+    f.detail = .Some(move d)
+}
+
+/// Одно условие узла с подробностями провала.
+priv fn Flow.criterion_true(mut f: Flow, e: Engine, p: Program, frame: u64, node: FlowNode, i: u64) -> bool fails { Fault } {
+    let c = node.criteria[i]
+    if f.criteria_hold(e, p, frame, [c.clone()])? { return true }
+    let text = node.criteria_text[i]
+    let d = CheckDetail { name: short_text(e.redactor.text(text), DETAIL_CHARS), condition: "true", why: CheckWhy.NotEqual.text() }
+    if c is .Simple { left, op, right } {
+        let secret = e.redactor.hides_expression(text)
+        let v = f.eval(e, p, frame, left) catch { Fault { .. } => Val.Undefined }
+        d.condition = op.clone()
+        d.expected = .Some(e.redactor.shown(secret, right))
+        if v.is_undefined() { d.why = read_trouble(f.frames[frame].answer, "read_failed").text() }
+        d.set_actual(e.redactor, secret, v)
+    }
+    if c is .Jmes { ctx, query } {
+        let v = f.eval(e, p, frame, ctx) catch { Fault { .. } => Val.Undefined }
+        if v.is_undefined() { d.why = read_trouble(f.frames[frame].answer, "read_failed").text() } else if (try query.found(v)) is .Err(Fault { code, .. }) {
+            d.why = CheckWhy.ExpressionFailed.text()
+            d.name = short_text(e.redactor.text("$text${jmes_blamed(code)}"), DETAIL_CHARS)
+        }
+    }
+    f.detail = .Some(move d)
+    false
+}
+
+/// Пауза после шага — и когда запрос не собрался или не ушёл.
+priv fn Flow.end_request(mut f: Flow, e: Engine, p: Program, task: u64, move run: RequestRun, move fault: Option<Fault>) -> Option<FlowSignal> {
+    if run.res.ok && fault is .None && run.page.try_remove(0) is .Some(load) && !f.cancelled {
+        run.stage = .Page
+        let id = f.wait_for(task, .Send)
+        f.push(task, .Request { run: Box.new(move run) })
+        f.out.push(.Page { id, load: Box.new(move load) })
+        return .None
+    }
+    let budget = fault is .Some(x) && x.is_budget()
+    if !p.structured && !run.effected && !budget && p.wfs[run.wf].nodes[run.node].request is .Some(r) && (r.effects.len() > 0 || r.message is .Some(_)) {
+        // Запрос не ушёл: шаг уже провален, своей причины у действий нет.
+        run.effected = true
+        f.apply_effects(e, p, run.frame, r.effects, false, false) catch { _ => {} }
+        f.say_message(e, p, run.frame, r)
+    }
+    if run.after == 0 || budget {
+        if move fault is .Some(x) { return .Some(.Err { fault: move x }) }
+        return .Some(.Res { res: move run.res })
+    }
+    run.stage = .After
+    run.fault = move fault
+    let d = run.after
+    f.push(task, .Request { run: Box.new(move run) })
+    f.pause(p, task, d)
+}
+
+/// Исход итерации по итогу корня.
+/// Исход вместе с провалами выражений.
+priv fn Flow.finished(mut f: Flow, e: Engine, p: Program, move sig: FlowSignal) -> IterationOutcome {
+    let o = f.conclude(e, p, move sig)
+    o.active = f.wire_total + if f.wire_active > 0 { f.now - f.wire_since } else { 0 }
+    // Исчерпанный предел итерации ни в одном шаге не записан: слово о нём есть только здесь.
+    if o.outcome == "failed" && o.error.is_empty() { o.error = f.budget.fatal.clone() }
+    o.fn_failures = std.mem.take(mut f.fn_failures)
+    o.encode_fail = std.mem.replace<str>(mut f.encode_fail, "")
+    o
+}
+
+priv fn Flow.conclude(mut f: Flow, e: Engine, p: Program, move sig: FlowSignal) -> IterationOutcome {
+    let res = match move sig {
+        .Res { res } => res
+        .Err { fault } => {
+            if fault.kind == .Plain { return IterationOutcome { outcome: "", interrupted: true, error: redact(fault.code, e.options.secrets) } }
+            StepRes { business: true }
+        }
+        _ => StepRes { business: true }
+    }
+    let outputs = std.mem.replace<Obj>(mut f.outputs, Obj.new())
+    // Первый провал важнее того, чем итерация кончилась; отказ остаётся отказом.
+    if !res.refused && f.spoils.len() > 0 {
+        let first = f.spoils[0]
+        return IterationOutcome { outcome: "failed", breaking_step: first.step.clone(), code: first.code.clone(), user_leaves: f.user_leaves, outputs: move outputs }
+    }
+    if res.ok { return IterationOutcome { outcome: "completed", outputs: move outputs } }
+    if !res.refused && res.business { return IterationOutcome { outcome: "failed", failure_scope: "business", breaking_step: if res.code.is_empty() { "" } else { res.breaking.clone() }, code: res.code.clone(), user_leaves: f.user_leaves, outputs: move outputs } }
+    if res.refused && res.code == STORE_SKIP { return IterationOutcome { outcome: "skipped", user_leaves: f.user_leaves } }
+    if p.structured && !p.leaf_limits.contains_str(res.breaking) {
+        return IterationOutcome { outcome: "", interrupted: true, error: "workflow_failure_step_unbound" }
+    }
+    IterationOutcome { outcome: if res.refused { "refused" } else { "failed" }, breaking_step: res.breaking.clone(), code: res.code.clone(), user_leaves: f.user_leaves, outputs: move outputs }
+}

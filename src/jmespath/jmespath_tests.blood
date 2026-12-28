@@ -1,0 +1,66 @@
+/// JMESPath: официальный набор jmespath.test, места отказов и пределы.
+namespace loadgen
+
+test "jmespath: the official suite" {
+    provide { std.sys.Host } {
+        let suite = parse_val(std.sys.Fs.read_text("testdata/golden/jmespath-suite.json")?)?
+        let wrong: Vec<str> = []
+        let total: u64 = 0
+        for file in items_of(suite, "files") {
+            for part in items_of(file, "tests") {
+                let given = part.field("given") ?? Val.Undefined
+                for c in items_of(part, "cases") {
+                    if c.field("bench") is .Some(_) { continue }
+                    total += 1
+                    let text = field_str(c, "expression")
+                    let got = jmes_answer(text, given)
+                    let ok = if c.field("error") is .Some(_) { got is .None } else if got is .Some(v) { v.equal(c.field("result") ?? Val.Undefined) } else { false }
+                    if !ok { wrong.push("${field_str(file, "name")} $text: ${if got is .Some(v) { v.json() } else { "refused" }}, not ${(c.field("result") ?? Val.str("an error")).json()}") }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("jmespath: ${total - wrong.len()} of $total")
+        assert std.text.join(wrong, "\n") == ""
+        assert total > 800
+    }
+}
+
+fn jmes_answer(text: str, given: Val) -> Option<Val> {
+    let q = Jmes.compile(text) catch { _ => return .None }
+    try q.search(given)
+}
+
+test "jmespath: refusals name the character, limits hold" {
+    let cases: Vec<(str, u64)> = [("", 1), ("a.", 3), ("a b", 3), ("a[?b", 5), ("nope(@)", 1), ("a | length()", 5), ("sort_by(a, b)", 12), ("length(&a)", 8), ("a[0", 4), ("a[::0]", 6), ("\"я\".#", 5), ("я", 1), ("\"a", 1), ("a.b.`1`", 5), ("{a}", 3)]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let at: u64 = 0
+        let _ = Jmes.compile(c.0) catch { BadJmes { at: where_, .. } => { at = where_; Jmes { nodes: [], root: 0 } } }
+        if at != c.1 { wrong.push("${c.0}: $at, not ${c.1}") }
+    }
+    assert std.text.join(wrong, "; ") == ""
+    assert (try Jmes.compile("${std.text.repeat("(", 60)}a${std.text.repeat(")", 60)}")) is .Ok(_)
+    assert (try Jmes.compile("${std.text.repeat("(", 65)}a${std.text.repeat(")", 65)}")) is .Err(_)
+    let list = parse_val("[${std.text.repeat("1,", 60000)}1]")?
+    assert (try Jmes.compile("[*].abs(@)")?.search(list)) is .Err(_)
+    assert Jmes.compile("length(@)")?.search(list)?.json() == "60001"
+    let q = Jmes.compile("length(`5`)")?
+    let fault = q.search(list) catch { JmesFault { what } => Val.str(what) }
+    assert fault.json() == "\"length\""
+}
+
+test "jmespath: the CLI and the engine refuse at the same character" {
+    provide { std.sys.Host } {
+        let list = parse_val(std.sys.Fs.read_text("testdata/golden/jmespath-places.json")?)?
+        let wrong: Vec<str> = []
+        for c in list.as_list() ?? [] {
+            let pair = c.as_list() ?? []
+            let text = (pair[0].as_str() ?? "").to_owned()
+            let want = (pair[1].as_num() ?? 0.0).to_u64()
+            let at: u64 = 0
+            let _ = Jmes.compile(text) catch { BadJmes { at: where_, .. } => { at = where_; Jmes { nodes: [], root: 0 } } }
+            if at != want { wrong.push("$text: $at, not $want") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

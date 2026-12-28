@@ -1,0 +1,227 @@
+/// Файл таблицы в памяти: развёрнутый текст одним блоком и начало каждой строки. Строка разбирается при выдаче.
+namespace loadgen
+
+const DATA_ROW_BYTES: u64 = 65_536
+const DATA_CHUNK: u64 = 1_048_576
+const DATA_MEMORY_SHARE: f64 = 0.8
+
+pub struct DataFile {
+    pub plan: DataFilePlan,
+    text: Vec<u8> = [],
+    /// Пусто — файл ещё не прочитан: так бывает только при проверке плана.
+    starts: Vec<u64> = [],
+}
+
+/// Хватит ли памяти на все таблицы разом; `limit_mb` — память машины.
+pub fn data_memory(files: Vec<DataFilePlan>, limit_mb: f64) -> Option<str> {
+    let need: u64 = 0
+    for f in files { need += f.unpacked + f.rows * 8 }
+    let mb = need.to_f64() / 1048576.0
+    if limit_mb <= 0.0 || mb <= limit_mb * DATA_MEMORY_SHARE { return .None }
+    .Some("data_memory: the tables need ${std.f64.ceil(mb).to_u64()} MiB, and ${(limit_mb * DATA_MEMORY_SHARE).to_u64()} MiB of this machine may hold them")
+}
+
+/// Приём файла кусками: отпечаток того, что пришло, и развёрнутый текст.
+pub struct DataIntake {
+    plan: DataFilePlan,
+    hash: std.crypto.Sha256,
+    taken: u64 = 0,
+    unpack: Option<BodyDecoder>,
+    out: std.bytes.Bytes,
+}
+
+pub fn DataIntake.new(f: DataFilePlan) -> DataIntake {
+    DataIntake { plan: f.clone(), hash: std.crypto.Sha256.new(), unpack: if f.compression == "" { .None } else { .Some(BodyDecoder.new(f.compression, f.unpacked, false, false)) }, out: std.bytes.Bytes.with_capacity(f.unpacked) }
+}
+
+pub fn DataIntake.feed(mut d: DataIntake, chunk: [u8]) fails { BadPlan } {
+    d.taken += chunk.len()
+    if d.taken > d.plan.bytes { fail d.mismatch() }
+    d.hash.update(chunk)
+    if d.unpack is .None { d.out.push_bytes(chunk); return }
+    let z = std.mem.replace<Option<BodyDecoder>>(mut d.unpack, .None) ?? return
+    z.feed(chunk, mut d.out)
+    d.judge(z)?
+    d.unpack = .Some(z)
+}
+
+fn DataIntake.mismatch(d: DataIntake) -> BadPlan { BadPlan { detail: "data_file_hash_mismatch: table ${quoted(d.plan.name)}: the file is not the one the plan was compiled with" } }
+
+fn DataIntake.judge(d: DataIntake, z: BodyDecoder) fails { BadPlan } {
+    if z.over { fail BadPlan { detail: "data_file_too_large: table ${quoted(d.plan.name)} unpacks to more than ${d.plan.unpacked} bytes" } }
+    if z.why != "" { fail BadPlan { detail: "data_file_invalid: table ${quoted(d.plan.name)}: ${z.why}" } }
+}
+
+pub fn DataIntake.finish(move d: DataIntake) -> DataFile fails { BadPlan } {
+    let sum = std.enc.hex_32(d.hash.finish())
+    if d.taken != d.plan.bytes || "sha256:$sum" != d.plan.sha256 { fail d.mismatch() }
+    if std.mem.replace<Option<BodyDecoder>>(mut d.unpack, .None) is .Some(z) {
+        z.finish(mut d.out)
+        d.judge(z)?
+    }
+    let DataIntake { plan, out, .. } = move d
+    let f = DataFile { plan, text: out.into_vec() }
+    f.index()?
+    f
+}
+
+/// Файл с диска; `dir` — папка `--data-dir`.
+pub fn DataFile.read(p: DataFilePlan, dir: str) -> DataFile needs { std.sys.Fs } fails { BadPlan } {
+    let tail = "${if p.csv { ".csv" } else { ".jsonl" }}${match p.compression { "gzip" => ".gz", "zstd" => ".zst", _ => "" }}"
+    let names: Vec<str> = [p.sha256[7..].clone(), p.name.clone(), "${p.name}$tail"]
+    let found = ""
+    for n in names { if found == "" && (std.sys.Fs.exists("$dir/$n") ?? false) { found = "$dir/$n" } }
+    if found == "" { fail BadPlan { detail: "data_file_missing: table ${quoted(p.name)}: $dir has none of ${std.text.join(names, ", ")}" } }
+    let d = DataIntake.new(p)
+    let fd = std.sys.Fs.open(found, .Read) catch { e => fail BadPlan { detail: "data_file_missing: ${file_error("open", e)}" } }
+    let chunk = std.bytes.Bytes.with_capacity(DATA_CHUNK)
+    let at: u64 = 0
+    let why = ""
+    while why == "" {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, DATA_CHUNK, mut chunk) catch { e => { why = "data_file_missing: ${file_error("read", e)}"; 0 } }
+        if n == 0 { break }
+        at += n
+        try { d.feed(chunk.view_of())? } catch { e => why = e.detail.clone() }
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if why != "" { fail BadPlan { detail: why } }
+    DataIntake.finish(move d)?
+}
+
+/// Начала строк. Пустые строки пропускаются; перевод строки внутри кавычек CSV запись не кончает.
+fn DataFile.index(mut f: DataFile) fails { BadPlan } {
+    let size = f.text.len()
+    let at: u64 = if size >= 3 && f.text[0] == 0xef && f.text[1] == 0xbb && f.text[2] == 0xbf { 3 } else { 0 }
+    let head = f.plan.csv
+    let starts: Vec<u64> = Vec.with_capacity(f.plan.rows)
+    let bad = "data_file_invalid: table ${quoted(f.plan.name)}"
+    while at < size {
+        let start = at
+        let end = std.bytes.find_byte(f.text, at, size, 10)
+        if f.plan.csv {
+            let open = false
+            let look = start
+            loop {
+                let q = std.bytes.find_byte(f.text, look, end, 34)
+                if q < end { open = !open; look = q + 1; continue }
+                if !open || end >= size { break }
+                look = end + 1
+                end = std.bytes.find_byte(f.text, look, size, 10)
+            }
+        }
+        at = std.num.min(end + 1, size)
+        if end == start || (end == start + 1 && f.text[start] == 13) { continue }
+        if head { head = false; continue }
+        if end - start > DATA_ROW_BYTES { fail BadPlan { detail: "$bad: row ${starts.len() + 1} is over $DATA_ROW_BYTES bytes" } }
+        starts.push(start)
+    }
+    if starts.len() != f.plan.rows { fail BadPlan { detail: "$bad has ${starts.len()} rows, and the plan says ${f.plan.rows}" } }
+    f.starts = move starts
+}
+
+/// Строка таблицы; `None` — она не разбирается.
+fn DataFile.row(f: DataFile, i: u64) -> Option<Val> {
+    let start = f.starts[i]
+    let end = if i + 1 < f.starts.len() { f.starts[i + 1] } else { f.text.len() }
+    while end > start && (f.text[end - 1] == 10 || f.text[end - 1] == 13) { end -= 1 }
+    let line = f.text[start..end]
+    if !f.plan.csv { return .Some(parse_val_bytes(line) catch { _ => return .None }) }
+    let o = Obj { keys: Vec.with_capacity(f.plan.columns.len()), vals: Vec.with_capacity(f.plan.columns.len()) }
+    let at: u64 = 0
+    for k in 0..f.plan.columns.len() {
+        let c = f.plan.columns[k]
+        if k > 0 {
+            if at >= line.len() || line[at] != f.plan.delimiter { return .None }
+            at += 1
+        }
+        let cell = csv_cell(line, mut at, f.plan.delimiter) ?? return .None
+        o.keys.push(c.name.clone())
+        o.vals.push(c.value(cell) ?? return .None)
+    }
+    if at != line.len() { return .None }
+    .Some(Val.object(move o))
+}
+
+/// Ячейка RFC 4180; `\r\n` внутри кавычек читается как `\n`, так же читает компилятор.
+fn csv_cell(line: [u8], mut at: u64, delimiter: u8) -> Option<str> {
+    if at >= line.len() || line[at] != 34 {
+        let end = std.bytes.find_byte(line, at, line.len(), delimiter)
+        let out = std.text.from_utf8_lossy(line[at..end])
+        at = end
+        return .Some(out)
+    }
+    let out = std.bytes.Bytes.new()
+    at += 1
+    loop {
+        let end = std.bytes.find_byte(line, at, line.len(), 34)
+        if end == line.len() { return .None }
+        out.push_bytes(line[at..end])
+        at = end + 1
+        if at >= line.len() || line[at] != 34 { break }
+        out.push_byte(34)
+        at += 1
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    .Some(if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text })
+}
+
+fn DataColumn.value(c: DataColumn, cell: str) -> Option<Val> {
+    if cell.is_empty() && c.nullable { return .Some(.Null) }
+    match c.kind {
+        .Text => .Some(Val.str(cell))
+        .Boolean => if cell == "true" || cell == "false" { .Some(Val.boolean(cell == "true")) } else { .None }
+        .Json => .Some(parse_val(cell) catch { _ => return .None })
+        .Integer | .Number => {
+            let v = parse_val(cell) catch { _ => return .None }
+            if v is .Num { .. } { .Some(v) } else { .None }
+        }
+    }
+}
+
+priv fn test_file(text: str, csv: bool, rows: u64) -> DataFilePlan {
+    DataFilePlan { name: "t", bytes: text.len(), unpacked: text.len(), sha256: "sha256:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}", csv, compression: "", rows, columns: [
+        DataColumn { name: "id", kind: .Integer, nullable: false }, DataColumn { name: "note", kind: .Text, nullable: false }, DataColumn { name: "ok", kind: .Boolean, nullable: true },
+    ], delimiter: 44 }
+}
+
+priv fn test_rows(text: str, csv: bool, rows: u64) -> str {
+    let d = DataIntake.new(test_file(text, csv, rows))
+    let f = try {
+        // По байту: границы кусков ничего не значат.
+        for b in std.bytes.of_str(text) { d.feed([b])? }
+        DataIntake.finish(move d)?
+    }
+    match f {
+        .Err(BadPlan { detail }) => detail.clone()
+        .Ok(x) => std.text.join([if x.row(i) is .Some(v) { v.json() } else { "-" } for i in 0..rows], "|")
+    }
+}
+
+test "data file: CSV rows on demand" {
+    assert test_rows("id,note,ok\r\n1,a,true\r\n\r\n2,\"b, \"\"c\"\"\r\nd\",\r\n3,,false", true, 3) == "{\"id\":1,\"note\":\"a\",\"ok\":true}|{\"id\":2,\"note\":\"b, \\\"c\\\"\\nd\",\"ok\":null}|{\"id\":3,\"note\":\"\",\"ok\":false}"
+    assert test_rows("id,note,ok\n1,a\nx,a,true\n1,a,true,z\n1,\"a,true\n", true, 4) == "-|-|-|-"
+    assert test_rows("id,note,ok\n1,a,true\n", true, 2) == "data_file_invalid: table \"t\" has 1 rows, and the plan says 2"
+}
+
+test "data file: memory is judged before the read" {
+    let p = test_file("{}", false, 1_000_000)
+    p.unpacked = 100_000_000
+    assert data_memory([p.clone()], 200.0) is .None && data_memory([p.clone()], 0.0) is .None
+    let .Some(why) = data_memory([p.clone(), p], 200.0) else { assert false; return }
+    assert why == "data_memory: the tables need 206 MiB, and 160 MiB of this machine may hold them"
+}
+
+test "data file: JSONL rows, a wrong byte and a bomb" {
+    assert test_rows("{\"id\":1}\n\n{\"id\":[2]}\nnope\n", false, 3) == "{\"id\":1}|{\"id\":[2]}|-"
+    let p = test_file("{\"id\":1}", false, 1)
+    let d = DataIntake.new(p)
+    d.feed(std.bytes.of_str("{\"id\":2}"))?
+    let .Err(e) = (try DataIntake.finish(move d)) else { assert false; return }
+    assert e.detail.starts_with("data_file_hash_mismatch")
+    let big = Vec.filled(4_000_000, 32u8)
+    let packed = std.compress.gzip.compress(big)
+    let b = DataIntake.new(DataFilePlan { bytes: packed.len(), unpacked: 1_000_000, compression: "gzip", ..test_file("", false, 1) })
+    let .Err(over) = (try b.feed(packed)) else { assert false; return }
+    assert over.detail.starts_with("data_file_too_large") && b.out.len() <= 1_000_000
+}

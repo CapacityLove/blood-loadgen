@@ -1,0 +1,58 @@
+/// Какая из машин прогона выбивается: подсказка в `parts[]`, вердикта она не меняет.
+namespace loadgen
+
+const OUTLIER_PARTS: u64 = 3
+const OUTLIER_REQUESTS: f64 = 200.0
+const OUTLIER_TIMES: f64 = 1.5
+const OUTLIER_MS: f64 = 10.0
+const OUTLIER_FAILED: f64 = 0.01
+
+/// Дописывает строкам `outlier`: чем машина хуже медианы остальных. Лучшая машина — не выброс: при трёх частях медиану двух других
+/// тянет вверх сама плохая.
+fn mark_outliers(mut rows: Vec<Val>) {
+    let live: Vec<u64> = []
+    for i in 0..rows.len() { if rows[i].field("requests") is .Some(_) && rows[i].field("lost_at_s") is .None { live.push(i) } }
+    if live.len() < OUTLIER_PARTS || live.any({ i => num_or0(rows[i], "requests") < OUTLIER_REQUESTS }) { return }
+    let late = live.map { i => if rows[i].field("latency_ms") is .Some(l) { num_or0(l, "p95") } else { 0.0 } }
+    let failed = live.map { i => num_or0(rows[i], "failed_rate") }
+    for k in 0..live.len() {
+        let why: Vec<Val> = []
+        if stands_out(late, k, OUTLIER_MS) { why.push(Val.str("latency")) }
+        if stands_out(failed, k, OUTLIER_FAILED) { why.push(Val.str("errors")) }
+        if why.len() > 0 { rows[live[k]] = with_field(rows[live[k]], "outlier", Val.List { items: move why }) }
+    }
+}
+
+fn stands_out(all: Vec<f64>, k: u64, least: f64) -> bool {
+    let others: Vec<f64> = []
+    for i in 0..all.len() { if i != k { others.push(all[i]) } }
+    others.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = others.len()
+    let mid = (others[(n - 1) / 2] + others[n / 2]) / 2.0
+    all[k] > mid * OUTLIER_TIMES && all[k] - mid > least
+}
+
+/// Строки машин, о которых есть что сказать.
+fn noted_parts(v: Val) -> Vec<Val> { if v is .List { items } { items.filter { r => r.field("lost_at_s") is .Some(_) || r.field("outlier") is .Some(_) } } else { [] } }
+
+/// Сводка части, где у каждого примера запроса стоит её номер.
+fn with_part_number(s: Val, at: u64) -> Val {
+    let .Some(.List { items }) = s.field("exemplars") else { return s.clone() }
+    with_field(s, "exemplars", Val.List { items: items.map { x => with_field(x, "part", Val.num(at.to_f64())) } })
+}
+
+priv fn outlier_row(requests: u64, p95: f64, failed: f64) -> Val { parse_val("{\"requests\":$requests,\"failed_rate\":$failed,\"latency_ms\":{\"p95\":$p95}}") catch { _ => Val.Null } }
+
+priv fn outlier_marks(move rows: Vec<Val>) -> Vec<str> {
+    mark_outliers(mut rows)
+    rows.map { r => if r.field("outlier") is .Some(x) { x.json() } else { "" } }
+}
+
+test "outlier: the machine worse than the others, from three machines" {
+    std.test.assert_eq("slow", outlier_marks([outlier_row(200, 10.0, 0.0), outlier_row(200, 11.0, 0.0), outlier_row(200, 110.0, 0.0)]), ["", "", "[\"latency\"]"])
+    std.test.assert_eq("two", outlier_marks([outlier_row(200, 10.0, 0.0), outlier_row(200, 110.0, 0.0)]), ["", ""])
+    std.test.assert_eq("few requests", outlier_marks([outlier_row(200, 10.0, 0.0), outlier_row(199, 11.0, 0.0), outlier_row(200, 110.0, 0.0)]), ["", "", ""])
+    // Во сколько раз — мало, нужна и сама разница.
+    std.test.assert_eq("fast target", outlier_marks([outlier_row(200, 1.0, 0.0), outlier_row(200, 1.0, 0.0), outlier_row(200, 10.0, 0.0)]), ["", "", ""])
+    std.test.assert_eq("errors", outlier_marks([outlier_row(200, 1.0, 0.02), outlier_row(200, 1.0, 0.0), outlier_row(200, 1.0, 0.001)]), ["[\"errors\"]", "", ""])
+}

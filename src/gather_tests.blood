@@ -1,0 +1,64 @@
+namespace loadgen
+
+fn gather_desk(users: u64, threads: u64) -> GatherDesk { GatherDesk.new([GatherPoint { workflow: "w", step: "sale", users, timeout: 30 * SECOND_NS }], threads) }
+fn GatherDesk.come(mut g: GatherDesk, from: u64, to: u64, at: u64) { for i in from..to { g.hear(.Came { point: 0, seat: GatherSeat { shard: i % 4, iter: i, id: 1, at } }) } }
+
+test "точка сбора: партия уходит разом, лишний ждёт следующую" {
+    let g = gather_desk(500, 4)
+    g.come(0, 499, SECOND_NS)
+    assert g.release(2 * SECOND_NS).len() == 0
+    g.come(499, 501, 2 * SECOND_NS)
+    let out = g.release(2 * SECOND_NS)
+    assert out.len() == 1 && out[0].seats.len() == 500 && out[0].at == 2 * SECOND_NS + GATHER_LEAD
+    assert g.next_due() == .Some(32 * SECOND_NS)
+}
+
+test "точка сбора: по сроку первого уходят все, кто пришёл" {
+    let g = gather_desk(500, 1)
+    g.come(0, 1, SECOND_NS)
+    g.come(1, 300, 5 * SECOND_NS)
+    assert g.release(31 * SECOND_NS - 1).len() == 0
+    let out = g.release(31 * SECOND_NS)
+    assert out.len() == 1 && out[0].seats.len() == 300 && out[0].at == 31 * SECOND_NS
+    g.hear(.Went { point: 0, batch: 1, first: 7_000_000, last: 9_000_000 })
+    g.hear(.Went { point: 0, batch: 1, first: 5_000_000, last: 8_000_000 })
+    let r = g.rows()[0]
+    assert r.full == 0 && r.partial == 1 && r.size_min == 300 && r.size_max == 300 && r.spread_ms == 4.0
+}
+
+test "точка сбора: оборванные не в счёт" {
+    let g = gather_desk(100, 4)
+    g.come(0, 90, 0)
+    for i in 0..10u64 { g.hear(.Left { shard: i % 4, iter: i }) }
+    g.come(90, 109, 0)
+    assert g.release(1).len() == 0
+    g.come(109, 110, 0)
+    let out = g.release(1)
+    assert out.len() == 1 && out[0].seats.len() == 100 && out[0].seats.all { s => s.iter >= 10 }
+}
+
+test "точка сбора: все живые, и выбывший уменьшает партию; после конца не ждут" {
+    let g = gather_desk(0, 2)
+    g.come(0, 5, 0)
+    g.hear(.Alive { scenario: 0, shard: 0, users: 3 })
+    assert g.release(1).len() == 0
+    g.hear(.Alive { scenario: 0, shard: 1, users: 3 })
+    assert g.release(1).len() == 0
+    g.hear(.Alive { scenario: 0, shard: 1, users: 2 })
+    assert g.release(1)[0].seats.len() == 5
+    g.come(5, 7, 1)
+    g.open_up(0)
+    assert g.release(2)[0].seats.len() == 2
+}
+
+test "точка сбора: пришедшие после конца в счёт не идут" {
+    let g = gather_desk(10, 1)
+    g.come(0, 3, 0)
+    g.open_up(0)
+    assert g.release(1)[0].seats.len() == 3
+    g.come(3, 4, 2)
+    let out = g.release(3)
+    assert out.len() == 1 && out[0].seats.len() == 1 && out[0].at == 3
+    let r = g.rows()[0]
+    assert r.partial == 1 && r.size_min == 3 && r.size_max == 3
+}

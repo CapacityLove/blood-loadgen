@@ -1,0 +1,134 @@
+/// Track reception: packet, loss and jitter counters, receiver report, list of missing packets for NACK.
+namespace rtp
+
+/// How many recent numbers to search for missing packets (pion uses 512, but there is no point in asking for eight seconds).
+priv const NACK_WINDOW: u64 = 128
+
+pub struct RtpReceiver {
+    pub ssrc: u32
+    pub clock: u32
+    /// Packets and bytes received (the whole RTP packet, without the SRTP tag).
+    pub packets: u64
+    pub bytes: u64
+    /// Time of the first and last packet; meaningful when `packets > 0`.
+    pub first_ns: u64
+    pub last_ns: u64
+    /// Jitter in codec clock ticks (RFC 3550, A.8).
+    pub jitter: f64
+    /// Whether to request missing packets (video with `rtcp-fb nack`).
+    pub nacks: bool
+    /// The SSRC reports are sent from.
+    priv reporter: u32
+    priv base: u64
+    priv top: u64
+    priv last_ts: u32
+    priv log: [u64; 2]
+    priv reported_span: u64
+    priv reported_packets: u64
+    priv sr_mid: u32
+    priv sr_ns: u64
+}
+
+/// Receiver for track `ssrc`; `reporter` is a random SSRC that RRs and NACKs are sent from.
+pub fn RtpReceiver.new(ssrc: u32, clock: u32, reporter: u32, nacks: bool) -> RtpReceiver {
+    RtpReceiver { ssrc, clock, packets: 0, bytes: 0, first_ns: 0, last_ns: 0, jitter: 0.0, nacks, reporter, base: 0, top: 0,
+        last_ts: 0, log: [0; 2], reported_span: 0, reported_packets: 0, sr_mid: 0, sr_ns: 0 }
+}
+
+/// Counts a packet of `size` bytes (the whole decrypted RTP packet) that arrived at `now_ns`.
+pub fn RtpReceiver.add(mut r: RtpReceiver, h: RtpHeader, size: u64, now_ns: u64) {
+    r.bytes += size
+    if r.packets == 0 {
+        // One cycle of headroom: the first packet may have overtaken earlier ones.
+        r.base = 65536 + h.seq.to_u64()
+        r.top = r.base
+        r.first_ns = now_ns
+        r.mark(r.base, true)
+    } else {
+        // The extended number closest to the last one: counting continues across the 65535 wrap.
+        let ahead = h.seq.wrapping_sub(r.top.to_u16()).to_i16().to_i64()
+        if ahead > 0 {
+            let seq = r.top + ahead.to_u64()
+            for gap in std.num.max(r.top + 1, seq - std.num.min(seq, NACK_WINDOW))..seq { r.mark(gap, false) }
+            r.mark(seq, true)
+            r.top = seq
+        } else {
+            let behind = (0 - ahead).to_u64()
+            if behind < NACK_WINDOW { r.mark(r.top - behind, true) }
+        }
+        let passed = (now_ns.to_i64() - r.last_ns.to_i64()).to_f64() / 1e9 * r.clock.to_f64()
+        let d = passed - h.ts.wrapping_sub(r.last_ts).to_i32().to_f64()
+        r.jitter += ((if d < 0.0 { -d } else { d }) - r.jitter) / 16.0
+    }
+    r.packets += 1
+    r.last_ts = h.ts
+    r.last_ns = now_ns
+}
+
+priv fn RtpReceiver.mark(mut r: RtpReceiver, seq: u64, got: bool) {
+    let i = seq / 64 % 2
+    let bit = 1u64 << (seq % 64)
+    r.log[i] = if got { r.log[i] | bit } else { r.log[i] & ~bit }
+}
+
+priv fn RtpReceiver.has(r: RtpReceiver, seq: u64) -> bool { r.log[seq / 64 % 2] >> (seq % 64) & 1 == 1 }
+
+/// Packets lost: numbers passed minus packets received; duplicates lower the count, but not below zero.
+pub fn RtpReceiver.lost(r: RtpReceiver) -> u64 {
+    if r.packets == 0 { return 0 }
+    let span = r.top - r.base + 1
+    span - std.num.min(span, r.packets)
+}
+
+/// Jitter in milliseconds.
+pub fn RtpReceiver.jitter_ms(r: RtpReceiver) -> f64 { if r.clock == 0 { 0.0 } else { r.jitter / r.clock.to_f64() * 1000.0 } }
+
+/// Remembers this track's sender report: LSR and DLSR come from it.
+pub fn RtpReceiver.sender_report(mut r: RtpReceiver, ntp: u64, now_ns: u64) {
+    r.sr_mid = (ntp >> 16).to_u32()
+    r.sr_ns = now_ns
+}
+
+/// Appends a receiver report (RR) with one block. There is no report until something has arrived.
+pub fn RtpReceiver.report(mut r: RtpReceiver, now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    if r.packets == 0 { return false }
+    let span = r.top - r.base + 1
+    let expected = span - r.reported_span
+    let came = r.packets - r.reported_packets
+    let gone = expected - std.num.min(expected, came)
+    r.reported_span = span
+    r.reported_packets = r.packets
+    out.push_u32_be(0x81C90007)
+    out.push_u32_be(r.reporter)
+    out.push_u32_be(r.ssrc)
+    out.push_byte(if expected == 0 { 0 } else { std.num.min(gone * 256 / expected, 255).to_u8() })
+    out.push_u24_be(std.num.min(r.lost(), 0x7fffff).to_u32())
+    out.push_u32_be((r.top - 65536).to_u32())
+    out.push_u32_be(r.jitter.to_u32())
+    out.push_u32_be(r.sr_mid)
+    out.push_u32_be(if r.sr_mid == 0 { 0 } else { rtp_ticks(now_ns - std.num.min(r.sr_ns, now_ns), 65536).to_u32() })
+    true
+}
+
+/// Appends a request to resend missing packets (NACK, RFC 4585); `false` means there is nothing to request.
+pub fn RtpReceiver.nack(r: RtpReceiver, mut out: std.bytes.Bytes) -> bool {
+    if !r.nacks || r.packets == 0 { return false }
+    let at = out.len()
+    let seq = std.num.max(r.base, r.top - NACK_WINDOW + 1)
+    while seq <= r.top {
+        if r.has(seq) { seq += 1; continue }
+        if out.len() == at {
+            out.push_u32_be(0x81CD0000)
+            out.push_u32_be(r.reporter)
+            out.push_u32_be(r.ssrc)
+        }
+        let more: u16 = 0
+        for i: u16 in 0..16 { if seq + 1 + i.to_u64() < r.top && !r.has(seq + 1 + i.to_u64()) { more = more | 1u16 << i } }
+        out.push_u16_be(seq.to_u16())
+        out.push_u16_be(more)
+        seq += 17
+    }
+    if out.len() == at { return false }
+    out.put_u16_be(at + 2, ((out.len() - at) / 4 - 1).to_u16())
+    true
+}

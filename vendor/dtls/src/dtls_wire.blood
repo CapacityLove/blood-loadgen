@@ -1,0 +1,151 @@
+/// DTLS 1.2 bytes: numbers from RFC 5246, 5764, 6347 and 8422, and bounds-checked reading.
+namespace dtls
+
+/// The SRTP_AEAD_AES_128_GCM profile (RFC 7714).
+pub const DTLS_SRTP_AES128_GCM: u16 = 0x0007
+/// The SRTP_AEAD_AES_256_GCM profile (RFC 7714).
+pub const DTLS_SRTP_AES256_GCM: u16 = 0x0008
+/// The SRTP_AES128_CM_HMAC_SHA1_80 profile (RFC 5764).
+pub const DTLS_SRTP_AES128_CM_SHA1_80: u16 = 0x0001
+/// The X25519 group.
+pub const DTLS_X25519: u16 = 29
+/// The secp256r1 group, also known as P-256.
+pub const DTLS_P256: u16 = 23
+
+/// We never send a datagram larger than this.
+pub const DTLS_MAX_DATAGRAM: u64 = 1200
+/// The most application data that fits into one datagram.
+pub const DTLS_MAX_DATA: u64 = 1163
+
+priv const DTLS_RECORD_HEAD: u64 = 13
+priv const DTLS_MESSAGE_HEAD: u64 = 12
+/// The explicit part of the nonce and the AES-GCM tag.
+priv const DTLS_SEAL_EXTRA: u64 = 24
+
+priv const DTLS_CT_CCS: u8 = 20
+priv const DTLS_CT_ALERT: u8 = 21
+priv const DTLS_CT_HANDSHAKE: u8 = 22
+priv const DTLS_CT_DATA: u8 = 23
+
+priv const DTLS_CLIENT_HELLO: u8 = 1
+priv const DTLS_SERVER_HELLO: u8 = 2
+priv const DTLS_HELLO_VERIFY: u8 = 3
+priv const DTLS_CERTIFICATE: u8 = 11
+priv const DTLS_SERVER_KEY: u8 = 12
+priv const DTLS_CERT_REQUEST: u8 = 13
+priv const DTLS_SERVER_DONE: u8 = 14
+priv const DTLS_CERT_VERIFY: u8 = 15
+priv const DTLS_CLIENT_KEY: u8 = 16
+priv const DTLS_FINISHED: u8 = 20
+/// Not a handshake message but the place of ChangeCipherSpec in a flight: everything after it is encrypted.
+priv const DTLS_SWITCH: u8 = 0xff
+
+priv const DTLS_SUITE_ECDSA: u16 = 0xc02b
+priv const DTLS_SUITE_RSA: u16 = 0xc02f
+priv const DTLS_RENEGOTIATION_SCSV: u16 = 0x00ff
+
+priv const DTLS_SIG_ECDSA: u16 = 0x0403
+priv const DTLS_SIG_RSA_PSS: u16 = 0x0804
+priv const DTLS_SIG_RSA_PKCS1: u16 = 0x0401
+
+priv const DTLS_EXT_GROUPS: u16 = 10
+priv const DTLS_EXT_POINT_FORMATS: u16 = 11
+priv const DTLS_EXT_SIG_ALGS: u16 = 13
+priv const DTLS_EXT_SRTP: u16 = 14
+priv const DTLS_EXT_EMS: u16 = 23
+priv const DTLS_EXT_RENEGOTIATION: u16 = 0xff01
+
+/// Why the connection failed.
+@derive(Eq, Show, Copy)
+pub enum DtlsFail {
+    /// A handshake message does not parse.
+    Decode
+    /// A message arrived out of turn.
+    UnexpectedMessage
+    /// The peer does not support DTLS 1.2.
+    BadVersion
+    /// No common cipher suite, group or SRTP profile.
+    NothingInCommon
+    /// The peer chose something it was not offered.
+    IllegalParameter
+    /// The certificate does not parse, is empty, or has an unsuitable key.
+    BadCertificate
+    /// The certificate's fingerprint differs from the one in SDP.
+    BadFingerprint
+    /// The ServerKeyExchange or CertificateVerify signature is invalid.
+    BadSignature
+    /// Finished does not match.
+    BadFinished
+    /// The peer sent a fatal alert with this code.
+    PeerAlert { code: u8 }
+}
+
+/// The alert code for the peer (RFC 5246 §7.2). A peer's alert is not answered.
+fn DtlsFail.alert(f: DtlsFail) -> Option<u8> {
+    match f {
+        .Decode => .Some(50)
+        .UnexpectedMessage => .Some(10)
+        .BadVersion => .Some(70)
+        .NothingInCommon => .Some(40)
+        .IllegalParameter => .Some(47)
+        .BadCertificate | .BadFingerprint => .Some(42)
+        .BadSignature | .BadFinished => .Some(51)
+        .PeerAlert { .. } => .None
+    }
+}
+
+/// A read position in a buffer that is passed to every call. Running past the end is `DtlsFail.Decode`.
+@derive(Copy)
+struct DtlsCursor { priv at: u64 = 0 }
+
+fn DtlsCursor.take(mut c: DtlsCursor, src: [u8], n: u64) -> [u8] fails { DtlsFail } {
+    if c.at > src.len || n > src.len - c.at { fail DtlsFail.Decode }
+    let from = c.at
+    c.at += n
+    src[from..from + n]
+}
+
+/// A number of `width` bytes, most significant first.
+fn DtlsCursor.num(mut c: DtlsCursor, src: [u8], width: u64) -> u64 fails { DtlsFail } {
+    dtls_be(c.take(src, width)?)
+}
+
+/// A TLS vector: a length of `width` bytes, then the content.
+fn DtlsCursor.vec(mut c: DtlsCursor, src: [u8], width: u64) -> [u8] fails { DtlsFail } {
+    let n = c.num(src, width)?
+    c.take(src, n)?
+}
+
+fn DtlsCursor.left(c: DtlsCursor, src: [u8]) -> u64 { if c.at < src.len { src.len - c.at } else { 0 } }
+
+fn DtlsCursor.finish(c: DtlsCursor, src: [u8]) fails { DtlsFail } {
+    if c.at != src.len { fail DtlsFail.Decode }
+}
+
+/// A number of at most eight bytes.
+priv fn dtls_be(b: [u8]) -> u64 requires b.len <= 8 {
+    let v: u64 = 0
+    for x in b { v = (v << 8) | x.to_u64() }
+    v
+}
+
+/// Whether `want` is in a list of two-byte numbers.
+priv fn dtls_lists(list: [u8], want: u16) -> bool {
+    let i: u64 = 0
+    while i + 2 <= list.len {
+        if std.bytes.load_u16_be(list, i) == want { return true }
+        i += 2
+    }
+    false
+}
+
+/// Appends a TLS vector with a length of `width` bytes.
+priv fn dtls_put_vec(mut out: std.bytes.Bytes, width: u64, body: [u8]) requires width <= 3 {
+    for i in 0..width { out.push_byte(((body.len >> ((width - 1 - i) * 8)) & 0xff).to_u8()) }
+    out.push_bytes(body)
+}
+
+priv fn dtls_put_ext(mut out: std.bytes.Bytes, code: u16, body: [u8]) {
+    out.push_u16_be(code)
+    dtls_put_vec(mut out, 2, body)
+}

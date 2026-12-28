@@ -1,0 +1,85 @@
+/// Окно без стартов, точное число и залп: моменты тиков против формулы.
+namespace loadgen
+
+priv fn dispatch_ticks(move phases: Vec<Phase>, poisson: bool, seg: Segment) -> (Vec<u64>, u64) {
+    let d = Dispatcher.new(DispatchConfig { phases, poisson, seed: 7, segment: seg })
+    let out: Vec<u64> = []
+    let now: u64 = 0
+    while true {
+        match d.step(now) {
+            .Send { tick } => {
+                out.push(tick.intended)
+                d.finish()
+            }
+            .Sleep { until } | .AwaitSlot { until } => now = until
+            _ => break
+        }
+    }
+    (out, now)
+}
+
+test "dispatch: a limit ends the schedule at that tick" {
+    let ps: Vec<Phase> = [dispatch_phase(10000, 10000, 1), Phase { starts_after_s: 1, ..dispatch_phase(100000, 100000, 30) }]
+    let sent: u64 = 0
+    for shard in 0..4 {
+        let d = Dispatcher.new(DispatchConfig { phases: ps.clone(), limit: 300, segment: Segment { shard, shards: 4 } })
+        let now: u64 = 0
+        while true { match d.step(now) { .Send { .. } => { sent += 1; d.finish() }, .Sleep { until } => now = until, _ => break } }
+        assert now < 4 * SECOND_NS && d.drained()
+    }
+    assert sent == 300
+}
+
+priv fn dispatch_phase(from: u64, to: u64, dur: u64) -> Phase { Phase { id: "p", duration_s: dur, start_rate_milli: from, rate_milli: to } }
+
+test "dispatch: a window without starts lasts to its end, last in the schedule too" {
+    let (ticks, end) = dispatch_ticks([dispatch_phase(10000, 10000, 1), Phase { starts_after_s: 1, ..dispatch_phase(0, 0, 30) }], false, Segment {})
+    assert ticks.len() == 10 && end == 31 * SECOND_NS
+    let (_, short) = dispatch_ticks([dispatch_phase(10000, 10000, 1)], false, Segment {})
+    assert short < SECOND_NS
+}
+
+test "dispatch: count gives exactly that many ticks inside the phase" {
+    for poisson in [false, true] {
+        let cases: Vec<(Phase, u64)> = [(dispatch_phase(11905, 11905, 420), 5000), (dispatch_phase(11574, 11574, 86400), 999999), (dispatch_phase(0, 100000, 20), 1000)]
+        for (p, n) in cases {
+            if poisson && n > 100000 { continue }
+            let (ticks, _) = dispatch_ticks([Phase { count: n, ..p.clone() }], poisson, Segment {})
+            assert ticks.len() == n && ticks[n - 1] < p.duration_s * SECOND_NS
+        }
+    }
+    // Рампа 0→100: половина времени — четверть итераций.
+    let (ramp, _) = dispatch_ticks([Phase { count: 1000, ..dispatch_phase(0, 100000, 20) }], false, Segment {})
+    assert ramp[250] == 10 * SECOND_NS
+}
+
+test "dispatch: a burst starts at once and repeats" {
+    let p = Phase { burst: 500, burst_every_s: 10, ..dispatch_phase(50000, 50000, 60) }
+    let (ticks, _) = dispatch_ticks([p.clone()], true, Segment {})
+    assert ticks.len() == 3000 && ticks[499] == 0 && ticks[500] == 10 * SECOND_NS && ticks[2999] == 50 * SECOND_NS
+    let own: u64 = 0
+    for i in 0..4 { own += dispatch_ticks([p.clone()], false, Segment { shard: i, shards: 4 }).0.len() }
+    assert own == 3000
+}
+
+test "dispatch: a busy slot skips its tick instead of queueing it" {
+    let d = Dispatcher.new(DispatchConfig { phases: [dispatch_phase(100000, 100000, 10)], in_flight: 50, skip_busy: true })
+    let now: u64 = 0
+    let sent: u64 = 0
+    let after: u64 = 0
+    // С первой до шестой секунды цель молчит, потом отвечает сразу.
+    while true {
+        if now >= 6 * SECOND_NS { while d.in_flight() > 0 { d.finish() } }
+        match d.step(now) {
+            .Send { tick } => {
+                sent += 1
+                assert tick.intended == now && tick.slot_wait == 0
+                if now >= 6 * SECOND_NS { after += 1 }
+                if now < SECOND_NS || now >= 6 * SECOND_NS { d.finish() }
+            }
+            .Sleep { until } => now = until
+            _ => break
+        }
+    }
+    assert after == 400 && sent == 550 && d.stages[0].unsent_slot == 450 && d.stages[0].planned == 1000
+}

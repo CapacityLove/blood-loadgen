@@ -1,0 +1,137 @@
+/// Клипы звонков и участников: встроенные и из файлов плана. Кадры уже закодированы, генератор их только отправляет.
+namespace loadgen
+
+/// Набор встроенных клипов: другая запись меняет измеренное время хода, поэтому номер стоит в сводке. 1 — клипы движка на Go.
+pub const CLIP_SET: u64 = 2
+/// Громче этого — уже не тишина.
+const CLIP_QUIET_DB: f64 = -50.0
+const CLIP_MAX_FRAMES: u64 = 1500
+
+/// Имена, которые можно произнести в `say` без файла.
+pub fn is_builtin_say(name: str) -> bool {
+    match name { "speech" | "speech-en-2" | "speech-ru" | "speech-es" | "speech-de" | "tone" => true, _ => false }
+}
+
+/// Клип по встроенному имени; незнакомое — тишина.
+pub fn builtin_clip(name: str) -> VoiceClip {
+    match name {
+        "speech" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_SPEECH)))
+        "speech-en-2" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_SPEECH_EN2)))
+        "speech-ru" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_SPEECH_RU)))
+        "speech-es" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_SPEECH_ES)))
+        "speech-de" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_SPEECH_DE)))
+        "tone" => VoiceClip.new(name, ogg_frames(clip_bytes(CLIP_TONE)))
+        "camera" => camera_clip()
+        _ => VoiceClip.new(name, [SILENCE_FRAME.to_vec()])
+    }
+}
+
+/// Клип из файла плана: Ogg Opus или WAV PCM16; `content` — base64.
+pub fn clip_of_file(name: str, content_type: str, content: str) -> VoiceClip fails { BadPlan } {
+    let kind = content_type.lower()
+    if kind != "audio/ogg" && kind != "audio/wav" { fail BadPlan { detail: "voice clip is not audio/ogg or audio/wav: $content_type" } }
+    clip_of_bytes(name, kind == "audio/wav", std.enc.base64_decode_vec(content, .Standard) catch { _ => fail BadPlan { detail: "voice clip base64: malformed" } })?
+}
+
+fn clip_of_bytes(name: str, wav: bool, data: [u8]) -> VoiceClip fails { BadPlan } {
+    let frames = if wav { wav_frames(data)? } else { ogg_frames(data) }
+    if frames.len() == 0 { fail BadPlan { detail: "voice clip has no Opus frames" } }
+    if frames.len() > CLIP_MAX_FRAMES { fail BadPlan { detail: "voice clip is longer than 30 s" } }
+    let desk = EarDesk.new()
+    let ear = VoiceEar {}
+    let loud: Vec<f64> = []
+    for f in frames { ear.hear(mut desk, f, mut loud) }
+    // Не раскодировалось ничего — решает получатель, как у движка на Go.
+    if loud.len() > 0 && !loud.any({ db => db > CLIP_QUIET_DB }) { fail BadPlan { detail: "voice clip is silent: nothing in it is louder than -50 dBFS" } }
+    VoiceClip.new(name, frames)
+}
+
+/// Кадры Opus по 20 мс из WAV PCM16 в 8, 12, 16, 24 или 48 кГц; стерео сводится в моно, хвост дополняется тишиной.
+fn wav_frames(d: [u8]) -> Vec<Vec<u8>> fails { BadPlan } {
+    if d.len < 12 || !std.bytes.starts_with(d, "RIFF") || !std.bytes.starts_with(d[8..], "WAVE") { fail BadPlan { detail: "voice clip is not a WAV file" } }
+    let at: u64 = 12
+    let channels: u64 = 0
+    let rate: u64 = 0
+    while d.len - at >= 8 {
+        let size = std.num.min(std.bytes.load_u32_le(d, at + 4).to_u64(), d.len - at - 8)
+        let body = d[at + 8..at + 8 + size]
+        if std.bytes.starts_with(d[at..], "fmt ") {
+            // 0xfffe — тот же PCM в расширенной записи.
+            let coding = if size < 16 { 0u16 } else { std.bytes.load_u16_le(body, 0) }
+            if (coding != 1 && coding != 0xfffe) || std.bytes.load_u16_le(body, 14) != 16 { fail BadPlan { detail: "voice clip WAV is not 16-bit PCM" } }
+            channels = std.bytes.load_u16_le(body, 2).to_u64()
+            rate = std.bytes.load_u32_le(body, 4).to_u64()
+        }
+        if std.bytes.starts_with(d[at..], "data") { return encode_wav(body, channels, rate)? }
+        at = std.num.min(at + 8 + size + size % 2, d.len)
+    }
+    fail BadPlan { detail: "voice clip WAV has no data" }
+}
+
+priv fn encode_wav(body: [u8], channels: u64, rate: u64) -> Vec<Vec<u8>> fails { BadPlan } {
+    if channels != 1 && channels != 2 { fail BadPlan { detail: "voice clip WAV must be mono or stereo" } }
+    let enc = opus.OpusEncoder.new(rate, 1, .Voip) ?? fail BadPlan { detail: "voice clip WAV must be 8, 12, 16, 24 or 48 kHz, not $rate Hz" }
+    let work = opus.OpusEncScratch.new()
+    let step = rate / 50
+    let total = body.len / (2 * channels)
+    let out: Vec<Vec<u8>> = []
+    let pcm: Vec<i16> = Vec.filled(step, 0)
+    let packet: Vec<u8> = Vec.filled(1276, 0)
+    for k in 0..(total + step - 1) / step {
+        for i in 0..step {
+            let n = k * step + i
+            if n >= total { pcm[i] = 0; continue }
+            let sum: i32 = 0
+            for c in 0..channels { let v = std.bytes.load_u16_le(body, 2 * (n * channels + c)).to_i32(); sum += if v >= 32768 { v - 65536 } else { v } }
+            pcm[i] = (sum / channels.to_i32()).to_i16()
+        }
+        let size = enc.encode(mut work, pcm[..], mut packet[..]) ?? fail BadPlan { detail: "voice clip WAV cannot be encoded" }
+        out.push(packet[0..size].to_vec())
+    }
+    out
+}
+
+priv fn clip_bytes(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .Standard) catch { _ => [] } }
+
+/// Пакеты Opus из страниц Ogg без заголовков OpusHead и OpusTags; пакет кончается сегментом короче 255.
+fn ogg_frames(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = []
+    let at: u64 = 0
+    while d.len - at >= 27 && std.bytes.starts_with(d[at..], "OggS") {
+        let count = d[at + 26].to_u64()
+        let body = at + 27 + count
+        if body > d.len { break }
+        for i in 0..count {
+            let n = d[at + 27 + i].to_u64()
+            if d.len - body < n { return out }
+            packet.push_bytes(d[body..body + n])
+            body += n
+            if n == 255 { continue }
+            let done = std.mem.take(mut packet)
+            if !std.bytes.starts_with(done, "OpusHead") && !std.bytes.starts_with(done, "OpusTags") { out.push(move done) }
+        }
+        at = body
+    }
+    out
+}
+
+/// Кадры VP8 из IVF: шаг кадра — в заголовке файла.
+priv fn camera_clip() -> VoiceClip {
+    let d = clip_bytes(CLIP_CAMERA)
+    let frames: Vec<Vec<u8>> = []
+    if d.len() < 32 { return VoiceClip.new("camera", frames) }
+    let rate = std.bytes.load_u32_le(d, 16).to_u64()
+    let scale = std.bytes.load_u32_le(d, 20).to_u64()
+    let at: u64 = 32
+    while at + 12 <= d.len() {
+        let n = std.bytes.load_u32_le(d, at).to_u64()
+        at += 12
+        if n > d.len() - at { break }
+        frames.push(d[at..at + n].to_vec())
+        at += n
+    }
+    let c = VoiceClip.new("camera", frames)
+    if rate > 0 { c.every = SECOND * scale / rate }
+    c
+}

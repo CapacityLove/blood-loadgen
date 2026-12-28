@@ -1,0 +1,68 @@
+--- h1 keep-alive
+200 in=200000 cut=false err=Option.None reused=false conn=true http=1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+200 in=200000 cut=false err=Option.None reused=true conn=true http=1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+200 in=61 cut=false err=Option.None reused=false conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=АДРЕС
+200 in=61 cut=false err=Option.None reused=true conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=АДРЕС
+dials=2 reuses=2
+--- h1 fresh
+200 in=61 cut=false err=Option.None reused=false conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=АДРЕС
+200 in=61 cut=false err=Option.None reused=false conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=АДРЕС
+dials=2 reuses=0
+--- h1 post chunks 204 close hints
+200 in=0 cut=false err=Option.None reused=false conn=true http=1
+200 in=11 cut=false err=Option.None reused=false conn=true http=1 after hints
+200 in=24 cut=false err=Option.None reused=false conn=true http=1 chunk-0;chunk-1;chunk-2;
+200 in=3 cut=false err=Option.None reused=false conn=true http=1 bye
+200 in=62 cut=false err=Option.None reused=false conn=true http=1 HTTP/1.1 POST /echo АДРЕС len=7 host=АДРЕС
+204 in=0 cut=false err=Option.None reused=false conn=true http=1
+dials=6 reuses=0
+--- h1 cut
+200 in=4 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.NoAnswer, detail: unexpected EOF, BodyCut/Receive } } reused=false conn=true
+dials=1 reuses=0
+--- h1 timeout
+0 in=0 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.Timeout, detail: timeout, Timeout/Wait } } reused=false conn=true http=1
+dials=1 reuses=0
+--- h2
+200 in=10485760 cut=true err=Option.None reused=false conn=true http=2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+200 in=10485760 cut=true err=Option.None reused=true conn=true http=2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+200 in=24 cut=false err=Option.None reused=false conn=true http=2 chunk-0;chunk-1;chunk-2;
+200 in=24 cut=false err=Option.None reused=true conn=true http=2 chunk-0;chunk-1;chunk-2;
+200 in=4 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.NoAnswer, detail: HTTP/2 stream reset: INTERNAL_ERROR, H2Reset/Receive } } r
+200 in=4 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.NoAnswer, detail: HTTP/2 stream reset: INTERNAL_ERROR, H2Reset/Receive } } r
+200 in=61 cut=false err=Option.None reused=false conn=true http=2 HTTP/2.0 GET /echo АДРЕС len=0 host=localhost:1844
+200 in=61 cut=false err=Option.None reused=true conn=true http=2 HTTP/2.0 GET /echo АДРЕС len=0 host=localhost:1844
+200 in=62 cut=false err=Option.None reused=false conn=true http=2 HTTP/2.0 POST /echo АДРЕС len=7 host=localhost:184
+200 in=62 cut=false err=Option.None reused=true conn=true http=2 HTTP/2.0 POST /echo АДРЕС len=7 host=localhost:184
+204 in=0 cut=false err=Option.None reused=false conn=true http=2
+204 in=0 cut=false err=Option.None reused=true conn=true http=2
+dials=6 reuses=6
+--- tls http1
+200 in=61 cut=false err=Option.None reused=false conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=localhost:1844
+200 in=61 cut=false err=Option.None reused=true conn=true http=1 HTTP/1.1 GET /echo АДРЕС len=0 host=localhost:1844
+dials=1 reuses=1
+--- multi
+0 in=0 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.Timeout, detail: timeout, Timeout/Wait } } reused=true conn=true http=2
+200 in=61 cut=false err=Option.None reused=false conn=true http=2 HTTP/2.0 GET /echo АДРЕС len=0 host=localhost:1844
+200 in=61 cut=false err=Option.None reused=true conn=true http=2 HTTP/2.0 GET /echo АДРЕС len=0 host=localhost:1844
+200 in=61 cut=false err=Option.None reused=true conn=true http=2 HTTP/2.0 GET /echo АДРЕС len=0 host=localhost:1844
+dials=1 reuses=0
+--- stream
+data 8
+data 8
+data 8
+dials=1 reuses=0
+end Option.None reused=false conn=true http=2
+head 200
+--- foreign ca
+0 in=0 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.Cert, detail: tls: Error.Cert { fault: CertError.UnknownIssuer, depth: 0 }, Ce
+certificate incomplete_chain, CN=target, от CN=target ca, до даты
+dials=1 reuses=0
+--- refused
+0 in=0 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.NoAnswer, detail: connect: Connection refused, ConnectRefused/Connect } } reus
+dials=1 reuses=0
+--- no dns
+0 in=0 cut=false err=Option.Some { value: NetError { kind: NetErrorKind.NoAnswer, detail: no addresses, DnsNotFound/Dns } } reused=false conn=false ht
+dials=0 reuses=0
+--- public
+200
+dials=1 reuses=0

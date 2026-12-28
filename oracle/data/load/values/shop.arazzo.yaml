@@ -1,0 +1,45 @@
+arazzo: "1.1.0"
+info: {title: values, version: "1"}
+sourceDescriptions: [{name: shop, url: ./a.yaml, type: openapi}]
+workflows:
+  - workflowId: order
+    summary: Order with computed values
+    inputs: {type: object, properties: {item: {}, n: {}, sum: {}, tag: {}, kind: {}}}
+    steps:
+      - stepId: open
+        operationPath: "{$sourceDescriptions.shop.url}#/paths/~1open/get"
+        parameters:
+          - {name: run, in: query, value: "{$run.id}-{$run.iteration}"}
+          - {name: number, in: query, value: $inputs.n}
+          - {name: day, in: query, value: "$fn.format_time($fn.now(), 'yyyy-MM-dd')"}
+          - {name: tag, in: query, value: "$fn.upper($inputs.tag)"}
+        successCriteria: [{condition: "$statusCode == 200"}]
+        outputs: {id: $response.body#/id}
+      - stepId: total
+        x-capacitylab-load:
+          set: {total: "$fn.calc($fn.number($inputs.item#/price) * 2)", note: "№{$steps.open.outputs.id}: {$steps.total.outputs.total}"}
+      - stepId: pay
+        operationPath: "{$sourceDescriptions.shop.url}#/paths/~1pay/post"
+        requestBody:
+          contentType: application/json
+          payload: {items: [], tags: [a], coupon: x, total: $steps.total.outputs.total, note: $steps.total.outputs.note, kind: $inputs.kind, text: "{$$name}"}
+          replacements:
+            - {target: /items, value: [{sku: "$inputs.item#/sku", qty: 1}]}
+            - {target: /tags/-, value: loadtest, mode: add}
+            - {target: /coupon, mode: remove}
+        successCriteria: [{condition: "$statusCode == 200"}]
+x-capacitylab-load:
+  schema: capacitylab.workload-arazzo/1
+  model: {kind: open, nominalRate: 20}
+  mix: {order: 1}
+  objective: {kind: none}
+  units: {order: {one: order, many: orders}}
+  inputs:
+    order:
+      item: {kind: row, data: items, order: random}
+      n: {kind: counter, start: 100, pad: 6}
+      sum: {kind: random, min: 1, max: 2, digits: 2}
+      tag: {kind: string, length: 8}
+      kind: {kind: choice, values: [card, cash], weights: [3, 1]}
+  execution: {limits: {order: {maxOutputBytes: 8192}}}
+  correlation: {loadRunIdHeader: x-capacitylab-load-run-id, profile: capacitylab_target_telemetry, traceContext: w3c}

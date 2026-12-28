@@ -1,0 +1,8 @@
+namespace loadgen
+
+test "флаги: оба вида записи, повторы, сроки и отказы" {
+    let f = Flags.read(["--plan", "p", "-x=1", "--x=2", "--open", "rest", "--wait=2m"], ["plan", "x", "wait"], ["open"])?
+    assert f.one("plan") == "p" && f.all("x") == ["1", "2"] && f.one("x") == "2" && f.has("open") && f.rest == ["rest"] && f.duration_ms("wait", 1, 180_000)? == 120_000
+    assert (try f.duration_ms("wait", 1, 60_000)) is .Err(_) && (try f.need("none")) is .Err(_) && f.count("none", 3, 1, 8)? == 3 && f.count("x", 1, 1, 8)? == 2 && (try f.count("x", 1, 3, 8)) is .Err(_)
+    assert (try Flags.read(["--nope"], [], [])) is .Err(_) && (try Flags.read(["--plan"], ["plan"], [])) is .Err(_)
+}

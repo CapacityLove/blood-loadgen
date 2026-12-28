@@ -1,0 +1,235 @@
+/// Журнал отладки у раннера: запрос запоминается при отправке, дополняется ответом и пишется, когда сценарий его оценил.
+namespace loadgen
+
+/// Запоминает запрос для журнала и образцов провалов; ответ — сколько тела ответа держать сети.
+fn Runner.trace_send(mut r: Runner, info: RunInfo, i: u64, id: u64, call: HttpCall, headers: Vec<(str, str)>) -> Option<u64> {
+    let capture: Option<FailureCapture> = if r.samples.len() > 0 { call.capture } else { .None }
+    if r.journal.len() == 0 && capture is .None { return .None }
+    let keep: u64 = 0
+    let number: u64 = 0
+    if r.journal.len() > 0 {
+        keep = r.journal[0].body_bytes + REDACT_AHEAD_BYTES
+        r.journal[0].calls += 1
+        number = r.journal[0].calls
+    }
+    let held: u64 = 0
+    let blind = false
+    if capture is .Some(c) {
+        held = c.ahead() + std.num.min(c.ahead(), call.body.len)
+        blind = !r.samples[0].reserve(held)
+        if blind { held = 0 } else { keep = std.num.max(keep, c.ahead()) }
+    }
+    let path = if info.step_index.get_cloned(call.operation) is .Some(at) { info.plan.operations[at].path.clone() } else { "" }
+    let t = CallTrace {
+        id, call: number, step: if r.program(info, i) is .Some(p) { p.request_label(call.step) } else { call.step.clone() },
+        operation: call.operation.clone(), method: call.method.clone(), url: call.url.clone(), template: path,
+        span: call.span.clone(), untraced: call.untraced, body_type: header_value(headers, "Content-Type") ?? "", body_bytes: call.body.len, body: r.net.body_head(call.body, keep),
+        capture, held, blind,
+    }
+    r.iters[i].traces.push(move t)
+    if blind && r.journal.len() == 0 { .None } else { .Some(keep) }
+}
+
+/// Итерацию ведёт журнал или хранилище образцов.
+fn Runner.traces(r: Runner) -> bool { r.journal.len() > 0 || r.samples.len() > 0 }
+
+fn Runner.trace_at(r: Runner, i: u64, id: u64) -> Option<u64> {
+    for k in 0..r.iters[i].traces.len() { if r.iters[i].traces[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// Настоящие заголовки и ошибка сети: у события, а не у ответа сценарию.
+fn Runner.trace_event(mut r: Runner, i: u64, id: u64, e: NetEvent) {
+    let k = r.trace_at(i, id) ?? return
+    let net = match e { .Done { call, .. } => call, .Head { call, .. } => call, .End { call, .. } => call, _ => return }
+    if r.net.take_wire(net) is .Some(w) { r.iters[i].traces[k].wire = .Some(w) }
+    match e {
+        .Done { reply, .. } => {
+            // Оборванный ответ сценарий видит пустым, а в журнале — то, что пришло.
+            r.iters[i].traces[k].status = reply.status.to_u64()
+            r.iters[i].traces[k].headers = reply.headers.clone()
+            r.iters[i].traces[k].error = reply.error.clone()
+        }
+        .End { error, .. } => r.iters[i].traces[k].error = error.clone()
+        _ => ()
+    }
+}
+
+fn Runner.trace_answer(mut r: Runner, i: u64, id: u64, a: HttpAnswer, timing: NetTiming, streamed: bool) {
+    let k = r.trace_at(i, id) ?? return
+    if r.iters[i].traces[k].status == 0 {
+        r.iters[i].traces[k].status = a.status
+        r.iters[i].traces[k].headers = a.header.clone()
+    }
+    r.iters[i].traces[k].timing = timing
+    r.iters[i].traces[k].received = a.bytes_in
+    r.iters[i].traces[k].took = a.duration
+    r.iters[i].traces[k].streamed = streamed
+}
+
+/// Сценарий оценил запрос.
+fn Runner.trace_record(mut r: Runner, info: RunInfo, i: u64, rec: CallRecord, now: u64) {
+    let k = r.trace_at(i, rec.id) ?? return
+    let t = take_at(mut r.iters[i].traces, k)
+    if t.held > 0 { r.samples[0].free(t.held) }
+    if r.journal.len() == 0 && !rec.failed { return }
+    let checks: Vec<Val> = []
+    let named = false
+    if info.step_index.get_cloned(rec.operation) is .Some(at) {
+        let names = info.engine.ops[at].check_names
+        for m in rec.checks {
+            let o = Obj.new()
+            o.set("name", Val.str(names[m.slot].name))
+            o.set("outcome", Val.str(match m.end { .Passed => "passed", .Failed => "failed", .Skipped => "skipped", .NotRun => "not_run" }))
+            if names[m.slot].warn { o.set("severity", Val.str("warn")) }
+            if rec.blamed == .Some(m.slot) && rec.detail is .Some(d) {
+                named = true
+                o.set("failure", detail_value(d, false))
+            }
+            checks.push(Val.object(move o))
+        }
+    }
+    if r.journal.len() > 0 && (rec.failed || rec.refused) {
+        r.iters[i].failures.retain(|x| x.step != t.step)
+        r.iters[i].failures.push(TracedFailure { step: t.step.clone(), reason: rec.reason.clone(), detail: rec.detail.clone() })
+    }
+    let v = CallVerdict { outcome: if rec.refused { "refused" } else if rec.failed { "failed" } else { "ok" }, reason: rec.reason.clone(), attempt: if rec.attempt is .Some(a) { a.n } else { 1 }, checks, naughty: rec.naughty.clone(), veiled: rec.veiled }
+    if r.iters[i].flow.len() > 0 { for s in r.iters[i].flow[0].kept { r.redactor.hide_here(s) } }
+    if !t.hide.is_empty() { r.redactor.hide_here(t.hide) }
+    // Своя ошибка генератора — не провал цели.
+    if t.capture is .Some(c) && rec.failed && rec.answer.own_fault() is .None { r.sample(info, i, rec, t, v, c, now) }
+    if r.journal.len() > 0 { r.journal[0].request(r.iters[i].traced, mut r.redactor, t, hex_text(r.iters[i].trace), v, now) }
+}
+
+/// Провал шага с `capture`: в счёт всегда, целиком — пока причина не набрала своё.
+priv fn Runner.sample(mut r: Runner, info: RunInfo, i: u64, rec: CallRecord, t: CallTrace, v: CallVerdict, c: FailureCapture, now: u64) {
+    let flow = if r.iters[i].scenario == NO_STAGE { r.iters[i].role.clone() } else { info.scenarios[r.iters[i].scenario].id.clone() }
+    let name = ""
+    if rec.blamed is .Some(at) && info.step_index.get_cloned(rec.operation) is .Some(op) { name = info.engine.ops[op].check_names[at].name.clone() }
+    let cause = FailureCause { workflow: flow.clone(), step: t.step.clone(), reason: r.redactor.text(rec.reason), check: name.clone() }
+    let at = r.samples[0].failed(cause, c.per_step) ?? return
+    if t.blind { return }
+    // Журнал помнит секреты всех своих ответов; без него их знает только итерация.
+    let alone = r.journal.len() == 0
+    if alone && r.iters[i].flow.len() > 0 && r.program(info, i) is .Some(p) { r.redactor.learn_flow(p, r.iters[i].flow[0]) }
+    let letters: Vec<(u64, str)> = []
+    let talk: Option<Val> = .None
+    if t.tape.len() > 0 {
+        let own: view Tape = t.tape[0]
+        let x = Obj.new()
+        put_count(mut x, "sent", own.sent)
+        put_count(mut x, "received", own.received)
+        talk = .Some(Val.object(move x))
+        // Первый проход учит редактор: токен из последнего сообщения мог быть и в первом.
+        for ink in own.ink { for l in ink.lines { let _ = letter_fields(mut r.redactor, l, t.step, t.call, true) } }
+        for ink in own.ink {
+            for l in ink.lines {
+                let one = letter_fields(mut r.redactor, l, t.step, t.call, c.max_bytes > 0)
+                put_count(mut one, "iter", r.iters[i].number)
+                letters.push((l.at, Val.object(move one).json()))
+            }
+        }
+    }
+    let o = request_fields(mut r.redactor, t, hex_text(r.iters[i].trace), v, c.max_bytes > 0, c.max_bytes)
+    if move talk is .Some(x) { o.set("messages", x) }
+    if alone { r.redactor.forget() }
+    put_count(mut o, "iter", r.iters[i].number)
+    o.set("workflow", Val.str(flow))
+    put_text(mut o, "check", name)
+    if r.iters[i].stage != NO_STAGE { o.set("stage", Val.str(r.col.stages()[r.iters[i].stage].id)) }
+    r.samples[0].keep(at, now, hex_text(r.iters[i].trace), t.operation, o, move letters)
+}
+
+fn Runner.trace_fact(mut r: Runner, i: u64, move f: TraceFact, now: u64) {
+    if f is .Wait { step, why, took } { r.wait_span(i, step, why, took, now) }
+    if r.journal.len() == 0 { return }
+    let why: Option<TracedFailure> = .None
+    if f is .StepEnd { step, .. } {
+        for k in 0..r.iters[i].failures.len() {
+            if r.iters[i].failures[k].step == step { why = r.iters[i].failures.try_remove(k); break }
+        }
+    }
+    r.journal[0].fact(r.iters[i].traced, r.redactor, f, why, now)
+}
+
+/// Итерация кончилась: запросы, которых сценарий не дождался, — оборванные.
+fn Runner.trace_finish(mut r: Runner, i: u64, o: IterationOutcome, cut: bool, now: u64) {
+    for t in r.iters[i].traces { if t.held > 0 { r.samples[0].free(t.held) } }
+    if r.journal.len() == 0 { r.iters[i].traces.clear(); return }
+    let iter = r.iters[i].traced
+    let trace = hex_text(r.iters[i].trace)
+    for t in move std.mem.take(mut r.iters[i].traces) {
+        r.journal[0].request(iter, mut r.redactor, t, trace, CallVerdict { outcome: "interrupted" }, now)
+    }
+    let end = if cut { "interrupted" } else if o.outcome == "" { "failed" } else { o.outcome.clone() }
+    r.journal[0].iteration_end(iter, r.redactor, end, o.breaking_step, if o.code != "" { o.code } else { o.error }, now - r.iters[i].begin, now)
+}
+
+/// Лента новой сессии: у журнала — вся переписка, у шага с `capture` — кольцо или счёт.
+fn Runner.tape(mut r: Runner, info: RunInfo, i: u64, id: u64, now: u64) -> Vec<Tape> {
+    if r.journal.len() > 0 {
+        if r.iters[i].flow.len() > 0 && r.program(info, i) is .Some(p) { r.redactor.learn_flow(p, r.iters[i].flow[0]) }
+        return [Tape.new(.Live, now)]
+    }
+    let k = r.trace_at(i, id) ?? return []
+    if r.samples.len() == 0 || r.iters[i].traces[k].capture is .None { return [] }
+    [r.samples[0].tape(now)]
+}
+
+/// Кто сейчас говорит на сессии `c`: запрос шага, который на ней работает.
+priv fn Runner.speaker(r: Runner, i: u64, c: u64) -> Option<u64> {
+    let o: view OpenCall = r.iters[i].calls[c]
+    if o.lives && o.turns.len() > 0 && r.trace_at(i, o.turns[0]) is .Some(k) { return .Some(k) }
+    r.trace_at(i, o.id)
+}
+
+/// Новые сообщения сессии — в журнал; у образцов кольцо копится в самой сессии. `over` — сессия кончилась, `part` — кончился
+/// только шаг на ней.
+fn Runner.tape_flush(mut r: Runner, i: u64, c: u64, over: bool, part: bool) {
+    if !r.traces() || r.iters[i].calls[c].session.len() == 0 { return }
+    let tape = r.iters[i].calls[c].session[0].take_tape()
+    if tape.len() == 0 { return }
+    let at = r.speaker(i, c)
+    if r.journal.len() > 0 {
+        if over { tape[0].close() }
+        // Номер вызова — у соединения: его открыл первый запрос.
+        if r.iters[i].calls[c].letters is .None && at is .Some(k) { r.iters[i].calls[c].letters = .Some((r.iters[i].traces[k].call, r.iters[i].traces[k].step.clone())) }
+        let own = r.iters[i].calls[c].letters.clone() ?? (0, "")
+        let step = if at is .Some(k) { r.iters[i].traces[k].step.clone() } else { own.1.clone() }
+        for l in std.mem.take(mut tape[0].ink[0].lines) { r.journal[0].letter(r.iters[i].traced, mut r.redactor, l, step, own.0) }
+        if !over { r.iters[i].calls[c].session[0].put_tape(move tape) }
+        return
+    }
+    if !over && !part { r.iters[i].calls[c].session[0].put_tape(move tape); return }
+    if over { r.samples[0].tape_over(tape[0]) }
+    if at is .Some(k) {
+        if over { r.iters[i].traces[k].tape = move tape; return }
+        r.iters[i].traces[k].tape = [tape[0].clone()]
+    }
+    if !over { r.iters[i].calls[c].session[0].put_tape(move tape) }
+}
+
+/// Отдаёт написанное задаче, которая пишет.
+fn Runner.journal_flush(mut r: Runner, desk: RunDesk, now: u64, all: bool) {
+    if r.journal.len() == 0 { return }
+    let text = r.journal[0].take(now, all)
+    if text != "" { let _ = desk.journal.send(text) }
+}
+
+/// Задача журнала: пишет строки в файл, а без файла копит и отдаёт их. Пустая строка — конец. Сбой диска прогон не
+/// трогает: о нём одно предупреждение.
+fn write_journal(lines: std.sync.Channel<str>, path: str, log: LogRules) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let kept = ""
+    let broken = false
+    while true {
+        let text = lines.recv() catch { _ => return kept }
+        if text == "" { return kept }
+        if path == "" { kept.push(text); continue }
+        if broken { continue }
+        if !append_text(path, text) {
+            broken = true
+            log.tell(.Warn, .Run, "engine: debug journal: cannot write, the rest is lost")
+        }
+    }
+    kept
+}

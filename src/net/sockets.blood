@@ -1,0 +1,170 @@
+/// Сокеты до соединения: адрес отправителя, сброс вместо обычного закрытия и заголовок PROXY.
+/// В стандартной библиотеке нет ни `IP_BIND_ADDRESS_NO_PORT`, ни `SO_LINGER`, поэтому сокеты с ними доводит [[Net.tend]]:
+/// одно место, которому нужна [[SockSys]], а не каждая функция клиента.
+namespace loadgen
+
+const SOL_SOCKET: i32 = 1
+const SO_LINGER: i32 = 13
+const SO_KEEPALIVE: i32 = 9
+const IPPROTO_TCP: i32 = 6
+const TCP_KEEPIDLE: i32 = 4
+const TCP_KEEPINTVL: i32 = 5
+const SOL_IP: i32 = 0
+/// Порт выбирает `connect`, а не `bind`: один порт служит соединениям к разным целям.
+const IP_BIND_ADDRESS_NO_PORT: i32 = 24
+const EINPROGRESS: i32 = 115
+
+@derive(Copy)
+@repr(C)
+pub struct SockPair { a: i32, b: i32 }
+
+pub shareable extern service SockSys {
+    fn set_pair(fd: i32, level: i32, name: i32, value: SockPair, size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+}
+
+/// Адреса, с которых ходит генератор; пусто — адрес выбирает ядро.
+pub struct SourceBook {
+    pub v4: Vec<std.sys.IpAddr> = [],
+    pub v6: Vec<std.sys.IpAddr> = [],
+    /// Чья очередь; у потоков начало разное.
+    pub turn: u64 = 0,
+}
+
+pub fn SourceBook.new(addrs: Vec<std.sys.IpAddr>, turn: u64) -> SourceBook {
+    SourceBook { v4: addrs.filter({ a => a is std.sys.IpAddr.V4(_) }), v6: addrs.filter({ a => a is std.sys.IpAddr.V6(_) }), turn }
+}
+
+pub fn SourceBook.is_empty(s: SourceBook) -> bool { s.v4.len() + s.v6.len() == 0 }
+
+/// Адрес того же семейства, что цель: у `seat` он всегда один, у остальных — по кругу.
+pub fn SourceBook.pick(mut s: SourceBook, to: std.sys.IpAddr, seat: Option<u64>) -> Option<std.sys.IpAddr> {
+    let at = seat ?? s.turn
+    let own = if to is std.sys.IpAddr.V4(_) { s.v4 } else { s.v6 }
+    if own.len() == 0 { return .None }
+    if seat is .None { s.turn += 1 }
+    .Some(own[at % own.len()])
+}
+
+/// Заголовок PROXY соединения.
+@derive(std.Eq, std.Show)
+pub struct ProxyLine { pub version: u64, pub source: std.sys.IpAddr }
+
+pub fn ProxyLine.key(p: ProxyLine) -> str { "${p.version}/${p.source}" }
+
+/// Первые байты соединения, до TLS. Разные семейства сводятся к IPv6: адрес IPv4 пишется как `::ffff:`.
+pub fn ProxyLine.bytes(p: ProxyLine, from_port: u16, to: std.sys.IpAddr, to_port: u16) -> Vec<u8> {
+    if p.version == 1 {
+        let same4 = p.source is std.sys.IpAddr.V4(_) && to is std.sys.IpAddr.V4(_)
+        let line: Vec<u8> = []
+        line.push_bytes(if same4 { "PROXY TCP4 ${p.source} $to $from_port $to_port\r\n" } else { "PROXY TCP6 ${full6(p.source)} ${full6(to)} $from_port $to_port\r\n" })
+        return line
+    }
+    let out: Vec<u8> = [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21]
+    if p.source is std.sys.IpAddr.V4(a) && to is std.sys.IpAddr.V4(b) {
+        out.append_move([0x11, 0, 12])
+        put_be(mut out, a.bits().to_u64(), 4)
+        put_be(mut out, b.bits().to_u64(), 4)
+    } else {
+        out.append_move([0x21, 0, 36])
+        for ip in [p.source, to] {
+            let (hi, lo) = wide6(ip)
+            put_be(mut out, hi, 8)
+            put_be(mut out, lo, 8)
+        }
+    }
+    put_be(mut out, from_port.to_u64(), 2)
+    put_be(mut out, to_port.to_u64(), 2)
+    out
+}
+
+priv fn put_be(mut out: Vec<u8>, x: u64, size: u64) { for i in 0..size { out.push(((x >> (8 * (size - 1 - i))) & 0xff).to_u8()) } }
+
+priv fn wide6(ip: std.sys.IpAddr) -> (u64, u64) {
+    match ip {
+        std.sys.IpAddr.V4(a) => (0, 0xffff_0000_0000 | a.bits().to_u64())
+        std.sys.IpAddr.V6(a) => (a.hi, a.lo)
+    }
+}
+
+/// Восемь групп по четыре цифры, без сокращений: так адрес читает любой разбор.
+priv fn full6(ip: std.sys.IpAddr) -> str {
+    let (hi, lo) = wide6(ip)
+    let raw: Vec<u8> = []
+    put_be(mut raw, hi, 8)
+    put_be(mut raw, lo, 8)
+    let hex = std.enc.hex_str(raw.view_of())
+    std.text.join([hex[i * 4..i * 4 + 4].clone() for i in 0..8u64], ":")
+}
+
+/// Годится ли адрес в чужой заголовок PROXY: сети для документации и частные. Прочими в облаке назваться нельзя.
+pub fn may_pose_as(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        std.sys.IpAddr.V4(a) => {
+            let b = a.bits()
+            in4(b, 192, 0, 2, 24) || in4(b, 198, 51, 100, 24) || in4(b, 203, 0, 113, 24) || in4(b, 10, 0, 0, 8) || in4(b, 172, 16, 0, 12) || in4(b, 192, 168, 0, 16)
+        }
+        std.sys.IpAddr.V6(a) => (a.hi >> 32) == 0x2001_0db8 || (a.hi >> 57) == 0x7e
+    }
+}
+
+/// Доводит отложенное: дозвоны со своего адреса и сбросы закрытых соединений.
+pub fn Net.tend(mut n: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys } {
+    if n.bound.len() + n.resets.len_linear() + n.kept.len() == 0 { return }
+    let resets = std.mem.replace<Vec<Link>>(mut n.resets, Vec.new_linear<Link>())
+    Vec.drain_with<Link>(move resets) { move link =>
+        let raw = if link is .Clear { fd } { fd.borrow().raw_fd() } else if link is .Secure { stream } { stream[0].borrow_fd().raw_fd() } else { -1 }
+        let _ = SockSys.set_pair(raw, SOL_SOCKET, SO_LINGER, SockPair { a: 1, b: 0 }, 8) ?? 0
+        close_link(move link)
+    }
+    for b in std.mem.take(mut n.bound) {
+        let c = b.conn
+        if !n.conns[c].used || n.conns[c].gen != b.gen { continue }
+        let to = n.conns[c].addrs[n.conns[c].addr_now - 1].clone()
+        let trouble: Option<std.sys.IoError> = .None
+        if n.conns[c].link is .Dialing { fd } {
+            // Старое ядро опции не знает: порт выберет `bind`.
+            let _ = SockSys.set_pair(fd.borrow().raw_fd(), SOL_IP, IP_BIND_ADDRESS_NO_PORT, SockPair { a: 1, b: 0 }, 4) ?? 0
+            try {
+                std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(b.from, 0))?
+                std.sys.Net.connect_fd(fd, to)?
+            } catch { e => if !under_way(e) { trouble = .Some(e) } }
+        } else { continue }
+        if trouble is .Some(e) {
+            n.drop_link(c)
+            n.retry_from(c, e, now)
+            continue
+        }
+        n.watch(c)
+        if n.conns[c].rules.alive > 0 { n.kept.push((c, b.gen)) }
+    }
+    for (c, gen) in std.mem.take(mut n.kept) {
+        if !n.conns[c].used || n.conns[c].gen != gen { continue }
+        let s = n.conns[c].rules.alive.to_i32()
+        let options: Vec<(i32, i32, i32)> = [(SOL_SOCKET, SO_KEEPALIVE, 1), (IPPROTO_TCP, TCP_KEEPIDLE, s), (IPPROTO_TCP, TCP_KEEPINTVL, s)]
+        if n.conns[c].link is .Dialing { fd } {
+            let raw = fd.borrow().raw_fd()
+            for (level, name, value) in options { let _ = SockSys.set_pair(raw, level, name, SockPair { a: value, b: 0 }, 4) ?? 0 }
+        }
+    }
+}
+
+/// Дозвон начался: соединение откроется позже.
+priv fn under_way(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == EINPROGRESS
+        _ => false
+    }
+}
+
+/// Адрес из `--source-addresses` не занять: его нет на машине.
+pub fn source_works(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
+    let family: std.sys.IpFamily = if ip is std.sys.IpAddr.V4(_) { .V4 } else { .V6 }
+    let fd = std.sys.Net.socket(family, .Stream) catch { _ => return false }
+    let ok = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))?
+        true
+    } catch { _ => false }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}

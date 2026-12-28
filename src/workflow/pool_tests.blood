@@ -1,0 +1,70 @@
+/// Параллельный foreach.
+namespace loadgen
+
+fn list_text(n: u64) -> str { std.text.join(["$i" for i in 0..n], ",") }
+fn pool_plan(n: u64, fields: str, body: Vec<str>, after: str) -> Plan fails { BadPlan } {
+    let each = repeat_of("\"kind\":\"foreach\",\"from\":[${list_text(n)}],\"input\":\"n\",\"maxItems\":60$fields")
+    shop_limits([block_node("images", body, "null", each), node("receipt", "g", "null", after, "")], "")?
+}
+fn image() -> Vec<str> { [node("x", "a", "null", "${x_header("{~inputs.n}")},${out_of("id")}", "")] }
+fn seven() -> str { ",\"concurrency\":6" }
+
+test "flow pool: six at once, a free place is taken at once" {
+    let r = drive_timed(pool_plan(30, seven(), image(), "")?) { _c, n => same_ms(100, "{\"id\":$n}") }?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 31
+    assert r.peak == 6 && r.took == 600
+    let one = drive_timed(pool_plan(30, "", image(), "")?) { _c, n => same_ms(100, "{\"id\":$n}") }?
+    assert one.peak == 1 && one.took == 3100
+    // Первый долгий: пока он идёт, остальные проходят через другие места.
+    let slow = drive_timed(pool_plan(11, seven(), image(), "")?) { c, _n => same_ms(if header_of(c, "X") == "0" { 300 } else { 100 }, "{\"id\":1}") }?
+    assert slow.took == 400 && slow.peak == 6
+}
+
+test "flow pool: items keep the order of the list" {
+    let r = drive_timed(pool_plan(5, seven(), image(), x_header("{~steps.images.outputs.items#/0/x/id}{~steps.images.outputs.items#/4/x/id}"))?) { c, _n =>
+        let i = if header_of(c, "X").len() == 1 { std.num.parse_u64(header_of(c, "X")) ?? 0 } else { 0 }
+        same_ms(100 * (6 - i), "{\"id\":\"v$i\"}")
+    }?
+    assert r.outcome.outcome == "completed" && r.heads[5] == "v0v4"
+}
+
+test "flow pool: end stops new passes, continue leaves null" {
+    let ended = drive_timed(pool_plan(30, seven(), image(), "")?) { c, _n => if header_of(c, "X") == "2" { (100, json_answer(500, "{}")) } else { same_ms(100, "{\"id\":1}") } }?
+    assert ended.outcome.outcome == "failed" && ended.calls.len() <= 8 && ended.took == 200
+    let on = drive_timed(pool_plan(30, "${seven()},\"onItemError\":\"continue\"", image(), x_header("{~steps.images.outputs.items#/3/x/id}"))?) { c, n => if n < 30 && header_of(c, "X") == "2" { (100, json_answer(500, "{}")) } else { same_ms(100, "{\"id\":\"v${header_of(c, "X")}\"}") } }?
+    assert on.calls.len() == 31 && on.outcome.outcome == "failed" && on.heads[30] == "v3"
+    let one = drive_timed(pool_plan(5, ",\"onItemError\":\"continue\"", image(), "")?) { c, _n => if header_of(c, "X") == "2" { (1, json_answer(500, "{}")) } else { same_ms(1, "{\"id\":1}") } }?
+    assert one.calls.len() == 6 && one.outcome.outcome == "failed"
+}
+
+test "flow pool: a pass sees its own outputs only" {
+    let body: Vec<str> = [node("x", "a", "null", "${x_header("{~inputs.n}")},${out_of("id")}", ""), node("y", "b", "null", x_header("{~steps.x.outputs.id}"), "")]
+    let r = drive_timed(pool_plan(4, seven(), body, "")?) { c, _n =>
+        let i = header_of(c, "X")
+        same_ms(if i == "0" { 50 } else { 10 }, "{\"id\":\"p$i\"}")
+    }?
+    assert r.outcome.outcome == "completed"
+    let seen: Vec<str> = []
+    for i in 0..r.calls.len() { if r.calls[i].op == "b" { seen.push(r.heads[i].clone()) } }
+    seen.sort()
+    assert seen == ["p0", "p1", "p2", "p3"]
+}
+
+test "flow pool: a slice of the list and the number of the item" {
+    for more in ["", ",\"concurrency\":2"] {
+        let r = drive_timed(pool_plan(9, ",\"offset\":2,\"end\":5,\"indexInput\":\"at\"$more", [node("x", "a", "null", x_header("{~inputs.n}{~inputs.at}"), "")], "")?) { _c, _n => same_ms(1, "{}") }?
+        assert r.outcome.outcome == "completed" && r.heads[0..3].to_vec() == ["22", "33", "44"] && r.calls.len() == 4
+        let none = drive_timed(pool_plan(3, ",\"offset\":7$more", image(), "")?) { _c, _n => same_ms(1, "{}") }?
+        assert none.outcome.outcome == "completed" && none.calls.len() == 1
+        let tail = drive_timed(pool_plan(3, ",\"offset\":1,\"end\":50$more", image(), "")?) { _c, _n => same_ms(1, "{\"id\":1}") }?
+        assert tail.calls.len() == 3
+    }
+}
+
+test "flow pool: a break lets the running passes finish" {
+    let stop = "\"onSuccess\":[{\"kind\":\"break\",\"name\":\"stop\",\"target\":{\"kind\":\"step\",\"stepId\":\"images\"},\"criteria\":[]}]"
+    let r = drive_timed(pool_plan(30, ",\"concurrency\":3", [node("x", "a", "null", "${x_header("{~inputs.n}")},${out_of("id")}", stop)], "")?) { _c, n => same_ms(100 + n, "{\"id\":1}") }?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 4
+    let one = drive_timed(pool_plan(30, "", [node("x", "a", "null", out_of("id"), stop)], "")?) { _c, _n => same_ms(1, "{\"id\":1}") }?
+    assert one.outcome.outcome == "completed" && one.calls.len() == 2
+}

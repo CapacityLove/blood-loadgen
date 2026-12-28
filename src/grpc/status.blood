@@ -1,0 +1,137 @@
+/// Статус вызова gRPC: семнадцать кодов, откуда код взялся и что о нём сказал сервер.
+namespace loadgen
+
+const GRPC_CODES: [str; 17] = [
+    "OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
+]
+pub const GRPC_OK: u64 = 0
+const GRPC_UNKNOWN: u64 = 2
+pub const GRPC_DEADLINE: u64 = 4
+pub const GRPC_EXHAUSTED: u64 = 8
+const GRPC_UNIMPLEMENTED: u64 = 12
+pub const GRPC_INTERNAL: u64 = 13
+const GRPC_UNAVAILABLE: u64 = 14
+
+/// Кто назвал код: сервер, таблица по статусу HTTP (сервер промолчал) или мы сами.
+@derive(Copy, Eq)
+pub enum GrpcSource { Server, Http, Client }
+
+pub struct GrpcEnd {
+    pub code: u64,
+    pub source: GrpcSource,
+    pub message: str = "",
+    /// `grpc-status-details-bin` раскодированный: список подробностей.
+    pub details: Val = Val.Undefined,
+    /// `ErrorInfo.reason` из подробностей.
+    pub why: str = "",
+    /// Причина провала, если она не `grpc_<код>`.
+    pub reason: str = "",
+    /// Байт сообщений: наше и ответ — как в кадре, ответ — распакованный.
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub unpacked: u64 = 0,
+}
+
+pub fn grpc_code_name(code: u64) -> str { GRPC_CODES[code].clone() }
+
+pub fn grpc_code_of(name: str) -> Option<u64> {
+    for i in 0..17 { if GRPC_CODES[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Сбой не приложения, а пути до него: виден повтору клиента и остановке по мёртвой цели.
+pub fn GrpcEnd.unreachable(g: GrpcEnd) -> bool { g.code == GRPC_UNAVAILABLE || g.code == GRPC_DEADLINE }
+
+pub fn GrpcEnd.failure(g: GrpcEnd) -> str {
+    if !g.reason.is_empty() { return g.reason.clone() }
+    if g.code == GRPC_DEADLINE { return if g.source == .Client { "grpc_deadline_client" } else { "grpc_deadline_server" } }
+    "grpc_${GRPC_CODES[g.code].lower()}"
+}
+
+/// Наш вывод вместо слова сервера: ответ нарушил протокол или предел.
+pub fn grpc_fault(code: u64, message: str, reason: str = "") -> GrpcEnd { GrpcEnd { code, source: .Client, message: message.clone(), reason: reason.clone() } }
+
+/// Соответствие кодов из документа gRPC «HTTP to gRPC Status Code Mapping».
+priv fn grpc_http_code(status: u64) -> u64 {
+    match status { 400 => 13, 401 => 16, 403 => 7, 404 => 12, 429 | 502 | 503 | 504 => 14, _ => GRPC_UNKNOWN }
+}
+
+/// Ответ не от сервиса gRPC (страница прокси) кадров и статуса не несёт.
+pub fn grpc_speaks(headers: Vec<(str, str)>) -> bool { (header_value(headers, "content-type") ?? "application/grpc").lower().starts_with("application/grpc") }
+
+/// Статус ответа: в трейлерах, иначе в заголовках (ответ из одних заголовков), иначе по статусу HTTP.
+pub fn grpc_end(status: u64, headers: Vec<(str, str)>, trailers: Vec<(str, str)>) -> GrpcEnd {
+    let from = if header_value(trailers, "grpc-status") is .Some(_) { trailers } else { headers }
+    let raw = header_value(from, "grpc-status")
+    if !grpc_speaks(headers) || raw is .None {
+        return GrpcEnd { code: grpc_http_code(status), source: .Http, message: "no grpc-status, HTTP $status", reason: "grpc_no_status" }
+    }
+    let code = std.num.parse_u64(raw ?? "") ?? GRPC_UNKNOWN
+    GrpcEnd { code: if code < 17 { code } else { GRPC_UNKNOWN }, source: .Server, message: grpc_message(header_value(from, "grpc-message") ?? "") }
+}
+
+/// Раскодирует проценты; испорченная последовательность остаётся как пришла.
+priv fn grpc_message(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.byte(at) == '%' && percent_ok(raw, at) {
+            out.push((hex_digit(raw.byte(at + 1)) << 4) | hex_digit(raw.byte(at + 2)))
+            at += 3
+        } else {
+            out.push(raw.byte(at))
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
+/// Типы подробностей, которые серверы кладут в `google.rpc.Status`.
+const GOOGLE_RPC: str = """
+{"enums":{},"messages":{
+"google.rpc.Status":{"fields":[{"name":"code","number":1,"type":"int32"},{"name":"message","number":2,"type":"string"},{"name":"details","number":3,"type":"message","message":"google.protobuf.Any","repeated":true}]},
+"google.rpc.ErrorInfo":{"fields":[{"name":"reason","number":1,"type":"string"},{"name":"domain","number":2,"type":"string"},{"name":"metadata","number":3,"type":"message","message":"google.rpc.ErrorInfo.MetadataEntry","map":true,"repeated":true}]},
+"google.rpc.ErrorInfo.MetadataEntry":{"fields":[{"name":"key","number":1,"type":"string"},{"name":"value","number":2,"type":"string"}]},
+"google.rpc.RetryInfo":{"fields":[{"name":"retry_delay","number":1,"type":"message","message":"google.protobuf.Duration"}]},
+"google.rpc.DebugInfo":{"fields":[{"name":"stack_entries","number":1,"type":"string","repeated":true},{"name":"detail","number":2,"type":"string"}]},
+"google.rpc.QuotaFailure":{"fields":[{"name":"violations","number":1,"type":"message","message":"google.rpc.QuotaFailure.Violation","repeated":true}]},
+"google.rpc.QuotaFailure.Violation":{"fields":[{"name":"subject","number":1,"type":"string"},{"name":"description","number":2,"type":"string"}]},
+"google.rpc.PreconditionFailure":{"fields":[{"name":"violations","number":1,"type":"message","message":"google.rpc.PreconditionFailure.Violation","repeated":true}]},
+"google.rpc.PreconditionFailure.Violation":{"fields":[{"name":"type","number":1,"type":"string"},{"name":"subject","number":2,"type":"string"},{"name":"description","number":3,"type":"string"}]},
+"google.rpc.BadRequest":{"fields":[{"name":"field_violations","number":1,"type":"message","message":"google.rpc.BadRequest.FieldViolation","repeated":true}]},
+"google.rpc.BadRequest.FieldViolation":{"fields":[{"name":"field","number":1,"type":"string"},{"name":"description","number":2,"type":"string"}]},
+"google.rpc.RequestInfo":{"fields":[{"name":"request_id","number":1,"type":"string"},{"name":"serving_data","number":2,"type":"string"}]},
+"google.rpc.ResourceInfo":{"fields":[{"name":"resource_type","number":1,"type":"string"},{"name":"resource_name","number":2,"type":"string"},{"name":"owner","number":3,"type":"string"},{"name":"description","number":4,"type":"string"}]},
+"google.rpc.Help":{"fields":[{"name":"links","number":1,"type":"message","message":"google.rpc.Help.Link","repeated":true}]},
+"google.rpc.Help.Link":{"fields":[{"name":"description","number":1,"type":"string"},{"name":"url","number":2,"type":"string"}]},
+"google.rpc.LocalizedMessage":{"fields":[{"name":"locale","number":1,"type":"string"},{"name":"message","number":2,"type":"string"}]}
+}}
+"""
+
+/// Описание схемы вместе с типами подробностей, которых в ней нет.
+pub fn with_google_rpc(codec: Val) -> Val {
+    let own = parse_val(GOOGLE_RPC) catch { BadJson { .. } => return codec.clone() }
+    let messages = if codec.field("messages") is .Some(.Obj { value }) { value.clone() } else { Obj.new() }
+    if own.field("messages") is .Some(.Obj { value: more }) {
+        for i in 0..more.len() { if !messages.has(more.keys[i]) { messages.set(more.keys[i].clone(), more.vals[i].clone()) } }
+    }
+    let out = if codec is .Obj { value } { value.clone() } else { Obj.new() }
+    out.set("messages", Val.object(move messages))
+    Val.object(move out)
+}
+
+/// Раскрывает подробности статуса; испорченные байты кода не меняют.
+pub fn GrpcEnd.open_details(mut g: GrpcEnd, schema: ProtobufSchema, headers: Vec<(str, str)>, trailers: Vec<(str, str)>) {
+    let raw = header_value(trailers, "grpc-status-details-bin") ?? header_value(headers, "grpc-status-details-bin") ?? return
+    let bytes = grpc_binary(raw) ?? return
+    let doc = schema.decode("google.rpc.Status", bytes) catch { _ => return }
+    let .Some(.List { items }) = doc.field("details") else { return }
+    for x in items {
+        if g.why.is_empty() && field_str(x, "@type").ends_with("/google.rpc.ErrorInfo") { g.why = field_str(x, "reason") }
+    }
+    g.details = Val.List { items: items.clone() }
+}

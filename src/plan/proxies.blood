@@ -1,0 +1,66 @@
+/// `proxies` плана: через какие прокси идти к целям.
+namespace loadgen
+
+/// Имя или пароль прокси: текст, секрет или столбец строки, которую взяла итерация.
+pub enum ProxyText { None, Fixed { text: str }, Secret { slot: str }, Cell { table: str, column: str } }
+
+pub struct PlanDetour {
+    pub id: str,
+    pub urls: Vec<str> = [],
+    /// Вместо `urls` — адрес из строки данных.
+    pub cell: ProxyText = ProxyText.None,
+    pub bypass: Vec<TargetRule> = [],
+    pub user: ProxyText = ProxyText.None,
+    pub password: ProxyText = ProxyText.None,
+    pub headers: Vec<(str, str)> = [],
+}
+
+priv fn proxy_text(v: Val, key: str, at: str) -> ProxyText fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return .None }
+    if x.is_absent() { return .None }
+    if x.as_str() is .Some(s) { return .Fixed { text: s.to_owned() } }
+    plan_struct(x, key, ["secret", "table", "column"])?
+    if x.field("secret") is .Some(_) { return .Secret { slot: plan_str(x, "secret")? } }
+    let (table, column) = (plan_str(x, "table")?, plan_str(x, "column")?)
+    if table == "" || column == "" { fail BadPlan { detail: "plan: $at: $key needs a table and a column" } }
+    .Cell { table, column }
+}
+
+pub fn plan_proxies(v: Val) -> Vec<PlanDetour> fails { BadPlan } {
+    let out: Vec<PlanDetour> = []
+    for x in plan_items(v, "proxies")? {
+        plan_struct(x, "proxies", ["id", "url", "urls", "bypass", "auth", "headers"])?
+        let id = plan_str(x, "id")?
+        let at = "proxy ${quoted(id)}"
+        if id == "" || id == "none" || out.any({ p => p.id == id }) { fail BadPlan { detail: "plan: $at: the id must be its own" } }
+        let one = PlanDetour { id, urls: plan_strs(x, "urls")?, cell: proxy_text(x, "url", at)? }
+        if (one.cell is .None) == (one.urls.len() == 0) || one.cell is .Fixed { .. } | .Secret { .. } || one.urls.len() > PROXY_URLS_MAX { fail BadPlan { detail: "plan: $at: 1 to $PROXY_URLS_MAX addresses in urls, or url from a table" } }
+        let hops = plan_strs(x, "bypass")?
+        if hops.len() > PROXY_BYPASS_MAX { fail BadPlan { detail: "plan: $at: bypass has at most $PROXY_BYPASS_MAX rows" } }
+        for h in hops { one.bypass.push(TargetRule.parse(h) catch { e => fail BadPlan { detail: "plan: $at: bypass: ${e.detail}" } }) }
+        if plan_part(x, "auth")? is .Some(a) {
+            plan_struct(a, "auth", ["username", "password"])?
+            one.user = proxy_text(a, "username", at)?
+            one.password = proxy_text(a, "password", at)?
+            if one.user is .None | .Secret { .. } || !(one.password is .Secret { .. } | .Cell { .. }) { fail BadPlan { detail: "plan: $at: auth is a username and a password, the password is a secret or a column of a table" } }
+        }
+        let headers = plan_strs_by_name(x, "headers")?
+        for name in sorted_names(headers) {
+            let value = headers.get_cloned(name) ?? ""
+            if !proxy_header_fits(name, value) { fail BadPlan { detail: "plan: $at: header ${quoted(name)} cannot be sent" } }
+            one.headers.push((name.clone(), value))
+        }
+        if one.headers.len() > PROXY_HEADERS_MAX { fail BadPlan { detail: "plan: $at: at most $PROXY_HEADERS_MAX headers" } }
+        out.push(move one)
+    }
+    if out.len() > PROXIES_MAX { fail BadPlan { detail: "plan: proxies has at most $PROXIES_MAX rows" } }
+    out
+}
+
+priv fn proxy_header_fits(name: str, value: str) -> bool {
+    if name == "" || name.len() > 128 || value.len() > 1024 { return false }
+    for word in ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Proxy-Authorization"] { if name.eq_ignore_ascii_case(word) { return false } }
+    for i in 0..name.len() { let c = name.byte(i); if c <= ' ' || c == ':' || c >= 0x7f { return false } }
+    for i in 0..value.len() { let c = value.byte(i); if c < ' ' || c == 0x7f { return false } }
+    true
+}

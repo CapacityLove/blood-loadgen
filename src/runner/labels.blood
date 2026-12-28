@@ -1,0 +1,51 @@
+/// Наборы меток прогона: у операции и у своей метрики — имена всех их шагов в порядке плана.
+namespace loadgen
+
+pub struct LabelSets {
+    pub specs: Vec<SliceSpec> = [],
+    /// Набор операции.
+    pub step_sets: Vec<Option<u64>> = [],
+    pub metrics: Vec<MetricSpec> = [],
+}
+
+fn RunInfo.label_sets(info: RunInfo) -> LabelSets fails { BadPlan } {
+    let plan = info.plan
+    for list in [plan.labels.map { x => x.name.clone() }, plan.metrics.map { x => x.name.clone() }] {
+        for i in 0..list.len() { if !observed_name(list[i]) || (list.index_of(list[i]) ?? i) != i { fail BadPlan { detail: "plan: bad or repeated name ${quoted(list[i])} in labels or metrics" } } }
+    }
+    let steps: Vec<Vec<str>> = [[] for _ in plan.operations]
+    let own: Vec<Vec<str>> = [[] for _ in plan.metrics]
+    for sc in info.scenarios {
+        if sc.background { continue }
+        let .Some(p) = info.engine.scenario(sc.id) else { continue }
+        p.each_request() { r =>
+            if StepMeasure.of(r.measure) != .Off {
+                if info.step_index.get_cloned(r.operation) is .Some(i) { for x in r.labels { if !steps[i].contains(x.name) { steps[i].push(x.name.clone()) } } }
+                for m in r.records { for x in m.labels { if !own[m.metric].contains(x.name) { own[m.metric].push(x.name.clone()) } } }
+            }
+        }
+    }
+    let out = LabelSets {}
+    for i in 0..plan.operations.len() { out.step_sets.push(out.add(plan, plan.operations[i].id, "step", steps[i], "")?) }
+    for i in 0..plan.metrics.len() {
+        let m = plan.metrics[i]
+        let slice = out.add(plan, m.name, "metric", own[i], m.kind)?
+        out.metrics.push(MetricSpec { name: m.name.clone(), kind: m.kind.clone(), unit: m.unit.clone(), slice })
+    }
+    if out.specs.len() > SLICE_SETS { fail BadPlan { detail: "plan: at most $SLICE_SETS steps and metrics with labels" } }
+    let limit = slice_limit(out.specs.len())
+    for s in out.specs {
+        let known: u64 = 1
+        for v in s.values { known = std.u64.saturating_mul(known, v.len()) }
+        if known > limit { fail BadPlan { detail: "plan: labels of ${quoted(s.of)} declare $known combinations, at most $limit fit" } }
+    }
+    out
+}
+
+priv fn LabelSets.add(mut s: LabelSets, plan: Plan, of: str, kind: str, used: Vec<str>, metric: str) -> Option<u64> fails { BadPlan } {
+    if used.is_empty() { return .None }
+    if used.len() > SLICE_NAMES { fail BadPlan { detail: "plan: ${quoted(of)} has ${used.len()} labels, at most $SLICE_NAMES" } }
+    let known = plan.labels.filter { x => used.contains(x.name) }
+    s.specs.push(SliceSpec { of: of.clone(), kind: kind.clone(), names: known.map { x => x.name.clone() }, values: known.map { x => x.values.clone() }, metric: metric.clone() })
+    .Some(s.specs.len() - 1)
+}

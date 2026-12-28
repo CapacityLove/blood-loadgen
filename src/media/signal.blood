@@ -1,0 +1,233 @@
+/// Сигнальный протокол LiveKit (protobuf в кадрах WebSocket): то, что шлёт и читает участник. Номера полей — из
+/// livekit_rtc.proto и livekit_models.proto протокола 1.54.1; незнакомые поля пропускаются.
+namespace loadgen
+
+@derive(Copy, Eq, std.Show)
+pub enum LkTarget { Publisher, Subscriber }
+
+pub struct LkTrack { pub sid: str = "", pub video: bool = false, pub audio: bool = false, pub muted: bool = false }
+pub struct LkParticipant { pub sid: str = "", pub gone: bool = false, pub tracks: Vec<LkTrack> = [] }
+
+pub struct LkJoin {
+    pub self_sid: str = "",
+    pub others: Vec<LkParticipant> = [],
+    pub ice_servers: Vec<VoiceIceServer> = [],
+    pub subscriber_primary: bool = false,
+    /// Секунды; 0 — пинг не нужен.
+    pub ping_interval: u64 = 0,
+}
+
+pub enum LkMessage {
+    Join { join: LkJoin }
+    Answer { sdp: str }
+    Offer { sdp: str }
+    /// `init` — JSON RTCIceCandidateInit.
+    Trickle { init: str, target: LkTarget }
+    Update { participants: Vec<LkParticipant> }
+    TrackPublished { cid: str }
+    Leave
+    /// Сообщение, которое участнику не нужно.
+    Other
+}
+
+// ---- чтение ----
+
+/// Одно поле: номер, тип провода и значение.
+@derive(Copy)
+priv struct LkField { number: u64, wire: u64, raw: ProtobufRaw }
+
+priv fn lk_field(b: [u8], mut at: u64) -> LkField fails { ProtobufError } {
+    let key = protobuf_varint(b, mut at, "bad tag")?
+    let raw = protobuf_take(b, mut at, key & 7)?
+    LkField { number: key >> 3, wire: key & 7, raw }
+}
+
+priv fn lk_text(b: [u8], f: LkField) -> str fails { ProtobufError } {
+    std.text.from_utf8_slice(b[f.raw.from..f.raw.to]) catch { _ => fail ProtobufError { detail: "protobuf: not UTF-8" } }
+}
+
+pub fn LkMessage.decode(b: [u8]) -> LkMessage fails { ProtobufError } {
+    let out: LkMessage = .Other
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.wire != 2 { continue }
+        let body = b[f.raw.from..f.raw.to]
+        match f.number {
+            1 => out = .Join { join: lk_join(body)? }
+            2 => out = .Answer { sdp: lk_string_at(body, 2)? }
+            3 => out = .Offer { sdp: lk_string_at(body, 2)? }
+            4 => out = lk_trickle(body)?
+            5 => out = .Update { participants: lk_participants(body, 1)? }
+            6 => out = .TrackPublished { cid: lk_string_at(body, 1)? }
+            8 => out = .Leave
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Строковое поле `number`; нет — "".
+priv fn lk_string_at(b: [u8], number: u64) -> str fails { ProtobufError } {
+    let out = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == number && f.wire == 2 { out = lk_text(b, f)? }
+    }
+    out
+}
+
+priv fn lk_trickle(b: [u8]) -> LkMessage fails { ProtobufError } {
+    let init = ""
+    let target = LkTarget.Publisher
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == 1 && f.wire == 2 { init = lk_text(b, f)? }
+        if f.number == 2 && f.wire == 0 { target = if f.raw.bits == 1 { .Subscriber } else { .Publisher } }
+    }
+    .Trickle { init, target }
+}
+
+priv fn lk_participants(b: [u8], number: u64) -> Vec<LkParticipant> fails { ProtobufError } {
+    let out: Vec<LkParticipant> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == number && f.wire == 2 { out.push(lk_participant(b[f.raw.from..f.raw.to])?) }
+    }
+    out
+}
+
+priv fn lk_participant(b: [u8]) -> LkParticipant fails { ProtobufError } {
+    let p = LkParticipant {}
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == 1 && f.wire == 2 { p.sid = lk_text(b, f)? }
+        if f.number == 3 && f.wire == 0 { p.gone = f.raw.bits == 3 }
+        if f.number == 4 && f.wire == 2 { p.tracks.push(lk_track(b[f.raw.from..f.raw.to])?) }
+    }
+    p
+}
+
+priv fn lk_track(b: [u8]) -> LkTrack fails { ProtobufError } {
+    // Тип 0 (аудио) в proto3 не передаётся.
+    let t = LkTrack { audio: true }
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == 1 && f.wire == 2 { t.sid = lk_text(b, f)? }
+        if f.number == 2 && f.wire == 0 { t.audio = f.raw.bits == 0; t.video = f.raw.bits == 1 }
+        if f.number == 4 && f.wire == 0 { t.muted = f.raw.bits != 0 }
+    }
+    t
+}
+
+priv fn lk_join(b: [u8]) -> LkJoin fails { ProtobufError } {
+    let j = LkJoin { others: lk_participants(b, 3)? }
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.number == 2 && f.wire == 2 { j.self_sid = lk_participant(b[f.raw.from..f.raw.to])?.sid.clone() }
+        if f.number == 5 && f.wire == 2 { j.ice_servers.push(lk_ice_server(b[f.raw.from..f.raw.to])?) }
+        if f.number == 6 && f.wire == 0 { j.subscriber_primary = f.raw.bits != 0 }
+        if f.number == 11 && f.wire == 0 { j.ping_interval = if f.raw.bits <= 3600 { f.raw.bits } else { 0 } }
+    }
+    j
+}
+
+priv fn lk_ice_server(b: [u8]) -> VoiceIceServer fails { ProtobufError } {
+    let s = VoiceIceServer {}
+    let at: u64 = 0
+    while at < b.len() {
+        let f = lk_field(b, mut at)?
+        if f.wire != 2 { continue }
+        if f.number == 1 { s.urls.push(lk_text(b, f)?) }
+        if f.number == 2 { s.username = lk_text(b, f)? }
+        if f.number == 3 { s.credential = lk_text(b, f)? }
+    }
+    s
+}
+
+// ---- запись ----
+
+priv fn lk_put_varint(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn lk_put_number(mut out: Vec<u8>, number: u64, n: u64) {
+    if n == 0 { return }
+    lk_put_varint(mut out, number << 3)
+    lk_put_varint(mut out, n)
+}
+
+priv fn lk_put_bytes(mut out: Vec<u8>, number: u64, b: [u8]) {
+    lk_put_varint(mut out, (number << 3) | 2)
+    lk_put_varint(mut out, b.len())
+    out.push_bytes(b)
+}
+
+/// SignalRequest с единственным полем `number`.
+priv fn lk_request(number: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    lk_put_bytes(mut out, number, body)
+    out
+}
+
+priv fn lk_description(number: u64, kind: str, sdp: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    lk_put_bytes(mut b, 1, kind)
+    lk_put_bytes(mut b, 2, sdp)
+    lk_request(number, b.view_of())
+}
+
+pub fn lk_offer(sdp: str) -> Vec<u8> { lk_description(1, "offer", sdp) }
+pub fn lk_answer(sdp: str) -> Vec<u8> { lk_description(2, "answer", sdp) }
+
+pub fn lk_trickle_request(init: str, target: LkTarget) -> Vec<u8> {
+    let b: Vec<u8> = []
+    lk_put_bytes(mut b, 1, init)
+    lk_put_number(mut b, 2, if target == .Subscriber { 1 } else { 0 })
+    lk_request(3, b.view_of())
+}
+
+/// AddTrackRequest: микрофон или камера размером `width`×`height`.
+pub fn lk_add_track(cid: str, camera: bool, width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    lk_put_bytes(mut b, 1, cid)
+    lk_put_bytes(mut b, 2, if camera { "camera" } else { "microphone" })
+    lk_put_number(mut b, 3, if camera { 1 } else { 0 })
+    lk_put_number(mut b, 4, width)
+    lk_put_number(mut b, 5, height)
+    lk_put_number(mut b, 8, if camera { 1 } else { 2 })
+    lk_request(4, b.view_of())
+}
+
+/// LeaveRequest с причиной CLIENT_INITIATED.
+pub fn lk_leave() -> Vec<u8> {
+    let b: Vec<u8> = []
+    lk_put_number(mut b, 2, 1)
+    lk_request(8, b.view_of())
+}
+
+pub fn lk_ping(wall_ms: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    lk_put_number(mut b, 1, wall_ms)
+    lk_request(16, b.view_of())
+}
+
+/// Адрес сигналинга: `/rtc` с параметрами клиента; токен идёт заголовком, не в адресе.
+pub fn lk_signal_url(raw: str, auto: bool) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() { if raw.byte(i) == '?' || raw.byte(i) == '#' { end = i; break } }
+    let base = raw[..end]
+    if base.ends_with("/") { base = base[..base.len() - 1] }
+    "$base/rtc?adaptive_stream=0&auto_subscribe=${if auto { "1" } else { "0" }}&protocol=15&sdk=go&version=2.20.1"
+}

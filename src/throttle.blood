@@ -1,0 +1,290 @@
+/// Потолок запросов: вёдра маркеров одного потока и честная очередь перед ними. Запрос берёт маркер из каждого своего
+/// ведра разом, поэтому, пока он ждёт один хост, маркеры прогона остаются другим.
+namespace loadgen
+
+pub const MAX_REQUEST_CAPS: u64 = 16
+/// Ёмкость ведра — столько от секундной частоты: после тишины залпа нет, а поток, проспавший срок, маркеров не теряет.
+const CAP_DEPTH: f64 = 0.05
+const CAP_EPS: f64 = 0.000001
+
+pub enum CapScope { Run, Workflow { id: str }, Host { id: str } }
+
+/// Потолок плана. До начала нагрузки действует его первая частота, после конца ступеней — последняя.
+pub struct RequestCap { pub scope: CapScope, pub phases: Vec<Phase>, pub queue: u64 }
+
+pub fn CapScope.text(s: CapScope) -> str { match s { .Run => "run", .Workflow { id } => "workflow $id", .Host { id } => "host $id" } }
+
+/// Самая низкая частота, запросов в секунду: по ней считают потоки.
+pub fn RequestCap.lowest(c: RequestCap) -> f64 {
+    let low = std.u64.MAX
+    for p in c.phases { for x in [p.start_rate_milli, p.rate_milli] { if x > 0 { low = std.num.min(low, x) } } }
+    low.to_f64() / 1000.0
+}
+
+/// Отрезок частоты от начала нагрузки, нс и запросы в секунду этого потока.
+@derive(Copy)
+priv struct CapPiece { from: u64, to: u64, r0: f64, r1: f64 }
+
+priv struct CapBucket {
+    before: f64,
+    pieces: Vec<CapPiece>,
+    after: f64,
+    tokens: f64,
+    at: u64,
+    queue: u64,
+    waiting: u64 = 0,
+}
+
+/// Ждущий: `mask` — его вёдра, `blame` — то, что освободится последним.
+@derive(Copy)
+priv struct CapSeat { at: u64, mask: u64, blame: u64 }
+
+priv struct CapLine { mask: u64, tickets: std.VecDeque<u64> }
+
+/// Запрос дождался своей очереди.
+@derive(Copy)
+pub struct CapPass { pub ticket: u64, pub cap: u64, pub waited: u64 }
+
+pub enum CapPlace { Waits { ticket: u64, cap: u64, depth: u64 }, Full { cap: u64 } }
+
+pub struct Throttle {
+    caps: Vec<RequestCap>,
+    buckets: Vec<CapBucket>,
+    /// Начало нагрузки; до него часы ступеней стоят.
+    start: Option<u64> = .None,
+    seats: Map<u64, CapSeat> = Map.new(),
+    lines: Vec<CapLine> = [],
+    last: u64 = 0,
+    pub by_host: bool = false,
+}
+
+/// `share` — доля потока в прогоне.
+pub fn Throttle.new(caps: Vec<RequestCap>, share: f64, now: u64) -> Throttle {
+    let buckets: Vec<CapBucket> = []
+    for c in caps {
+        let pieces: Vec<CapPiece> = []
+        let at: u64 = 0
+        for p in c.phases {
+            let to = at + p.duration_s * SECOND_NS
+            if to > at { pieces.push(CapPiece { from: at, to, r0: p.start_rate_milli.to_f64() / 1000.0 * share, r1: p.rate_milli.to_f64() / 1000.0 * share }) }
+            at = to
+        }
+        let head = c.phases[0]
+        let before = (if head.start_rate_milli > 0 { head.start_rate_milli } else { head.rate_milli }).to_f64() / 1000.0 * share
+        let after = c.phases[c.phases.len() - 1].rate_milli.to_f64() / 1000.0 * share
+        buckets.push(CapBucket { before, pieces, after, tokens: std.f64.max(before * CAP_DEPTH, 1.0), at: now, queue: std.num.max(std.f64.ceil(c.queue.to_f64() * share).to_u64(), 1) })
+    }
+    Throttle { by_host: caps.any({ c => c.scope is .Host { .. } }), caps: caps.clone(), buckets }
+}
+
+/// Нагрузка начнётся в `start`: отсюда идут ступени.
+pub fn Throttle.begin(mut t: Throttle, start: u64, now: u64) {
+    for i in 0..t.buckets.len() { t.refill(i, now) }
+    t.start = .Some(start)
+}
+
+/// Вёдра запроса, по биту на потолок; 0 — потолка над ним нет.
+pub fn Throttle.mask(t: Throttle, workflow: str, host: str) -> u64 {
+    let mask: u64 = 0
+    for i in 0..t.caps.len() {
+        let mine = match t.caps[i].scope { .Run => true, .Workflow { id } => id == workflow, .Host { id } => id == host }
+        if mine { mask = mask | (1 << i) }
+    }
+    mask
+}
+
+/// Маркеров за отрезок `[a, b)`.
+priv fn CapBucket.gain(b: CapBucket, start: Option<u64>, from: u64, to: u64) -> f64 {
+    let .Some(s) = start else { return b.before * (to - from).to_f64() / 1000000000.0 }
+    let sum = 0.0
+    if from < s { sum += b.before * (std.num.min(to, s) - from).to_f64() / 1000000000.0 }
+    let x = from.saturating_sub(s)
+    let y = to.saturating_sub(s)
+    for p in b.pieces {
+        let lo = std.num.max(x, p.from)
+        let hi = std.num.min(y, p.to)
+        if lo < hi { sum += (p.rate(lo) + p.rate(hi)) / 2.0 * (hi - lo).to_f64() / 1000000000.0 }
+    }
+    let end = if b.pieces.len() > 0 { b.pieces[b.pieces.len() - 1].to } else { 0 }
+    if y > end { sum += b.after * (y - std.num.max(x, end)).to_f64() / 1000000000.0 }
+    sum
+}
+
+priv fn CapPiece.rate(p: CapPiece, at: u64) -> f64 { p.r0 + (p.r1 - p.r0) * (at - p.from).to_f64() / (p.to - p.from).to_f64() }
+
+priv fn CapBucket.rate(b: CapBucket, start: Option<u64>, now: u64) -> f64 {
+    let .Some(s) = start else { return b.before }
+    if now < s { return b.before }
+    for p in b.pieces { if now - s < p.to { return p.rate(now - s) } }
+    b.after
+}
+
+/// Когда ведро наберёт целый маркер, если до того его не тронут.
+priv fn CapBucket.due(b: CapBucket, start: Option<u64>) -> u64 {
+    if b.tokens >= 1.0 - CAP_EPS { return b.at }
+    let need = 1.0 - b.tokens
+    let at = b.at
+    let from = start ?? std.u64.MAX
+    if at < from {
+        let t = at + cap_time(need, b.before, 0.0)
+        if t <= from { return t }
+        need -= b.gain(start, at, from)
+        at = from
+    }
+    for p in b.pieces {
+        if at - from >= p.to { continue }
+        let r = p.rate(at - from)
+        let left = (p.to - (at - from)).to_f64() / 1000000000.0
+        let slope = (p.r1 - r) / left
+        let all = (r + p.r1) / 2.0 * left
+        if all >= need { return std.num.min(at + cap_time(need, r, slope), from + p.to) }
+        need -= all
+        at = from + p.to
+    }
+    at + cap_time(need, b.after, 0.0)
+}
+
+/// За сколько нс частота `r`, растущая на `slope` в секунду, даст `need` маркеров.
+priv fn cap_time(need: f64, r: f64, slope: f64) -> u64 {
+    let root = std.f64.sqrt(std.f64.max(r * r + 2.0 * slope * need, 0.0))
+    std.f64.ceil(2.0 * need / std.f64.max(r + root, 0.000001) * 1000000000.0).to_u64()
+}
+
+priv fn Throttle.refill(mut t: Throttle, i: u64, now: u64) {
+    if now <= t.buckets[i].at { return }
+    let gain = t.buckets[i].gain(t.start, t.buckets[i].at, now)
+    let top = std.f64.max(t.buckets[i].rate(t.start, now) * CAP_DEPTH, 1.0)
+    t.buckets[i].tokens = std.f64.min(t.buckets[i].tokens + gain, top)
+    t.buckets[i].at = now
+}
+
+priv fn Throttle.ready(mut t: Throttle, mask: u64, now: u64) -> bool {
+    for i in 0..t.buckets.len() {
+        if mask >> i & 1 == 0 { continue }
+        t.refill(i, now)
+        if t.buckets[i].tokens < 1.0 - CAP_EPS { return false }
+    }
+    true
+}
+
+/// Берёт маркеры без ожидания: запрос, который ждать не может, должен их следующим.
+pub fn Throttle.debit(mut t: Throttle, mask: u64, now: u64) {
+    for i in 0..t.buckets.len() {
+        if mask >> i & 1 == 0 { continue }
+        t.refill(i, now)
+        t.buckets[i].tokens -= 1.0
+    }
+}
+
+/// Проходит ли запрос сразу. Пришедшего раньше он не обгоняет.
+pub fn Throttle.take(mut t: Throttle, mask: u64, now: u64) -> bool {
+    if t.seats.len() > 0 {
+        for k in 0..t.lines.len() {
+            let m = t.lines[k].mask
+            if m & mask == 0 || t.head(k) is .None { continue }
+            if m == mask || t.ready(m, now) { return false }
+        }
+    }
+    if !t.ready(mask, now) { return false }
+    t.debit(mask, now)
+    true
+}
+
+/// Ставит запрос в очередь, если есть место в каждом его ведре.
+pub fn Throttle.park(mut t: Throttle, mask: u64, now: u64) -> CapPlace {
+    let blame: u64 = 0
+    let latest: u64 = 0
+    for i in 0..t.buckets.len() {
+        if mask >> i & 1 == 0 { continue }
+        if t.buckets[i].waiting >= t.buckets[i].queue { return .Full { cap: i } }
+        t.refill(i, now)
+        let due = t.buckets[i].due(t.start) + t.buckets[i].waiting
+        if due > latest { blame = i; latest = due }
+    }
+    for i in 0..t.buckets.len() { if mask >> i & 1 == 1 { t.buckets[i].waiting += 1 } }
+    t.last += 1
+    t.seats.insert(t.last, CapSeat { at: now, mask, blame })
+    let line = t.lines.len()
+    for k in 0..t.lines.len() { if t.lines[k].mask == mask { line = k } }
+    if line == t.lines.len() { t.lines.push(CapLine { mask, tickets: std.VecDeque.new() }) }
+    t.lines[line].tickets.push_back(t.last)
+    .Waits { ticket: t.last, cap: blame, depth: t.buckets[blame].waiting }
+}
+
+/// Первый живой в очереди; ушедших выбрасывает.
+priv fn Throttle.head(mut t: Throttle, k: u64) -> Option<u64> {
+    while t.lines[k].tickets.front() is .Some(x) {
+        if t.seats.contains(x) { return .Some(x.to_owned()) }
+        let _ = t.lines[k].tickets.pop_front()
+    }
+    .None
+}
+
+/// Кому пора, по приходу.
+pub fn Throttle.release(mut t: Throttle, now: u64) -> Vec<CapPass> {
+    let out: Vec<CapPass> = []
+    while t.seats.len() > 0 {
+        let first: Option<u64> = .None
+        for k in 0..t.lines.len() {
+            let .Some(x) = t.head(k) else { continue }
+            if first is .Some(f) && f < x { continue }
+            if t.ready(t.lines[k].mask, now) { first = .Some(x) }
+        }
+        let .Some(ticket) = first else { break }
+        let .Some(s) = t.leave(ticket) else { break }
+        t.debit(s.mask, now)
+        out.push(CapPass { ticket, cap: s.blame, waited: now.saturating_sub(s.at) })
+    }
+    out
+}
+
+/// Итерация оборвана: её запрос больше не ждёт.
+pub fn Throttle.forget(mut t: Throttle, ticket: u64) {
+    let .Some(s) = t.leave(ticket) else { return }
+    for k in 0..t.lines.len() {
+        if t.lines[k].mask != s.mask || t.lines[k].tickets.len() <= 2 * t.seats.len() + 64 { continue }
+        let rest = std.VecDeque.new<u64>()
+        while t.lines[k].tickets.pop_front() is .Some(x) { if t.seats.contains(x) { rest.push_back(x) } }
+        t.lines[k].tickets = move rest
+    }
+}
+
+priv fn Throttle.leave(mut t: Throttle, ticket: u64) -> Option<CapSeat> {
+    let .Some(s) = t.seats.remove(ticket) else { return .None }
+    for i in 0..t.buckets.len() { if s.mask >> i & 1 == 1 { t.buckets[i].waiting -= 1 } }
+    .Some(s)
+}
+
+/// Когда пройдёт следующий.
+pub fn Throttle.next_due(mut t: Throttle) -> Option<u64> {
+    let out: Option<u64> = .None
+    if t.seats.len() == 0 { return out }
+    for k in 0..t.lines.len() {
+        if t.head(k) is .None { continue }
+        let at: u64 = 0
+        for i in 0..t.buckets.len() { if t.lines[k].mask >> i & 1 == 1 { at = std.num.max(at, t.buckets[i].due(t.start)) } }
+        out = .Some(std.num.min(out ?? at, at))
+    }
+    out
+}
+
+/// Счёт одного потолка; `peaks` — самая длинная очередь каждого потока.
+pub struct CapTally { pub waited: u64 = 0, pub throttled: u64 = 0, pub waits: Histogram = Histogram {}, pub peaks: Vec<u64> = [] }
+
+pub fn CapTally.merge(mut c: CapTally, o: CapTally) {
+    c.waited += o.waited
+    c.throttled += o.throttled
+    c.waits.merge(o.waits)
+    for i in 0..o.peaks.len() {
+        while c.peaks.len() <= i { c.peaks.push(0) }
+        c.peaks[i] = std.num.max(c.peaks[i], o.peaks[i])
+    }
+}
+
+/// Итог потолка: сколько запросов ждало, сколько не ушло из-за полной очереди. `queue_max` — сумма пиков потоков.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ThrottleRow { pub scope: str, pub waited: u64, pub throttled: u64, pub wait_ms: Triple, pub queue_max: u64 }
+
+pub fn CapTally.row(c: CapTally, scope: str) -> ThrottleRow {
+    ThrottleRow { scope: scope.clone(), waited: c.waited, throttled: c.throttled, wait_ms: c.waits.triple(), queue_max: c.peaks.fold(0) { n, x => n + x } }
+}

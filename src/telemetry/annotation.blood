@@ -1,0 +1,69 @@
+/// Отметка прогона в Grafana: точка в начале, в конце она становится отрезком. Ввода-вывода нет: запросы — в `calls`,
+/// ответы — в `answer`. Каждый запрос повторяется один раз.
+namespace loadgen
+
+pub struct GrafanaCall { pub method: str, pub path: str, pub body: str }
+
+@derive(Copy, std.Eq)
+priv enum GrafanaStep { Waits, Opens, Open, Closes, Done }
+
+pub struct GrafanaNote {
+    priv step: GrafanaStep = .Waits,
+    priv id: u64 = 0,
+    priv retried: bool = false,
+    /// Тело последнего запроса — для повтора.
+    priv call: GrafanaCall = GrafanaCall { method: "", path: "", body: "" },
+    /// Тело конца, если прогон кончился раньше ответа на начало.
+    priv end: str = "",
+    pub calls: Vec<GrafanaCall> = [],
+    /// Чем кончилась последняя попытка: `ok` или причина.
+    pub state: str = "",
+}
+
+pub fn GrafanaNote.begin(mut g: GrafanaNote, at_ms: u64, text: str, tags: Vec<str>) {
+    g.step = .Opens
+    let list = std.text.join([Val.str(t).json() for t in tags], ",")
+    g.ask(GrafanaCall { method: "POST", path: "/api/annotations", body: "{\"time\":$at_ms,\"tags\":[$list],\"text\":${Val.str(text).json()}}" })
+}
+
+pub fn GrafanaNote.finish(mut g: GrafanaNote, at_ms: u64, text: str) {
+    if g.step != .Opens && g.step != .Open { g.step = .Done; return }
+    g.end = "{\"timeEnd\":$at_ms,\"text\":${Val.str(text).json()}}"
+    if g.step == .Open { g.close() }
+}
+
+pub fn GrafanaNote.done(g: GrafanaNote) -> bool { g.step == .Done || g.step == .Waits }
+
+priv fn GrafanaNote.close(mut g: GrafanaNote) {
+    g.step = .Closes
+    g.ask(GrafanaCall { method: "PATCH", path: "/api/annotations/${g.id}", body: g.end.clone() })
+}
+
+priv fn GrafanaNote.ask(mut g: GrafanaNote, c: GrafanaCall) {
+    g.retried = false
+    g.call = c.clone()
+    g.calls.push(c.clone())
+}
+
+/// `status` 0 — ответа нет, причина в `why`. `Some` — строка журнала: отметки не будет.
+pub fn GrafanaNote.answer(mut g: GrafanaNote, status: u64, body: str, why: str) -> Option<str> {
+    if status == 200 {
+        g.state = "ok"
+        if g.step == .Closes { g.step = .Done; return .None }
+        if (try parse_val(body)) is .Ok(v) && v.field("id") is .Some(x) && x.as_num() is .Some(n) {
+            g.id = n.to_u64()
+            g.step = .Open
+            if g.end != "" { g.close() }
+            return .None
+        }
+    }
+    g.state = if status == 200 { "failed (no id in the answer)" } else if status > 0 { "refused (HTTP $status)" } else { "failed ($why)" }
+    if !g.retried {
+        g.retried = true
+        g.calls.push(g.call.clone())
+        return .None
+    }
+    let end = g.step == .Closes
+    g.step = .Done
+    .Some("engine: Grafana annotation ${g.state} — ${if end { "it stays a point at the start of the run" } else { "the run goes on without it" }}")
+}

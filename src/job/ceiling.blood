@@ -1,0 +1,201 @@
+/// `loadgen ceiling --plan P --target U`: сколько этого плана потянет генератор на этой машине. Ступени по 5 с, каждая
+/// на 25 % выше, пока старты не опаздывают и процессор свободен; после провала предел уточняется до 3 %. Число — верхняя граница: без TLS и сети оно завышено.
+/// Цель — только этот же компьютер (`loadgen sink`): чужой сервис так нагрузить нельзя.
+namespace loadgen
+
+pub const CEILING_SCHEMA: str = "capacitylab.ceiling/1"
+const RUNG_SECONDS: f64 = 5.0
+/// Соединения открываются до замера.
+const RUNG_WARM_SECONDS: f64 = 1.0
+const RUNG_GROWTH: f64 = 1.25
+const FIRST_RATE: f64 = 100.0
+/// Больше движок не принимает: 100 000 итераций/с.
+const TOP_RATE: f64 = 100000.0
+const CEILING_LATE_MS: f64 = 10.0
+const CEILING_CPU_PCT: f64 = 85.0
+const CEILING_FAILED: f64 = 0.01
+/// Начатого от плана ступени: люфт в одну итерацию на поток не ошибка.
+const CEILING_STARTED: f64 = 0.99
+
+/// Ближе этого пройденная и проваленная ступени не сводятся: дальше виден шум машины, а не предел.
+const RUNG_CLOSE: f64 = 1.03
+
+/// Частота следующей ступени; `bad` 0 — провала ещё не было, `None` — предел найден.
+pub fn next_rung(good: f64, bad: f64) -> Option<f64> {
+    if bad == 0.0 { return if good >= TOP_RATE { .None } else { .Some(std.f64.min(r3(good * RUNG_GROWTH), TOP_RATE)) } }
+    if good == 0.0 { return if bad > 1.0 { .Some(r3(bad / 2.0)) } else { .None } }
+    if bad / good <= RUNG_CLOSE { return .None }
+    .Some(r3((good * bad).sqrt()))
+}
+
+/// Замер одной ступени.
+@derive(std.Eq, std.Show, Copy)
+pub struct Rung {
+    pub rate: f64 = 0.0,
+    pub rps: f64 = 0.0,
+    pub planned: u64 = 0,
+    pub started: u64 = 0,
+    pub no_slot: u64 = 0,
+    pub late_ms: f64 = 0.0,
+    /// Большее из занятости всех ядер и самого занятого потока, %.
+    pub cpu_pct: f64 = 0.0,
+    pub memory_pct: f64 = 0.0,
+    pub med_ms: f64 = 0.0,
+    pub failed: f64 = 0.0,
+    /// Запросы, что не ушли из-за портов или файлов этой машины.
+    pub ports: u64 = 0,
+    pub cpu_us: f64 = 0.0,
+}
+
+/// Что не дало пройти ступень; `None` — пройдена. `calm` — первая ступень, без очередей.
+pub fn Rung.limit(r: Rung, calm: Rung) -> Option<str> {
+    if r.ports > 0 { return .Some("ports") }
+    if r.memory_pct > CEILING_CPU_PCT { return .Some("memory") }
+    if r.cpu_pct > CEILING_CPU_PCT { return .Some("cpu") }
+    // Наш процессор свободен, а цель отвечает дольше или отказывает: кончилась она.
+    let slower = r.med_ms > 2.0 * calm.med_ms + 5.0
+    if r.failed > CEILING_FAILED || slower { return .Some("target") }
+    let short = r.started.to_f64() + 1.0 < CEILING_STARTED * r.planned.to_f64()
+    if r.no_slot > 0 && short { return .Some("in_flight") }
+    if r.late_ms > CEILING_LATE_MS || short { return .Some("cpu") }
+    .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CeilingResult {
+    pub schema: str = CEILING_SCHEMA,
+    pub rps: f64 = 0.0,
+    pub iterations_per_s: f64 = 0.0,
+    pub limited_by: str = "",
+    pub cpu_us_per_request: f64 = 0.0,
+    pub threads: u64 = 0,
+    /// Сколько итераций/с просит сам план.
+    pub plan_iterations_per_s: f64 = 0.0,
+}
+
+/// Адрес этой же машины: `http://` и loopback.
+pub fn ceiling_local(target: str) -> bool {
+    let rest = if target.starts_with("http://") { target["http://".len..].clone() } else if target.starts_with("https://") { target["https://".len..].clone() } else { return false }
+    let host = rest[..rest.find("/") ?? rest.len].clone()
+    if host.contains("@") { return false }
+    if host == "[::1]" || host.starts_with("[::1]:") { return true }
+    let name = host[..host.find(":") ?? host.len].clone()
+    if name == "localhost" { return true }
+    let parts = name.split(".")
+    parts.len() == 4 && parts[0] == "127" && parts.all { p => (std.num.parse_u64(p) ?? 256) < 256 }
+}
+
+/// Наибольшая частота workflow по плану, тысячные итерации/с.
+priv fn plan_rate(w: Val) -> f64 {
+    if w.field("arrivals") is .Some(a) && a.field("maxRateMilli") is .Some(.Num { value }) { return value }
+    let top = 0.0
+    if w.field("phases") is .Some(.List { items }) {
+        for p in items {
+            for key in ["startRateMilli", "rateMilli"] { if p.field(key) is .Some(.Num { value }) { top = std.f64.max(top, value) } }
+        }
+    }
+    top
+}
+
+priv fn is_load(w: Val) -> bool { !(w.field("role") is .Some(.Str { value }) && value == "background") }
+
+/// Итераций/с, которых просит план; фоновые workflow идут со своей частотой и сюда не входят.
+pub fn ceiling_plan_rate(plan: Val) -> f64 {
+    let sum = 0.0
+    if plan.field("workflows") is .Some(.List { items }) { for w in items { if is_load(w) { sum += plan_rate(w) } } }
+    sum / 1000.0
+}
+
+priv fn rung_phase(id: str, after: f64, seconds: f64, milli: f64) -> Obj {
+    let o = Obj.new()
+    o.set("id", Val.str(id))
+    o.set("startsAfterSeconds", Val.num(after))
+    o.set("durationSeconds", Val.num(seconds))
+    o.set("startRateMilli", Val.num(milli))
+    o.set("rateMilli", Val.num(milli))
+    o
+}
+
+/// План одной ступени: `rate` итераций/с в тех же долях, цель — `target`. Поиск, остановки, экспорт телеметрии и файлы строк убраны.
+pub fn ceiling_plan(plan: Val, target: str, rate: f64) -> Val {
+    let whole = ceiling_plan_rate(plan)
+    let out = Obj.new()
+    let .Some(o) = plan.as_obj() else { return Val.Undefined }
+    for i in 0..o.len() {
+        let key = o.keys[i].clone()
+        if key == "search" || key == "adaptiveHold" || key == "stopConditions" || key == "telemetry" || key == "debug" || key == "samples" || key == "detail" { continue }
+        if key == "targets" && o.vals[i] is .Obj { value } {
+            let all = Obj.new()
+            for name in value.keys { all.set(name.clone(), Val.str(target)) }
+            out.set(key, Val.object(move all))
+            continue
+        }
+        if key != "workflows" { out.set(key, o.vals[i].clone()); continue }
+        let flows: Vec<Val> = []
+        if o.vals[i] is .List { items } {
+            for w in items {
+                let .Some(f) = w.as_obj() else { continue }
+                let own = plan_rate(w)
+                let milli = if is_load(w) && whole > 0.0 { std.f64.max((own * rate / whole).round(), 1.0) } else { own }
+                let next = f.to_owned()
+                let warm = rung_phase("warm", 0.0, RUNG_WARM_SECONDS, milli)
+                warm.set("measure", Val.boolean(false))
+                next.set("phases", Val.List { items: [Val.object(move warm), Val.object(rung_phase("rung", RUNG_WARM_SECONDS, RUNG_SECONDS, milli))] })
+                // Цель замера — http на этой машине: сертификаты пользователей ей не нужны, а вместо них заглушки.
+                if f.get("sockets") is .Some(.Obj { value }) && value.has("clientCertificate") {
+                    let own_sockets = value.clone()
+                    own_sockets.set("clientCertificate", Val.str(""))
+                    next.set("sockets", Val.object(move own_sockets))
+                }
+                if f.get("arrivals") is .Some(.Obj { value }) && value.has("maxRateMilli") {
+                    let a = value.clone()
+                    a.set("maxRateMilli", Val.num(milli))
+                    a.set("rampUpSeconds", Val.num(0.0))
+                    a.set("holdSeconds", Val.num(RUNG_WARM_SECONDS + RUNG_SECONDS))
+                    next.set("arrivals", Val.object(move a))
+                }
+                flows.push(Val.object(move next))
+            }
+        }
+        out.set(key, Val.List { items: move flows })
+    }
+    Val.object(move out)
+}
+
+/// Числа ступени из сводки её прогона; `cpu_s` — время процессора за весь прогон ступени.
+pub fn Rung.of(s: Summary, rate: f64, cpu_s: f64) -> Option<Rung> {
+    let at = s.stages.find_index({ x => x.id == "rung" }) ?? return .None
+    let stage = s.stages[at]
+    let r = Rung { rate, rps: r3(stage.requests.to_f64() / std.f64.max(stage.duration_s, 0.001)), planned: stage.planned ?? 0, med_ms: stage.latency_ms.med, failed: stage.failed_rate }
+    r.no_slot = stage.unsent_slot ?? 0
+    r.started = r.planned - std.num.min(r.planned, r.no_slot + (stage.unsent_dispatch ?? 0) + (stage.rate_capped ?? 0))
+    r.late_ms = stage.dispatch_delay_p99_ms ?? 0.0
+    for c in stage.causes {
+        if c.code == "ports" || c.code == "files" { r.ports += c.seconds }
+        if c.code == "below_plan" && r.no_slot == 0 { r.started = 0 }
+        if c.code == "cpu_quota" { r.cpu_pct = 100.0 }
+    }
+    if s.generator is .Some(g) {
+        r.cpu_pct = std.f64.max(r.cpu_pct, std.f64.max(g.cpu_pct_max, g.thread_pct_max ?? 0.0))
+        let room = g.memory_mb ?? 0.0
+        if room > 0.0 { r.memory_pct = 100.0 * g.rss_max_mb / room }
+    }
+    if s.requests > 0 { r.cpu_us = r3(cpu_s * 1000000.0 / s.requests.to_f64()) }
+    .Some(r)
+}
+
+/// Итог по пройденным ступеням словами.
+pub fn CeilingResult.text(c: CeilingResult) -> str {
+    let why = match c.limited_by {
+        "cpu" => "the CPU"
+        "ports" => "local ports or open files"
+        "memory" => "memory"
+        "in_flight" => "the plan's own limit of iterations in flight (maxVUs)"
+        _ => ""
+    }
+    let asks = "the plan asks for ${c.plan_iterations_per_s} iterations/s"
+    if c.rps == 0.0 { return "not measured: the first step already failed${if why == "" { ", the target gave out" } else { ", limited by $why" }}; $asks" }
+    if c.limited_by == "target" { return "not the limit of the generator: the target gave out first, after ${c.rps} requests/s; use `loadgen sink` as the target. $asks" }
+    if c.limited_by == "" { return "no limit found up to ${c.iterations_per_s} iterations/s (${c.rps} requests/s), the most a plan can ask; $asks" }
+    "upper bound on this machine: ${c.rps} requests/s = ${c.iterations_per_s} iterations/s, limited by $why; $asks. TLS and a real network lower it several times"
+}

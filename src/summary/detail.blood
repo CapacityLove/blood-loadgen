@@ -1,0 +1,98 @@
+/// Файл подробностей `capacitylab.detail/1` (3.67): строка на секунду, шаг и ступень. Ответ стоит в секунде своей отправки,
+/// поэтому у одной секунды строк бывает несколько: читатель их складывает.
+namespace loadgen
+
+pub const DETAIL_SCHEMA: str = "capacitylab.detail/1"
+/// Масштаб гистограмм файла: тот же, что у сводки до ужатия.
+const DETAIL_SCALE: i64 = 7
+
+struct DetailRow { sec: u64, stage: u64, step: u64, n: u64 = 0, failed: u64 = 0, took: Histogram = Histogram {} }
+
+/// Ещё не отданные строки; `at` — место строки по секунде и клетке.
+@derive(std.Default)
+struct DetailRows { rows: Vec<DetailRow> = [], at: Map<u64, u64> = Map.new() }
+
+fn DetailRows.row(mut d: DetailRows, sec: u64, cell: u64, stage: u64, step: u64) -> u64 {
+    let i = d.at.ensure(sec << 32 | cell, 0)
+    let places = d.at.values_view_mut()
+    if places[i] == 0 {
+        d.rows.push(DetailRow { sec, stage, step })
+        places[i] = d.rows.len()
+    }
+    places[i] - 1
+}
+
+fn DetailRows.merge(mut d: DetailRows, o: DetailRows, steps: u64) {
+    for x in o.rows {
+        let i = d.row(x.sec, x.stage * steps + x.step, x.stage, x.step)
+        d.rows[i].n += x.n
+        d.rows[i].failed += x.failed
+        d.rows[i].took.merge(x.took)
+    }
+}
+
+/// Строка файла с именами: их знает только сборщик.
+pub struct DetailLine { pub s: u64, pub step: str, pub stage: str, pub n: u64, pub failed: u64, pub took: Histogram }
+
+/// Строки, накопленные с прошлого раза.
+pub fn Collector.take_detail(mut c: Collector) -> Vec<DetailLine> {
+    let d = std.mem.replace<DetailRows>(mut c.detail, DetailRows {})
+    let out: Vec<DetailLine> = Vec.with_capacity(d.rows.len())
+    for x in move d.rows { out.push(DetailLine { s: x.sec, step: c.cfg.steps[x.step].name.clone(), stage: c.cfg.stages[x.stage].id.clone(), n: x.n, failed: x.failed, took: x.took }) }
+    out
+}
+
+@derive(std.Json)
+struct DetailJson {
+    s: u64, step: str, stage: str, n: u64,
+    @std.Json(omit_empty: true) failed: Option<u64> = .None,
+    /// Микросекунды: с ними среднее и края те же, что у сводки.
+    @std.Json(omit_empty: true) sum: Option<f64> = .None,
+    @std.Json(omit_empty: true) min: Option<f64> = .None,
+    @std.Json(omit_empty: true) max: Option<f64> = .None,
+    @std.Json(omit_empty: true) hist: Option<Hist> = .None,
+}
+
+pub fn DetailLine.json(d: DetailLine) -> str {
+    let some = d.took.count > 0
+    go_json(DetailJson { s: d.s, step: d.step.clone(), stage: d.stage.clone(), n: d.n, failed: nonzero(d.failed), sum: if some { .Some(r3(d.took.sum)) } else { .None }, min: if some { .Some(d.took.min) } else { .None }, max: if some { .Some(d.took.max) } else { .None }, hist: d.took.encode(DETAIL_SCALE) })
+}
+
+/// Сколько байт строка занимает в очереди.
+fn DetailLine.weight(d: DetailLine) -> u64 { 128 + d.step.len + d.stage.len + d.took.buckets.len() * 8 }
+
+@derive(std.Json)
+struct DetailHead { schema: str, run_id: str, part: str, started_at: str, steps: Vec<str>, stages: Vec<str> }
+
+pub fn Collector.detail_head(c: Collector, run_id: str, part: str, started_at: str) -> str {
+    go_json(DetailHead { schema: DETAIL_SCHEMA.clone(), run_id: run_id.clone(), part: part.clone(), started_at: started_at.clone(), steps: c.cfg.steps.map { s => s.name.clone() }, stages: c.cfg.stages.map { s => s.id.clone() } })
+}
+
+/// `detail` сводки. `rows` — строк в файле, `skipped` — не влезли в очередь; `complete` — есть всё до конца.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DetailTotals {
+    @std.Json(omit_empty: true) pub path: str = "",
+    pub bytes: u64,
+    @std.Json(omit_empty: true) pub sha256: str = "",
+    pub rows: u64,
+    @std.Json(omit_empty: true) pub skipped: Option<u64> = .None,
+    pub complete: bool,
+    /// Части не сливаются: читатель открывает несколько файлов.
+    @std.Json(omit_empty: true) pub parts: Vec<DetailPart> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DetailPart { @std.Json(omit_empty: true) pub path: str = "", pub bytes: u64, @std.Json(omit_empty: true) pub sha256: str = "", pub rows: u64, pub complete: bool }
+
+/// `all` — у каждой части прогона есть файл.
+fn merge_detail(list: Vec<DetailTotals>, all: bool) -> DetailTotals {
+    let out = DetailTotals { bytes: 0, rows: 0, complete: all }
+    for x in list {
+        out.bytes += x.bytes
+        out.rows += x.rows
+        out.skipped = nonzero((out.skipped ?? 0) + (x.skipped ?? 0))
+        out.complete = out.complete && x.complete
+        if x.parts.len() > 0 { for p in x.parts { out.parts.push(p.clone()) } } else { out.parts.push(DetailPart { path: x.path.clone(), bytes: x.bytes, sha256: x.sha256.clone(), rows: x.rows, complete: x.complete }) }
+    }
+    out
+}

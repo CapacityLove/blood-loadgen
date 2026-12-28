@@ -1,0 +1,270 @@
+/// Большие файлы прогона пишет отдельный поток: блок за блоком, каждый сжат сам по себе. После `kill -9` читается всё до
+/// последнего блока. Очередь ограничена: диск, который не успевает, теряет строки, а не тормозит нагрузку.
+namespace loadgen
+
+/// Строк и текста, ждущих записи.
+const BULK_QUEUE_BYTES: u64 = 4_194_304
+/// У сырых запросов очередь своя: их поток не вытеснит секунды файла подробностей.
+const RAW_QUEUE_BYTES: u64 = 16_777_216
+const BULK_BLOCK_BYTES: u64 = 1_048_576
+/// Секунда закрывается и доходит до потока записи с опозданием до двух: вместе не больше 10 с потери.
+const BULK_BLOCK_NS: u64 = 8_000_000_000
+/// Быстрый gzip: поток делит ядра с нагрузкой.
+const BULK_GZIP_LEVEL: u8 = 1
+
+/// `limit` — байт на диске, больше файл не растёт.
+/// `every` — раз в столько нс блок ложится на диск.
+pub struct BulkFile { pub path: str, pub pack: BodyPack, pub limit: u64, pub every: u64 = BULK_BLOCK_NS, pub raw: Option<RawShape> = .None }
+
+pub enum BulkNote {
+    Text { file: u64, text: str }
+    Detail { file: u64, lines: Vec<DetailLine> }
+    Rows { file: u64, text: str, count: RawCount }
+    /// Последняя строка; ответ — в [[Bulk.done]]. Файл, где что-то не записалось, её не получает.
+    End { file: u64, text: str }
+    Quit
+}
+
+pub struct BulkDone { pub file: u64, pub bytes: u64, pub sha256: str, pub whole: bool, pub rows: u64, pub raw: RawTotals }
+
+/// Очередь к потоку записи: пишут в неё все потоки нагрузки.
+pub struct Bulk { notes: std.sync.Channel<BulkNote>, pub done: std.sync.Channel<BulkDone>, waiting: std.sync.Atomic<u64>, rows: std.sync.Atomic<u64> }
+
+pub fn Bulk.new() -> Bulk { Bulk { notes: std.sync.Channel.unbounded<BulkNote>(), done: std.sync.Channel.unbounded<BulkDone>(), waiting: std.sync.Atomic.new<u64>(0), rows: std.sync.Atomic.new<u64>(0) } }
+
+pub fn Bulk.release(move b: Bulk) {
+    let Bulk { notes, done, .. } = move b
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move done)
+}
+
+fn BulkNote.weight(n: BulkNote) -> u64 {
+    match n { .Text { text, .. } | .Rows { text, .. } => text.len, .Detail { lines, .. } => lines.fold(0u64) { n, l => n + l.weight() }, .End { .. } | .Quit => 0 }
+}
+
+/// `false` — очередь полна, записка пропала; `must` — принять и сверх предела.
+pub fn Bulk.offer(b: Bulk, move n: BulkNote, must: bool = false) -> bool {
+    let need = n.weight()
+    if n is .Rows { .. } {
+        let before = b.rows.fetch_add(need, .AcqRel)
+        if !must && before > 0 && before + need > RAW_QUEUE_BYTES {
+            let _ = b.rows.fetch_sub(need, .AcqRel)
+            return false
+        }
+    } else {
+        let before = b.waiting.fetch_add(need, .AcqRel)
+        if !must && before > 0 && before + need > BULK_QUEUE_BYTES {
+            let _ = b.waiting.fetch_sub(need, .AcqRel)
+            return false
+        }
+    }
+    let _ = b.notes.send(move n)
+    true
+}
+
+/// Файл в работе; непустое `stopped` — почему дальше не пишется ничего. `total` — байт во всех частях, `bytes` — в этой.
+struct BulkPen {
+    file: BulkFile, text: str = "", since: u64 = 0, bytes: u64 = 0, total: u64 = 0, sum: std.crypto.Sha256 = std.crypto.Sha256.new(), stopped: str = "",
+    /// Сырые запросы: строк на диске и в `text`, пропавших в этой части, счёт цели и готовые части.
+    rows: u64 = 0, held: u64 = 0, lost: u64 = 0, opened: u64 = 0, path: str = "", owed: RawCount = RawCount {}, out: RawTotals = RawTotals {},
+}
+
+/// Поток записи; конец — `Quit`. Пустых файлов после него не остаётся.
+fn write_bulk(b: Bulk, files: Vec<BulkFile>, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pens: Vec<BulkPen> = []
+    for f in files { pens.push(BulkPen { path: f.path.clone(), file: f.clone() }) }
+    let packer = BodyPacker.new()
+    while true {
+        let got = b.notes.recv_timeout(SECOND_NS)
+        let now = std.sys.Clock.now()
+        if move got is .Ok(n) {
+            let size = n.weight()
+            let _ = if n is .Rows { .. } { b.rows.fetch_sub(size, .AcqRel) } else { b.waiting.fetch_sub(size, .AcqRel) }
+            match move n {
+                .Text { file, text } => pens[file].add(mut packer, text, now, log)
+                .Detail { file, lines } => { for l in lines { pens[file].add_line(mut packer, "${l.json()}\n", now, log) } }
+                .Rows { file, text, count } => pens[file].add_rows(mut packer, text, count, now, log)
+                .End { file, text } => {
+                    if pens[file].file.raw is .Some(_) { pens[file].end_part(mut packer, now, log) } else {
+                        pens[file].end_lines(mut packer, text, now, log)
+                    }
+                    let _ = b.done.send(pens[file].done(file))
+                }
+                .Quit => {
+                    for p in mut pens {
+                        p.flush(mut packer, log)
+                        // Только обычный файл: `/dev/full` и `/dev/null` не наши.
+                        if p.bytes == 0 && !p.out.names(p.path) && (try std.sys.Fs.stat(p.path)) is .Ok(st) && st.kind == .File { std.sys.Fs.remove(p.path) ?? () }
+                    }
+                    return
+                }
+            }
+        } else if b.notes.is_closed() { return }
+        for p in mut pens { if p.text.len > 0 && now >= p.since + p.file.every { p.flush(mut packer, log); p.turn(mut packer, now, log) } }
+    }
+}
+
+priv fn BulkPen.digest(p: BulkPen) -> str { let sum = p.sum.clone(); hex_text(sum.finish()[..].to_vec()) }
+
+fn BulkPen.done(p: BulkPen, file: u64) -> BulkDone { BulkDone { file, bytes: p.bytes, sha256: p.digest(), whole: p.stopped == "", rows: p.rows, raw: p.out.clone() } }
+
+priv fn BulkPen.add(mut p: BulkPen, mut packer: BodyPacker, text: str, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if p.stopped != "" { return }
+    if p.text.len == 0 { p.since = now }
+    p.text.push(text)
+    if p.text.len >= BULK_BLOCK_BYTES { p.flush(mut packer, log) }
+}
+
+/// Строка подробностей: в счёт идёт, только когда её блок лёг на диск.
+fn BulkPen.add_line(mut p: BulkPen, mut packer: BodyPacker, text: str, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if p.stopped != "" { return }
+    p.held += 1
+    p.add(mut packer, text, now, log)
+}
+
+/// Последняя строка файла подробностей; `more` — её поля от главного потока. Она в одном блоке с последними строками: не лёг
+/// блок — нет и её.
+fn BulkPen.end_lines(mut p: BulkPen, mut packer: BodyPacker, more: str, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    p.add(mut packer, "{\"end\":true,\"rows\":${p.rows + p.held}$more}\n", now, log)
+    p.flush(mut packer, log)
+}
+
+/// Место для последней строки, когда предел достигнут.
+const RAW_FOOT: u64 = 1024
+
+priv fn BulkPen.add_rows(mut p: BulkPen, mut packer: BodyPacker, text: str, count: RawCount, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    p.owed.add(count)
+    if p.stopped != "" { p.lost += count.rows; return }
+    p.begin(now)
+    if p.text.len == 0 { p.since = now }
+    p.text.push(text)
+    p.held += count.rows
+    // У маленького предела и блок маленький: иначе не поместился бы и первый.
+    if p.text.len >= std.num.min(BULK_BLOCK_BYTES, p.file.limit / 16) { p.flush(mut packer, log); p.turn(mut packer, now, log) }
+}
+
+/// Шапка — первое в каждой части.
+priv fn BulkPen.begin(mut p: BulkPen, now: u64) {
+    if p.bytes > 0 || p.text != "" { return }
+    let .Some(raw) = p.file.raw else { return }
+    p.text = raw.head.clone()
+    p.since = now
+    p.opened = now
+}
+
+/// Часть полна — следующая.
+priv fn BulkPen.turn(mut p: BulkPen, mut packer: BodyPacker, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(raw) = p.file.raw else { return }
+    let full = p.bytes >= raw.split_bytes || (raw.split_ns > 0 && now >= p.opened + raw.split_ns)
+    if !full || p.stopped != "" || p.out.files.len() + 1 >= RAW_FILES_MAX { return }
+    p.end_part(mut packer, now, log)
+    if p.stopped != "" { return }
+    p.path = raw_part(p.file.path, p.out.files.len() + 1)
+    try { new_private(p.path)? } catch { e => p.halt(raw_fault(e), log) }
+}
+
+/// Последняя строка и итог части. Она пишется и после остановки: в ней счёт всех запросов.
+priv fn BulkPen.end_part(mut p: BulkPen, mut packer: BodyPacker, now: u64, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(raw) = p.file.raw else { return }
+    if p.stopped == "" {
+        p.begin(now)
+        p.flush(mut packer, log)
+    }
+    p.text = p.foot(raw.csv)
+    let _ = p.put(mut packer, p.file.limit)
+    p.text = ""
+    p.out.written += p.rows
+    p.out.dropped += p.owed.dropped + p.lost
+    p.out.stopped = p.stopped.clone()
+    if p.bytes > 0 { p.out.files.push(RawFile { path: p.path.clone(), bytes: p.bytes, sha256: p.digest(), rows: p.rows }) }
+    p.bytes = 0
+    p.rows = 0
+    p.lost = 0
+    p.owed = RawCount {}
+    p.sum = std.crypto.Sha256.new()
+}
+
+priv fn BulkPen.foot(p: BulkPen, csv: bool) -> str {
+    let why = if p.stopped == "" { "" } else { ",\"stopped\":\"${p.stopped}\"" }
+    let line = "{\"end\":true,\"written\":${p.rows},\"dropped\":${p.owed.dropped + p.lost},\"requests\":${p.owed.requests},\"failed\":${p.owed.failed}$why}\n"
+    if csv { "# $line" } else { line }
+}
+
+priv fn BulkPen.halt(mut p: BulkPen, why: str, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    p.stopped = why.clone()
+    log.tell(.Warn, .Run, if why == "max_bytes" { "engine: ${p.file.path}: the limit of ${p.file.limit / 1_048_576} MiB is reached, the rest of the run is not in the file" } else { "engine: ${p.path}: cannot write ($why), the rest of the run is not in the file" })
+}
+
+priv fn BulkPen.flush(mut p: BulkPen, mut packer: BodyPacker, log: LogRules) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if p.stopped != "" || p.text == "" { p.text = ""; return }
+    let why = p.put(mut packer, if p.file.raw is .Some(_) { p.file.limit.saturating_sub(RAW_FOOT) } else { p.file.limit })
+    p.text = ""
+    if why == "" { p.rows += p.held } else { p.lost += p.held; p.halt(why, log) }
+    p.held = 0
+}
+
+/// Кладёт блок на диск. Ответ — почему нельзя, пусто — лёг.
+priv fn BulkPen.put(mut p: BulkPen, mut packer: BodyPacker, limit: u64) -> str needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(p.text)
+    let block: Vec<u8> = []
+    if p.file.pack == .Plain { block.append_copy(raw) } else { block = packer.pack(raw, p.file.pack, BULK_GZIP_LEVEL) }
+    if p.total + block.len() > limit { return "max_bytes" }
+    try {
+        let fd = std.sys.Fs.open(p.path, .Append)?
+        let wrote = (try std.sys.Fs.write_all(fd, block.view_of()))
+        // Обрывок блока испортил бы чтение того, что уже есть.
+        if wrote is .Err(_) { std.sys.Fs.truncate(fd, p.bytes) ?? () }
+        std.sys.Fs.close(move fd)?
+        wrote?
+        p.bytes += block.len()
+        p.total += block.len()
+        p.sum.update(block.view_of())
+    } catch { e => return raw_fault(e) }
+    ""
+}
+
+priv fn raw_fault(e: std.sys.IoError) -> str { if e.kind is .Other { code: 28 } { "disk_full" } else { "write_error" } }
+
+fn new_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    std.sys.Fs.close(move fd)?
+}
+
+/// Файлы прогона: главный поток открывает их, потоки пишут по номеру.
+fn Runner.open_bulk(mut r: Runner, info: RunInfo, detail: str) {
+    if detail == "" || info.shard > 0 { return }
+    r.detail.push(DetailLog { file: r.bulk.len(), path: detail.clone(), run_id: info.run_id.clone(), part: info.plan.execution_segment.clone() })
+    r.bulk.push(BulkFile { path: detail.clone(), pack: .Gzip, limit: info.segment.machine_below(DETAIL_FILE_BYTES) })
+}
+
+// --- Файл подробностей.
+
+/// Предел на прогон, части делят его по своим долям.
+const DETAIL_FILE_BYTES: u64 = 67_108_864
+
+/// Что главный поток уже отдал в файл подробностей номер `file`.
+pub struct DetailLog { pub file: u64, pub path: str, pub run_id: str, pub part: str, begun: bool = false, skipped: u64 = 0 }
+
+/// Закрытые секунды — потоку записи.
+fn Runner.detail_second(mut r: Runner, crew: Crew) {
+    if r.detail.len() == 0 { return }
+    let file = r.detail[0].file
+    if !r.detail[0].begun {
+        r.detail[0].begun = true
+        let _ = crew.bulk.offer(.Text { file, text: "${r.col.detail_head(r.detail[0].run_id, r.detail[0].part, r.utc(r.start))}\n" })
+    }
+    let lines = r.col.take_detail()
+    let n = lines.len()
+    if n == 0 { return }
+    if !crew.bulk.offer(.Detail { file, lines: move lines }) { r.detail[0].skipped += n }
+}
+
+/// Дописывает файл и ждёт, пока он ляжет на диск: нагрузка уже кончилась.
+fn Runner.detail_end(mut r: Runner, crew: Crew) -> Option<DetailTotals> {
+    if r.detail.len() == 0 { return .None }
+    r.detail_second(crew)
+    let d = r.detail[0]
+    let _ = crew.bulk.offer(.End { file: d.file, text: if d.skipped > 0 { ",\"skipped\":${d.skipped}" } else { "" } })
+    let done = crew.bulk.done.recv() catch { _ => return .None }
+    .Some(DetailTotals { path: d.path.clone(), bytes: done.bytes, sha256: done.sha256, rows: done.rows, skipped: nonzero(d.skipped), complete: done.whole && d.skipped == 0 })
+}

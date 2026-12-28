@@ -1,0 +1,16 @@
+namespace loadgen
+
+const CACHE_DAY: i64 = 1_767_225_600_000
+
+test "кеш браузера: сколько ответ свеж" {
+    for (status, more, want) in [
+        (200u64, "Cache-Control: max-age=60", Option.Some(60_000i64)), (200, "cache-control: private, Max-Age=\"60\"|Age: 20", .Some(40_000)), (200, "Cache-Control: s-maxage=60", .Some(0)),
+        (200, "Cache-Control: no-store, max-age=60", .None), (200, "Vary: Accept, *|Cache-Control: max-age=60", .None), (200, "Cache-Control: no-cache, max-age=60", .Some(0)), (200, "Pragma: no-cache|Last-Modified: Mon, 22 Dec 2025 00:00:00 GMT", .Some(0)),
+        (200, "Expires: Thu, 01 Jan 2026 00:01:00 GMT", .Some(60_000)), (200, "Expires: 0|Last-Modified: Mon, 22 Dec 2025 00:00:00 GMT", .Some(0)), (200, "Expires: 0|Cache-Control: max-age=5", .Some(5_000)),
+        (200, "Last-Modified: Mon, 22 Dec 2025 00:00:00 GMT", .Some(86_400_000)), (200, "Last-Modified: Wed, 31 Dec 2025 23:43:20 GMT", .Some(100_000)), (200, "", .Some(0)), (301, "", .Some(FOREVER_MS)), (301, "Cache-Control: max-age=1", .Some(1_000)), (200, "Cache-Control: max-age=junk", .Some(0)),
+    ] {
+        let headers: Vec<(str, str)> = [("Date", "Thu, 01 Jan 2026 00:00:00 GMT")]
+        for h in more.split("|") { if find_at(h, ": ", 0) is .Some(i) { headers.push((h[0..i].clone(), h[i + 2..h.len()].clone())) } }
+        std.test.assert_eq("$status $more", fresh_for(status, headers, CACHE_DAY), want)
+    }
+}

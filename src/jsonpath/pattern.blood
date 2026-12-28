@@ -1,0 +1,400 @@
+/// Регулярные выражения плана: I-Regexp (RFC 9485) у JSONPath и синтаксис RE2 (как у Go) у схем входов.
+/// Оба переводятся в синтаксис пакета regex: он шире, и лишнее должно быть отвергнуто здесь.
+namespace loadgen
+
+/// Предел повторений одного выражения в RE2.
+const RE2_MAX_REPEAT: u64 = 1000
+
+@derive(Copy)
+priv struct BadPattern {}
+
+/// `whole` — выражение обязано покрыть строку целиком; `None` — это не I-Regexp.
+pub fn iregexp_compile(pattern: str, whole: bool) -> Option<regex.Matcher> {
+    let p = PatternReader.new(pattern)
+    p.i_alternation() catch { BadPattern {} => return .None }
+    if p.at < p.chars.len() { return .None }
+    regex_or_none(if whole { "^(?:${p.out})$$" } else { p.out.clone() })
+}
+
+/// Шаблон RE2 с теми же отказами, что у `regexp.Compile` в Go; `None` — шаблон не разобран.
+pub fn re2_compile(pattern: str) -> Option<regex.Matcher> {
+    let p = PatternReader.new(pattern)
+    p.re2() catch { BadPattern {} => return .None }
+    regex_or_none(p.out)
+}
+
+/// Около какого символа, с 1, разбор остановился; `None` — шаблон верен или отвергнут целиком.
+pub fn re2_trouble(pattern: str) -> Option<u64> {
+    let p = PatternReader.new(pattern)
+    p.re2() catch { BadPattern {} => return .Some(std.num.max(std.num.min(p.at, p.chars.len()), 1)) }
+    .None
+}
+
+/// Шаблон RE2 для поиска групп; `names` — имена по номерам групп, у безымянных пусто, нулевая — всё совпадение.
+pub struct Re2Groups { pub pike: regex.Pike, pub names: Vec<str> }
+pub fn re2_groups(pattern: str) -> Option<Re2Groups> {
+    let p = PatternReader.new(pattern)
+    p.groups.push("")
+    p.re2() catch { BadPattern {} => return .None }
+    .Some(Re2Groups { pike: regex.pike_unicode(p.out) catch { regex.Refused { .. } => return .None }, names: p.groups.clone() })
+}
+
+priv fn regex_or_none(text: str) -> Option<regex.Matcher> {
+    .Some(regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return .None })
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// Символ вне текста: конец шаблона.
+const PATTERN_END: u32 = 0xffffffff
+
+priv struct PatternReader { chars: Vec<u32>, at: u64, out: str, groups: Vec<str> = [] }
+
+priv fn PatternReader.new(pattern: str) -> PatternReader {
+    let chars: Vec<u32> = []
+    for c in pattern.chars() { let scalar: u32 = c; chars.push(scalar) }
+    PatternReader { chars: move chars, at: 0, out: "" }
+}
+
+priv fn PatternReader.look(p: PatternReader, ahead: u64) -> u32 {
+    if p.at + ahead < p.chars.len() { p.chars[p.at + ahead] } else { PATTERN_END }
+}
+
+priv fn PatternReader.eat(mut p: PatternReader, c: u32) -> bool {
+    if p.look(0) != c { return false }
+    p.at += 1
+    true
+}
+
+priv fn PatternReader.need(mut p: PatternReader, c: u32) fails { BadPattern } { if !p.eat(c) { fail BadPattern {} } }
+
+priv fn PatternReader.starts(p: PatternReader, word: str) -> bool {
+    for i in 0..word.len() { if p.look(i) != word.byte(i).to_u32() { return false } }
+    true
+}
+
+/// Символ сам по себе: вся пунктуация ASCII экранируется, чтобы не сложиться в оператор.
+priv fn PatternReader.put_literal(mut p: PatternReader, c: u32) {
+    if c == '<' || c == '>' { p.out.push("\\x{${std.enc.hex_str([c.to_u8()])}}"); return }
+    if c > ' ' && c < 0x80 && !pattern_word(c) { p.out.push("\\") }
+    std.text.push_scalar(mut p.out, c)
+}
+
+priv fn pattern_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn pattern_word(c: u32) -> bool { pattern_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// `{n}`, `{n,}` или `{n,m}` под курсором; `None` — это не повторение, курсор на месте.
+priv fn PatternReader.bounds(mut p: PatternReader) -> Option<str> fails { BadPattern } {
+    let save = p.at
+    let text = "{"
+    let _seen = p.eat('{')
+    let low = p.number()?
+    let ok = low is .Some(_)
+    if low is .Some(n) { text.push("$n") }
+    if p.eat(',') {
+        text.push(",")
+        if p.number()? is .Some(m) { text.push("$m") }
+    }
+    if !ok || !p.eat('}') { p.at = save; return .None }
+    text.push("}")
+    .Some(text)
+}
+
+priv fn PatternReader.number(mut p: PatternReader) -> Option<u64> fails { BadPattern } {
+    // Число с ведущим нулём RE2 повторением не считает.
+    if !pattern_digit(p.look(0)) || (p.look(0) == '0' && pattern_digit(p.look(1))) { return .None }
+    let n: u64 = 0
+    while pattern_digit(p.look(0)) {
+        n = std.num.min(n * 10 + (p.look(0) - '0').to_u64(), RE2_MAX_REPEAT + 1)
+        p.at += 1
+    }
+    if n > RE2_MAX_REPEAT { fail BadPattern {} }
+    .Some(n)
+}
+
+// ---- I-Regexp ----
+
+priv fn PatternReader.i_alternation(mut p: PatternReader) fails { BadPattern } {
+    while true {
+        while p.look(0) != PATTERN_END && p.look(0) != '|' && p.look(0) != ')' { p.i_piece()? }
+        if !p.eat('|') { return }
+        p.out.push("|")
+    }
+}
+
+priv fn PatternReader.i_piece(mut p: PatternReader) fails { BadPattern } {
+    let c = p.look(0)
+    match c {
+        '(' => {
+            p.at += 1
+            p.out.push("(?:")
+            p.i_alternation()?
+            p.need(')')?
+            p.out.push(")")
+        }
+        '.' => { p.at += 1; p.out.push("[^\\n\\r]") }
+        '[' => p.i_class()?
+        '\\' => { let _seen = p.i_escape(false)? }
+        '*' | '+' | '?' | '{' | '}' | ']' => fail BadPattern {}
+        _ => { p.at += 1; p.put_literal(c) }
+    }
+    let q = p.look(0)
+    if q == '*' || q == '+' || q == '?' {
+        p.at += 1
+        std.text.push_scalar(mut p.out, q)
+    } else if q == '{' {
+        let .Some(text) = p.bounds()? else { fail BadPattern {} }
+        p.out.push(text)
+    }
+}
+
+const I_CATEGORIES: str = " L Lu Ll Lt Lm Lo M Mn Mc Me N Nd Nl No P Pc Pd Ps Pe Pi Pf Po Z Zs Zl Zp S Sm Sc Sk So C Cc Cf Co Cn "
+
+/// Экранированный символ или \p{..}/\P{..}; `true` — один символ, он может быть краем диапазона.
+priv fn PatternReader.i_escape(mut p: PatternReader, in_class: bool) -> bool fails { BadPattern } {
+    p.at += 1
+    let c = p.look(0)
+    p.at += 1
+    match c {
+        '(' | ')' | '*' | '+' | '-' | '.' | '?' | '[' | '\\' | ']' | '^' | '{' | '|' | '}' => p.put_literal(c)
+        'n' => p.out.push("\\n")
+        'r' => p.out.push("\\r")
+        't' => p.out.push("\\t")
+        'p' | 'P' => {
+            p.need('{')?
+            let name = ""
+            while pattern_word(p.look(0)) { std.text.push_scalar(mut name, p.look(0)); p.at += 1 }
+            p.need('}')?
+            // Движок на Go не принимает Cn внутри класса.
+            if name.is_empty() || !I_CATEGORIES.contains(" $name ") || (in_class && name == "Cn") { fail BadPattern {} }
+            p.out.push("\\${if c == 'p' { "p" } else { "P" }}{$name}")
+            return false
+        }
+        _ => fail BadPattern {}
+    }
+    true
+}
+
+priv fn PatternReader.i_class(mut p: PatternReader) fails { BadPattern } {
+    p.at += 1
+    p.out.push(if p.eat('^') { "[^" } else { "[" })
+    let first = true
+    while first || p.look(0) != ']' {
+        let c = p.look(0)
+        let last = p.look(1) == ']' || p.look(1) == PATTERN_END
+        if c == PATTERN_END || c == '[' || c == ']' || (c == '-' && !first && !last) { fail BadPattern {} }
+        first = false
+        if c == '-' { p.at += 1; p.put_literal(c); continue }
+        if !p.i_class_char()? || p.look(0) != '-' || p.look(1) == ']' || p.look(1) == PATTERN_END { continue }
+        p.at += 1
+        p.out.push("-")
+        let end = p.look(0)
+        if end == '[' || end == '-' || !p.i_class_char()? { fail BadPattern {} }
+    }
+    p.at += 1
+    p.out.push("]")
+}
+
+priv fn PatternReader.i_class_char(mut p: PatternReader) -> bool fails { BadPattern } {
+    let c = p.look(0)
+    if c == '\\' { return p.i_escape(true)? }
+    p.at += 1
+    p.put_literal(c)
+    true
+}
+
+// ---- RE2 ----
+
+priv fn PatternReader.re2(mut p: PatternReader) fails { BadPattern } {
+    // Что можно повторить: ничего (начало, после `(` и `|`), атом, уже повторённый атом.
+    let atom = false
+    let repeated = false
+    while p.at < p.chars.len() {
+        let c = p.look(0)
+        let bounds: Option<str> = if c == '{' { p.bounds()? } else { .None }
+        if c == '*' || c == '+' || c == '?' || bounds is .Some(_) {
+            if !atom || repeated { fail BadPattern {} }
+            if bounds is .Some(text) { p.out.push(text) } else { p.at += 1; std.text.push_scalar(mut p.out, c) }
+            if p.eat('?') { p.out.push("?") }
+            repeated = true
+            continue
+        }
+        atom = c != '|' && c != '('
+        repeated = false
+        match c {
+            '(' => atom = p.re2_group()?
+            '[' => p.re2_class()?
+            '\\' => p.re2_escape()?
+            '|' | ')' | '.' | '^' | '$' => { p.at += 1; std.text.push_scalar(mut p.out, c) }
+            _ => { p.at += 1; p.put_literal(c) }
+        }
+    }
+}
+
+/// Открывает группу: из `(?…` RE2 знает только имена и флаги i, m, s, U. Группа — ещё не атом.
+priv fn PatternReader.re2_group(mut p: PatternReader) -> bool fails { BadPattern } {
+    p.at += 1
+    p.out.push("(")
+    if p.look(0) != '?' { p.groups.push(""); return false }
+    if p.starts("?P<") || (p.starts("?<") && p.look(2) != '=' && p.look(2) != '!') { p.re2_name()?; return false }
+    p.at += 1
+    p.out.push("?")
+    while true {
+        let f = p.look(0)
+        p.at += 1
+        if !(f == 'i' || f == 'm' || f == 's' || f == 'U' || f == '-' || f == ':' || f == ')') { fail BadPattern {} }
+        std.text.push_scalar(mut p.out, f)
+        if f == ':' || f == ')' { return false }
+    }
+    false
+}
+
+/// Имя группы не влияет на совпадение: группа печатается без него.
+priv fn PatternReader.re2_name(mut p: PatternReader) fails { BadPattern } {
+    while !p.eat('<') { p.at += 1 }
+    let from = p.at
+    while pattern_word(p.look(0)) || p.look(0) == '_' { p.at += 1 }
+    if p.at == from { fail BadPattern {} }
+    let name = ""
+    for i in from..p.at { std.text.push_scalar(mut name, p.chars[i]) }
+    if p.groups.contains(name) { fail BadPattern {} }
+    p.groups.push(move name)
+    p.need('>')?
+}
+
+/// Классы Perl в RE2 — только ASCII; `x` и `y` — состав класса и его дополнения.
+priv fn re2_perl(c: u32) -> Option<str> {
+    match c {
+        'd' => .Some("0-9")
+        'D' => .Some("\\x{0}-\\/\\:-\\x{10ffff}")
+        's' => .Some("\\t\\n\\f\\r ")
+        'S' => .Some("\\x{0}-\\x{8}\\x{b}\\x{e}-\\x{1f}\\!-\\x{10ffff}")
+        'w' => .Some("0-9A-Za-z_")
+        'W' => .Some("\\x{0}-\\/\\:-\\@\\[-\\^\\`\\{-\\x{10ffff}")
+        _ => .None
+    }
+}
+
+priv fn PatternReader.re2_escape(mut p: PatternReader) fails { BadPattern } {
+    let c = p.look(1)
+    if re2_perl(c) is .Some(set) {
+        p.at += 2
+        p.out.push("(?-i:[$set])")
+    } else if c == 'b' || c == 'B' {
+        p.at += 2
+        p.out.push(if c == 'b' { "(?-u:\\b)" } else { "(?-u:\\B)" })
+    } else if c == 'A' || c == 'z' {
+        p.at += 2
+        p.out.push(if c == 'A' { "\\A" } else { "\\z" })
+    } else if c == 'Q' {
+        p.at += 2
+        while p.look(0) != PATTERN_END && !p.starts("\\E") { p.put_literal(p.look(0)); p.at += 1 }
+        if p.look(0) != PATTERN_END { p.at += 2 }
+    } else if c == 'p' || c == 'P' {
+        p.re2_property()?
+    } else {
+        p.put_literal(p.re2_char()?)
+    }
+}
+
+priv fn PatternReader.re2_property(mut p: PatternReader) fails { BadPattern } {
+    p.out.push(if p.look(1) == 'p' { "\\p{" } else { "\\P{" })
+    p.at += 2
+    if !p.eat('{') {
+        if p.look(0) == PATTERN_END { fail BadPattern {} }
+        std.text.push_scalar(mut p.out, p.look(0))
+        p.at += 1
+    } else {
+        while p.look(0) != '}' {
+            if p.look(0) == PATTERN_END { fail BadPattern {} }
+            std.text.push_scalar(mut p.out, p.look(0))
+            p.at += 1
+        }
+        p.at += 1
+    }
+    p.out.push("}")
+}
+
+/// Один символ, возможно экранированный: `\n`, `\x41`, `\x{41}`, `\101`, `\.`.
+priv fn PatternReader.re2_char(mut p: PatternReader) -> u32 fails { BadPattern } {
+    let c = p.look(0)
+    p.at += 1
+    if c == PATTERN_END { fail BadPattern {} }
+    if c != '\\' { return c }
+    let e = p.look(0)
+    p.at += 1
+    match e {
+        'a' => return 7
+        'f' => return 12
+        'n' => return 10
+        'r' => return 13
+        't' => return 9
+        'v' => return 11
+        'x' => {
+            let braced = p.eat('{')
+            let v: u32 = 0
+            let n: u64 = 0
+            while braced || n < 2 {
+                let h = p.look(0)
+                let digit: Option<u8> = if h < 0x80 { std.enc.hex_nibble(h.to_u8()) } else { .None }
+                let .Some(d) = digit else { break }
+                v = v * 16 + d.to_u32()
+                if v > 0x10ffff { fail BadPattern {} }
+                n += 1
+                p.at += 1
+            }
+            if n == 0 || (!braced && n < 2) || (braced && !p.eat('}')) || (v >= 0xd800 && v <= 0xdfff) { fail BadPattern {} }
+            return v
+        }
+        _ => {}
+    }
+    if e >= '0' && e <= '7' {
+        // `\1`..`\7` без продолжения — обратная ссылка, в RE2 её нет.
+        if e != '0' && !(p.look(0) >= '0' && p.look(0) <= '7') { fail BadPattern {} }
+        let v = e - '0'
+        for _k in 0..2 {
+            if p.look(0) < '0' || p.look(0) > '7' { break }
+            v = v * 8 + (p.look(0) - '0')
+            p.at += 1
+        }
+        return v
+    }
+    if e >= 0x80 || pattern_word(e) { fail BadPattern {} }
+    e
+}
+
+priv fn PatternReader.re2_class(mut p: PatternReader) fails { BadPattern } {
+    p.at += 1
+    p.out.push(if p.eat('^') { "[^" } else { "[" })
+    let first = true
+    while first || p.look(0) != ']' {
+        first = false
+        let c = p.look(0)
+        if p.starts("[:") && p.re2_posix() { continue }
+        if c == '\\' && re2_perl(p.look(1)) is .Some(set) { p.at += 2; p.out.push(set); continue }
+        if c == '\\' && (p.look(1) == 'p' || p.look(1) == 'P') { p.re2_property()?; continue }
+        p.put_literal(p.re2_char()?)
+        if p.look(0) != '-' || p.look(1) == ']' || p.look(1) == PATTERN_END { continue }
+        p.at += 1
+        p.out.push("-")
+        p.put_literal(p.re2_char()?)
+    }
+    p.at += 1
+    p.out.push("]")
+}
+
+/// `[:alpha:]` внутри класса; `false` — закрывающего `:]` нет, и скобка — обычный символ.
+priv fn PatternReader.re2_posix(mut p: PatternReader) -> bool {
+    let end = p.at + 2
+    while end + 1 < p.chars.len() && !(p.chars[end] == ':' && p.chars[end + 1] == ']') { end += 1 }
+    if end + 1 >= p.chars.len() { return false }
+    while p.at < end + 2 {
+        std.text.push_scalar(mut p.out, p.look(0))
+        p.at += 1
+    }
+    true
+}

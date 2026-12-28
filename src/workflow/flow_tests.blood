@@ -1,0 +1,563 @@
+/// Поведение, которого нет в корпусе: переносы проверок из internal/workflow/*_test.go.
+namespace loadgen
+
+/// Тексты планов пишут `~` вместо `$`.
+fn dollars(text: str) -> str { text.replace("~", "$$") }
+
+/// Узел-запрос; `fields` и `controls` — дополнительные члены JSON, `deps` — список шагов или null.
+fn node(step: str, op: str, deps: str, fields: str, controls: str) -> str {
+    let more = if fields.is_empty() { "" } else { ",$fields" }
+    "{\"kind\":\"request\",\"request\":{\"stepId\":\"$step\",\"operationId\":\"$op\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}],\"outputs\":{}$more},\"successCriteria\":[],\"controls\":${node_controls(deps, controls)}}"
+}
+
+fn node_controls(deps: str, more: str) -> str {
+    "{\"maxVisits\":10,\"schedule\":{\"kind\":\"dependencies\",\"steps\":$deps},\"repetition\":{\"kind\":\"once\"},\"beforeSeconds\":0,\"afterSeconds\":0,\"onSuccess\":[],\"onFailure\":[]${if more.is_empty() { "" } else { ",$more" }}}"
+}
+
+fn call_node(step: str, wf: str, deps: str) -> str {
+    "{\"kind\":\"call\",\"stepId\":\"$step\",\"workflowId\":\"$wf\",\"arguments\":{},\"outputs\":{},\"successCriteria\":[],\"controls\":${node_controls(deps, "")}}"
+}
+
+fn wf_text(nodes: Vec<str>, more: str) -> str {
+    "{\"inputs\":{},\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"outputs\":{},\"steps\":[${std.text.join(nodes, ",")}]${if more.is_empty() { "" } else { ",$more" }}}"
+}
+
+/// Операции a, b, c, e, i: GET без тела и POST с телом по имени пути.
+const TEST_OPS: str = """
+{"id":"a","method":"POST","path":"/a","headers":{"content-type":"application/json"},"body":{"kind":"json","value":{"q":1}},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[{"id":"no","statuses":[409]}]},
+{"id":"b","method":"POST","path":"/b","headers":{"content-type":"application/json"},"body":{"kind":"json","value":{"v":1}},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]},
+{"id":"c","method":"POST","path":"/c","headers":{"content-type":"application/json"},"body":{"kind":"json","value":{"x":"","y":""}},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]},
+{"id":"g","method":"GET","path":"/g","headers":{},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]},
+{"id":"checked","method":"GET","path":"/g","headers":{},"expectedStatuses":[200],"responseChecks":[{"kind":"text_contains","expected":"v"}],"businessRefusals":[]},
+{"id":"ws","method":"GET","path":"/ws","headers":{},"expectedStatuses":[101],"responseChecks":[],"businessRefusals":[],"websocket":true},
+{"id":"tool","method":"POST","path":"/tool","headers":{"content-type":"application/json"},"body":{"kind":"json","value":{"name":"","arguments":{"city":""}}},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]}
+"""
+
+const TEST_LEAVES: [str; 12] = ["a", "s", "slow", "other", "first", "page", "use", "chat", "call_tool", "live", "create", "more"]
+
+/// Структурная программа `main` из текстов workflow; `limits` — члены, что меняют пределы.
+fn structured_text(workflows: str, leaves: Vec<str>, limits: str) -> str {
+    let steps: Vec<str> = ["{\"stepId\":\"$l\",\"operationId\":\"a\",\"maxExecutions\":100,\"parameters\":[],\"replacements\":[],\"successCriteria\":[],\"outputs\":{}}" for l in leaves]
+    "{\"id\":\"main\",\"name\":\"main\",\"inputs\":{},\"steps\":[${std.text.join(steps, ",")}],\"program\":{\"entry\":\"main\",\"workflows\":$workflows,\"limits\":{\"maxRequests\":100,\"maxTransitions\":100,\"maxDepth\":16,\"maxConcurrency\":8,\"maxDurationSeconds\":300,\"maxValueBytes\":65536,\"maxDataBytes\":1048576${if limits.is_empty() { "" } else { ",$limits" }}}}}"
+}
+
+/// План с одной программой нагрузки; `more` — члены плана, `extra` — члены workflow нагрузки.
+fn plan_text(program: str, more: str, extra: str) -> str {
+    dollars("{\"schema\":\"capacitylab.load-plan/1\",\"compilerVersion\":\"test\",\"loadPlanDigest\":\"sha256:test\",\"targets\":{\"target\":\"https://t.example\"},\"operations\":[$TEST_OPS],\"requiredSecretEnv\":[],\"secrets\":[],\"inputSecretEnvironment\":{\"PASSWORD\":\"CAPACITYLAB_SECRET_0\"},\"correlation\":{\"profile\":\"capacitylab_target_telemetry\",\"traceContext\":\"w3c\",\"loadRunIdHeader\":\"x-capacitylab-load-run-id\"},\"workflows\":[{\"id\":\"main\",\"deploymentId\":\"target\",\"operationId\":\"a\",\"role\":\"load\",\"arrivals\":{\"kind\":\"once\"},\"phases\":[{\"id\":\"smoke\"}],\"program\":$program${if extra.is_empty() { "" } else { ",$extra" }}}]${if more.is_empty() { "" } else { ",$more" }}}")
+}
+
+fn main_leaves() -> Vec<str> { [leaf_id("main", l) for l in TEST_LEAVES] }
+
+fn graph_plan(nodes: Vec<str>, limits: str) -> Plan fails { BadPlan } {
+    Plan.decode(plan_text(structured_text("{\"main\":${wf_text(nodes, "")}}", main_leaves(), limits), "", ""))?
+}
+
+fn simple_plan(step: str, segment: str) -> Plan fails { BadPlan } {
+    Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[$step]}", "\"executionSegment\":\"$segment\",\"executionSegmentSequence\":\"0,1/2,1\"", ""))?
+}
+
+fn load_test(p: Plan, data: DataTables = NO_TABLES) -> Engine fails { BadPlan } { Engine.load(p, EngineOptions { load_run_id: "run" }, data)? }
+fn plain_start() -> IterationStart { IterationStart { trace_id: "", trace_seed: "s", wall_ms: 1_000_000 } }
+
+/// Загрузка и одна итерация `main`.
+fn run_main(p: Plan, reply: |HttpCall, u64| -> HttpAnswer) -> TestRun {
+    let e = load_test(p) catch { BadPlan { detail } => return TestRun { outcome: IterationOutcome { outcome: "load: $detail" } } }
+    let program = e.scenario("main") ?? return TestRun {}
+    drive_flow(e, program, plain_start(), 0, false, reply)
+}
+
+fn json_answer(status: u64, body: str) -> HttpAnswer {
+    HttpAnswer { status, header: [("Content-Type", "application/json")], body: bytes_of(body) }
+}
+
+fn simple_step(more: str) -> str { "{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}],$more}" }
+
+fn load_error(p: Plan) -> str { load_test(p) catch { BadPlan { detail } => return detail.clone() }; "" }
+
+const RETRIES: str = "\"client\":{\"retry\":{\"maxAttempts\":3,\"on\":[\"503\"],\"backoff\":\"fixed\",\"delayMs\":1000,\"maxDelayMs\":1000,\"jitter\":\"none\",\"respectRetryAfter\":false}}"
+
+test "flow: parallel steps, their outputs and a nested workflow" {
+    let steps: Vec<str> = [node("a", "a", "[]", "\"outputs\":{\"va\":\"~response.body#/v\"}", "\"beforeSeconds\":0.01"), node("b", "b", "[]", "\"outputs\":{\"vb\":\"~response.body#/v\"}", ""),
+        node("c", "c", "[\"a\",\"b\"]", "\"replacements\":[{\"target\":\"/x\",\"value\":\"~steps.a.outputs.va\"},{\"target\":\"/y\",\"value\":\"~steps.b.outputs.vb\"}]", ""),
+        call_node("d", "inner", "[\"c\"]"),
+        node("e", "g", "[\"d\"]", "\"parameters\":[{\"in\":\"header\",\"name\":\"X-R\",\"value\":\"~workflows.inner.outputs.r\"}]", "")]
+    let inner = wf_text([node("i", "a", "[]", "\"outputs\":{\"r\":\"~response.body#/r\"}", "")], "\"outputs\":{\"r\":\"~steps.i.outputs.r\"}")
+    let leaves: Vec<str> = [leaf_id("main", "a"), leaf_id("main", "b"), leaf_id("main", "c"), leaf_id("main", "e"), leaf_id("inner", "i")]
+    let p = Plan.decode(plan_text(structured_text("{\"main\":${wf_text(steps, "")},\"inner\":$inner}", leaves, ""), "", ""))?
+    let r = run_main(p) { call, _n => json_answer(200, if call.operation == "a" { "{\"v\":\"A\",\"r\":\"inner-r\"}" } else { "{\"v\":\"B\"}" }) }
+    assert r.outcome.outcome == "completed"
+    assert r.slept == [10_000_000]
+    assert [c.operation.clone() for c in r.calls] == ["b", "a", "c", "a", "g"]
+    assert std.text.from_utf8_lossy(r.calls[2].body.flat([])) == "{\"x\":\"A\",\"y\":\"B\"}"
+    assert header_of(r.calls[4], "X-R") == "inner-r"
+    let both = run_main(graph_plan([node("a", "a", "[]", "", ""), node("s", "b", "[]", "", "")], "")?) { _c, _n => json_answer(200, "{}") }
+    assert both.peak == 2 && both.outcome.outcome == "completed"
+}
+
+/// Тело формы одного шага и исход итерации.
+fn form_run(kind: str, parts: str) -> TestRun fails { BadPlan } {
+    let form = "{\"id\":\"form\",\"method\":\"POST\",\"path\":\"/form\",\"headers\":{},\"body\":{\"kind\":\"$kind\",\"value\":[$parts]},\"expectedStatuses\":[200],\"responseChecks\":[],\"businessRefusals\":[]}"
+    let step = "{\"stepId\":\"s\",\"operationId\":\"form\",\"replacements\":[{\"target\":\"/0/value\",\"value\":\"new\"}],\"successCriteria\":[],\"outputs\":{}}"
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[$step]}", "", "").replace("\"operations\":[", "\"operations\":[$form,")
+    run_main(Plan.decode(text)?) { _c, _n => json_answer(200, "{}") }
+}
+
+test "flow: multipart and urlencoded forms" {
+    let parts = "{\"name\":\"a\",\"value\":\"old\"},{\"name\":\"имя\",\"value\":7},{\"name\":\"a\",\"value\":\"x\\r\\n& y\"},{\"name\":\"no\",\"value\":\"\"}"
+    let r = form_run("multipart", parts)?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 1
+    let kind = header_of(r.calls[0], "Content-Type")
+    assert kind.starts_with("multipart/form-data; boundary=")
+    let cut = "--${kind.split("boundary=")[1]}"
+    let sent: Vec<(str, str)> = [("a", "new"), ("имя", "7"), ("a", "x\r\n& y"), ("no", "")]
+    let whole = std.text.join(["$cut\r\nContent-Disposition: form-data; name=\"${x.0}\"\r\n\r\n${x.1}\r\n" for x in sent], "")
+    std.test.assert_eq("body", std.text.from_utf8_lossy(r.calls[0].body.flat([])), "$whole$cut--\r\n")
+    let u = form_run("urlencoded", parts)?
+    assert header_of(u.calls[0], "Content-Type") == "application/x-www-form-urlencoded"
+    std.test.assert_eq("urlencoded", std.text.from_utf8_lossy(u.calls[0].body.flat([])), "a=new&%D0%B8%D0%BC%D1%8F=7&a=x%0D%0A%26+y&no=")
+}
+
+test "flow: a form sends the bytes of a file, expressions see its name" {
+    let form = r#"{"id":"form","method":"POST","path":"/form","headers":{},"body":{"kind":"multipart","value":[{"name":"t","value":1},{"name":"f\"\r\n","file":"one"},{"name":"f","file":"none"}]},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]}"#
+    let files = r#""files":{"two":{"format":"binary","filename":"b.bin","contentType":"image/png","content":"/w=="},"one":{"format":"binary","filename":"a\"b.png","contentType":"text/x","content":"AAEC"}}"#
+    let step = r#"{"stepId":"s","operationId":"form","replacements":[{"target":"/2/file","value":"two"}],"successCriteria":[{"left":"~request.body#/2/file","op":"==","right":"two"}],"outputs":{}}"#
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[$step]}", "", "").replace("\"operations\":[", "$files,\"operations\":[$form,")
+    let r = run_main(Plan.decode(text)?) { _c, _n => json_answer(200, "{}") }
+    std.test.assert_eq("outcome", r.outcome.outcome, "completed")
+    let bytes = body_files(load_test(Plan.decode(text)?)?, parse_val(text) ?? Val.Null)?
+    let cut = "--${header_of(r.calls[0], "Content-Type").split("boundary=")[1]}"
+    let want = std.bytes.Bytes.new()
+    want.push_str("$cut\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n1\r\n")
+    want.push_str("$cut\r\nContent-Disposition: form-data; name=\"f%22%0D%0A\"; filename=\"a%22b.png\"\r\nContent-Type: text/x\r\n\r\n")
+    for b in [0u8, 1u8, 2u8] { want.push_byte(b) }
+    want.push_str("\r\n$cut\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.bin\"\r\nContent-Type: image/png\r\n\r\n")
+    want.push_byte(255)
+    want.push_str("\r\n$cut--\r\n")
+    assert r.calls[0].body.flat(bytes) == want.into_vec()
+}
+
+test "flow: a form that cannot be built is not sent" {
+    let many = std.text.join(["{\"name\":\"a\",\"value\":1}" for _ in 0..65], ",")
+    // Файла с таким именем в плане нет.
+    for parts in [r#"{"name":"a\u0000b","value":1}"#, r#"{"name":"f","file":"LOAD/a.txt"}"#, many] {
+        let r = form_run("multipart", parts)?
+        assert r.calls.len() == 0 && r.outcome.breaking_step == "s"
+    }
+}
+
+test "flow: load checks of a structured program" {
+    let stream = node("a", "a", "null", "\"stream\":\"sse\",\"streamConfig\":{\"transport\":\"h2-multiplex\"}", "")
+    let multiplex = plan_text(structured_text("{\"main\":${wf_text([stream], "")}}", main_leaves(), ""), "", "\"connections\":\"per-iteration\"")
+    assert load_error(Plan.decode(multiplex)?).contains("h2-multiplex")
+
+    let input = "\"inputs\":{\"x\":{\"kind\":\"setup\",\"from\":\"~steps.seed.outputs.missing\"}}"
+    let setup = "\"setup\":{\"id\":\"setup\",\"deploymentId\":\"target\",\"program\":{\"id\":\"setup\",\"name\":\"setup\",\"inputs\":{},\"steps\":[{\"stepId\":\"seed\",\"operationId\":\"a\",\"outputs\":{\"known\":\"~response.body#/known\"}}]}}"
+    let missing = plan_text(structured_text("{\"main\":${wf_text([node("a", "a", "null", "", "")], input)}}", main_leaves(), ""), setup, "")
+    assert load_error(Plan.decode(missing)?).contains("setup declares no output \"missing\" of step \"seed\"")
+
+    let commands = node("a", "a", "null", "\"stream\":\"sse\",\"streamConfig\":{\"commands\":[{\"send\":{\"path\":\"/cmd\"},\"reply\":{\"pointer\":\"/id\",\"equals\":1},\"timeoutMs\":5000}]}", "")
+    let e = load_test(graph_plan([move commands], "")?)?
+    let .Some(p) = e.scenario("main") else { assert false; return }
+    assert p.stream_reply_ops() == ["a"]
+}
+
+fn matching(re: str) -> str {
+    node("a", "a", "[]", "\"outputs\":{\"x\":{\"context\":\"~response.body\",\"selector\":\"~[?match(@.n, '$re')]\",\"type\":\"jsonpath\"}}", "")
+}
+
+test "flow: a JavaScript-only pattern fails the load" {
+    let why = load_error(graph_plan([matching("(?=a)a")], "")?)
+    assert why.contains("regular expression") && why.contains("step a")
+    assert load_error(graph_plan([matching("[a-z]+.")], "")?) == ""
+    let criterion = node("a", "a", "[]", "", "").replace("\"successCriteria\":[],\"controls\"", "\"successCriteria\":[{\"kind\":\"jsonpath\",\"context\":\"~response.body\",\"condition\":\"~[?search(@.n, '(a)\\\\\\\\1')]\"}],\"controls\"")
+    let back = load_error(graph_plan([move criterion], "")?)
+    assert back.contains("regular expression") && back.contains("step a")
+    let schema = "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"string\",\"pattern\":\"^(?!x)\"}}}"
+    let p = Plan.decode(plan_text(structured_text("{\"main\":${wf_text([node("a", "a", "[]", "", "")], schema)}}", main_leaves(), ""), "", ""))?
+    assert load_error(p).contains("input schema")
+}
+
+test "flow: errors never hold secrets" {
+    let bad = graph_plan([node("a", "a", "[]", "\"parameters\":[{\"in\":\"header\",\"name\":\"X\",\"value\":\"~steps.a.outputs.tokn\"}]", "")], "")?
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("CAPACITYLAB_SECRET_0", "tokn")
+    let why = try Engine.load(bad, EngineOptions { load_run_id: "r", secrets: move secrets })
+    assert why is .Err(x) && !x.detail.contains("tokn") && x.detail.contains("[redacted]")
+
+    let text = plan_text(structured_text("{\"main\":${wf_text([node("a", "a", "[]", "", "")], "\"inputs\":{\"p\":{\"kind\":\"secret\",\"name\":\"MISSING\"}}")}}", main_leaves(), ""), "", "")
+    let own: Map<str, str> = Map.new()
+    own.insert("CAPACITYLAB_SECRET_0", "input_unavailable")
+    let e = Engine.load(Plan.decode(text)?, EngineOptions { load_run_id: "r", secrets: move own })?
+    let .Some(p) = e.scenario("main") else { assert false; return }
+    let r = drive_flow(e, p, plain_start(), 0, false) { _c, _n => json_answer(200, "{}") }
+    assert r.outcome.interrupted && !r.outcome.error.is_empty() && !r.outcome.error.contains("input_unavailable")
+}
+
+fn pauses_of(p: Plan, run_id: str) -> TestRun fails { BadPlan } {
+    let e = Engine.load(p, EngineOptions { load_run_id: run_id.clone() })?
+    let program = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let start = plain_start()
+    start.iteration_key = "tick:1"
+    drive_flow(e, program, move start, 0, false) { _c, _n => json_answer(200, "{}") }
+}
+
+test "flow: client pauses repeat for the same seed on any number of parts" {
+    let step = simple_step("\"client\":{\"pause\":{\"beforeMinMs\":100,\"beforeMaxMs\":500,\"afterMinMs\":1000,\"afterMaxMs\":3000}}")
+    let one = pauses_of(simple_plan(step, "0:1/2")?, "run-a")?
+    let again = pauses_of(simple_plan(step, "0:1/2")?, "run-a")?
+    assert one.slept.len() == 2 && one.slept == again.slept && one.shifted == again.shifted
+    assert one.shifted == [one.slept[0]]
+    assert one.slept[0] >= 100_000_000 && one.slept[0] <= 500_000_000 && one.slept[1] >= 1_000_000_000 && one.slept[1] <= 3_000_000_000
+    assert pauses_of(simple_plan(step, "0:1/2")?, "run-b")?.slept != one.slept
+    assert pauses_of(simple_plan(step, "1/2:1")?, "run-a")?.slept == one.slept
+    let seeded = simple_plan(step, "")?
+    seeded.seed = "run-a"
+    assert pauses_of(seeded, "run-c")?.slept == one.slept
+}
+
+test "flow: a retry sends the same request with its own span" {
+    let retry = "\"outputs\":{\"v\":\"~response.body#/v\"},\"client\":{\"retry\":{\"maxAttempts\":3,\"on\":[\"503\"],\"backoff\":\"fixed\",\"delayMs\":0,\"maxDelayMs\":0,\"jitter\":\"none\",\"respectRetryAfter\":true}}"
+    let r = run_main(simple_plan(simple_step(retry), "")?) { _c, n => json_answer(if n == 0 { 503 } else { 200 }, "{\"v\":\"ok\"}") }
+    assert r.outcome.outcome == "completed" && r.calls.len() == 2 && r.records.len() == 2 && r.slept.len() == 0
+    assert r.records[0].failed && r.records[0].reason == "503" && !r.records[1].failed
+    assert r.calls[0].body.flat([]) == r.calls[1].body.flat([]) && r.calls[0].url == r.calls[1].url
+    assert header_of(r.calls[0], "traceparent") != header_of(r.calls[1], "traceparent") && !header_of(r.calls[0], "traceparent").is_empty()
+}
+
+test "flow: Retry-After is capped and belongs to one answer" {
+    let retry = "\"client\":{\"retry\":{\"maxAttempts\":3,\"on\":[\"429\",\"503\"],\"backoff\":\"exponential\",\"delayMs\":100,\"maxDelayMs\":2000,\"jitter\":\"none\",\"respectRetryAfter\":true}}"
+    let r = run_main(simple_plan(simple_step(retry), "")?) { _c, n =>
+        if n == 0 { HttpAnswer { status: 429, header: [("Retry-After", "10")] } } else { HttpAnswer { status: if n == 1 { 503 } else { 200 } } }
+    }
+    assert r.outcome.outcome == "completed" && r.slept == [2_000_000_000, 200_000_000]
+}
+
+test "flow: the pause after a step" {
+    let refused = load_test(simple_plan(simple_step("\"client\":{\"pause\":{\"afterMinMs\":50,\"afterMaxMs\":50}}"), "")?)?
+    let .Some(p) = refused.scenario("main") else { assert false; return }
+    // Остановка в паузе не переписывает отказ.
+    let r = drive_flow(refused, p, plain_start(), 0, true) { _c, _n => json_answer(409, "{}") }
+    assert r.outcome.outcome == "refused" && r.records.len() == 1 && r.records[0].refused && !r.records[0].failed
+    // Запрос не собрался, а пауза выдерживается.
+    let unsent = simple_step("\"client\":{\"pause\":{\"afterMinMs\":5000,\"afterMaxMs\":5000}},\"parameters\":[{\"in\":\"cookie\",\"name\":\"sid\",\"value\":\"bad value\"}]")
+    let u = run_main(simple_plan(unsent, "")?) { _c, _n => json_answer(200, "{}") }
+    assert u.outcome.outcome == "failed" && u.records.len() == 0 && u.slept == [5_000_000_000]
+}
+
+test "flow: a list and a graph judge one step alike" {
+    let output = "\"outputs\":{\"id\":\"~response.body#/id\"}"
+    let graph = graph_plan([node("first", "a", "[]", output, "")], "")?
+    let list = simple_plan(simple_step(output), "")?
+    let long = "{\"id\":\"${"x".repeat(5000)}\"}"
+    let cases: Vec<(u64, str, str, str)> = [(200, "{\"id\":\"a1\"}", "completed", "false false  false"), (500, "{}", "failed", "true false 500 false"),
+        (409, "{}", "refused", "false true  false"), (200, "{}", "failed", "true false check false"), (200, move long, "failed", "true false check true")]
+    for c in cases {
+        for p in [graph.clone(), list.clone()] {
+            let r = run_main(p) { _c, _n => json_answer(c.0, c.1) }
+            assert r.records.len() == 1
+            let got = r.records[0]
+            assert "${r.outcome.outcome} ${got.failed} ${got.refused} ${got.reason} ${got.output_limit is .Some(_)}" == "${c.2} ${c.3}"
+        }
+    }
+    let over = run_main(graph) { _c, _n => json_answer(200, "{\"id\":\"${"x".repeat(5000)}\"}") }
+    assert over.records[0].output_limit is .Some(l) && l.step == "first" && l.output == "id" && l.bytes == 5000 && l.limit == 4096
+}
+
+test "flow: an output reads the previous visit" {
+    let page = node("page", "a", "null", "\"outputs\":{\"cursor\":\"~response.body#/cursor\",\"prev\":{\"x\":\"~steps.page.outputs.cursor\"}}",
+        "\"maxVisits\":2,\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"again\",\"target\":{\"kind\":\"step\",\"stepId\":\"page\"},\"criteria\":[{\"kind\":\"simple\",\"left\":\"~response.body#/cursor\",\"op\":\"==\",\"right\":\"c1\"}]}]")
+    let use_it = node("use", "b", "null", "\"replacements\":[{\"target\":\"/v\",\"value\":\"~steps.page.outputs.prev\"}]", "")
+    let r = run_main(graph_plan([move page, move use_it], "")?) { _c, n => json_answer(200, "{\"cursor\":\"c${n + 1}\"}") }
+    assert r.outcome.outcome == "completed" && r.calls.len() == 3
+    assert std.text.from_utf8_lossy(r.calls[2].body.flat([])) == "{\"v\":{\"x\":\"c1\"}}"
+}
+
+test "flow: the body is asked for only when something reads it" {
+    let criterion = node("a", "g", "[]", "", "").replace("\"successCriteria\":[],\"controls\"", "\"successCriteria\":[{\"left\":\"~response.body#/v\",\"op\":\"==\",\"right\":\"A\"}],\"controls\"")
+    let cases: Vec<(str, bool)> = [(node("a", "g", "[]", "", ""), false), (node("a", "g", "[]", "\"outputs\":{\"h\":\"~response.header.content-type\"}", ""), false),
+        (node("a", "g", "[]", "\"outputs\":{\"v\":\"~response.body#/v\"}", ""), true), (node("a", "g", "[]", "\"outputs\":{\"v\":\"x-{~response.body#/v}\"}", ""), true),
+        (move criterion, true), (node("a", "checked", "[]", "", ""), true)]
+    for c in cases {
+        let r = run_main(graph_plan([c.0.clone()], "")?) { _c, _n => json_answer(200, "{\"v\":\"A\"}") }
+        assert r.outcome.outcome == "completed" && r.calls[0].read_body == c.1
+    }
+}
+
+test "flow: the load keeps requests on the target origin" {
+    let base = plan_text(structured_text("{\"main\":${wf_text([node("a", "g", "[]", "", "")], "")}}", main_leaves(), ""), "", "")
+    for target in ["https://t.example", "http://t.example:8080", "https://t.example/"] {
+        assert load_error(Plan.decode(base.replace("https://t.example", target).replace("\"/g\"", "\"//a?x=https://evil.example\""))?) == ""
+    }
+    for path in ["", "a", ".evil.example/a", "@evil.example/a", ":8080/a", "{host}/a"] {
+        assert load_error(Plan.decode(base.replace("\"/g\"", "\"$path\""))?).contains("must start with \"/\"")
+    }
+    for target in ["", "https:", "t.example", "ftp://t.example", "https://u:p@t.example", "https://t.example/api", "https://t.example?x=1", "https://t.example#x"] {
+        assert load_error(Plan.decode(base.replace("https://t.example", target))?).contains("must be an http(s) origin")
+    }
+}
+
+test "flow: retries spend the request budget and free the slot" {
+    for budget in [3u64, 2] {
+        let r = run_main(graph_plan([node("s", "a", "null", RETRIES, "")], "\"maxRequests\":$budget")?) { _c, n => json_answer(if n < 2 { 503 } else { 200 }, "{}") }
+        assert r.outcome.outcome == (if budget == 3 { "completed" } else { "failed" }) && r.records.len() == budget
+        assert r.outcome.error == (if budget == 3 { "" } else { "workflow_requests_exhausted" })
+    }
+    let two = graph_plan([node("slow", "a", "[]", RETRIES, ""), node("other", "b", "[]", "", "")], "\"maxConcurrency\":1")?
+    let r = run_main(two) { _c, n => json_answer(if n == 0 { 503 } else { 200 }, "{}") }
+    assert r.outcome.outcome == "completed" && r.peak == 1 && [c.operation.clone() for c in r.calls] == ["a", "b", "a"]
+}
+
+test "flow: a WebSocket step" {
+    let live = node("live", "ws", "null", "\"websocket\":{\"messages\":[{\"holdMs\":1000}]},\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":101}]", "")
+    for end in [END_DONE, END_TIMEOUT] {
+        let r = run_main(graph_plan([live.clone()], "")?) { _c, _n => HttpAnswer { status: 101, session: .Some(Box.new(SessionResult { end: end.clone(), websocket: .Some(WsResult { end: end.clone() }) })) } }
+        assert r.calls[0].kind is .Session { seat, .. } && seat == -1
+        assert r.outcome.outcome == (if end == END_DONE { "completed" } else { "failed" })
+        assert r.records[0].reason == (if end == END_DONE { "" } else { "timeout" })
+    }
+}
+
+fn setup_plan(input: str, setup_nodes: Vec<str>, leaves: Vec<str>) -> Plan fails { BadPlan } {
+    let load = structured_text("{\"main\":${wf_text([node("s", "a", "null", "", "")], "\"inputs\":$input")}}", main_leaves(), "")
+    let setup = structured_text("{\"main\":${wf_text(setup_nodes, "")}}", leaves, "")
+    Plan.decode(plan_text(load, "\"setup\":{\"id\":\"setup\",\"deploymentId\":\"target\",\"program\":$setup}", ""))?
+}
+
+fn setup_start(deadline: u64) -> IterationStart {
+    let s = plain_start()
+    s.role = "setup"
+    s.deadline = deadline
+    s
+}
+
+test "flow: a structured setup gives its outputs and keeps its deadline" {
+    let output = "\"outputs\":{\"id\":\"~response.body#/id\"}"
+    let p = setup_plan("{\"id\":{\"kind\":\"setup\",\"from\":\"~steps.create.outputs.id\"}}", [node("create", "a", "[]", output, ""), node("more", "a", "[\"create\"]", "", "")], main_leaves())?
+    let e = load_test(p)?
+    let .Some(setup) = e.setup() else { assert false; return }
+    let r = drive_flow(e, setup, setup_start(TEST_NOW + 20_000_000_000), 9_000_000_000, false) { _c, _n => json_answer(200, "{\"id\":\"p1\"}") }
+    assert r.outcome.outcome == "completed" && r.outcome.outputs.get("create") is .Some(v) && v.json() == "{\"id\":\"p1\"}"
+    assert [c.timeout for c in r.calls] == [15_000_000_000, 10_500_000_000]
+    let late = drive_flow(e, setup, setup_start(TEST_NOW + 20_000_000_000), 20_000_000_000, false) { _c, _n => json_answer(200, "{\"id\":\"p1\"}") }
+    assert late.outcome.outcome == "failed"
+}
+
+test "flow: setup output limits and a missing output" {
+    let output = "\"outputs\":{\"id\":\"~response.body#/id\"}"
+    let nodes: Vec<str> = [node("s$i", "a", "null", output, "") for i in 0..22]
+    let leaves: Vec<str> = [leaf_id("main", "s$i") for i in 0..22]
+    let body = "{\"id\":\"${"x".repeat(3000)}\"}"
+    for all in [true, false] {
+        let reads: Vec<str> = []
+        for i in 0..22 { if all || i != 3 { reads.push("\"s$i\":{\"kind\":\"setup\",\"from\":\"~steps.s$i.outputs.id\"}") } }
+        let e = load_test(setup_plan("{${std.text.join(reads, ",")}}", nodes, leaves)?)?
+        let .Some(setup) = e.setup() else { assert false; return }
+        let r = drive_flow(e, setup, setup_start(0), 0, false) { _c, _n => json_answer(200, body) }
+        if all { assert r.outcome.interrupted && r.outcome.error.contains("s21") } else { assert r.outcome.outcome == "completed" }
+    }
+    for stop in [false, true] {
+        let end = if stop { "\"onSuccess\":[{\"kind\":\"end\",\"name\":\"stop\",\"criteria\":[]}]" } else { "" }
+        let p = setup_plan("{\"id\":{\"kind\":\"setup\",\"from\":\"~steps.more.outputs.id\"}}", [node("first", "a", "null", "", end), node("more", "a", "null", output, "")], main_leaves())?
+        let e = load_test(p)?
+        let .Some(setup) = e.setup() else { assert false; return }
+        let r = drive_flow(e, setup, setup_start(0), 0, false) { _c, _n => json_answer(200, "{\"id\":1}") }
+        assert r.outcome.outcome == "completed" && e.missing_setup_output(r.outcome) == (if stop { "$$steps.more.outputs.id" } else { "" })
+    }
+}
+
+test "flow: every visit and every parallel branch picks its own pause" {
+    let again = node("s", "a", "null", "\"client\":{\"pause\":{\"beforeMinMs\":1,\"beforeMaxMs\":60000}}",
+        "\"maxVisits\":3,\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"again\",\"target\":{\"kind\":\"step\",\"stepId\":\"s\"},\"criteria\":[]}]")
+    let r = run_main(graph_plan([move again], "")?) { _c, _n => json_answer(200, "{}") }
+    assert r.slept.len() == 3 && r.slept[0] != r.slept[1] && r.shifted == [r.slept[0]] && r.outcome.failure_scope == "business"
+
+    let lib = wf_text([node("s", "a", "null", "\"client\":{\"pause\":{\"beforeMinMs\":1000,\"beforeMaxMs\":200000}}", "")], "")
+    let main_wf = wf_text([call_node("one", "lib", "[]"), call_node("two", "lib", "[]"), node("other", "b", "[]", "", "")], "")
+    let p = Plan.decode(plan_text(structured_text("{\"main\":$main_wf,\"lib\":$lib}", [leaf_id("main", "other"), leaf_id("lib", "s")], ""), "", ""))?
+    let both = run_main(p) { _c, _n => json_answer(200, "{}") }
+    assert both.slept.len() == 2 && both.slept[0] != both.slept[1] && both.shifted.len() == 0 && both.outcome.outcome == "completed"
+}
+
+fn stream_answer(end: str, captured: str, final: str) -> HttpAnswer {
+    let st = StreamResult { end: end.clone(), events: 1, final: parse_val(final) ?? Val.Undefined }
+    let got = parse_val(captured) ?? Val.Null
+    if got is .Obj { value } { for i in 0..value.len() { st.captured.insert(value.keys[i].clone(), value.vals[i].clone()) } }
+    HttpAnswer { status: 200, session: .Some(Box.new(SessionResult { end: end.clone(), stream: .Some(move st) })) }
+}
+
+test "flow: a stream capture reaches the next step" {
+    let turn = "{\"stepId\":\"s\",\"operationId\":\"a\",\"stream\":\"sse\",\"streamConfig\":{\"capture\":[{\"when\":{\"event\":\"meta\"},\"on\":\"first\",\"set\":{\"cid\":\"/conversation_id\"}}]},\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}],\"outputs\":{\"cid\":\"~session.cid\"}},{\"stepId\":\"t\",\"operationId\":\"b\",\"replacements\":[{\"target\":\"/v\",\"value\":\"~steps.s.outputs.cid\"}]}"
+    let ok = run_main(simple_plan(turn, "")?) { c, _n => if c.kind is .Session { .. } { stream_answer(END_DONE, "{\"cid\":\"conv-99\"}", "{}") } else { json_answer(200, "{}") } }
+    assert ok.outcome.outcome == "completed" && std.text.from_utf8_lossy(ok.calls[1].body.flat([])) == "{\"v\":\"conv-99\"}"
+    let none = run_main(simple_plan(turn, "")?) { _c, _n => stream_answer(END_DONE, "{}", "{}") }
+    assert none.outcome.outcome == "failed" && none.outcome.breaking_step == "s" && none.calls.len() == 1
+    let broken = run_main(simple_plan(turn, "")?) { _c, _n => stream_answer(END_BROKEN, "{\"cid\":1}", "{}") }
+    assert broken.records[0].reason == "stream_error"
+}
+
+test "flow: a streaming tool loop" {
+    let chat = node("chat", "b", "null", "\"stream\":\"sse\",\"outputs\":{\"tools\":\"~stream.tool_calls\",\"text\":\"~stream.text\"}",
+        "\"maxVisits\":4,\"schedule\":{\"kind\":\"sequence\"},\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"more\",\"target\":{\"kind\":\"step\",\"stepId\":\"call_tool\"},\"criteria\":[{\"kind\":\"simple\",\"left\":\"~steps.chat.outputs.tools#/0/name\",\"op\":\"exists\"}]},{\"kind\":\"end\",\"name\":\"finish\",\"criteria\":[{\"kind\":\"simple\",\"left\":\"~steps.chat.outputs.tools#/0/name\",\"op\":\"not_exists\"}]}]")
+    let tool = node("call_tool", "tool", "null", "\"replacements\":[{\"target\":\"/name\",\"value\":\"~steps.chat.outputs.tools#/0/name\"},{\"target\":\"/arguments\",\"value\":\"~steps.chat.outputs.tools#/0/arguments\"}]",
+        "\"maxVisits\":4,\"schedule\":{\"kind\":\"sequence\"},\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"again\",\"target\":{\"kind\":\"step\",\"stepId\":\"chat\"},\"criteria\":[{\"kind\":\"simple\",\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}]}]")
+    let r = run_main(graph_plan([move chat, move tool], "")?) { _c, n => match n {
+        0 => stream_answer(END_DONE, "{}", "{\"text\":\"\",\"tool_calls\":[{\"name\":\"lookup\",\"arguments\":{\"city\":\"Moscow\"}}]}")
+        1 => json_answer(200, "{\"ok\":true}")
+        _ => stream_answer(END_DONE, "{}", "{\"text\":\"done\",\"tool_calls\":[]}")
+    } }
+    assert r.outcome.outcome == "completed" && r.calls.len() == 3
+    assert std.text.from_utf8_lossy(r.calls[1].body.flat([])) == "{\"name\":\"lookup\",\"arguments\":{\"city\":\"Moscow\"}}"
+}
+
+test "flow: retry, wait and stop" {
+    let wait = "{\"kind\":\"wait\",\"stepId\":\"w\",\"seconds\":1.5,\"outputs\":{},\"successCriteria\":[],\"controls\":${node_controls("null", "")}}"
+    let paid = node("s", "a", "null", "", "\"onFailure\":[{\"kind\":\"retry\",\"name\":\"r\",\"target\":{\"kind\":\"self\"},\"retryAfterSeconds\":2,\"retryLimit\":1,\"criteria\":[]}]")
+    let r = run_main(graph_plan([move wait, move paid], "")?) { _c, n => json_answer(if n == 0 { 500 } else { 200 }, "{}") }
+    assert r.outcome.outcome == "completed" && r.slept == [1_500_000_000, 2_000_000_000] && r.calls.len() == 2
+
+    // Остановка посреди параллельных веток: пауза обрывается, начатый запрос досчитывается.
+    let e = load_test(graph_plan([node("a", "a", "[]", "", ""), node("s", "b", "[]", "", "\"beforeSeconds\":5")], "")?)?
+    let .Some(p) = e.scenario("main") else { assert false; return }
+    let out: Vec<FlowAction> = []
+    let f = Flow.start(e, p, plain_start(), 0, mut out)
+    assert out.len() == 2 && out[0] is .Send { id, .. } && id == 1 && out[1] is .Sleep { .. }
+    out = []
+    f.resume(e, p, .Cancel, 1, mut out)
+    assert !f.is_done() && out.len() == 0
+    f.resume(e, p, .Answer { id: 1, answer: Box.new(json_answer(200, "{}")) }, 2, mut out)
+    assert f.is_done() && out.len() == 2 && out[0] is .Record { .. } && out[1] is .Done { outcome } && outcome.interrupted
+}
+
+fn spin_plan(limits: str) -> Plan fails { BadPlan } {
+    let again = "\"onSuccess\":[{\"kind\":\"goto\",\"name\":\"g\",\"criteria\":[],\"target\":{\"kind\":\"step\",\"stepId\":\"w\"}}]"
+    let wait = "{\"kind\":\"wait\",\"stepId\":\"w\",\"seconds\":0,\"outputs\":{},\"successCriteria\":[],\"controls\":${node_controls("[]", again).replace("\"maxVisits\":10", "\"maxVisits\":100000")}}"
+    graph_plan([move wait], limits)?
+}
+
+test "flow: a loop without requests yields every 64 transitions" {
+    let cases: Vec<(u64, u64)> = [(200, 3), (60, 0)]
+    for (limit, yields) in cases {
+        let r = run_main(spin_plan("\"maxTransitions\":$limit")?) { _c, _n => HttpAnswer {} }
+        assert r.outcome.interrupted == false && r.outcome.outcome == "failed" && r.slept == Vec.filled<u64>(yields, 0)
+    }
+    // Срок итерации действует и в цикле: каждое пробуждение приносит новое время.
+    let e = load_test(spin_plan("\"maxTransitions\":10000,\"maxDurationSeconds\":1")?)?
+    let .Some(p) = e.scenario("main") else { assert false; return }
+    let out: Vec<FlowAction> = []
+    let f = Flow.start(e, p, plain_start(), 0, mut out)
+    let wakes: u64 = 0
+    while !f.is_done() && out.len() == 1 && out[0] is .Sleep { id, .. } {
+        wakes += 1
+        out = []
+        f.resume(e, p, .Woke { id }, wakes * SECOND_NS / 2, mut out)
+    }
+    assert f.is_done() && wakes == 2 && f.budget.fatal == "workflow_duration_exhausted"
+}
+
+test "flow: foreach, and moves chosen by a recovered node" {
+    // Вызов заканчивается `end`, а его выход ещё читает последний ответ.
+    let inner = wf_text([node("s", "b", "[]", "\"replacements\":[{\"target\":\"/v\",\"value\":\"~inputs.x\"}]", "\"onSuccess\":[{\"kind\":\"end\",\"name\":\"e\",\"criteria\":[]}]")],
+        "\"inputs\":{\"x\":{\"kind\":\"iteration\"}},\"outputs\":{\"id\":\"~response.body#/id\"}")
+    let each = call_node("one", "lib", "[]").replace("\"arguments\":{}", "\"arguments\":{\"x\":\"~inputs.item\"}").replace("\"outputs\":{}", "\"outputs\":{\"id\":\"~outputs.id\"}")
+        .replace("{\"kind\":\"once\"}", "{\"kind\":\"foreach\",\"from\":[5,6],\"input\":\"item\",\"maxItems\":2}")
+    let use_it = node("other", "b", "[\"one\"]", "\"replacements\":[{\"target\":\"/v\",\"value\":\"~steps.one.outputs.items\"}]", "")
+    let main_wf = wf_text([move each, move use_it], "\"inputs\":{\"item\":{\"kind\":\"iteration\"}}")
+    let p = Plan.decode(plan_text(structured_text("{\"main\":$main_wf,\"lib\":$inner}", [leaf_id("main", "other"), leaf_id("lib", "s")], ""), "", ""))?
+    let r = run_main(p) { _c, n => json_answer(200, "{\"id\":$n}") }
+    assert r.outcome.outcome == "completed"
+    assert [std.text.from_utf8_lossy(c.body.flat([])) for c in r.calls] == ["{\"v\":5}", "{\"v\":6}", "{\"v\":[{\"id\":0},{\"id\":1}]}"]
+
+    // `slow` повторяется через `a`, и переход на workflow выбирает уже `a`.
+    let first = node("a", "a", "[]", "", "\"onFailure\":[{\"kind\":\"goto\",\"name\":\"g\",\"criteria\":[],\"target\":{\"kind\":\"workflow\",\"workflowId\":\"lib\",\"arguments\":{}}}]")
+    let again = node("slow", "g", "[\"a\"]", "", "\"onFailure\":[{\"kind\":\"retry\",\"name\":\"r\",\"retryLimit\":1,\"retryAfterSeconds\":0,\"criteria\":[],\"target\":{\"kind\":\"step\",\"stepId\":\"a\"}}]")
+    let both = wf_text([move first, move again], "")
+    let q = Plan.decode(plan_text(structured_text("{\"main\":$both,\"lib\":$inner}", [leaf_id("main", "a"), leaf_id("main", "slow"), leaf_id("lib", "s")], ""), "", ""))?
+    let moved = run_main(q) { _c, n => json_answer(if n == 1 || n == 2 { 500 } else { 200 }, "{\"id\":1}") }
+    assert moved.outcome.outcome == "completed" && [c.operation.clone() for c in moved.calls] == ["a", "g", "a", "b"]
+}
+
+test "flow: rooms share outputs between seats" {
+    let steps = "{\"stepId\":\"s\",\"operationId\":\"a\",\"seats\":[0],\"successCriteria\":[],\"outputs\":{\"v\":\"~response.body#/v\"}},{\"stepId\":\"t\",\"operationId\":\"b\",\"seats\":[1],\"successCriteria\":[],\"replacements\":[{\"target\":\"/v\",\"value\":\"~room.steps.s.outputs.v\"}]}"
+    let p = Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[$steps]}", "", "\"room\":{\"size\":2}"))?
+    let e = load_test(p)?
+    let .Some(program) = e.scenario("main") else { assert false; return }
+    for seat in [0u64, 1] {
+        let it = plain_start()
+        it.room_id = "r1"
+        it.seat = seat
+        let r = drive_flow(e, program, move it, 0, false) { _c, _n => json_answer(200, "{\"v\":7}") }
+        assert r.outcome.outcome == "completed" && r.calls.len() == 1
+        assert std.text.from_utf8_lossy(r.calls[0].body.flat([])) == (if seat == 0 { "{\"q\":1}" } else { "{\"v\":\"s.v\"}" })
+    }
+}
+
+test "flow: encodings of a query string" {
+    let cases: Vec<(str, str)> = [("a=1&b=2", "a=1&b=2"), ("q=two words", "q=two%20words"), ("p=%2f&u=%2F", "p=%2f&u=%2F"), ("b=%4", "b=%254"), ("c=%", "c=%25"),
+        ("c=%zz", "c=%25zz"), ("e=😀", "e=%F0%9F%98%80"), ("t=x\ty", "t=x%09y"), ("r=[1]{2}|\\^`\"<>", "r=%5B1%5D%7B2%7D%7C%5C%5E%60%22%3C%3E"),
+        ("s=/x?y:@!$$'()*+,;=-._~", "s=/x?y:@!$$'()*+,;=-._~"), ("ü€", "%C3%BC%E2%82%AC"), ("", "")]
+    for c in cases { assert encode_query_string(c.0) == c.1 }
+    let lone = parse_val("\"s=\\ud800&p=\\udc00z&w=\\udbff!\"")?.js_string()
+    assert encode_query_string(lone) == "s=%EF%BF%BD&p=%EF%BF%BDz&w=%EF%BF%BD!"
+    assert encode_uri_component(lone) == "s%3D%EF%BF%BD%26p%3D%EF%BF%BDz%26w%3D%EF%BF%BD!"
+}
+
+test "plan: an empty or null client is refused" {
+    for client in ["{}", "{\"pause\":null}", "{\"retry\":null}"] {
+        let got = try simple_plan(simple_step("\"client\":$client"), "")
+        assert got is .Err(_)
+    }
+}
+
+/// Шаг с голосом LiveKit на хосте voice.example, чьи токен и адрес берутся из ответа.
+priv fn livekit_run(body: str) -> TestRun fails { BadPlan } {
+    let voice = "\"voice\":{\"transport\":\"livekit\",\"host\":\"voice.example\",\"livekit\":{\"token\":\"~response.body#/token\",\"url\":\"~response.body#/url\"},\"turns\":[{\"kind\":\"say\",\"clip\":\"tone\"},{\"kind\":\"listen\"}]}"
+    let origin = "\"parameters\":[{\"in\":\"header\",\"name\":\"Origin\",\"value\":\"https://load.example\"},{\"in\":\"cookie\",\"name\":\"sid\",\"value\":\"c1\"}]"
+    run_main(simple_plan(simple_step("$voice,$origin"), "")?) { _call, _n => json_answer(200, body) }
+}
+
+test "voice: the call takes its token and address from the answer of the step" {
+    let r = livekit_run("{\"token\":\"tok\",\"url\":\"wss://voice.example\"}")?
+    assert r.outcome.outcome == "completed" && r.voices.len() == 1 && r.records.len() == 1
+    let v = r.voices[0]
+    assert v.token == "tok" && v.url == "wss://voice.example" && v.cookies.len() == 1
+    let origin = false
+    for h in v.headers { if h.0.lower() == "origin" && h.1 == "https://load.example" { origin = true } }
+    assert origin
+}
+
+test "voice: a call without own sockets is not the target's failure" {
+    let own = livekit_run("{\"token\":\"no-files\",\"url\":\"wss://voice.example\"}")?
+    assert own.outcome.outcome == "failed" && own.records[0].answer.own_fault() == .Some(.GeneratorFiles)
+    let target = livekit_run("{\"token\":\"breaks\",\"url\":\"wss://voice.example\"}")?
+    assert target.records[0].answer.own_fault() is .None
+}
+
+test "voice: a foreign host, a missing token and a broken call fail the step" {
+    let cases: Vec<(str, str, u64)> = [("{\"token\":\"t\",\"url\":\"wss://other.example\"}", "connect", 0), ("{\"token\":\"t\",\"url\":\"ws://voice.example\"}", "connect", 0),
+        ("{\"url\":\"wss://voice.example\"}", "token", 0), ("{\"token\":\"breaks\",\"url\":\"wss://voice.example\"}", "no_audio", 1)]
+    for (body, why, calls) in cases {
+        let r = livekit_run(body)?
+        assert r.outcome.outcome == "failed" && r.outcome.breaking_step == "s" && r.voices.len() == calls
+        assert r.records.len() == 1 && r.records[0].failed && r.records[0].reason == why
+    }
+}
+
+test "voice: a signaling template is filled from the answer" {
+    let voice = "\"voice\":{\"transport\":\"smallwebrtc\",\"host\":\"voice.example\",\"smallwebrtc\":{\"signaling\":\"wss://voice.example/s/{~response.body#/id}\",\"ice\":{\"get\":\"/turn/{~response.body#/id}\"}},\"turns\":[{\"kind\":\"hold\",\"ms\":10}]}"
+    let r = run_main(simple_plan(simple_step(voice), "")?) { _call, _n => json_answer(200, "{\"id\":\"e1\"}") }
+    assert r.outcome.outcome == "completed" && r.voices.len() == 1
+    assert r.voices[0].signaling == "wss://voice.example/s/e1" && r.voices[0].ice_get == "/turn/e1"
+}
+
+test "plan: a voice step without turns is refused" {
+    let got = load_error(simple_plan(simple_step("\"voice\":{\"transport\":\"livekit\",\"host\":\"a\"}"), "") catch { BadPlan { detail } => { assert detail.contains("voice"); return } })
+    assert got.contains("voice")
+}
+
+test "a step of another protocol: its reason fails the step, an empty one passes it" {
+    let step = "{\"stepId\":\"s\",\"operationId\":\"a\"}"
+    let lost = run_main(simple_plan(step, "")?) { _c, _n => HttpAnswer { status: 200, wire: .Some(WireResult { reason: "timeout", answered: true }) } }
+    assert lost.records[0].failed
+    let good = run_main(simple_plan(step, "")?) { _c, _n => HttpAnswer { wire: .Some(WireResult { answered: true }) } }
+    assert !good.records[0].failed
+}

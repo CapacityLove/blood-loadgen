@@ -1,0 +1,381 @@
+/// Переходы координатора: (состояние, событие, время) → команды частям в очередях и действия драйвера. Сроки выводит
+/// [[Coordinator.due]], других будильников у прогона нет.
+namespace loadgen
+
+const HEARTBEAT_TIMEOUT_MS: i64 = 10_000
+const DRAIN_DEADLINE_MS: i64 = 8_000
+const DRAIN_STOP_MS: i64 = 5_000
+const TEARDOWN_STOP_MS: i64 = 3_000
+/// Доработка после stop без срока; [[DRAIN_STOP_MS]] и [[STOP_RESULT_MS]] рассчитаны на неё.
+const STOP_GRACE_MS: i64 = 2_000
+/// Запас до t0: разрешение на старт и опрос частей (раз в 200 мс), у которого потерян один ответ.
+const START_LEAD_MS: i64 = 3_000
+const START_ANSWER_MS: i64 = 10_000
+const START_GRACE_MS: i64 = 180_000
+const STOP_RESULT_MS: i64 = 25_000
+const CLOSE_RETRY_MS: i64 = 5_000
+const CLOSE_RETRY_MAX_MS: i64 = 60_000
+/// Предел setup 60 с и запас: дольше ведущая не молчит, если жива.
+pub const SETUP_LIMIT_MS: i64 = 75_000
+
+pub fn Coordinator.step(mut c: Coordinator, event: CoordinatorEvent, now: i64) -> Vec<CoordinatorEffect> {
+    let effects = c.apply(event, now)
+    // Намерение закрыть записано вместе с состоянием: упавшее закрытие повторит будильник.
+    if c.closing is .None {
+        for e in effects { if e is .Close { how } { c.closing = .Some(ClosingRetry { how: how.clone(), at: now + CLOSE_RETRY_MS }); break } }
+    }
+    effects
+}
+
+priv fn Coordinator.apply(mut c: Coordinator, event: CoordinatorEvent, now: i64) -> Vec<CoordinatorEffect> {
+    match event {
+        .Part { part, message } => {
+            if part >= c.parts.len() { return [] }
+            c.parts[part].last_seen = now
+            // Прогон решил без неё, и её нагрузка больше не нужна. Сводку от неё ещё примут.
+            if c.parts[part].status == .Lost { c.parts[part].commands = [cmd_refused("part_lost")]; return [] }
+            c.hear(part, message, now)
+        }
+        .Submitted { part } => {
+            if part >= c.parts.len() { return [] }
+            let out: Vec<CoordinatorEffect> = if c.parts[part].status == .Lost { [] } else { [.EndPart { part, lost: false }] }
+            c.parts[part].status = .Submitted
+            let more: Vec<CoordinatorEffect> = if c.any_working() { c.maybe_end(now) } else { [.Close { how: .Finalize }] }
+            for e in move more { out.push(e) }
+            out
+        }
+        .Started { t0, load_ms } => {
+            if c.status != .Starting || c.starting_at != .Some(t0) || c.closing is .Some(_) { return [] }
+            c.status = .Running
+            c.t0 = .Some(t0)
+            c.plan_end = .Some(t0 + load_ms + DRAIN_DEADLINE_MS)
+            for i in 0..c.parts.len() {
+                c.parts[i].status = .Running
+                c.parts[i].last_seen = now
+                c.queue(i, c.cmd_start(i, t0))
+            }
+            []
+        }
+        // Отказ (остановка до старта) — прогон закрывается сразу; молчание — по сроку.
+        .NotStarted { t0, refused } => if refused && c.closing is .None && c.status == .Starting && c.starting_at == .Some(t0) { c.close_unstarted() } else { [] }
+        .Control { command } => { c.steer(command, now); [] }
+        .Stop { grace_ms } => {
+            if c.closing is .Some(_) {
+                if c.stopped_at is .None { c.stopped_at = .Some(now) }
+                return []
+            }
+            if c.status == .Starting {
+                if c.stopped_at is .None { c.stopped_at = .Some(now) }
+                return c.close_unstarted()
+            }
+            // Повтор срок только сокращает.
+            if c.status == .Draining && c.drain_reason == "stop" { c.hurry(grace_ms, now); return [] }
+            if c.stopped_at is .None { c.stopped_at = .Some(now); c.stop_grace = grace_ms }
+            if c.status == .Draining { c.hasten(now) }
+            c.drain("stop", now)
+            []
+        }
+        .Alarm => c.on_alarm(now)
+    }
+}
+
+priv fn Coordinator.hear(mut c: Coordinator, part: u64, message: MemberMessage, now: i64) -> Vec<CoordinatorEffect> {
+    match message {
+        .Heard => []
+        .Sync { client_send_ms } => {
+            c.parts[part].sync_count += 1
+            if c.parts[part].status == .Starting { c.parts[part].status = .Connected }
+            c.parts[part].commands.retain { x => x.kind != "sync_ack" }
+            let _ = try c.parts[part].commands.insert(0, cmd_sync_ack(client_send_ms, now))
+            c.maybe_start(now)
+        }
+        .Poll { again } => {
+            if again {
+                let missed = c.outstanding(part, now)
+                let known = missed.map { x => x.kind.clone() }
+                for x in move std.mem.replace<Vec<MemberCommand>>(mut c.parts[part].commands, []) { if !known.contains(x.kind) { missed.push(x) } }
+                c.parts[part].commands = missed
+            }
+            c.seal(now)
+            []
+        }
+        .Frame { frame } => { c.on_frame(part, frame, now); [] }
+        .SetupDone { ok, outputs, summary } => {
+            if c.status != .Starting { return [] }
+            if !ok { return c.failed_setup(.Some(part), summary, "setup_failed") }
+            c.setup_done = true
+            c.setup_outputs = outputs.clone()
+            c.maybe_start(now)
+        }
+        .TeardownDone => {
+            if c.status == .Submitting { c.resubmit(part, now); return [] }
+            if c.status != .Draining { return [] }
+            c.teardown_over(now)
+            []
+        }
+        .Drained { self_stop } => {
+            if c.parts[part].status == .Submitted { return [] }
+            if c.status == .Submitting { c.resubmit(part, now); return [] }
+            c.parts[part].status = .Drained
+            // Судить больше некому, а подтвердить замеры ей нечем.
+            if c.leader == .Some(part) { c.evidence = [] }
+            c.parts[part].commands.retain { x => x.kind != "drain" }
+            // Остальные дорабатывают итерации до своего срока, и только потом их останавливают.
+            if c.status == .Running && c.pending is .None { c.pending = .Some((std.num.max(now + DRAIN_DEADLINE_MS, c.plan_end ?? 0), "end_of_plan")) }
+            // Часть остановила себя сама: без неё нагрузка уже не та, что заявлена.
+            if self_stop { c.drain("self_stop", now) }
+            let out = c.maybe_end(now)
+            // Остальные ещё работают, а teardown — дело ведущей: этой части ждать нечего.
+            if c.status == .Running && part != (c.leader ?? 0) { c.queue(part, cmd_submit(STOP_RESULT_MS)) }
+            out
+        }
+    }
+}
+
+/// Setup не удался или не кончился: нагрузки не было. `from` — кто сказал: ей команды не нужны.
+priv fn Coordinator.failed_setup(mut c: Coordinator, from: Option<u64>, summary: Val, reason: str) -> Vec<CoordinatorEffect> {
+    for i in 0..c.parts.len() { if from != .Some(i) { c.queue(i, cmd_refused("setup_failed")) } }
+    [.Close { how: .FailedSetup { summary: summary.clone(), reason: reason.clone() } }]
+}
+
+/// Повтор после обрыва: `submit_result` ушёл, но до части мог не дойти.
+priv fn Coordinator.resubmit(mut c: Coordinator, part: u64, now: i64) {
+    if !c.parts[part].commands.any({ x => x.kind == "submit_result" }) { c.queue(part, cmd_submit(ms_left(c.submit_by, now))) }
+}
+
+priv fn ms_left(until: Option<i64>, now: i64) -> i64 { std.num.max(0i64, (until ?? now) - now) }
+
+priv fn Coordinator.on_frame(mut c: Coordinator, part: u64, f: FrameIn, now: i64) {
+    // Повтор: ответ на кадр потерялся, а секунда уже посчитана.
+    if f.seq <= c.parts[part].ack_seq { return }
+    c.parts[part].ack_seq = f.seq
+    c.parts[part].watermark = std.num.max(c.parts[part].watermark, f.watermark)
+    if c.parts[part].status == .Connected || c.parts[part].status == .Starting { c.parts[part].status = .Running }
+    for (k, evidence) in f.seconds {
+        if k <= c.sealed { c.late_frames += 1; continue }
+        c.add_to_second(part, k, evidence)
+    }
+    if c.leader == .Some(part) {
+        if f.judged is .Some(j) { c.evidence.retain { s => s.k > j } }
+        if f.order is .Some(o) && c.status == .Running { c.give_order(o, now) }
+    }
+    c.seal(now)
+}
+
+/// Все на связи: сначала setup у ведущей, затем старт просят у драйвера.
+priv fn Coordinator.maybe_start(mut c: Coordinator, now: i64) -> Vec<CoordinatorEffect> {
+    if c.status != .Starting || c.closing is .Some(_) || c.parts.len() == 0 || !c.parts.all({ p => p.synced() }) { return [] }
+    if !c.setup_done {
+        if c.setup_at is .Some(_) { return [] }
+        // Ведущая — наибольший вес, при равенстве — меньший номер.
+        let leader: u64 = 0
+        for i in 1..c.parts.len() { if c.parts[i].weight > c.parts[leader].weight { leader = i } }
+        c.leader = .Some(leader)
+        c.setup_at = .Some(now)
+        c.queue(leader, cmd_plain("run_setup"))
+        return []
+    }
+    if c.starting_at is .Some(_) { return [] }
+    let t0 = now + START_LEAD_MS
+    c.starting_at = .Some(t0)
+    [.AskStart { t0 }]
+}
+
+priv fn Coordinator.close_unstarted(mut c: Coordinator) -> Vec<CoordinatorEffect> {
+    let missing: Vec<str> = []
+    for i in 0..c.parts.len() {
+        c.queue(i, cmd_refused("barrier_timeout"))
+        if !c.parts[i].synced() { missing.push(c.parts[i].label.clone()) }
+    }
+    [.Close { how: .Unstarted { missing } }]
+}
+
+priv fn Coordinator.drain(mut c: Coordinator, reason: str, now: i64) {
+    if c.status != .Running { return }
+    c.status = .Draining
+    c.drain_reason = reason.clone()
+    c.pending = .None
+    let limit = if reason == "stop" { DRAIN_STOP_MS + c.stop_extra() } else { DRAIN_DEADLINE_MS }
+    c.drain_by = .Some(now + limit)
+    let grace: Option<i64> = if reason == "stop" { c.stop_grace } else { .None }
+    for p in mut c.parts { if p.working() && p.status != .Drained { p.commands.push(cmd_drain(reason, limit, grace)) } }
+}
+
+/// Нагрузка кончилась сама, а прогон просят остановить: сводок ждут от просьбы, и долгий teardown их бы потерял.
+priv fn Coordinator.hasten(mut c: Coordinator, now: i64) {
+    c.drain_by = .Some(std.num.min(c.drain_by ?? now, now + DRAIN_STOP_MS + c.stop_extra()))
+    let .Some(by) = c.teardown_by else { return }
+    if by <= now + TEARDOWN_STOP_MS { return }
+    c.teardown_by = .Some(now + TEARDOWN_STOP_MS)
+    c.queue(c.leader ?? 0, c.cmd_teardown(TEARDOWN_STOP_MS))
+}
+
+/// Повтор команды stop: срок доработки может стать только короче.
+priv fn Coordinator.hurry(mut c: Coordinator, grace_ms: Option<i64>, now: i64) {
+    let grace = grace_ms ?? STOP_GRACE_MS
+    if c.teardown_by is .Some(_) || now + grace >= (c.stopped_at ?? now) + (c.stop_grace ?? STOP_GRACE_MS) { return }
+    c.stopped_at = .Some(now)
+    c.stop_grace = .Some(grace)
+    c.drain_by = .Some(std.num.min(c.drain_by ?? now, now + DRAIN_STOP_MS + c.stop_extra()))
+    let more = cmd_drain("stop", ms_left(c.drain_by, now), .Some(grace))
+    for p in mut c.parts {
+        if !p.working() || p.status == .Drained { continue }
+        p.commands.retain { x => x.kind != "drain" }
+        p.commands.push(more.clone())
+    }
+}
+
+/// На столько срок доработки длиннее обычного: столько же добавляют и сроки, что рассчитаны на обычный.
+priv fn Coordinator.stop_extra(c: Coordinator) -> i64 { std.num.max(0i64, (c.stop_grace ?? 0) - STOP_GRACE_MS) }
+/// Сколько осталось дорабатывать тому, кто команду пропустил.
+priv fn Coordinator.grace_left(c: Coordinator, now: i64) -> Option<i64> { c.stop_grace.map { move g => ms_left(.Some((c.stopped_at ?? now) + g), now) } }
+
+/// Все живые части закончили сами: останавливать некого, дальше — teardown и сводки.
+priv fn Coordinator.maybe_end(mut c: Coordinator, now: i64) -> Vec<CoordinatorEffect> {
+    if c.status == .Running {
+        if !c.any_working() || !c.everyone_working({ p => p.status == .Drained }) { return [] }
+        c.status = .Draining
+        c.drain_reason = "end_of_plan"
+        c.pending = .None
+    }
+    c.maybe_submit(now)
+    []
+}
+
+/// Нагрузки больше нет ни у кого: teardown у живой ведущей, затем сводки.
+priv fn Coordinator.maybe_submit(mut c: Coordinator, now: i64) {
+    if c.status != .Draining || !c.everyone_working({ p => p.status == .Drained }) { return }
+    let leader = c.leader ?? 0
+    if !c.teardown_done && leader < c.parts.len() && c.parts[leader].working() {
+        // Teardown уже у ведущей: дальше — `teardown_done` или его срок.
+        if c.teardown_by is .Some(_) { return }
+        let budget: i64 = if c.stopped_at is .Some(_) { TEARDOWN_STOP_MS } else { 60_000 }
+        c.teardown_by = .Some(now + budget)
+        c.queue(leader, c.cmd_teardown(budget))
+        return
+    }
+    c.submit(now)
+}
+
+priv fn Coordinator.teardown_over(mut c: Coordinator, now: i64) {
+    c.teardown_done = true
+    c.teardown_by = .None
+    c.setup_outputs = .Undefined
+    c.submit(now)
+}
+
+priv fn Coordinator.submit(mut c: Coordinator, now: i64) {
+    c.status = .Submitting
+    c.submit_by = .Some(std.num.min(now, c.stopped_at ?? now) + STOP_RESULT_MS + c.stop_extra())
+    let left = ms_left(c.submit_by, now)
+    for p in mut c.parts { if p.working() { p.commands.push(cmd_submit(left)) } }
+}
+
+priv fn Coordinator.on_alarm(mut c: Coordinator, now: i64) -> Vec<CoordinatorEffect> {
+    if c.closing is .Some(x) {
+        if now < x.at { return [] }
+        let tries = x.tries + 1
+        let how = x.how.clone()
+        let pause = std.num.min(CLOSE_RETRY_MAX_MS, CLOSE_RETRY_MS << std.num.min(tries, 10).to_i64())
+        c.closing = .Some(ClosingRetry { how: how.clone(), at: now + pause, tries })
+        return [.Close { how }]
+    }
+    match c.status {
+        .Starting => c.waiting(now)
+        .Running => {
+            if c.pending is .Some(p) && now >= p.0 { let reason = p.1.clone(); c.drain(reason, now); return [] }
+            let out: Vec<CoordinatorEffect> = []
+            for i in 0..c.parts.len() {
+                if c.parts[i].status == .Running && now >= c.parts[i].last_seen + HEARTBEAT_TIMEOUT_MS { c.parts[i].status = .Lost; out.push(.EndPart { part: i, lost: true }) }
+            }
+            if out.len() == 0 { return out }
+            if !c.can_go_on() { c.drain("part_lost", now); return out }
+            // Секунды, которых ждали только от неё.
+            c.seal(now)
+            for e in move c.maybe_end(now) { out.push(e) }
+            out
+        }
+        .Draining => {
+            if c.due() is .Some(at) && now < at { return [] }
+            if c.teardown_by is .Some(_) { c.teardown_over(now); return [] }
+            for p in mut c.parts { if p.working() { p.status = .Drained } }
+            c.maybe_submit(now)
+            []
+        }
+        .Submitting => if now >= (c.submit_by ?? now) { [.Close { how: .Finalize }] } else { [] }
+    }
+}
+
+priv fn Coordinator.can_go_on(c: Coordinator) -> bool {
+    let (alive, all): (u64, u64) = (0, 0)
+    for p in c.parts {
+        all += p.weight
+        if p.status != .Lost { alive += p.weight }
+    }
+    let leader = c.leader ?? 0
+    c.keep_going && leader < c.parts.len() && c.parts[leader].status != .Lost && alive * 2 >= all
+}
+
+/// До старта. Со сроком setup (без сервиса) место ушедшей части освобождается, а замолчавшая ведущая закрывает прогон.
+priv fn Coordinator.waiting(mut c: Coordinator, now: i64) -> Vec<CoordinatorEffect> {
+    if c.setup_limit_ms is .None { return if c.due() is .Some(at) && now >= at { c.close_unstarted() } else { [] } }
+    if c.setup_overdue(now) { return c.failed_setup(.None, .Undefined, "setup_timeout") }
+    if now >= c.barrier_at() && c.setup_at is .None { return c.close_unstarted() }
+    let out: Vec<CoordinatorEffect> = []
+    for i in 0..c.parts.len() {
+        if !c.may_leave(i) || now < c.parts[i].last_seen + HEARTBEAT_TIMEOUT_MS { continue }
+        // Ведущая после setup: что он создал, знает только она.
+        if c.setup_done && c.leader == .Some(i) { return c.failed_setup(.None, .Undefined, "leader_lost") }
+        c.parts[i] = Member { label: "", weight: c.parts[i].weight, last_seen: now }
+        c.starting_at = .None
+        out.push(.Vacate { part: i })
+    }
+    out
+}
+
+priv fn Coordinator.setup_overdue(c: Coordinator, now: i64) -> bool { c.setup_at is .Some(at) && !c.setup_done && now >= at + (c.setup_limit_ms ?? 0) }
+priv fn Coordinator.barrier_at(c: Coordinator) -> i64 { c.created_at + (c.join_limit_ms ?? START_GRACE_MS) }
+/// Вошла и может замолчать: занятая setup молчит законно.
+priv fn Coordinator.may_leave(c: Coordinator, i: u64) -> bool { c.parts[i].status == .Connected && !(c.leader == .Some(i) && c.setup_at is .Some(_) && !c.setup_done) }
+
+/// Ближайший срок; `None` — ждать нечего.
+pub fn Coordinator.due(c: Coordinator) -> Option<i64> {
+    if c.closing is .Some(x) { return .Some(x.at) }
+    match c.status {
+        .Starting => {
+            if c.setup_limit_ms is .Some(limit) {
+                let at = if c.setup_at is .None { c.barrier_at() } else if c.setup_done { std.i64.MAX } else { (c.setup_at ?? 0) + limit }
+                for i in 0..c.parts.len() { if c.may_leave(i) { at = std.num.min(at, c.parts[i].last_seen + HEARTBEAT_TIMEOUT_MS) } }
+                return if at == std.i64.MAX { .None } else { .Some(at) }
+            }
+            if c.starting_at is .Some(t0) { return .Some(t0 + START_ANSWER_MS) }
+            if c.setup_at is .Some(_) { .None } else { .Some(c.barrier_at()) }
+        }
+        .Running => {
+            let at: Option<i64> = if c.pending is .Some(p) { .Some(p.0) } else { .None }
+            for p in c.parts { if p.status == .Running { at = .Some(std.num.min(at ?? std.i64.MAX, p.last_seen + HEARTBEAT_TIMEOUT_MS)) } }
+            at
+        }
+        .Draining => if c.teardown_by is .Some(_) { c.teardown_by } else { c.drain_by }
+        .Submitting => c.submit_by
+    }
+}
+
+/// Команды, которые часть должна была получить, но ещё не выполнила: дошла ли отправленная, координатор не знает.
+priv fn Coordinator.outstanding(c: Coordinator, part: u64, now: i64) -> Vec<MemberCommand> {
+    let p = c.parts[part]
+    if !p.working() { return [] }
+    let leads = part == (c.leader ?? 0)
+    if c.status == .Starting { return if leads && c.setup_at is .Some(_) && !c.setup_done { [cmd_plain("run_setup")] } else { [] } }
+    if c.status == .Submitting { return [cmd_submit(ms_left(c.submit_by, now))] }
+    if p.status == .Drained {
+        if c.status == .Running { return if leads { [] } else { [cmd_submit(STOP_RESULT_MS)] } }
+        return if leads && c.teardown_by is .Some(_) { [c.cmd_teardown(ms_left(c.teardown_by, now))] } else { [] }
+    }
+    // Кадров ещё не было — часть могла не получить и сам старт.
+    let out: Vec<MemberCommand> = []
+    if p.ack_seq == 0 && c.t0 is .Some(t0) { out.push(c.cmd_start(part, t0)) }
+    for x in c.steps { out.push(x.clone()) }
+    if c.status == .Draining { out.push(cmd_drain(if c.drain_reason == "" { "stop" } else { c.drain_reason }, ms_left(c.drain_by, now), if c.drain_reason == "stop" { c.grace_left(now) } else { .None })) }
+    out
+}

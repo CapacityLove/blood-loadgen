@@ -1,0 +1,532 @@
+/// Потоковый шаг целиком: запрос, чтение, переподключение и команды. Автомат без ввода-вывода: драйвер сам шлёт исходный
+/// запрос, отдаёт статус, байты тела, конец или обрыв, время и ответы на команды.
+namespace loadgen
+
+/// Поток без своего таймаута шага: модели с рассуждением генерируют минутами.
+pub const STREAM_DEFAULT_TIMEOUT: u64 = 300 * SECOND
+/// Событий потока на один шаг, которые ждут своей команды; старшие вытесняются.
+priv const COMMAND_BUFFER: u64 = 1000
+
+/// Что поток получает от итерации.
+pub struct StreamEnv {
+    pub values: Map<str, Val> = Map.new(),
+    /// `streamHoldMs` и таймаут шага; 0 — нет.
+    pub hold: u64 = 0,
+    pub timeout: u64 = 0,
+    /// Ожидаемые статусы; пусто — любой.
+    pub expected: Vec<u64> = [],
+    /// Базовый адрес цели для команд; без него — origin исходного запроса.
+    pub base_url: str = "",
+    /// Исходный запрос: его повторяет переподключение, из его заголовков команда берёт связь с прогоном.
+    pub request: NetCall = NetCall { method: "GET", url: "" },
+    pub tape: Vec<Tape> = [],
+}
+
+@derive(Copy, Eq)
+priv enum StreamPhase {
+    Opening
+    Reading
+    Backoff { until: u64 }
+    Reopening
+    Finished
+}
+
+/// Чего ждёт текущая команда; `until` — её срок.
+@derive(Copy, Eq)
+priv enum CommandWait {
+    Hold
+    Expect
+    /// Команду слать некуда: соединения нет или сервер ещё не прислал новый адрес.
+    Address
+    Answer { sent: u64 }
+    Reply { sent: u64 }
+}
+
+pub struct StreamSession {
+    priv reader: StreamReader,
+    priv env: StreamEnv,
+    priv phase: StreamPhase = StreamPhase.Opening,
+    priv deadline: u64,
+    priv attempts: u64 = 0,
+    priv command: u64 = 0,
+    priv wait: CommandWait = CommandWait.Hold,
+    priv until: u64 = 0,
+    priv replied_at: Option<u64> = .None,
+    priv back: Lookback,
+    /// Команды идут: у именованной сессии — чьего-то шага.
+    priv busy: bool = false,
+    /// Именованная сессия: открытие уже отвечено; начало текущего шага.
+    priv shared: bool = false,
+    priv turn_at: u64 = 0,
+    /// Итог шага отдан, но ещё не взят: дальше не читаем.
+    priv handed: bool = false,
+    /// Сколько длился поток; верно, когда он кончился.
+    pub took: u64 = 0,
+}
+
+/// Начинает поток: драйвер шлёт исходный запрос в этот же момент `now`.
+pub fn StreamSession.start(spec: StreamSpec, move env: StreamEnv, now: u64, mut out: Vec<SessionAct>) -> StreamSession {
+    env.request.sink = .Stream
+    out.push(.Open { call: copy_call(env.request) })
+    let limit = if !spec.commands.is_empty() {
+        let total = spec.commands_total_timeout()
+        if env.timeout > 0 { std.num.min<u64>(env.timeout, total) } else { total }
+    } else if env.hold > 0 { env.hold } else if env.timeout > 0 { env.timeout } else { STREAM_DEFAULT_TIMEOUT }
+    let reader = StreamReader.new(spec, std.mem.take(mut env.values), env.hold, now)
+    reader.state.tape = std.mem.take(mut env.tape)
+    let named = !spec.named.is_empty()
+    let back = Lookback { most: if named { spec.back_messages } else if spec.commands.is_empty() { 0 } else { COMMAND_BUFFER }, age: if named { spec.back_age } else { std.u64.MAX } }
+    StreamSession { reader: move reader, env: move env, deadline: now + limit, back: move back, turn_at: now }
+}
+
+pub fn StreamSession.finished(s: StreamSession) -> bool { s.phase == .Finished }
+pub fn StreamSession.result(s: StreamSession) -> view StreamResult { s.reader.result }
+pub fn StreamSession.into_result(move s: StreamSession) -> StreamResult { s.reader.result }
+
+/// Когда звать `wake`; `None` — поток кончился.
+pub fn StreamSession.wake_at(s: StreamSession) -> Option<u64> {
+    if s.phase == .Finished { return .None }
+    let at = if s.busy { std.num.min<u64>(s.until, s.deadline) } else { s.deadline }
+    .Some(if s.phase is .Backoff { until } { std.num.min<u64>(until, at) } else { at })
+}
+
+priv fn StreamSession.finish(mut s: StreamSession, spec: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.reader.result.end == END_TIMEOUT && spec.commands.is_empty() { s.reader.state.tape_late(.None) }
+    if !spec.named.is_empty() {
+        s.back.trim(now)
+        s.count()
+        if s.shared { s.reader.result.part = .Ended }
+        if s.shared && !s.busy && (s.reader.result.end == END_CLOSED_EARLY || s.reader.result.end == END_BROKEN || s.reader.result.end == END_ERROR) { s.reader.result.named.dropped_idle = 1 }
+    }
+    s.reader.finalize(spec, now)
+    s.phase = .Finished
+    s.busy = false
+    s.took = now - s.reader.started
+    out.push(.Close)
+}
+
+/// Ответа на исходный запрос так и не было: итог пуст, кроме `end`.
+priv fn StreamSession.not_opened(mut s: StreamSession, end: str, now: u64, mut out: Vec<SessionAct>) {
+    s.reader.result = StreamResult { end: end.clone() }
+    s.phase = .Finished
+    s.took = now - s.reader.started
+    out.push(.Close)
+}
+
+/// Пришли статус и заголовки исходного или повторного запроса.
+pub fn StreamSession.opened(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, status: u64, proto_major: u64, now: u64, mut out: Vec<SessionAct>) {
+    let good = s.env.expected.is_empty() || s.env.expected.contains(status)
+    if s.phase == .Reopening {
+        if !good { return s.reopen_failed(spec, part, now, mut out) }
+        s.reader.reopen()
+        s.phase = .Reading
+        if s.busy && s.wait == .Address { s.try_send(spec, part, now, mut out) }
+        return
+    }
+    if s.phase != .Opening { return }
+    s.reader.result.proto_major = std.num.max<u64>(proto_major, 1)
+    s.phase = .Reading
+    if !good {
+        s.reader.result.end = END_DONE
+        return s.finish(spec, now, mut out)
+    }
+    if !spec.named.is_empty() {
+        // Сколько сессии жить, решают шаги.
+        s.deadline = std.u64.MAX
+        s.reader.result.step = spec.step.clone()
+        s.handed = true
+        out.push(.Part { end: END_DONE.clone() })
+    } else if !spec.commands.is_empty() {
+        s.reader.result.has_reply_spec = spec.has_command_reply()
+        s.reader.result.step = spec.step.clone()
+        s.busy = true
+        s.enter_command(spec, part, now, mut out)
+    }
+}
+
+/// Шаг на открытой сессии: свои команды и значения; условия потока и переменные — сессии.
+pub fn StreamSession.resume(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, move values: Map<str, Val>, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished || s.busy { return }
+    for e in values.entries() { s.reader.state.values.insert(e.0.clone(), e.1.clone()) }
+    s.reader.result.step = part.step.clone()
+    s.reader.result.has_reply_spec = part.has_command_reply()
+    s.busy = true
+    s.turn_at = now
+    s.command = 0
+    s.enter_command(spec, part, now, mut out)
+}
+
+/// Шаг закрывает сессию (`forgotten` — итерация кончилась при открытой): у потока встречного закрытия нет.
+pub fn StreamSession.shut(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, forgotten: bool, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if s.phase == .Opening { return s.not_opened(END_ABORTED, now, mut out) }
+    s.lose_reply(part, mut out)
+    if forgotten { s.reader.result.named.forgotten = 1 }
+    s.reader.result.end = END_DONE
+    s.finish(spec, now, mut out)
+}
+
+/// Просмотр назад — в итог.
+priv fn StreamSession.count(mut s: StreamSession) {
+    s.reader.result.named.hits = std.mem.replace<u64>(mut s.back.hits, 0)
+    s.reader.result.named.evicted = std.mem.replace<u64>(mut s.back.evicted, 0)
+}
+
+/// Итог шага, после которого сессия живёт: открытие или команды на открытой. События и время — у конца сессии.
+pub fn StreamSession.take_part(mut s: StreamSession, spec: StreamSpec, end: str, now: u64) -> StreamResult {
+    s.count()
+    let out = StreamResult {
+        end: end.clone(), part: if s.shared { SessionPart.Used } else { SessionPart.Opened },
+        named: NamedSessions { opened: if s.shared { 0 } else { 1 }, ..s.reader.result.named }, proto_major: s.reader.result.proto_major,
+        captured: s.reader.state.vars.clone(), tally: std.mem.take(mut s.reader.result.tally), step: std.mem.replace<str>(mut s.reader.result.step, spec.step.clone()),
+        replies: std.mem.replace<Vec<u64>>(mut s.reader.result.replies, []), moves: std.mem.take(mut s.reader.result.moves),
+        reply_unanswered: std.mem.replace<u64>(mut s.reader.result.reply_unanswered, 0), has_reply_spec: std.mem.replace<bool>(mut s.reader.result.has_reply_spec, false),
+        command_status: std.mem.replace<u64>(mut s.reader.result.command_status, 0), command_transport_err: std.mem.replace<bool>(mut s.reader.result.command_transport_err, false),
+        requested_transport: s.reader.result.requested_transport.clone(),
+    }
+    s.reader.result.named = NamedSessions {}
+    s.shared = true
+    s.handed = false
+    out
+}
+
+/// Сколько длился шаг, итог которого только что взят: открытие — до заголовков, работа — от своей очереди.
+pub fn StreamSession.part_took(s: StreamSession, now: u64) -> u64 { now - s.turn_at }
+
+/// Байты тела.
+pub fn StreamSession.receive(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, bytes: [u8], now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Reading { return }
+    s.reader.feed(bytes)
+    s.read(spec, part, now, mut out)
+}
+
+/// Сервер закончил тело.
+pub fn StreamSession.eof(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Reading { return }
+    s.reader.feed_eof()
+    s.read(spec, part, now, mut out)
+}
+
+/// Соединение исходного или повторного запроса не открылось или оборвалось.
+pub fn StreamSession.failed(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    match s.phase {
+        .Opening => s.not_opened(END_BROKEN, now, mut out)
+        .Reopening => s.reopen_failed(spec, part, now, mut out)
+        .Reading => if s.reader.result.end.is_empty() {
+            s.reader.result.end = END_BROKEN
+            s.read_over(spec, part, now, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Прогон остановлен или комната отменена. Свой исход потока (done у ленты между попытками) остаётся.
+pub fn StreamSession.cancel(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if s.phase == .Opening { return s.not_opened(END_ABORTED, now, mut out) }
+    if s.phase == .Reopening { s.reader.result.reconnect_failed += 1 }
+    if s.busy {
+        s.lose_reply(part, mut out)
+        s.reader.result.end = END_ABORTED
+    }
+    if s.reader.result.end.is_empty() || s.reader.result.end == END_BROKEN { s.reader.result.end = END_ABORTED }
+    s.finish(spec, now, mut out)
+}
+
+/// Время пришло; лишний вызов безвреден.
+pub fn StreamSession.wake(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if s.phase == .Opening {
+        if now >= s.deadline { s.not_opened(END_TIMEOUT, now, mut out) }
+        return
+    }
+    if s.busy && now >= std.num.min<u64>(s.until, s.deadline) {
+        // hold, который кончается не позже срока шага, выполнен; всё остальное — таймаут.
+        if s.wait == .Hold && s.until <= s.deadline { s.next_command(spec, part, now, mut out) }
+        else { s.end_commands(spec, part, END_TIMEOUT, now, mut out) }
+        if s.phase == .Finished { return }
+    }
+    if s.phase is .Backoff { until } && until < s.deadline {
+        if now >= until { s.reopen(now, mut out) }
+        return
+    }
+    if now >= s.deadline {
+        if s.phase == .Reopening { s.reader.result.reconnect_failed += 1 }
+        s.reader.result.end = if s.env.hold > 0 { END_HELD } else { END_TIMEOUT }
+        s.finish(spec, now, mut out)
+    }
+}
+
+priv fn StreamSession.read(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    while s.phase == .Reading && !s.handed {
+        match s.reader.next(spec, now, mut out) {
+            .More => return
+            .Event { frame } => {
+                if s.shared && s.busy {
+                    for c in part.captures { s.reader.state.capture(c, frame) }
+                    for t in part.tallies { if s.reader.state.matches(t.when, frame) { count_tally(mut s.reader.result.tally, t.name) } }
+                }
+                if s.busy {
+                    if s.reader.state.tape.len() > 0 { s.judge(part, frame) }
+                    s.command_frame(spec, part, frame, now, mut out)
+                } else { s.keep(frame, now) }
+            }
+            .Ended => return s.read_over(spec, part, now, mut out)
+        }
+    }
+}
+
+/// Условие текущей команды; `None` — она ничего не ждёт.
+priv fn StreamSession.awaits(s: StreamSession, part: StreamSpec) -> Option<(str, Vec<Condition>)> {
+    if s.command >= part.commands.len() { return .None }
+    match part.commands[s.command] {
+        .Expect { expect, .. } => .Some(("expect", expect.clone()))
+        .Send { reply, .. } if !reply.is_empty() && s.replied_at is .None && s.wait != .Address => .Some(("reply", reply.clone()))
+        _ => .None
+    }
+}
+
+/// Переписка: подошло ли событие текущей команде.
+priv fn StreamSession.judge(mut s: StreamSession, part: StreamSpec, f: Frame) {
+    let .Some(want) = s.awaits(part) else { return }
+    if s.reader.state.matches(want.1, f) { s.reader.state.tape_mark(want.0, .None); return }
+    if !s.reader.state.tape_explains() { return }
+    if s.reader.state.why(want.1, f) is .Some(m) { s.reader.state.tape_mark("", .Some(Miss { waits: want.0, rule: m.rule.clone(), at: m.at.clone(), found: m.found.clone() })) }
+}
+
+priv fn StreamSession.keep(mut s: StreamSession, move f: Frame, now: u64) {
+    let bytes = f.text.len()
+    s.back.keep(move f, bytes, now)
+}
+
+/// Чтение кончилось, `end` задан: лента переподключается, команды узнают об этом, остальное — итог.
+priv fn StreamSession.read_over(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    let end = s.reader.result.end.clone()
+    let long = s.env.hold > 0 || s.busy || !spec.named.is_empty()
+    if spec.reconnect is .Some(rc) && !s.reader.framing_err && ((end == END_BROKEN && rc.on_broken) || (end == END_DONE && long && rc.on_eof)) {
+        if s.attempts < rc.max_attempts {
+            // Адрес, который дало прежнее соединение, больше ничей: его ждут заново.
+            for name in spec.addresses { let _ = s.reader.state.vars.remove(name) }
+            s.phase = .Backoff { until: now + if rc.respect_retry { s.reader.server_retry ?? rc.delay } else { rc.delay } }
+            return
+        }
+        s.reader.result.end = END_BROKEN
+    }
+    if !spec.named.is_empty() {
+        s.lose_reply(part, mut out)
+        s.reader.result.end = s.closed_outcome()
+        return s.finish(spec, now, mut out)
+    }
+    if !s.busy { return s.finish(spec, now, mut out) }
+    s.phase = .Reading
+    // Команда в полёте дождётся своего ответа.
+    if !(s.wait is .Answer { .. }) { s.end_commands(spec, part, s.closed_outcome(), now, mut out) }
+}
+
+priv fn StreamSession.reopen(mut s: StreamSession, _now: u64, mut out: Vec<SessionAct>) {
+    s.attempts += 1
+    s.reader.result.reconnects += 1
+    s.phase = .Reopening
+    let call = copy_call(s.env.request)
+    if s.reader.last_event_id != "" { call.headers.push(("Last-Event-ID", s.reader.last_event_id.clone())) }
+    out.push(.Open { call })
+}
+
+priv fn StreamSession.reopen_failed(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.reader.result.reconnect_failed += 1
+    s.reader.result.end = END_BROKEN
+    s.read_over(spec, part, now, mut out)
+}
+
+// Команды двухканального потока: дождаться события, послать HTTP-команду и поймать её ответ в потоке, подержать.
+
+/// Заголовки, которыми владеет прогон: значение сценария отбрасывается.
+priv fn is_correlation(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "traceparent" | "tracestate" | "baggage" | "x-capacitylab-load-run-id" => true
+        _ => false
+    }
+}
+
+/// Чем кончается команда, если поток уже закрыт.
+priv fn StreamSession.closed_outcome(s: StreamSession) -> str {
+    let end = s.reader.result.end.clone()
+    if end == END_ERROR || end == END_BROKEN { end } else { END_CLOSED_EARLY }
+}
+
+priv fn StreamSession.next_command(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.command += 1
+    s.enter_command(spec, part, now, mut out)
+}
+
+/// Начинает команду `command`; ожидания, которые уже исполнены накопленными событиями, проходит сразу.
+priv fn StreamSession.enter_command(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    let named = !spec.named.is_empty()
+    while s.command < part.commands.len() {
+        let over = s.over()
+        s.replied_at = .None
+        match part.commands[s.command] {
+            .Hold { hold } => {
+                if !named { s.back.forget() }
+                s.wait = .Hold
+                s.until = now + hold
+                if over { return s.end_commands(spec, part, s.closed_outcome(), now, mut out) }
+                return
+            }
+            .Expect { expect, timeout } => {
+                s.wait = .Expect
+                s.until = now + timeout
+                // Поток одного шага читают по порядку: всё, что старше найденного, прошло.
+                let hit = if named { s.back.take(s.reader.state, expect, now) } else { s.back.pass(s.reader.state, expect) }
+                if !hit {
+                    if over { return s.end_commands(spec, part, s.closed_outcome(), now, mut out) }
+                    return
+                }
+                s.command += 1
+            }
+            .Send { timeout, .. } => {
+                // Пока вызов не ушёл, неотвеченным ход не бывает.
+                s.wait = .Address
+                s.until = now + timeout
+                if over { return s.end_commands(spec, part, s.closed_outcome(), now, mut out) }
+                return s.try_send(spec, part, now, mut out)
+            }
+        }
+    }
+    s.wait = .Hold
+    s.end_commands(spec, part, "", now, mut out)
+}
+
+/// Поток кончился и заново не откроется.
+priv fn StreamSession.over(s: StreamSession) -> bool { s.phase == .Reading && !s.reader.result.end.is_empty() }
+
+/// Шлёт команду; после обрыва — когда поток снова открыт и адрес известен.
+priv fn StreamSession.try_send(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    let .Send { send, reply, name, .. } = part.commands[s.command] else { return }
+    if s.phase != .Reading { return }
+    if s.attempts > 0 && spec.addresses.any({ x => send.path.contains("$$session.$x") && !s.reader.state.vars.contains_str(x) }) { return }
+    let .Some(call) = s.side_call(send) else { return s.end_commands(spec, part, END_REFUSED, now, mut out) }
+    if !reply.is_empty() {
+        with_move(mut s.reader.result.moves, name) { mut m => m.sent += 1 }
+        if spec.named.is_empty() { s.back.forget() }
+    }
+    s.wait = .Answer { sent: now }
+    if s.reader.state.tape.len() > 0 { s.reader.state.tape_out(true, call.body ?? "", "${call.method} ${call.url}", "command") }
+    out.push(.Side { call })
+}
+
+/// Событие потока: поймать ожидаемое или отложить для следующей команды.
+priv fn StreamSession.command_frame(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, move f: Frame, now: u64, mut out: Vec<SessionAct>) {
+    let named = !spec.named.is_empty()
+    match part.commands[s.command] {
+        .Hold { .. } => if !named { return }
+        .Expect { expect, .. } => {
+            if s.reader.state.matches(expect, f) { return s.next_command(spec, part, now, mut out) }
+            if !named { return }
+        }
+        .Send { reply, .. } => {
+            if s.wait == .Address {
+                s.keep(f, now)
+                return s.try_send(spec, part, now, mut out)
+            }
+            if s.replied_at is .None && s.reader.state.matches(reply, f) {
+                s.replied_at = .Some(now)
+                if s.wait is .Reply { .. } { s.reply_caught(spec, part, now, mut out) }
+                return
+            }
+        }
+    }
+    s.keep(f, now)
+}
+
+/// Команде ответили; тело ответа не нужно.
+pub fn StreamSession.answered(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, status: u64, now: u64, mut out: Vec<SessionAct>) {
+    if !s.busy || !(s.wait is .Answer { .. }) { return }
+    let .Send { send, reply, .. } = part.commands[s.command] else { return }
+    s.reader.state.tape_end("in", "status", "HTTP $status", "", [])
+    if !send.statuses.contains(status) {
+        s.reader.result.command_status = status
+        return s.end_commands(spec, part, END_ERROR, now, mut out)
+    }
+    if reply.is_empty() { return s.next_command(spec, part, now, mut out) }
+    if s.replied_at is .Some(_) { return s.reply_caught(spec, part, now, mut out) }
+    if s.over() { return s.end_commands(spec, part, s.closed_outcome(), now, mut out) }
+    if s.wait is .Answer { sent } { s.wait = .Reply { sent } }
+}
+
+/// Команда не дошла: соединение не открылось или оборвалось до ответа.
+pub fn StreamSession.call_failed(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if !s.busy || !(s.wait is .Answer { .. }) { return }
+    s.reader.result.command_transport_err = true
+    s.end_commands(spec, part, END_BROKEN, now, mut out)
+}
+
+/// Время ответа — от отправки команды до события, даже если HTTP-ответ пришёл позже него.
+priv fn StreamSession.reply_caught(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    let sent: Option<u64> = match s.wait { .Answer { sent } | .Reply { sent } => .Some(sent), _ => .None }
+    if sent is .Some(from) && s.replied_at is .Some(at) && part.commands[s.command] is .Send { name, .. } {
+        let took = at - from
+        s.reader.result.replies.push(took)
+        with_move(mut s.reader.result.moves, name) { mut m => m.replies.push(took) }
+        out.push(.CommandReply { took: .Some(took) })
+    }
+    s.next_command(spec, part, now, mut out)
+}
+
+/// Ответ на команду в полёте уже не придёт.
+priv fn StreamSession.lose_reply(mut s: StreamSession, part: StreamSpec, mut out: Vec<SessionAct>) {
+    if !s.busy || !(s.wait is .Answer { .. } || s.wait is .Reply { .. }) { return }
+    let .Send { reply, name, .. } = part.commands[s.command] else { return }
+    if reply.is_empty() { return }
+    s.reader.result.reply_unanswered += 1
+    with_move(mut s.reader.result.moves, name) { mut m => m.unanswered += 1 }
+    out.push(.CommandReply { took: .None })
+}
+
+/// Кончает команды, а с ними и поток одного шага; `why` пуст — все выполнены.
+priv fn StreamSession.end_commands(mut s: StreamSession, spec: StreamSpec, part: StreamSpec, why: str, now: u64, mut out: Vec<SessionAct>) {
+    if why == END_TIMEOUT && s.reader.state.tape.len() > 0 {
+        let want: Option<Miss> = if s.awaits(part) is .Some(x) && s.reader.state.why(x.1, Frame {}) is .Some(m) { .Some(Miss { waits: x.0, rule: m.rule.clone() }) } else { .None }
+        s.reader.state.tape_late(move want)
+    }
+    s.lose_reply(part, mut out)
+    if s.shared {
+        s.busy = false
+        s.wait = .Hold
+        s.handed = true
+        out.push(.Part { end: if why.is_empty() { END_DONE.clone() } else { why.clone() } })
+        return
+    }
+    if !why.is_empty() { s.reader.result.end = why.clone() }
+    else if s.reader.result.end != END_ERROR {
+        s.reader.result.end = if part.commands[part.commands.len() - 1] is .Hold { .. } { END_HELD } else { END_DONE }
+    }
+    s.finish(spec, now, mut out)
+}
+
+/// Запрос команды; `None` — ссылка не вычислилась или адрес запрещён.
+priv fn StreamSession.side_call(s: StreamSession, send: StreamSend) -> Option<SideCall> {
+    command_request(s.reader.state, send, s.env.base_url, s.env.request.headers)
+}
+
+pub fn command_request(st: SessionState, send: StreamSend, base_url: str, outer: Vec<(str, str)>) -> Option<SideCall> {
+    let url = st.command_url(send.path, base_url) ?? return .None
+    let headers: Vec<(str, str)> = []
+    for h in send.headers {
+        let value = st.fill_text(h.1) ?? return .None
+        if is_correlation(h.0) { continue }
+        headers.retain({ x => !x.0.eq_ignore_ascii_case(h.0) })
+        headers.push((h.0.clone(), value))
+    }
+    for h in outer { if is_correlation(h.0) && !h.1.is_empty() { headers.push(h.clone()) } }
+    let body: Option<str> = .None
+    if send.body is .Some(template) {
+        let filled = st.fill_json(template) ?? return .None
+        let is_text = filled is .Str { .. }
+        body = .Some(if filled is .Str { value } { value.clone() } else { filled.stringify() ?? return .None })
+        if headers.find_index({ h => h.0.eq_ignore_ascii_case("content-type") }) is .None {
+            headers.push(("Content-Type", if is_text { "text/plain; charset=utf-8" } else { "application/json" }))
+        }
+    }
+    .Some(SideCall { method: send.method.clone(), url, headers: move headers, body: move body })
+}

@@ -1,0 +1,112 @@
+/// Шаг MCP без сети: значения заголовков, потерянная сессия, страницы.
+namespace loadgen
+
+priv fn mcp_dial(version: str, message: str, mut out: Vec<SessionAct>) -> (McpSpec, McpSession) {
+    let spec = McpSpec { version: version.clone(), headers: [], timeout: 60 * SECOND }
+    let s = McpSession.start(spec, NetCall { method: "POST", url: "http://a/mcp", body: NetBody.text(message) }, .None, 1000, 0, 0, mut out)
+    (spec, s)
+}
+
+priv fn mcp_answer(mut s: McpSession, spec: McpSpec, status: u64, body: str) -> str {
+    let out: Vec<SessionAct> = []
+    s.opened(status, [("content-type", "application/json"), ("mcp-session-id", "s$status")], 1)
+    s.receive(spec, std.bytes.of_str(body), 1, mut out)
+    s.closed(spec, false, 1, mut out)
+    let seen: Vec<str> = []
+    for a in out { match a { .Open { call } => seen.push("${call.method} ${header_value(call.headers, "mcp-session-id") ?? "-"} ${std.text.from_utf8_lossy(call.body.flat([]))}"), .Close => seen.push("end:${s.result.end}"), _ => {} } }
+    std.text.join(seen, "|")
+}
+
+test "mcp: header values follow the spec" {
+    for x in [("us-west1", "us-west1"), ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="), (" padded ", "=?base64?IHBhZGRlZCA=?="), ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="), ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=")] {
+        std.test.assert_eq(x.0, mcp_header_value(x.0), x.1)
+    }
+}
+
+test "mcp: a lost session is opened again once" {
+    let out: Vec<SessionAct> = []
+    let (spec, s) = mcp_dial("2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\"}}", mut out)
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-11-25\"}}"
+    std.test.assert_eq("hello", mcp_answer(mut s, spec, 200, hello).starts_with("POST s200 {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\""), true)
+    std.test.assert_eq("call", mcp_answer(mut s, spec, 202, "").contains("tools/call"), true)
+    std.test.assert_eq("lost", mcp_answer(mut s, spec, 404, "").contains("\"method\":\"initialize\""), true)
+    let _ = mcp_answer(mut s, spec, 200, hello)
+    let _ = mcp_answer(mut s, spec, 202, "")
+    std.test.assert_eq("lost again", mcp_answer(mut s, spec, 404, ""), "end:${s.result.end}")
+    std.test.assert_eq("sessions", (s.result.lost, s.result.sessions), (1, 2))
+}
+
+test "mcp: pages of a list come as one" {
+    let out: Vec<SessionAct> = []
+    let (spec, s) = mcp_dial(MCP_SESSIONLESS, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", mut out)
+    std.test.assert_eq("next page", mcp_answer(mut s, spec, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[1],\"nextCursor\":\"b\"}}").contains("\"cursor\":\"b\""), true)
+    let _ = mcp_answer(mut s, spec, 200, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[2]}}")
+    std.test.assert_eq("whole", s.result.body.contains("{\"tools\":[1,2]}"), true)
+}
+
+priv fn mcp_stream(mut s: McpSession, spec: McpSpec, body: str) -> str {
+    let out: Vec<SessionAct> = []
+    s.opened(200, [("content-type", "text/event-stream")], 1)
+    s.receive(spec, std.bytes.of_str(body), 1, mut out)
+    s.closed(spec, false, 1, mut out)
+    s.result.end.clone()
+}
+
+priv fn mcp_long(limit: u64) -> (McpSpec, McpSession) {
+    let out: Vec<SessionAct> = []
+    let spec = McpSpec { version: MCP_SESSIONLESS.clone(), headers: [], timeout: 60 * SECOND }
+    let s = McpSession.start(spec, NetCall { method: "POST", url: "http://a/mcp", body: NetBody.text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\"}}") }, .None, limit, 0, 0, mut out)
+    (spec, s)
+}
+
+test "mcp: one limit for an answer as JSON and as an event" {
+    let text = "0123456789abcdef"
+    for _ in 0..17 { text = "$text$text" }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":\"$text\"}}"
+    for x in [("below", body.len(), END_DONE), ("above", body.len() - 1, END_BROKEN)] {
+        let (spec, one) = mcp_long(x.1)
+        let _ = mcp_answer(mut one, spec, 200, body)
+        let (_, two) = mcp_long(x.1)
+        std.test.assert_eq(x.0, (one.result.end.clone(), mcp_stream(mut two, spec, "data: $body\r\n\r\n")), (x.2.clone(), x.2.clone()))
+    }
+}
+
+test "mcp: an error without our id inside a stream is the answer" {
+    let (spec, s) = mcp_long(1000)
+    std.test.assert_eq("end", mcp_stream(mut s, spec, "data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"no\"}}\r\n\r\n"), END_MCP_ERROR)
+}
+
+test "mcp: a session whose initialized was refused is only closed" {
+    let out: Vec<SessionAct> = []
+    let (spec, s) = mcp_dial("2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", mut out)
+    let _ = mcp_answer(mut s, spec, 200, "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-11-25\"}}")
+    let _ = mcp_answer(mut s, spec, 500, "")
+    std.test.assert_eq("half", s.result.link is .Some(k) && k.half, true)
+}
+
+test "mcp: pages and unsent answers share the limit" {
+    let (spec, s) = mcp_long(400)
+    s.method = "tools/list"
+    let end = ""
+    for k in 1..20 {
+        end = mcp_answer(mut s, spec, 200, "{\"jsonrpc\":\"2.0\",\"id\":$k,\"result\":{\"tools\":[\"0123456789012345678901234567890123456789\"],\"nextCursor\":\"c$k\"}}")
+        if s.finished() { break }
+    }
+    std.test.assert_eq("pages", (end, s.result.sse + s.result.json), ("end:$END_BROKEN", 4))
+    let (spec, s) = mcp_long(400)
+    let asks = ""
+    for k in 0..100 { asks.push("data: {\"jsonrpc\":\"2.0\",\"id\":\"p$k\",\"method\":\"ping\"}\n\n") }
+    std.test.assert_eq("answers", mcp_stream(mut s, spec, asks), END_BROKEN.clone())
+}
+
+test "mcp: settings that touch the body of a step are refused" {
+    for x in [("\"requestCompression\":\"gzip\"", "requestCompression"), ("\"sign\":{\"algorithm\":\"hmac-sha256\",\"key\":{\"secret\":\"A\"},\"message\":\"m\",\"encoding\":\"hex\",\"into\":[{\"header\":\"X-S\"}]}", "signature"), ("\"auth\":{\"type\":\"aws-sigv4\",\"service\":\"lambda\",\"region\":\"eu-west-1\",\"accessKeyId\":\"AKID\",\"secretAccessKey\":{\"secret\":\"A\"}}", "signature")] {
+        let p = simple_plan("{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[],\"mcp\":{\"version\":\"2026-07-28\"},\"http\":{${x.0}}}", "")?
+        let got = try Engine.load(p, EngineOptions { load_run_id: "run", secrets: one_secret("known-secret") }, NO_TABLES)
+        std.test.assert_eq(x.1, if got is .Err(BadPlan { detail }) { detail.contains(x.1) } else { false }, true)
+    }
+}
+
+test "mcp: the session keeps no tape, so it takes no ring" {
+    assert !SessionSpec.Mcp { at: 0 }.tapes() && SessionSpec.Socket { at: 0 }.tapes() && SessionSpec.Stream { at: 0 }.tapes() && SessionSpec.Grpc { at: 0 }.tapes()
+}

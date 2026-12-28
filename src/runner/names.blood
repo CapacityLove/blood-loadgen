@@ -1,0 +1,97 @@
+/// До старта: имена целей разрешены, соединения открыты. Без `dns.ttl` и `dns.warmup` в плане ничего этого нет.
+namespace loadgen
+
+/// Дольше первый ответ DNS не ждут.
+const NAMES_LIMIT: u64 = 10_000_000_000
+
+/// Имена, которые спросили до старта: чего ещё ждут, что пришло, что не нашлось.
+pub struct NameDesk {
+    waiting: Vec<str> = [],
+    pub known: Vec<DnsAnswer> = [],
+    lost: Vec<(str, FaultCode)> = [],
+}
+
+fn NameDesk.answered(mut d: NameDesk, a: DnsAnswer) {
+    if !d.waiting.contains(a.host) { return }
+    d.waiting.retain { h => h != a.host }
+    if a.addrs.len() == 0 { d.lost.push((a.host.clone(), a.fault)) } else { d.known.push(DnsAnswer { host: a.host.clone(), addrs: a.addrs.clone(), ttl: a.ttl }) }
+}
+
+/// Спрашивает цели и `allowHosts`; `Some` — имени цели нет, нагрузки не будет.
+fn Runner.names_first(mut r: Runner, info: RunInfo, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Fs, SockSys } fails { std.sys.IoError }
+{
+    if !info.plan.dns_early || r.shard > 0 { return .None }
+    // Подменённому имени DNS не нужен; имя, на которое его увели, — такая же цель.
+    let targets: Vec<str> = []
+    for o in info.engine.origins {
+        // Имя цели за прокси этой машине знать незачем.
+        if info.engine.detours.rule_for(o.host, o.port, o.https, false) is .Some(_) { continue }
+        if find_route(info.plan.hosts, o.host, o.port) is .Some(k) {
+            if info.plan.hosts[k].to[0].ip is .None { targets.push(info.plan.hosts[k].to[0].name.clone()) }
+        } else { targets.push(o.host.clone()) }
+    }
+    let all = targets.clone()
+    for h in info.engine.allow_hosts { if find_route(info.plan.hosts, h.host, h.port ?? 443) is .None { all.push(h.host.clone()) } }
+    let from = std.sys.Clock.now()
+    for h in all {
+        if host_ip(h) is .Some(_) || r.names.waiting.contains(h) { continue }
+        r.names.waiting.push(h.clone())
+        r.net.look_ahead(h, from)
+    }
+    while r.names.waiting.len() > 0 && !r.stop_asked && !r.expired && std.sys.Clock.now() < from + NAMES_LIMIT { r.turn(info, desk, crew, signals)? }
+    for h in std.mem.take(mut r.names.waiting) { r.names.lost.push((h.clone(), .DnsTimeout)) }
+    if r.stop_asked || r.expired { return .None }
+    for l in r.names.lost {
+        if targets.contains(l.0) { return .Some("target ${l.0} did not resolve: ${l.1.name()}") }
+        r.log("engine: allowHosts: ${l.0} did not resolve: ${l.1.name()}")
+    }
+    .None
+}
+
+/// Открывает доли `dns.warmup.connections` этого потока и ждёт их не дольше `until`.
+fn Runner.warm_up(mut r: Runner, info: RunInfo, until: u64, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Fs, SockSys } fails { std.sys.IoError }
+{
+    let total = info.plan.dns_warmup
+    let into: Vec<u64> = [i for i in 0..info.scenarios.len() if !info.scenarios[i].skip && info.scenarios[i].connections != "per-iteration"]
+    if total == 0 || into.len() == 0 { return }
+    let mine = total * (r.shard + 1) / r.shard_count - total * r.shard / r.shard_count
+    let now = std.sys.Clock.now()
+    let held: Vec<u32> = []
+    for k in 0..mine {
+        let i = into[k % into.len()]
+        let mode = net_mode(info.scenarios[i].connections)
+        // У h2-multiplex соединение на сценарий одно.
+        if mode is .Multiplex && k >= into.len() { continue }
+        let lease = r.net.acquire(r.pools[i], now)
+        held.push(lease)
+        for o in info.engine.origins {
+            let call = r.net.send(lease, NetCall { method: "GET", url: o.key(), mode: if info.engine.version_at(o.host, o.port, .Auto) == .One { NetMode.Http1 } else { mode }, h2_only: info.engine.version_at(o.host, o.port, .Auto) == .Two, warm: true }, now)
+            r.warming.insert(call, (o.host.clone(), now))
+        }
+    }
+    let sent = r.warming.len()
+    while r.warming.len() > 0 && !r.stop_asked && std.sys.Clock.now() < until { r.turn(info, desk, crew, signals)? }
+    for (call, _) in r.warming.entries() { r.net.cancel(call, std.sys.Clock.now()) }
+    let open = sent - r.warming.len() - r.warm_lost
+    r.warming = Map.new()
+    let end = std.sys.Clock.now()
+    for l in held { r.net.release(l, end) }
+    if open < sent { r.log("engine: warmup: ${sent - open} of $sent connections did not open; see auxiliary") }
+}
+
+/// Исход открытия соединения; ложь — событие не его.
+fn Runner.warm_event(mut r: Runner, e: NetEvent) -> bool {
+    if r.warming.len() == 0 { return false }
+    let .Done { call, reply, at } = e else { return false }
+    let (host, sent) = r.warming.remove(call) ?? return false
+    if reply.error is .Some(_) { r.warm_lost += 1 }
+    r.col.record_warmup("warmup:$host", at - sent, if reply.error is .Some(x) { x.code.name() } else { "" })
+    true
+}
+
+/// Имя, записанное адресом.
+fn host_ip(host: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(host.replace("[", "").replace("]", ""))?) } catch { _ => .None }
+}

@@ -1,0 +1,113 @@
+/// Итерация одной трассой: корневой span, под ним запросы, переходы и ожидания. Спаны ждут конца итерации: только тогда
+/// известен её итог.
+namespace loadgen
+
+const ITERATION_SPANS: u64 = 64
+/// На поток: сколько спанов ждёт конца своих итераций.
+const WAITING_SPANS: u64 = 10_000
+
+/// Span, ждущий конца итерации: `to` — биты приёмников, которым он нужен сам по себе.
+pub struct KeptSpan { to: u64, span: Option<OtlpSpan> }
+
+/// Биты приёмников, в чью долю попала трасса.
+fn Runner.who_picks(r: Runner, trace: [u8; 16]) -> u64 {
+    let out: u64 = 0
+    for k in 0..r.tel.len() { if r.tel[k].picks(trace) { out = out | 1 << k } }
+    out
+}
+
+/// Корень итерации или `None`: экспорта нет, план его не просит, итерация — фон, подготовка или уборка.
+fn Runner.root_span(r: Runner, info: RunInfo, it: Iter, seed: [u8]) -> Option<[u8; 8]> {
+    if r.tel.len() == 0 || !info.plan.trace_iterations || it.role != "" || it.scenario == NO_STAGE || info.scenarios[it.scenario].background { return .None }
+    .Some(span_id(trace_word(seed)))
+}
+
+fn Runner.keep_span(mut r: Runner, i: u64, move s: KeptSpan) {
+    if r.iters[i].spans.len() >= ITERATION_SPANS || r.spans_waiting >= WAITING_SPANS {
+        for k in 0..r.tel.len() { if s.to >> k & 1 == 1 { r.tel[k].drop_spans(1) } }
+        return
+    }
+    r.spans_waiting += 1
+    r.iters[i].spans.push(s)
+}
+
+/// Нужен ли кому span ожидания или перехода.
+priv fn Runner.wants_own(r: Runner, i: u64) -> bool { r.who_picks(r.iters[i].trace) > 0 || r.tel.any({ x => x.keeps() }) }
+
+/// Отдаёт span ожидания или перехода: выбранной итерации — с её концом, при порогах — сразу либо в буфер.
+priv fn Runner.lay_span(mut r: Runner, i: u64, s: OtlpSpan) {
+    let ready = r.who_picks(r.iters[i].trace) | r.iters[i].kept_spans.hot
+    let (tree, held) = (0u64, 0u64)
+    for k in 0..r.tel.len() {
+        let now = ready >> k & 1 == 1
+        if !r.tel[k].keeps() { if now { tree = tree | 1 << k } } else if now { let _ = r.tel[k].push_bodies([s.encode()]) } else { held = held | 1 << k }
+    }
+    if held > 0 { r.hold_span(i, held, s.encode()) }
+    if tree > 0 { r.keep_span(i, KeptSpan { to: tree, span: .Some(s.clone()) }) }
+}
+
+/// Кладёт span ждать; не поместился — счёт у приёмников, которым он мог понадобиться.
+fn Runner.hold_span(mut r: Runner, i: u64, to: u64, body: Vec<u8>) {
+    let trace = std.mem.take(mut r.iters[i].kept_spans)
+    let fits = r.keep.hold(mut trace, to, body)
+    r.iters[i].kept_spans = move trace
+    if !fits { for k in 0..r.tel.len() { if to >> k & 1 == 1 { r.tel[k].unkept += 1 } } }
+}
+
+/// Ожидание шага.
+fn Runner.wait_span(mut r: Runner, i: u64, step: str, why: str, took: u64, now: u64) {
+    let .Some(root) = r.iters[i].root else { return }
+    if !r.wants_own(i) { return }
+    let end = r.wall(now)
+    let id = r.next_span(i)
+    r.lay_span(i, OtlpSpan { trace: r.iters[i].trace, span: id, parent: .Some(root), name: why.clone(), start: end - took, end, attrs: [OtlpAttr.str("capacitylab.step", step)] })
+}
+
+/// Ответ, который был переходом или входом: span внутри span запроса.
+fn Runner.hop_span(mut r: Runner, i: u64, s: SentInfo, purpose: Purpose, now: u64) {
+    if r.iters[i].root is .None || !r.wants_own(i) { return }
+    let end = r.wall(now)
+    let id = r.next_span(i)
+    let attrs: Vec<OtlpAttr> = [OtlpAttr.str("server.address", s.host)]
+    if s.status > 0 { attrs.push(OtlpAttr.int("http.response.status_code", s.status.to_i64())) }
+    r.lay_span(i, OtlpSpan { trace: r.iters[i].trace, span: id, parent: .Some(span_bytes(s.span)), name: if purpose == .Auth { "auth" } else if purpose == .Preflight { "preflight" } else if purpose == .Persisted { "persisted query" } else { "redirect" }, client: true, start: end - s.own, end, attrs })
+}
+
+/// Id своих спанов — от корня: повтор прогона даёт те же.
+priv fn Runner.next_span(mut r: Runner, i: u64) -> [u8; 8] {
+    r.iters[i].span_no += 1
+    let root = r.iters[i].root ?? [0; 8]
+    let sum = std.crypto.sha256("${hex_text(root)}:${r.iters[i].span_no}")
+    span_id(trace_word(sum[0..8]))
+}
+
+/// Отдаёт экспорту итерацию целиком: вне доли — только если в ней был медленный или ошибочный запрос.
+fn Runner.iteration_span(mut r: Runner, info: RunInfo, i: u64, o: IterationOutcome, cut: bool, ended: u64) {
+    let trace = std.mem.take(mut r.iters[i].kept_spans)
+    let hot = trace.hot
+    r.keep.forget(mut trace)
+    let .Some(root) = r.iters[i].root else { return }
+    let spans = std.mem.take(mut r.iters[i].spans)
+    r.spans_waiting -= spans.len()
+    let picked = r.who_picks(r.iters[i].trace)
+    if spans.len() == 0 && picked | hot == 0 { return }
+    let flow = info.scenarios[r.iters[i].scenario].id.clone()
+    let outcome = if cut { "interrupted" } else if o.outcome == "" { "failed" } else { o.outcome.clone() }
+    let attrs: Vec<OtlpAttr> = [
+        OtlpAttr.str("capacitylab.workflow", flow), OtlpAttr.int("capacitylab.iteration", r.iters[i].number.to_i64()), OtlpAttr.str("capacitylab.outcome", outcome),
+    ]
+    if r.iters[i].stage != NO_STAGE { attrs.push(OtlpAttr.str("capacitylab.stage", r.col.stages()[r.iters[i].stage].id)) }
+    let step = if outcome != "failed" || o.breaking_step == "" { "" } else if r.program(info, i) is .Some(p) { p.request_label(o.breaking_step) } else { o.breaking_step.clone() }
+    if step != "" { attrs.push(OtlpAttr.str("capacitylab.failed_step", step)) }
+    let begin = r.iters[i].begin
+    let top = OtlpSpan {
+        trace: r.iters[i].trace, span: root, name: "iteration $flow", start: r.wall(begin), end: r.wall(std.num.max(ended, begin)), attrs,
+        error: if outcome == "failed" { .Some(if step == "" { "failed" } else { "failed at $step" }) } else { .None },
+    }
+    for k in 0..r.tel.len() {
+        // В доле — вся итерация, вне её — только медленное и упавшее.
+        let whole: Vec<OtlpSpan> = [top.clone()]
+        for s in spans { if s.to >> k & 1 == 1 && s.span is .Some(x) { whole.push(x.clone()) } }
+        if whole.len() > 1 || (picked | hot) >> k & 1 == 1 { r.tel[k].push_trace(whole) }
+    }
+}

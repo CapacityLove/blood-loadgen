@@ -1,0 +1,206 @@
+/// Вход шага: чем подписан его запрос. Выражения считаются вместе с шагом, заголовок пишется перед самой отправкой.
+namespace loadgen
+
+pub enum Auth {
+    Open
+    /// `fields` — имя и пароль.
+    Basic { fields: Vec<Expr> }
+    Digest { fields: Vec<Expr> }
+    Jwt { spec: JwtSpec }
+    Oauth { spec: OauthSpec }
+    /// Подпись AWS ставится последней, см. [[SignJob]]; `fields` — id ключа, ключ и, если есть, токен сессии.
+    Aws { spec: SigV4Spec, fields: Vec<Expr> }
+}
+
+/// Что известно о токене попытки: `Asked` — ждём кеш потока.
+pub enum AuthToken { Unknown, Asked, Missing { why: str }, Ready { text: str } }
+
+const AUTH_NAME_BYTES: u64 = 256
+
+fn auth_known(v: Val, site: ExprSite, known: Vec<str>) fails { BadPlan } {
+    for k in obj_keys(v) { if k != "type" && !known.contains(k) { fail site.bad("unknown field ${quoted(k)} in auth") } }
+}
+
+/// Секрет `{secret: слот}` или выражение.
+fn secret_expr(e: Engine, mut l: Layout, site: ExprSite, v: Val, key: str) -> Expr fails { BadPlan } {
+    let raw = v.field(key) ?? fail site.bad("auth.$key is missing")
+    if raw.field("secret") is .Some(slot) { return .Literal { value: Val.str(e.options.secrets.lookup_str(slot.as_str() ?? "") ?? fail site.bad("auth.$key: the secret has no value")) } }
+    // Значение в сообщение не попадает: это может быть пароль, записанный прямо в план.
+    if !(raw.as_str() is .Some(s) && s.starts_with("$$")) { fail site.bad("auth.$key must be a secret or an expression") }
+    Expr.compile(mut l, site, raw)?
+}
+
+/// JSON с выражениями на любой глубине, и в простом шаге.
+fn json_expr(mut l: Layout, site: ExprSite, v: Val) -> Expr fails { BadPlan } {
+    match v {
+        .List { items } => .List { items: [json_expr(mut l, site, x)? for x in items] }
+        .Obj { value } => .Object { keys: value.keys.clone(), items: [json_expr(mut l, site, x)? for x in value.vals] }
+        _ => Expr.compile(mut l, site, v)?
+    }
+}
+
+pub fn Auth.compile(e: Engine, mut l: Layout, site: ExprSite, v: Val) -> Auth fails { BadPlan } {
+    if v.is_absent() { return .Open }
+    let kind = field_str(v, "type")
+    if kind == "oauth2" { return .Oauth { spec: OauthSpec.of(e, mut l, site, v)? } }
+    match kind {
+        "basic" | "digest" => {
+            auth_known(v, site, ["username", "password"])?
+            let name = v.field("username") ?? fail site.bad("auth.username is missing")
+            if !(name.as_str() is .Some(s) && s.len() <= AUTH_NAME_BYTES) { fail site.bad("auth.username is a string of at most $AUTH_NAME_BYTES bytes") }
+            let user = Expr.compile(mut l, site, name)?
+            if user is .Literal { value } && !basic_name_fits(value.as_str() ?? "") { fail site.bad("auth.username cannot contain a colon or control characters") }
+            let fields: Vec<Expr> = [move user, secret_expr(e, mut l, site, v, "password")?]
+            if kind == "basic" { .Basic { fields } } else { .Digest { fields } }
+        }
+        "aws-sigv4" => {
+            auth_known(v, site, ["service", "region", "accessKeyId", "secretAccessKey", "sessionToken", "payload", "presignSeconds"])?
+            let id = v.field("accessKeyId") ?? fail site.bad("auth.accessKeyId is missing")
+            let fields: Vec<Expr> = [if id.as_str() is .Some(_) { Expr.compile(mut l, site, id)? } else { secret_expr(e, mut l, site, v, "accessKeyId")? }, secret_expr(e, mut l, site, v, "secretAccessKey")?]
+            if v.field("sessionToken") is .Some(_) { fields.push(secret_expr(e, mut l, site, v, "sessionToken")?) }
+            .Aws { spec: SigV4Spec.of(v, site)?, fields }
+        }
+        "jwt" => {
+            auth_known(v, site, ["alg", "key", "keyEncoding", "kid", "claims", "ttlMs", "header", "prefix", "reuse"])?
+            let claims: Vec<(str, Expr)> = []
+            if v.field("claims") is .Some(c) {
+                if !(c is .Obj { .. }) { fail site.bad("auth.claims must be an object") }
+                for name in obj_keys(c) { claims.push((name.clone(), json_expr(mut l, site, c.field(name) ?? Val.Undefined)?)) }
+            }
+            let key = secret_expr(e, mut l, site, v, "key")?
+            let .Literal { value } = key else { fail site.bad("auth.key must be a secret") }
+            .Jwt { spec: JwtSpec.of(v, value.as_str() ?? "", move claims) catch { BadPlan { detail } => fail site.bad(detail) } }
+        }
+        _ => fail site.bad("unknown auth type ${quoted(kind)}")
+    }
+}
+
+/// Имя в Basic кончается первым двоеточием.
+priv fn basic_name_fits(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) == ':' || name.byte(i) < ' ' || name.byte(i) == 0x7f { return false } }
+    true
+}
+
+pub fn basic_login(name: str, password: str) -> str { std.enc.base64_str(std.bytes.of_str("$name:$password"), .Standard) }
+
+priv fn Flow.auth_fail(mut f: Flow, r: StepRequest, kind: str) -> Fault { f.fn_fail(r.name, "auth", kind, "auth_invalid") }
+
+/// Значения входа для всех попыток шага.
+pub fn Flow.auth_values(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> Vec<Val> fails { Fault } {
+    match r.auth {
+        .Open => []
+        .Aws { fields, .. } => {
+            let out: Vec<Val> = []
+            for x in fields { out.push(Val.str(parameter_text(f.request_value(e, p, frame, x)?) catch { Fault { .. } => fail f.auth_fail(r, "login") })) }
+            out
+        }
+        .Basic { fields } | .Digest { fields } => {
+            let out: Vec<Val> = []
+            for x in fields {
+                let text = parameter_text(f.request_value(e, p, frame, x)?) catch { Fault { .. } => fail f.auth_fail(r, "login") }
+                out.push(Val.Str { value: move text })
+            }
+            if !basic_name_fits(out[0].as_str() ?? "") { fail f.auth_fail(r, "login") }
+            out
+        }
+        .Oauth { spec } => {
+            let out: Vec<Val> = []
+            for x in spec.fields { out.push(Val.str(parameter_text(f.request_value(e, p, frame, x)?) catch { Fault { .. } => fail f.auth_fail(r, "login") })) }
+            out
+        }
+        .Jwt { spec } => {
+            let claims = Obj.new()
+            for c in spec.claims {
+                let v = f.request_value(e, p, frame, c.1) catch { Fault { .. } => fail f.auth_fail(r, "jwt") }
+                if v.is_undefined() { fail f.auth_fail(r, "jwt") }
+                claims.set(c.0, move v)
+            }
+            [Val.object(move claims)]
+        }
+    }
+}
+
+/// Токен попытки. `Unknown` в ответ — вход его не требует; `Asked` — ответит кеш потока.
+pub fn Flow.auth_token(mut f: Flow, r: StepRequest, values: Vec<Val>, was: AuthToken) -> AuthToken fails { Fault } {
+    if was is .Ready { text } { f.keep_private(text); return .Ready { text: text.clone() } }
+    if r.auth is .Oauth { .. } {
+        if was is .Missing { why } { fail f.fn_fail(r.name, "auth", "oauth2: ${why[0..std.num.min(why.len(), 32)]}", "auth_token") }
+        return .Asked
+    }
+    let .Jwt { spec } = r.auth else { return .Unknown }
+    let key = spec.key_of(values[0])
+    if spec.lasting && was is .Unknown { return .Asked }
+    if !spec.lasting {
+        for t in f.tokens { if t.key == key && t.renew_ms > f.wall_ms() { return .Ready { text: t.text.clone() } } }
+        f.tokens.retain(|t| t.key != key)
+    }
+    let jti = f.uuid()
+    let made = spec.issue(values[0], f.wall_ms(), jti) ?? fail f.auth_fail(r, "jwt")
+    let text = made.text.clone()
+    f.keep_private(text)
+    if spec.lasting { f.out.push(.KeepToken { token: move made }) } else { f.tokens.push(move made) }
+    .Ready { text: move text }
+}
+
+/// Имя токена для кеша потока.
+pub fn Auth.token_key(a: Auth, values: Vec<Val>) -> str { if a is .Jwt { spec } { spec.key_of(values[0]) } else { "" } }
+
+const TOKENS_KEPT: u64 = 10_000
+
+/// Токены потока; полный кеш забывает старейший.
+pub struct TokenCache { priv known: Map<str, JwtToken> = Map.new(), priv order: std.VecDeque<str> }
+
+pub fn TokenCache.new() -> TokenCache { TokenCache { order: std.VecDeque.new() } }
+
+pub fn TokenCache.find(c: TokenCache, key: str, wall_ms: i64) -> Option<str> {
+    if c.known.lookup_str(key) is .Some(t) && t.renew_ms > wall_ms { .Some(t.text.clone()) } else { .None }
+}
+
+pub fn TokenCache.keep(mut c: TokenCache, move t: JwtToken) {
+    if !c.known.contains(t.key) {
+        if c.known.len() >= TOKENS_KEPT && c.order.pop_front() is .Some(old) { let _ = c.known.remove(old) }
+        c.order.push_back(t.key.clone())
+    }
+    c.known.insert(t.key.clone(), move t)
+}
+
+/// Пишет заголовок входа.
+pub fn Auth.sign(a: Auth, values: Vec<Val>, token: AuthToken, mut headers: Vec<(str, str)>) {
+    match a {
+        .Open | .Digest { .. } | .Aws { .. } => {}
+        .Oauth { .. } => put_header(mut headers, "Authorization", "Bearer ${if token is .Ready { text } { text } else { "" }}")
+        .Basic { .. } => put_header(mut headers, "Authorization", "Basic ${basic_login(values[0].as_str() ?? "", values[1].as_str() ?? "")}")
+        .Jwt { spec } => put_header(mut headers, spec.header, "${spec.prefix}${if token is .Ready { text } { text } else { "" }}")
+    }
+}
+
+/// Заголовок с этим именем остаётся один, регистр не важен.
+fn put_header(mut list: Vec<(str, str)>, name: str, move value: str) {
+    list.retain(|h| !h.0.eq_ignore_ascii_case(name))
+    list.push((name.clone(), move value))
+}
+
+/// Готовые значения входа — тоже секреты: base64 короткого пароля маскировка сама не узнает.
+/// Входы OAuth программ; одинаковые блоки — один вход.
+priv fn Engine.list_logins(mut e: Engine) {
+    let all: Vec<OauthSpec> = []
+    for p in e.programs { for w in p.wfs { for n in w.nodes {
+        if n.request is .Some(r) && r.auth is .Oauth { spec } && !all.any(|s| s.ident == spec.ident) { all.push(spec.clone()) }
+    } } }
+    e.logins = move all
+}
+
+pub fn Engine.hide_logins(mut e: Engine) {
+    e.list_logins()
+    let found: Vec<str> = []
+    let names: Vec<str> = []
+    for p in e.programs { for w in p.wfs { for n in w.nodes {
+        if n.request is .Some(r) && r.auth is .Basic { fields } && fields[0] is .Literal { value: name } && fields[1] is .Literal { value: password } {
+            found.push(basic_login(name.as_str() ?? "", password.as_str() ?? ""))
+        }
+        if n.request is .Some(r) && r.auth is .Jwt { spec } { names.push(spec.header.clone()) }
+    } } }
+    for s in e.logins { if s.fields[0] is .Literal { value: name } && s.fields[1] is .Literal { value: password } && password.as_str() != .Some("") { found.push(oauth_basic(name.as_str() ?? "", password.as_str() ?? "")) } }
+    for n in names { e.redactor.hide_name(n) }
+    for s in found { if !e.secret_values.contains(s) { e.redactor.hide(s); e.secret_values.push(s.clone()) } }
+}

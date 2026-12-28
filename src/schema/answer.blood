@@ -1,0 +1,76 @@
+/// Таблица `schemas` плана: схемы ответов. Слово, которого движок не проверяет, — отказ плану, а не молчание.
+namespace loadgen
+
+const SCHEMAS_MAX: u64 = 128
+const SCHEMAS_BYTES: u64 = 262_144
+
+/// Схема ответа с разобранными шаблонами.
+pub struct AnswerSchema { pub name: str, pub root: Val, pub patterns: SchemaPatterns }
+
+/// Схема ответа по статусу (`200`, `2XX`, `default`) и типу; без `schema` описания тела нет.
+pub struct SchemaCase { pub status: str, pub content_type: str = "", pub schema: str = "" }
+
+/// Примечания: ничего не проверяют.
+const SCHEMA_NOTES: Vec<str> = ["$$comment", "title", "description", "format", "default", "example", "examples", "deprecated", "readOnly", "writeOnly", "contentEncoding", "contentMediaType"]
+
+pub fn answer_schemas(table: Val) -> Vec<AnswerSchema> fails { BadPlan } {
+    let out: Vec<AnswerSchema> = []
+    let .Some(o) = table.as_obj() else { return out }
+    if o.len() > SCHEMAS_MAX { fail BadPlan { detail: "plan: ${o.len()} schemas, at most $SCHEMAS_MAX" } }
+    if (table.byte_len() ?? 0) > SCHEMAS_BYTES { fail BadPlan { detail: "plan: schemas take more than $SCHEMAS_BYTES bytes" } }
+    for i in 0..o.len() {
+        let at_where = "plan: schema ${quoted(o.keys[i])}"
+        known_words(at_where, "", o.vals[i], o.vals[i])?
+        let patterns = check_schema_patterns(at_where, o.vals[i]) catch { BadInputSchema { detail } => fail BadPlan { detail } }
+        out.push(AnswerSchema { name: o.keys[i].clone(), root: o.vals[i].clone(), patterns: move patterns })
+    }
+    out
+}
+
+priv fn known_words(at_where: str, at: str, root: Val, schema: Val) fails { BadPlan } {
+    if schema is .Bool { .. } { return }
+    let .Some(s) = schema.as_obj() else { fail BadPlan { detail: "$at_where at ${quoted(at)}: a schema is an object or a boolean" } }
+    for i in 0..s.len() {
+        let key = s.keys[i].clone()
+        let v = s.vals[i]
+        let here = "$at/${pointer_escape(key)}"
+        let fine = match key {
+            "type" => v is .Str { .. } | .List { .. }
+            "enum" | "required" => v is .List { .. }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => v is .Num { .. }
+            "pattern" => v is .Str { .. }
+            "uniqueItems" => v is .Bool { .. }
+            "const" => true
+            // Чужой словарь может отменять правила.
+            "$$schema" => v.as_str() is .Some(uri) && uri.contains("json-schema.org/draft")
+            "$$ref" => schema_target(root, v) is .Some(_)
+            "items" | "additionalProperties" | "not" => { known_words(at_where, here, root, v)?; true }
+            "prefixItems" | "allOf" | "anyOf" | "oneOf" => {
+                if v is .List { items } { for k in 0..items.len() { known_words(at_where, "$here/$k", root, items[k])? } }
+                v is .List { .. }
+            }
+            "properties" | "patternProperties" | "$$defs" | "definitions" => {
+                if v is .Obj { value: named } { for k in 0..named.len() { known_words(at_where, "$here/${pointer_escape(named.keys[k])}", root, named.vals[k])? } }
+                v is .Obj { .. }
+            }
+            _ => {
+                if !SCHEMA_NOTES.contains(key) && !key.starts_with("x-") { fail BadPlan { detail: "$at_where at ${quoted(here)}: ${quoted(key)} is not checked by the generator" } }
+                true
+            }
+        }
+        if !fine { fail BadPlan { detail: "$at_where at ${quoted(here)}: invalid value of ${quoted(key)}" } }
+    }
+}
+
+/// Номер случая для статуса и типа; `None` — ответ с такими не описан.
+pub fn schema_case(cases: Vec<SchemaCase>, status: u64, kind: str) -> Option<u64> {
+    for want in ["$status", "${status / 100}XX", "default"] {
+        if !cases.any(|c| c.status == want) { continue }
+        // Описание точного статуса закрывает общее, даже если тело в нём другого типа.
+        for media in [kind.clone(), "${kind[0..find_at(kind, "/", 0) ?? kind.len()]}/*", "*/*"] {
+            for i in 0..cases.len() { if cases[i].status == want && cases[i].content_type == media { return .Some(i) } }
+        }
+        return .None
+    }
+    .None
+}

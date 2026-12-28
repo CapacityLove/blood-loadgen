@@ -1,0 +1,533 @@
+/// Учёт потоков SSE и сессий WebSocket одной клетки «ступень × шаг»; прогон, ступени и шаги получаются слиянием.
+namespace loadgen
+
+/// Ход с именем; `first` — номер записи, в которой он появился: чужой шаг с тем же именем его не переименует.
+struct MoveStat {
+    step: str,
+    first: u64,
+    sent: u64 = 0,
+    unanswered: u64 = 0,
+    reply: Histogram = Histogram {},
+}
+
+struct MoveStats { by: Map<str, MoveStat> = Map.new() }
+
+fn MoveStats.slot(mut m: MoveStats, name: str, step: str, first: u64) -> u64 {
+    if m.by.index_of_str_opt(name) is .Some(i) { return i }
+    m.by.ensure_str(name, MoveStat { step: step.clone(), first })
+}
+
+fn MoveStats.add(mut m: MoveStats, step: str, moves: Map<str, Move>, seq: u64) {
+    let names = moves.keys_view()
+    let results = moves.values_view()
+    for k in 0..names.len() {
+        let i = m.slot(names[k], step, seq)
+        let to = m.by.values_view_mut()
+        to[i].sent += results[k].sent
+        to[i].unanswered += results[k].unanswered
+        for d in results[k].replies { to[i].reply.record_ns(d) }
+    }
+}
+
+fn MoveStats.merge(mut m: MoveStats, o: MoveStats) {
+    let names = o.by.keys_view()
+    let stats = o.by.values_view()
+    for k in 0..names.len() {
+        let i = m.slot(names[k], stats[k].step, stats[k].first)
+        let to = m.by.values_view_mut()
+        if stats[k].first < to[i].first {
+            to[i].first = stats[k].first
+            to[i].step = stats[k].step.clone()
+        }
+        to[i].sent += stats[k].sent
+        to[i].unanswered += stats[k].unanswered
+        to[i].reply.merge(stats[k].reply)
+    }
+}
+
+/// Номера записей сдвигаются на `by`.
+fn MoveStats.shift(mut m: MoveStats, by: u64) {
+    let stats = m.by.values_view_mut()
+    for i in 0..stats.len() { stats[i].first += by }
+}
+
+/// `scale < 0` — без гистограмм: у ступеней 16 имён × 14 ступеней не влезли бы в сводку.
+fn MoveStats.build(m: MoveStats, scale: i64) -> Map<str, MoveSummary> {
+    let out: Map<str, MoveSummary> = Map.new()
+    let names = m.by.keys_view()
+    let stats = m.by.values_view()
+    for i in 0..names.len() {
+        out.insert(names[i].clone(), MoveSummary {
+            step: stats[i].step.clone(),
+            sent: stats[i].sent,
+            replies: stats[i].reply.count,
+            unanswered: stats[i].unanswered,
+            reply_ms: stats[i].reply.triple(),
+            reply_hist: stats[i].reply.encode(scale),
+        })
+    }
+    sorted_map(out)
+}
+
+/// Токены: длины лежат в гистограмме тысячами, чтобы «миллисекунды» её перцентилей были токенами.
+struct UsageStat {
+    known: bool = false,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    cache_input: u64 = 0,
+    cache_known: u64 = 0,
+    cache_hits: u64 = 0,
+    reasoning: u64 = 0,
+    reasoning_output: u64 = 0,
+    reasoning_known: u64 = 0,
+    input: Histogram = Histogram {},
+    output: Histogram = Histogram {},
+    hit: Histogram = Histogram {},
+    miss: Histogram = Histogram {},
+}
+
+fn UsageStat.add(mut u: UsageStat, r: StreamResult) {
+    if r.total_input is .Some(n) { u.known = true; u.input.record_us(n.to_f64() * 1000.0) }
+    if r.total_output is .Some(n) { u.known = true; u.output.record_us(n.to_f64() * 1000.0) }
+    let d = r.detail
+    if r.total_input is .Some(n) && (d.cache_read is .Some(_) || d.cache_write is .Some(_)) {
+        let read = d.cache_read ?? 0
+        u.cache_known += 1
+        u.cache_read += read
+        u.cache_write += d.cache_write ?? 0
+        u.cache_input += n
+        if read > 0 { u.cache_hits += 1 }
+        if r.has_first { if read > 0 { u.hit.record_ns(r.first_event) } else { u.miss.record_ns(r.first_event) } }
+    }
+    if r.total_output is .Some(n) && d.reasoning is .Some(thought) {
+        u.reasoning_known += 1
+        u.reasoning += thought
+        u.reasoning_output += n
+    }
+}
+
+fn UsageStat.merge(mut u: UsageStat, o: UsageStat) {
+    u.known = u.known || o.known
+    u.cache_read += o.cache_read
+    u.cache_write += o.cache_write
+    u.cache_input += o.cache_input
+    u.cache_known += o.cache_known
+    u.cache_hits += o.cache_hits
+    u.reasoning += o.reasoning
+    u.reasoning_output += o.reasoning_output
+    u.reasoning_known += o.reasoning_known
+    u.input.merge(o.input)
+    u.output.merge(o.output)
+    u.hit.merge(o.hit)
+    u.miss.merge(o.miss)
+}
+
+/// Чего провайдер не назвал, того в строке нет: ноль значил бы «кеша не было».
+fn UsageStat.build(u: UsageStat, scale: i64) -> Option<UsageSummary> {
+    if !u.known { return .None }
+    let out = UsageSummary { cache_known: u.cache_known, reasoning_known: u.reasoning_known }
+    if u.cache_known > 0 {
+        out.cache_read = .Some(u.cache_read)
+        out.cache_write = .Some(u.cache_write)
+        out.cache_input = .Some(u.cache_input)
+        out.cache_hits = .Some(u.cache_hits)
+    }
+    if u.reasoning_known > 0 { out.reasoning = .Some(u.reasoning); out.reasoning_output = .Some(u.reasoning_output) }
+    if u.input.count > 0 { out.input_len = .Some(u.input.med_p95()); out.input_len_hist = u.input.encode(scale) }
+    if u.output.count > 0 { out.output_len = .Some(u.output.med_p95()); out.output_len_hist = u.output.encode(scale) }
+    if u.hit.count > 0 { out.first_event_hit_ms = .Some(u.hit.triple()); out.first_event_hit_hist = u.hit.encode(scale) }
+    if u.miss.count > 0 { out.first_event_miss_ms = .Some(u.miss.triple()); out.first_event_miss_hist = u.miss.encode(scale) }
+    .Some(out)
+}
+
+struct StreamStat {
+    requests: u64 = 0,
+    events: u64 = 0,
+    tokens: u64 = 0,
+    no_first: u64 = 0,
+    no_first_text: u64 = 0,
+    no_first_tool: u64 = 0,
+    tool_calls: u64 = 0,
+    input_tokens: Option<u64> = .None,
+    reconnects: u64 = 0,
+    reconnect_failed: u64 = 0,
+    http1: u64 = 0,
+    http2: u64 = 0,
+    buffered: u64 = 0,
+    has_reply: bool = false,
+    reply_unanswered: u64 = 0,
+    first: Histogram = Histogram {},
+    first_text: Histogram = Histogram {},
+    first_tool: Histogram = Histogram {},
+    duration: Histogram = Histogram {},
+    broken: Histogram = Histogram {},
+    reply: Histogram = Histogram {},
+    itl: Histogram = Histogram {},
+    tpot: Histogram = Histogram {},
+    itl_gaps: u64 = 0,
+    no_tpot: u64 = 0,
+    finish: Map<str, u64> = Map.new(),
+    has_pricing: bool = false,
+    cost_micros: u64 = 0,
+    priced: u64 = 0,
+    no_cost: u64 = 0,
+    usage: UsageStat = UsageStat {},
+    endings: Map<str, u64> = Map.new(),
+    tally: Map<str, u64> = Map.new(),
+    moves: MoveStats = MoveStats {},
+    /// Срок удержания и транспорт — у первого потока; `*_mixed` — у потоков они разные и в сводку не идут.
+    seen_meta: bool = false,
+    hold_ms: u64 = 0,
+    hold_mixed: bool = false,
+    transport: str = "",
+    transport_mixed: bool = false,
+    named: NamedSessions = NamedSessions {},
+}
+
+priv fn NamedSessions.summary(n: NamedSessions) -> NamedSessionsSummary {
+    NamedSessionsSummary { opened: n.opened, dropped_idle: n.dropped_idle, forgotten: n.forgotten, lookback_hits: n.hits, lookback_evicted: n.evicted }
+}
+
+const FINISH_MAX: u64 = 16
+
+/// Что поток принёс до своего конца; `missing` — чего он не дождался, считать пропуском.
+fn StreamStat.received(mut s: StreamStat, r: StreamResult, missing: bool, seq: u64) {
+    if r.end != "" && r.part != .Used { bump(mut s.endings, r.end, 1) }
+    s.named = s.named.plus(r.named)
+    bump_all(mut s.tally, r.tally)
+    s.reconnects += r.reconnects
+    s.reconnect_failed += r.reconnect_failed
+    if r.has_reply_spec || r.replies.len() > 0 || r.reply_unanswered > 0 { s.has_reply = true }
+    s.reply_unanswered += r.reply_unanswered
+    for d in r.replies { s.reply.record_ns(d) }
+    s.moves.add(r.step, r.moves, seq)
+    if r.has_input_tokens { s.input_tokens = .Some((s.input_tokens ?? 0) + r.input_tokens) }
+    if r.has_first { s.first.record_ns(r.first_event) } else if missing { s.no_first += 1 }
+    if r.has_first_text { s.first_text.record_ns(r.first_text) } else if missing && r.part == .Whole { s.no_first_text += 1 }
+    s.tool_calls += r.tool_calls
+    if r.tool_calls == 0 && missing && r.part == .Whole { s.no_first_tool += 1 }
+    if r.tool_calls > 0 && r.has_first_tool { s.first_tool.record_ns(r.first_tool) }
+}
+
+fn StreamStat.add(mut s: StreamStat, r: StreamResult, took: HistValue, seq: u64) {
+    // У сессии между шагами счёт открывает её открытие, а исход, события и время даёт её конец.
+    if r.part == .Opened {
+        s.requests += 1
+        if r.proto_major >= 2 { s.http2 += 1 } else { s.http1 += 1 }
+        s.meet(r.hold_ms, r.requested_transport)
+        s.named = s.named.plus(r.named)
+        bump_all(mut s.tally, r.tally)
+        return
+    }
+    s.received(r, r.part != .Used, seq)
+    if r.part == .Used { return }
+    if r.part == .Ended {
+        s.events += r.events
+        s.tokens += r.tokens
+        s.duration.put(took)
+        if r.end == END_BROKEN { s.broken.put(took) }
+        return
+    }
+    s.requests += 1
+    s.events += r.events
+    s.tokens += r.tokens
+    if r.proto_major >= 2 { s.http2 += 1 } else if r.proto_major == 1 { s.http1 += 1 }
+    if r.buffered { s.buffered += 1 }
+    if r.end == END_BROKEN { s.broken.put(took) }
+    s.meet(r.hold_ms, r.requested_transport)
+    s.duration.put(took)
+    if r.itl_gaps > 0 {
+        s.itl.merge(r.itl)
+        s.itl_gaps += r.itl_gaps
+    }
+    if r.has_tpot { s.tpot.record_ns(r.tpot) }
+    s.usage.add(r)
+    if r.no_tpot { s.no_tpot += 1 }
+    if r.finish != "" {
+        bump(mut s.finish, r.finish, 1)
+        s.finish = fold_finish(s.finish)
+    }
+    if r.has_pricing {
+        s.has_pricing = true
+        if r.has_cost {
+            s.cost_micros += r.cost_micros
+            s.priced += 1
+        } else if r.no_cost { s.no_cost += 1 }
+    }
+}
+
+fn StreamStat.meet(mut s: StreamStat, hold_ms: u64, transport: str) {
+    if !s.seen_meta {
+        s.seen_meta = true
+        s.hold_ms = hold_ms
+        s.transport = transport.clone()
+        return
+    }
+    if s.hold_ms != hold_ms { s.hold_mixed = true }
+    if s.transport != transport { s.transport_mixed = true }
+}
+
+/// `other` и 15 самых частых ключей: причины конца присылает цель, и число их не ограничено.
+fn fold_finish(m: Map<str, u64>) -> Map<str, u64> {
+    if m.len() <= FINISH_MAX { return m.clone() }
+    let rest = m.clone()
+    let other = rest.shift_remove("other") ?? 0
+    let out = top_counts(rest, FINISH_MAX - 1)
+    if other > 0 { bump(mut out, "other", other) }
+    out
+}
+
+fn StreamStat.merge(mut s: StreamStat, o: StreamStat) {
+    s.requests += o.requests
+    s.events += o.events
+    s.tokens += o.tokens
+    s.no_first += o.no_first
+    s.no_first_text += o.no_first_text
+    s.no_first_tool += o.no_first_tool
+    s.tool_calls += o.tool_calls
+    if o.input_tokens is .Some(n) { s.input_tokens = .Some((s.input_tokens ?? 0) + n) }
+    s.reconnects += o.reconnects
+    s.reconnect_failed += o.reconnect_failed
+    s.http1 += o.http1
+    s.http2 += o.http2
+    s.buffered += o.buffered
+    s.has_reply = s.has_reply || o.has_reply
+    s.reply_unanswered += o.reply_unanswered
+    s.first.merge(o.first)
+    s.first_text.merge(o.first_text)
+    s.first_tool.merge(o.first_tool)
+    s.duration.merge(o.duration)
+    s.broken.merge(o.broken)
+    s.reply.merge(o.reply)
+    s.itl.merge(o.itl)
+    s.tpot.merge(o.tpot)
+    s.itl_gaps += o.itl_gaps
+    s.no_tpot += o.no_tpot
+    if o.finish.len() > 0 {
+        bump_all(mut s.finish, o.finish)
+        s.finish = fold_finish(s.finish)
+    }
+    s.has_pricing = s.has_pricing || o.has_pricing
+    s.cost_micros += o.cost_micros
+    s.priced += o.priced
+    s.no_cost += o.no_cost
+    s.usage.merge(o.usage)
+    bump_all(mut s.endings, o.endings)
+    bump_all(mut s.tally, o.tally)
+    s.named = s.named.plus(o.named)
+    s.moves.merge(o.moves)
+    if o.seen_meta {
+        s.meet(o.hold_ms, o.transport)
+        s.hold_mixed = s.hold_mixed || o.hold_mixed
+        s.transport_mixed = s.transport_mixed || o.transport_mixed
+    }
+}
+
+fn StreamStat.build(s: StreamStat, scale: i64) -> Option<StreamSummary> {
+    let named = s.named != (NamedSessions {})
+    if s.requests == 0 && s.endings.len() == 0 && s.first.count == 0 && s.no_first == 0 && !named && !s.has_reply && s.tally.len() == 0 { return .None }
+    let out = StreamSummary {
+        requests: s.requests,
+        events: s.events,
+        output_tokens: s.tokens,
+        input_tokens: s.input_tokens,
+        tool_calls: s.tool_calls,
+        no_tpot: .Some(s.no_tpot),
+        finish: sorted_map(s.finish),
+        first_event_ms: s.first.triple(),
+        first_event_hist: s.first.encode(scale),
+        no_first_event: .Some(s.no_first),
+        first_text_ms: s.first_text.triple(),
+        first_text_hist: s.first_text.encode(scale),
+        no_first_text: .Some(s.no_first_text),
+        first_tool_hist: s.first_tool.encode(scale),
+        no_first_tool: .Some(s.no_first_tool),
+        duration_ms: s.duration.avg_med_p95(),
+        endings: sorted_map(s.endings),
+        tally: sorted_map(s.tally),
+        reconnects: nonzero(s.reconnects),
+        reconnect_failed: nonzero(s.reconnect_failed),
+        http1_streams: nonzero(s.http1),
+        http2_streams: nonzero(s.http2),
+        buffered_streams: nonzero(s.buffered),
+        tpot_hist: s.tpot.encode(scale),
+        usage: s.usage.build(scale),
+        named: if named { .Some(s.named.summary()) } else { .None },
+    }
+    if s.itl_gaps > 0 {
+        out.itl_ms = .Some(s.itl.triple())
+        out.itl_gaps = .Some(s.itl_gaps)
+    }
+    if s.tpot.count > 0 { out.tpot_ms = .Some(s.tpot.triple()) }
+    if s.has_pricing {
+        out.cost_micros = .Some(s.cost_micros)
+        out.priced_streams = .Some(s.priced)
+        out.no_cost = .Some(s.no_cost)
+    }
+    if s.first_tool.count > 0 { out.first_tool_ms = .Some(s.first_tool.triple()) }
+    if s.has_reply {
+        out.reply_ms = .Some(s.reply.triple())
+        out.reply_unanswered = .Some(s.reply_unanswered)
+        out.reply_hist = s.reply.encode(scale)
+    }
+    .Some(out)
+}
+
+/// Поток шага за прогон: метаданные для диагностики прокси и время обрывов, но без гистограммы tpot.
+fn StreamStat.build_op(s: StreamStat, scale: i64) -> Option<StreamSummary> {
+    let .Some(out) = s.build(scale) else { return .None }
+    out.tpot_hist = .None
+    s.add_meta(mut out)
+    s.add_broken(mut out)
+    if s.broken_count() > 0 { out.broken_duration_hist = s.broken.encode(scale) }
+    .Some(out)
+}
+
+/// Транспорт и hold, если у всех потоков они одни.
+fn StreamStat.add_meta(s: StreamStat, mut out: StreamSummary) {
+    if !s.transport_mixed { out.requested_transport = s.transport.clone() }
+    if !s.hold_mixed { out.hold_ms = nonzero(s.hold_ms) }
+}
+
+fn StreamStat.broken_count(s: StreamStat) -> u64 { s.endings.lookup(END_BROKEN) ?? 0 }
+
+/// Через сколько рвутся потоки; меньше пяти обрывов — не показатель.
+fn StreamStat.add_broken(s: StreamStat, mut out: StreamSummary) {
+    if s.broken_count() < 5 || s.broken.count == 0 { return }
+    out.broken_duration_ms = .Some(BrokenTriple {
+        p10: s.broken.quantile_ms(0.1), med: s.broken.quantile_ms(0.5), p90: s.broken.quantile_ms(0.9),
+    })
+}
+
+struct WsStat {
+    sessions: u64 = 0,
+    dropped: u64 = 0,
+    messages: u64 = 0,
+    undecoded: u64 = 0,
+    binary: u64 = 0,
+    skipped: u64 = 0,
+    unanswered: u64 = 0,
+    tally: Map<str, u64> = Map.new(),
+    connect: Histogram = Histogram {},
+    reply: Histogram = Histogram {},
+    session: Histogram = Histogram {},
+    endings: Map<str, u64> = Map.new(),
+    moves: MoveStats = MoveStats {},
+    queue: SendQueue = SendQueue {},
+    ping: Histogram = Histogram {},
+    ping_lost: u64 = 0,
+    closed: Map<str, u64> = Map.new(),
+    named: NamedSessions = NamedSessions {},
+    repeats: Repeats = Repeats {},
+    pack: WsPack = WsPack {},
+    io: SocketIoCount = SocketIoCount {},
+    again: ReconnectSummary = ReconnectSummary {},
+    down: Histogram = Histogram {},
+    reopen: Histogram = Histogram {},
+}
+
+/// Кодов закрытия в сводке; редкие — в `other`.
+const MAX_CLOSE_CODES: u64 = 16
+
+fn WsStat.add(mut s: WsStat, r: WsResult, seq: u64) {
+    // У сессии между шагами счёт открывает её открытие, а исход и время даёт её конец.
+    if r.part == .Whole || r.part == .Opened {
+        s.sessions += 1
+        if r.upgraded { s.connect.record_ns(r.connect) }
+    }
+    if r.part == .Whole || r.part == .Ended {
+        if r.end != "" { bump(mut s.endings, r.end, 1) }
+        s.session.record_ns(r.session)
+        if r.end == END_CLOSED_EARLY { s.dropped += 1 }
+    }
+    s.keep(r, seq)
+}
+
+/// Что остаётся и от сессии, которую оборвал генератор: сообщения, ответы и tally.
+fn WsStat.keep(mut s: WsStat, r: WsResult, seq: u64) {
+    s.messages += r.received
+    s.undecoded += r.undecoded
+    s.binary += r.binary
+    s.skipped += r.answer_skipped
+    s.queue.merge(r.queue)
+    s.unanswered += r.answer_unanswered
+    bump_all(mut s.tally, r.tally)
+    for d in r.replies { s.reply.record_ns(d) }
+    s.moves.add(r.step, r.moves, seq)
+    for d in r.pings { s.ping.record_ns(d) }
+    s.ping_lost += r.ping_lost
+    if r.closed != "" { bump(mut s.closed, r.closed, 1) }
+    s.named = s.named.plus(r.named)
+    s.repeats = s.repeats.plus(r.repeats)
+    for code in r.lost { bump(mut s.closed, code, 1) }
+    s.pack = s.pack.plus(r.pack)
+    s.io = s.io.plus(r.io)
+    s.again.drops += r.again.drops
+    s.again.attempts += r.again.attempts
+    s.again.restored += r.again.restored
+    s.again.gave_up += r.again.gave_up
+    for d in r.again.downtime { s.down.record_ns(d) }
+    for d in r.again.connects { s.reopen.record_ns(d) }
+}
+
+fn WsStat.merge(mut s: WsStat, o: WsStat) {
+    s.sessions += o.sessions
+    s.dropped += o.dropped
+    s.messages += o.messages
+    s.undecoded += o.undecoded
+    s.binary += o.binary
+    s.skipped += o.skipped
+    s.queue.merge(o.queue)
+    s.unanswered += o.unanswered
+    bump_all(mut s.tally, o.tally)
+    s.connect.merge(o.connect)
+    s.reply.merge(o.reply)
+    s.session.merge(o.session)
+    bump_all(mut s.endings, o.endings)
+    s.moves.merge(o.moves)
+    s.ping.merge(o.ping)
+    s.ping_lost += o.ping_lost
+    bump_all(mut s.closed, o.closed)
+    s.named = s.named.plus(o.named)
+    s.repeats = s.repeats.plus(o.repeats)
+    s.pack = s.pack.plus(o.pack)
+    s.io = s.io.plus(o.io)
+    s.again.drops += o.again.drops
+    s.again.attempts += o.again.attempts
+    s.again.restored += o.again.restored
+    s.again.gave_up += o.again.gave_up
+    s.down.merge(o.down)
+    s.reopen.merge(o.reopen)
+}
+
+fn WsStat.build(s: WsStat, scale: i64, moves_scale: i64) -> Option<WebsocketSummary> {
+    let named = s.named != NamedSessions {}
+    // Этап мог застать только работу на сессии, открытой раньше.
+    if s.sessions == 0 && s.endings.len() == 0 && s.messages == 0 && s.moves.by.len() == 0 && !named { return .None }
+    .Some(WebsocketSummary {
+        sessions: s.sessions,
+        dropped: s.dropped,
+        messages: s.messages,
+        connect_ms: s.connect.triple(),
+        reply_ms: s.reply.triple(),
+        session_ms: s.session.avg_med_p95(),
+        endings: sorted_map(s.endings),
+        undecoded: nonzero(s.undecoded),
+        repeats: repeats_summary(s.repeats),
+        socketio: if s.io != (SocketIoCount {}) { .Some(s.io) } else { .None },
+        compression: if s.pack != (WsPack {}) { .Some(s.pack) } else { .None },
+        reconnect: if s.again.drops > 0 { .Some(ReconnectSummary { downtime_ms: if s.down.count > 0 { .Some(s.down.triple()) } else { .None }, downtime_hist: s.down.encode(std.num.min(scale, 3)), connect_ms: if s.reopen.count > 0 { .Some(s.reopen.triple()) } else { .None }, ..s.again.clone() }) } else { .None },
+        binary: nonzero(s.binary),
+        answer_skipped: nonzero(s.skipped),
+        send_queue: if s.queue.writes > 0 { .Some(SendQueueSummary { max_bytes: s.queue.max, avg_bytes: s.queue.sum / s.queue.writes, delayed: s.queue.delayed }) } else { .None },
+        answer_unanswered: nonzero(s.unanswered),
+        tally: sorted_map(s.tally),
+        reply_hist: s.reply.encode(scale),
+        moves: s.moves.build(moves_scale),
+        ping_ms: if s.ping.count > 0 { .Some(s.ping.triple()) } else { .None },
+        ping_hist: s.ping.encode(std.num.min(scale, 3)),
+        ping_lost: nonzero(s.ping_lost),
+        closed: cap_counts(s.closed, MAX_CLOSE_CODES),
+        named: if named { .Some(s.named.summary()) } else { .None },
+    })
+}

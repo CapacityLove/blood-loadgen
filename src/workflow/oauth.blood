@@ -1,0 +1,139 @@
+/// Вход OAuth 2.0 (RFC 6749): чем просят токен и что понимают в ответе. Держит токены `runner/logins.blood`.
+namespace loadgen
+
+const OAUTH_PARAMS: u64 = 8
+const OAUTH_ASSERTION: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// Порядок значений входа: они посчитаны, прочее в блоке постоянно.
+const LOGIN_CLIENT: u64 = 0
+const LOGIN_SECRET: u64 = 1
+const LOGIN_USER: u64 = 2
+const LOGIN_PASSWORD: u64 = 3
+const LOGIN_REFRESH: u64 = 4
+const LOGIN_FIELDS: [str; 5] = ["clientId", "clientSecret", "username", "password", "refreshToken"]
+
+pub struct OauthSpec {
+    /// Одинаковые блоки шагов делят токен.
+    pub ident: str,
+    pub url: str,
+    pub host: str,
+    pub grant: str,
+    client: str,
+    params: Vec<(str, str)>,
+    /// Один токен на поток, а не на итерацию.
+    pub shared: bool,
+    assertion: Option<JwtSpec>,
+    pub fields: Vec<Expr>,
+}
+
+/// Текст постоянного поля.
+fn Expr.fixed_text(x: Expr) -> str { if x is .Literal { value } { (value.as_str() ?? "").to_owned() } else { "" } }
+
+priv fn login_choice(v: Val, site: ExprSite, key: str, known: Vec<str>, absent: str) -> str fails { BadPlan } {
+    let text = field_str(v, key)
+    if text.is_empty() { return absent.clone() }
+    if !known.contains(text) { fail site.bad("auth.$key must be ${std.text.join(known, ", ")}") }
+    text
+}
+
+pub fn OauthSpec.of(e: Engine, mut l: Layout, site: ExprSite, v: Val) -> OauthSpec fails { BadPlan } {
+    auth_known(v, site, ["tokenUrl", "grant", "clientAuth", "scope", "audience", "params", "share", "assertion", "clientId", "clientSecret", "username", "password", "refreshToken"])?
+    let grant = login_choice(v, site, "grant", ["client_credentials", "password", "refresh_token"], "")?
+    if grant.is_empty() { fail site.bad("auth.grant is missing") }
+    let client = login_choice(v, site, "clientAuth", ["basic", "body", "jwt"], "basic")?
+    let shared = login_choice(v, site, "share", ["run", "user"], if grant == "client_credentials" { "run" } else { "user" })? == "run"
+    let url = field_str(v, "tokenUrl")
+    let u = http.parse_url(url) catch { _ => fail site.bad("auth.tokenUrl is not an http(s) address") }
+    if e.allowed(Origin.of(u)) == .Forbidden { fail site.bad("auth.tokenUrl: host ${quoted(u.host)} is neither a target nor in allowHosts") }
+    let needs: Vec<str> = ["clientId"]
+    if client == "body" { needs.push("clientSecret") }
+    if grant == "password" { needs.push("username"); needs.push("password") }
+    if grant == "refresh_token" { needs.push("refreshToken") }
+    let fields: Vec<Expr> = []
+    for name in LOGIN_FIELDS {
+        if v.field(name) is .Some(x) && !x.is_absent() {
+            let made = if name == "clientId" || name == "username" { Expr.compile(mut l, site, x)? } else { secret_expr(e, mut l, site, v, name)? }
+            if shared && !(made is .Literal { .. }) { fail site.bad("auth.$name: one token for the run cannot depend on the iteration; write `share: user`") }
+            fields.push(move made)
+        } else if needs.contains(name) { fail site.bad("auth.$name is missing") } else { fields.push(.Literal { value: Val.str("") }) }
+    }
+    let params: Vec<(str, str)> = []
+    for name in ["scope", "audience"] { if !field_str(v, name).is_empty() { params.push((name.clone(), field_str(v, name))) } }
+    if v.field("params") is .Some(p) {
+        if obj_keys(p).len() > OAUTH_PARAMS { fail site.bad("auth.params has at most $OAUTH_PARAMS fields") }
+        for name in obj_keys(p) { params.push((name.clone(), ((p.field(name) ?? Val.Undefined).as_str() ?? fail site.bad("auth.params.$name must be a string")).to_owned())) }
+    }
+    let assertion: Option<JwtSpec> = .None
+    if client == "jwt" {
+        let a = v.field("assertion") ?? fail site.bad("auth.assertion is missing: clientAuth jwt signs with it")
+        auth_known(a, site, ["alg", "key", "keyEncoding", "kid", "ttlMs"])?
+        let .Literal { value } = secret_expr(e, mut l, site, a, "key")? else { fail site.bad("auth.assertion.key must be a secret") }
+        assertion = .Some(JwtSpec.of(a.to_owned(), value.as_str() ?? "", []) catch { BadPlan { detail } => fail site.bad(detail) })
+    }
+    OauthSpec { ident: std.enc.hex_32(std.crypto.sha256(v.json())), url, host: u.host.clone(), grant, client, params, shared, assertion, fields }
+}
+
+/// Имя токена с такими значениями; сами значения в нём не видны.
+pub fn OauthSpec.key(s: OauthSpec, values: Vec<str>) -> str {
+    if s.shared { return s.ident.clone() }
+    std.enc.hex_32(std.crypto.sha256("${s.ident}\n${Val.List { items: [Val.str(v) for v in values] }.json()}"))
+}
+
+fn form_text(pairs: Vec<(str, str)>) -> str { std.text.join([ "${oauth_escape(p.0)}=${oauth_escape(p.1)}" for p in pairs ], "&") }
+
+/// Форма по RFC 6749, приложение B: пробел — плюс.
+fn oauth_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' { out.push("+") } else if std.text.is_ascii_alnum(c) || one_of(c, "-._*") { out.push_byte(c & 127) } else { push_percent(mut out, c) }
+    }
+    out
+}
+
+/// Имя и секрет клиента в Basic (RFC 6749 §2.3.1): двоеточие внутри имени закодировано.
+pub fn oauth_basic(id: str, secret: str) -> str { basic_login(oauth_escape(id), oauth_escape(secret)) }
+
+/// Запрос токена: заголовки и форма; непустой `refresh` — обновление. `None` — утверждение клиента не подписалось.
+pub fn OauthSpec.request(s: OauthSpec, values: Vec<str>, refresh: str, wall_ms: i64, jti: str) -> Option<(Vec<(str, str)>, str)> {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    let form: Vec<(str, str)> = [("grant_type", if refresh.is_empty() { s.grant.clone() } else { "refresh_token" })]
+    if refresh.is_empty() {
+        if s.grant == "password" { form.push(("username", values[LOGIN_USER].clone())); form.push(("password", values[LOGIN_PASSWORD].clone())) }
+        for p in s.params { form.push((p.0.clone(), p.1.clone())) }
+    } else { form.push(("refresh_token", refresh.clone())) }
+    if s.assertion is .Some(spec) {
+        let claims = Obj.new()
+        for name in ["iss", "sub"] { claims.set(name, Val.str(values[LOGIN_CLIENT])) }
+        claims.set("aud", Val.str(s.url))
+        let made = spec.issue(Val.object(move claims), wall_ms, jti) ?? return .None
+        form.push(("client_id", values[LOGIN_CLIENT].clone()))
+        form.push(("client_assertion_type", OAUTH_ASSERTION))
+        form.push(("client_assertion", made.text.clone()))
+    } else if s.client == "basic" && !values[LOGIN_SECRET].is_empty() {
+        headers.push(("Authorization", "Basic ${oauth_basic(values[LOGIN_CLIENT], values[LOGIN_SECRET])}"))
+    } else {
+        // Клиент без секрета называет себя в форме.
+        form.push(("client_id", values[LOGIN_CLIENT].clone()))
+        if !values[LOGIN_SECRET].is_empty() { form.push(("client_secret", values[LOGIN_SECRET].clone())) }
+    }
+    .Some((headers, form_text(form)))
+}
+
+/// Ответ сервера входа. `why` — статус и поле `error`: остального тела в отчёте быть не должно.
+pub struct OauthAnswer { pub token: str = "", pub refresh: str = "", pub life_ns: u64 = 0, pub error: str = "", pub why: str = "" }
+
+pub fn OauthAnswer.read(status: u64, body: str) -> OauthAnswer {
+    let v = parse_val(body) catch { BadJson { .. } => Val.Undefined }
+    let error = field_str(v, "error")
+    for i in 0..error.len() { if !std.text.is_ascii_alnum(error.byte(i)) && error.byte(i) != '_' { error = ""; break } }
+    if error.len() > 32 { error = "" }
+    let token = field_str(v, "access_token")
+    let clean = !token.is_empty()
+    for i in 0..token.len() { if token.byte(i) <= ' ' || token.byte(i) >= 0x7f { clean = false } }
+    if status < 200 || status > 299 || !clean {
+        return OauthAnswer { error: error.clone(), why: if !error.is_empty() { "$status $error" } else if status > 299 { "$status" } else { "$status without a token" } }
+    }
+    let life: f64 = match v.field("expires_in") { .Some(.Num { value }) => value, .Some(.Str { value }) => (std.num.parse_u64(value) ?? 0).to_f64(), _ => 0.0 }
+    OauthAnswer { token, refresh: field_str(v, "refresh_token"), life_ns: if life >= 1.0 { (std.num.min(life, 31_536_000.0) * 1_000_000_000.0).to_u64() } else { 0 } }
+}

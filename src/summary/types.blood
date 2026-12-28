@@ -1,0 +1,1418 @@
+/// Типы JSON `capacitylab.summary/2`. Поле с нулём, которое Go опускает (`omitempty`), здесь `Option`.
+/// Карты заполняются уже отсортированными ([[sorted_map]]).
+namespace loadgen
+
+pub const SUMMARY_SCHEMA: str = "capacitylab.summary/2"
+/// Предел тела сводки.
+pub const SUMMARY_MAX_BYTES: u64 = 524_288
+
+/// Запросы, которые не ушли из-за самой машины: их нет в `requests` и ошибках цели.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GeneratorError { pub code: str, pub count: u64, pub first_s: u64, @std.Json(omit_empty: true) pub sample: str = "" }
+
+/// Прокси перед целью: сколько запросов им шло и сколько он не довёл.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProxyRow { pub proxy: str = "", pub requests: u64 = 0, pub failed: u64 = 0 }
+const PROXY_ROWS_MAX: u64 = 16
+
+/// Строка `address: "other"` — всё, что не вошло в предел.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PortsUse { pub in_use_max: u64, pub limit: u64 }
+/// Время — от ClientHello до готового соединения, мс.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TlsHandshakes {
+    pub full: u64, pub resumed: u64,
+    @std.Json(omit_empty: true) pub full_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub resumed_ms: Option<Triple> = .None,
+}
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryAddress { pub host: str, pub address: str, pub connections: u64, pub requests: u64 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryDns { pub host: str, pub lookups: u64, pub failures: u64, pub changes: Vec<SummaryDnsChange> }
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct SummaryFamilies { pub v4: u64 = 0, pub v6: u64 = 0 }
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryOverride { pub host: str, pub address: str }
+
+/// Строки `overrides`, не больше 32.
+pub fn overrides_of(rules: Vec<HostRule>) -> Vec<SummaryOverride> {
+    let out: Vec<SummaryOverride> = []
+    for r in rules { for t in r.to { if out.len() < HOST_RULES_MAX { out.push(SummaryOverride { host: r.text.clone(), address: t.text() }) } } }
+    out
+}
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryDnsChange { pub at_s: u64, pub addresses: Vec<str> }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PoolRow {
+    pub target: str,
+    pub size: u64,
+    pub open_max: u64,
+    /// Шагов и транзакций взяли соединение и сколько из них его ждали.
+    pub taken: u64,
+    pub waited: u64,
+    /// Всё ожидание вместе.
+    pub wait_ms: f64,
+    pub wait_timeouts: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Summary {
+    pub schema: str = "",
+    pub precision: str = "",
+    pub requests: u64 = 0,
+    pub failed_rate: f64 = 0.0,
+    pub rps_actual: f64 = 0.0,
+    pub duration_s: f64 = 0.0,
+    pub latency_ms: Latency = Latency {},
+    /// Паузы сценария изменены: сравнивать с обычным прогоном нельзя.
+    @std.Json(omit_empty: true) pub pause_factor: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub variables: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true) pub environment: str = "",
+    @std.Json(omit_empty: true) pub preview: Vec<str> = [],
+    pub statuses: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub business_operations: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub failures: Vec<StepFailures> = [],
+    @std.Json(omit_empty: true) pub slo_stop: Option<SloStop> = .None,
+    /// Нарушения условий `severity: warn` и окна, пропущенные из-за `minSamples`.
+    @std.Json(omit_empty: true) pub slo_warned: Vec<str> = [],
+    @std.Json(omit_empty: true) pub slo_skipped_windows: Option<u64> = .None,
+    /// Итерации, которых не дождались: `drain` после расписания вышел.
+    @std.Json(omit_empty: true) pub iterations_cut: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub target_stop: Option<TargetStop> = .None,
+    /// Прогон остановил человек или сервис.
+    @std.Json(omit_empty: true) pub stop: Option<StopRow> = .None,
+    @std.Json(omit_empty: true) pub iteration_budget: Option<IterationBudget> = .None,
+    @std.Json(omit_empty: true) pub request_rate: Option<RequestRate> = .None,
+    @std.Json(omit_empty: true) pub generator_stop: Option<GeneratorStop> = .None,
+    @std.Json(omit_empty: true) pub scenario_stop: Option<ScenarioStop> = .None,
+    @std.Json(omit_empty: true) pub planned: Option<u64> = .None,
+    pub unsent_dispatch: u64 = 0,
+    pub unsent_slot: u64 = 0,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub err_latency_hist: Option<Hist> = .None,
+    /// Смысл фаз: [[TIMING_VERSION]].
+    @std.Json(omit_empty: true) pub timing_version: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub timing_ms: Option<Timing> = .None,
+    @std.Json(omit_empty: true) pub timing_hist: Option<TimingHist> = .None,
+    /// Отправки сверх `requests`, которых сценарий не видит: повтор после обрыва готового соединения и отказа начать.
+    @std.Json(omit_empty: true) pub resent: Option<ResentCount> = .None,
+    @std.Json(omit_empty: true) pub new_conns: Option<u64> = .None,
+    /// По каким адресам разошлись отправки и чьё это правило; есть, если у имени цели больше одного адреса.
+    @std.Json(omit_empty: true) pub addresses: Vec<SummaryAddress> = [],
+    @std.Json(omit_empty: true) pub dns_select: str = "",
+    /// Порты машины при `per-iteration` и `per-request`: больше всего занятых разом и сколько их есть.
+    @std.Json(omit_empty: true) pub ports: Option<PortsUse> = .None,
+    @std.Json(omit_empty: true) pub response_memory: Option<ResponseMemory> = .None,
+    /// Соединения TLS с целями: что согласовано, сколько рукопожатий и чего они стоили, чьи сертификаты.
+    @std.Json(omit_empty: true) pub tls_connections: Vec<TlsRow> = [],
+    @std.Json(omit_empty: true) pub tls_handshakes: Option<TlsHandshakes> = .None,
+    @std.Json(omit_empty: true) pub certificates: Vec<CertificateInfo> = [],
+    /// Вопросы DNS об именах прогона; есть при `dns.ttl` и `dns.warmup`.
+    @std.Json(omit_empty: true) pub dns: Vec<SummaryDns> = [],
+    /// Соединения по семьям адресов; есть у прогона с `dns.family` или с IPv6.
+    @std.Json(omit_empty: true) pub families: Option<SummaryFamilies> = .None,
+    /// Имена, чьи соединения план увёл на другой адрес (`hosts`).
+    @std.Json(omit_empty: true) pub overrides: Vec<SummaryOverride> = [],
+    @std.Json(omit_empty: true) pub generator_errors: Vec<GeneratorError> = [],
+    /// Есть у прогона через прокси: время до цели измерено вместе с ним.
+    @std.Json(omit_empty: true) pub proxies: Vec<ProxyRow> = [],
+    @std.Json(omit_empty: true) pub bytes_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub traffic: Option<TrafficRow> = .None,
+    @std.Json(omit_empty: true) pub connections: Option<ConnectionStats> = .None,
+    /// Общие соединения целей не по HTTP.
+    @std.Json(omit_empty: true) pub pools: Vec<PoolRow> = [],
+    @std.Json(omit_empty: true) pub stages: Vec<StageSummary> = [],
+    @std.Json(omit_empty: true) pub operations: Vec<SummaryOperation> = [],
+    @std.Json(omit_empty: true) pub timeline: Vec<TimelinePoint> = [],
+    @std.Json(omit_empty: true) pub timeline_series: Option<TimelineSeries> = .None,
+    @std.Json(omit_empty: true) pub generator: Option<GeneratorHealth> = .None,
+    @std.Json(omit_empty: true) pub exemplars: Vec<Exemplar> = [],
+    /// Самые долгие и первые неудачные итерации, важные выше.
+    @std.Json(omit_empty: true) pub iterations: Vec<IterationRow> = [],
+    /// Образцы провалов: сколько записано, сколько не поместилось, байт.
+    @std.Json(omit_empty: true) pub captured: Option<CapturedTotals> = .None,
+    @std.Json(omit_empty: true) pub output_misses: Vec<OutputMisses> = [],
+    @std.Json(omit_empty: true) pub expression_failures: Vec<ExpressionFailures> = [],
+    /// Сообщения шагов (`log`): напечатаны первые, посчитаны все.
+    @std.Json(omit_empty: true) pub step_logs: Vec<StepLogCount> = [],
+    @std.Json(omit_empty: true) pub capabilities_used: Vec<str> = [],
+    @std.Json(omit_empty: true) pub workflows: Vec<WorkflowLatency> = [],
+    @std.Json(omit_empty: true) pub stream: Option<StreamSummary> = .None,
+    @std.Json(omit_empty: true) pub websocket: Option<WebsocketSummary> = .None,
+    @std.Json(omit_empty: true) pub media: Option<MediaSummary> = .None,
+    @std.Json(omit_empty: true) pub voice: Option<VoiceSummary> = .None,
+    @std.Json(omit_empty: true) pub room_members_max: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub cache_hits: Vec<CacheHits> = [],
+    @std.Json(omit_empty: true) pub setup: Option<RoleResult> = .None,
+    @std.Json(omit_empty: true) pub teardown: Option<RoleResult> = .None,
+    /// Несколько подготовок и уборок, в порядке плана.
+    @std.Json(omit_empty: true) pub setups: Vec<RoleResult> = [],
+    @std.Json(omit_empty: true) pub teardowns: Vec<RoleResult> = [],
+    /// Сценарии, которых не было: не прошла их необязательная подготовка.
+    @std.Json(omit_empty: true) pub workflows_dropped: Vec<DroppedWorkflow> = [],
+    /// Команды, которые меняли нагрузку на ходу: с таким прогоном не сравнивают.
+    @std.Json(omit_empty: true) pub control: Vec<ControlRow> = [],
+    /// Прогон с `--no-setup`: данные нагрузки приготовил другой прогон.
+    @std.Json(omit_empty: true) pub setup_reused: Option<bool> = .None,
+    /// На машине рядом шёл другой прогон (`--allow-parallel`): цифры могли испортить друг друга.
+    @std.Json(omit_empty: true) pub parallel_run: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub background_iterations: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub background: Vec<Background> = [],
+    /// Расход таблиц без повторов, на пользователя и пачками.
+    @std.Json(omit_empty: true) pub data: Vec<DataUse> = [],
+    /// Очереди и карты сценариев.
+    @std.Json(omit_empty: true) pub stores: Vec<SummaryStore> = [],
+    @std.Json(omit_empty: true) pub deliveries: Vec<SummaryDelivery> = [],
+    /// Вопросы CORS: `sent` — столько их в `auxiliary`.
+    @std.Json(omit_empty: true) pub preflights: Option<PreflightUse> = .None,
+    /// Помощники сценария: в `requests` и прочих итогах их запросов нет.
+    @std.Json(omit_empty: true) pub helpers: Vec<HelperRow> = [],
+    /// Файлы из полученных значений.
+    @std.Json(omit_empty: true) pub captures: Vec<CaptureTotals> = [],
+    /// Файл подробностей: секунда × шаг × ступень.
+    @std.Json(omit_empty: true) pub detail: Option<DetailTotals> = .None,
+    @std.Json(omit_empty: true) pub samples: Option<RawTotals> = .None,
+    /// Таблицы, строки которых выпадают неравно.
+    @std.Json(omit_empty: true) pub data_skew: Vec<DataSkew> = [],
+    /// Неудобные строки, с которыми запросы падали.
+    @std.Json(omit_empty: true) pub naughty: Vec<NaughtyFailures> = [],
+    /// Счётчики циклов, условий и повторов узлов; только ненулевые.
+    @std.Json(omit_empty: true) pub flow_nodes: Vec<FlowNodeRow> = [],
+    @std.Json(omit_empty: true) pub gathers: Vec<GatherRow> = [],
+    @std.Json(omit_empty: true) pub throttle: Vec<ThrottleRow> = [],
+    @std.Json(omit_empty: true) pub target_addresses: Vec<TargetAddressRow> = [],
+    @std.Json(omit_empty: true) pub groups: Vec<GroupRow> = [],
+    /// То же, что у ступеней, на весь прогон.
+    @std.Json(omit_empty: true) pub judged_checks: Vec<JudgedChecks> = [],
+    @std.Json(omit_empty: true) pub auxiliary: Vec<AuxiliaryRow> = [],
+    /// Кеш браузера сценариев; попадания — не запросы.
+    @std.Json(omit_empty: true) pub browser_cache: Option<BrowserCacheUse> = .None,
+    /// Ресурсы страниц; есть, если шаг их просил.
+    @std.Json(omit_empty: true) pub resources: Option<SummaryResources> = .None,
+    @std.Json(omit_empty: true) pub soak_quarters: Vec<SoakQuarter> = [],
+    @std.Json(omit_empty: true) pub search: Option<SummarySearch> = .None,
+    /// Запросы шагов, разрезанные по меткам.
+    @std.Json(omit_empty: true) pub server_timing: Vec<ServerTimingRow> = [],
+    /// Метрик с кривым `dur`.
+    @std.Json(omit_empty: true) pub server_timing_invalid: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub hops: Vec<HopRow> = [],
+    @std.Json(omit_empty: true) pub labels: Vec<LabelSet> = [],
+    /// Свои метрики плана.
+    @std.Json(omit_empty: true) pub custom: Vec<CustomRow> = [],
+    /// Шаги с `measure: off`: ни в одном итоге их нет.
+    @std.Json(omit_empty: true) pub unmeasured_steps: Vec<UnmeasuredStep> = [],
+    @std.Json(omit_empty: true) pub otlp: Option<Otlp> = .None,
+    /// По приёмникам, если их больше одного; `otlp` — первый из них.
+    @std.Json(omit_empty: true) pub otlp_by_receiver: Vec<Otlp> = [],
+    @std.Json(omit_empty: true) pub client_retry: Option<ClientRetryCounts> = .None,
+    @std.Json(omit_empty: true) pub warnings: Vec<RunWarning> = [],
+    /// Итог без разогрева; есть, только если какая-то ступень исключена.
+    @std.Json(omit_empty: true) pub measured: Option<MeasuredPart> = .None,
+    /// Чем и когда измерено: начало и конец нагрузки в UTC, RFC 3339.
+    @std.Json(omit_empty: true) pub engine: Option<EngineBuild> = .None,
+    @std.Json(omit_empty: true) pub started_at: str = "",
+    /// Зерно случайности: с ним в плане прогон повторит те же выборы.
+    @std.Json(omit_empty: true) pub seed: str = "",
+    @std.Json(omit_empty: true) pub ended_at: str = "",
+    /// Чья это доля прогона; есть только у части.
+    @std.Json(omit_empty: true) pub part: Option<PartMark> = .None,
+    /// Что убрано, чтобы сводка поместилась в предел; у полной поля нет.
+    @std.Json(omit_empty: true) pub reduced: Vec<Reduced> = [],
+}
+
+/// `top10_share` — доля десяти самых частых строк по их весам.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DataSkew { pub workflow: str, pub input: str, pub rows: u64, pub top10_share: f64 }
+
+/// `string` — номер строки набора: сам текст в сводку не идёт.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NaughtyFailures { pub step: str, pub input: str, pub string: u64, pub failed: u64 }
+
+/// Сквозная доставка: `sent` = `delivered` + `lost` + `pending`. `late` — дошедшие после срока, они остаются в `lost`; `duplicates` —
+/// дошедшие снова; `foreign` — чужие ключи, есть только у прогона на одной машине; `evicted` — вытесненные раньше, чем их узнали;
+/// `duplicate_keys` — отправки с ключом, который ещё в пути, в `sent` их нет; `pending` — прогон оборвали раньше срока.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryDelivery {
+    pub name: str, pub sent: u64 = 0, pub delivered: u64 = 0, pub lost: u64 = 0, pub late: u64 = 0, pub duplicates: u64 = 0,
+    @std.Json(omit_empty: true) pub foreign: Option<u64> = .None,
+    pub evicted: u64 = 0,
+    @std.Json(omit_empty: true) pub duplicate_keys: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pending: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub latency_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+}
+
+/// Хранилище сценариев: `put` + `seeded` = `taken` + `dropped` + `left` у очереди. `waited_out` — ушедшие ни с чем, `waiting` — больше
+/// всего ждущих разом; ожидание в ответ цели не входит.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryStore {
+    pub name: str, pub kind: str, pub put: u64 = 0, pub seeded: u64 = 0, pub taken: u64 = 0, pub returned: u64 = 0, pub dropped: u64 = 0, pub left: u64 = 0, pub max: u64 = 0,
+    @std.Json(omit_empty: true) pub hits: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub misses: Option<u64> = .None,
+    pub waited_out: u64 = 0, pub waiting: u64 = 0,
+    @std.Json(omit_empty: true) pub wait_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub wait_hist: Option<Hist> = .None,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct PreflightUse { pub sent: u64 = 0, pub cached: u64 = 0, pub refused: u64 = 0 }
+
+/// `wait_hist` — очередь к местам помощника, `busy_share` — какая доля мест занята в среднем.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HelperRow {
+    pub name: str, pub requests: u64 = 0, pub failed: u64 = 0,
+    @std.Json(omit_empty: true) pub latency_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub wait_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub wait_hist: Option<Hist> = .None,
+    pub busy_share: f64 = 0.0,
+}
+
+/// `bytes` — с первой строкой CSV; `dropped` — не поместились; `error` — файл не дошёл до места.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CaptureTotals { pub name: str, pub format: str, pub rows: u64, pub bytes: u64, pub dropped: u64, @std.Json(omit_empty: true) pub error: str = "" }
+
+/// `rows` — строк или групп в таблице, `rounds` — выдано строк на таблицу; `exhausted_at_s` — когда кончились у всех потоков.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DataUse {
+    pub workflow: str, pub input: str, pub rows: u64 = 0, pub used: u64 = 0, pub left: u64 = 0, pub rounds: f64 = 0.0, pub skipped: u64 = 0,
+    @std.Json(omit_empty: true) pub exhausted_at_s: Option<f64> = .None,
+}
+
+/// Ответы без сети, ответы `304`, сохранённые ответы и вытесненные пределом.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct BrowserCacheUse { pub hits: u64 = 0, pub revalidated: u64 = 0, pub stored: u64 = 0, pub evicted: u64 = 0 }
+
+/// Ресурсы страниц: `loaded` пришли, остальные не запрошены — чужие хосты, фильтры шага, пределы страницы.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryResources { pub loaded: u64, pub skipped: SkippedResources }
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkippedResources { pub foreign: u64, pub filtered: u64, pub over_limit: u64 }
+
+/// Служебные запросы: переходы, вход, разогрев, ресурсы страниц. В операциях, SLO и остановке их нет.
+/// `operation: "other"` — строки сверх предела.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuxiliaryRow {
+    pub purpose: str,
+    pub operation: str,
+    pub requests: u64,
+    pub failed: u64,
+    pub bytes_in: u64,
+    pub duration: AuxiliaryTimes,
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64> = Map.new(),
+}
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct AuxiliaryTimes { pub p50: f64, pub p95: f64, pub p99: f64 }
+
+/// Ответов с переходом и сделанных переходов.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct RedirectCount { pub responses: u64 = 0, pub hops: u64 = 0 }
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct ResentCount { pub stale: u64 = 0, pub refused: u64 = 0, @std.Json(omit_empty: true) pub expect: Option<u64> = .None }
+
+/// Байты в обе стороны. `body_*` — полезное тело, принятое — до распаковки; `wire_*` — заголовки, рамки и тело, а у прогона —
+/// всё, что прошло через сокеты; `overhead_*` — чего нет ни у одного шага: рукопожатия, TLS, служебные кадры, setup и
+/// служебные запросы. `media_*` — датаграммы звонков, в `wire_*` их нет.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct TrafficRow {
+    pub body_in: u64 = 0,
+    pub body_out: u64 = 0,
+    @std.Json(omit_empty: true) pub wire_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub wire_out: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub overhead_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub overhead_out: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub media_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub media_out: Option<u64> = .None,
+}
+
+/// События соединений с целью. `open_max` — наибольшее по секундам; `reset` — обрыв посреди запроса, у самого запроса своя
+/// причина в `failures`: складывать их нельзя. `opened` не меньше суммы закрытых: остальные дожили до конца.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectionStats {
+    pub open_max: u64 = 0,
+    pub opened: u64 = 0,
+    pub closed_local: u64 = 0,
+    /// Из них — по сроку простоя и по возрасту из `pool` плана.
+    @std.Json(omit_empty: true) pub closed_idle: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub closed_age: Option<u64> = .None,
+    /// С `pool.channels`: сколько вызовов ждали свободный поток и сколько раз сервер прислал GOAWAY.
+    @std.Json(omit_empty: true) pub stream_waited: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub goaway: Option<u64> = .None,
+    pub closed_remote: u64 = 0,
+    pub reset: u64 = 0,
+    pub refused: u64 = 0,
+    pub timeout: u64 = 0,
+    pub reused_requests: u64 = 0,
+    pub tls_full: u64 = 0,
+    /// Возобновлены по билету: `tls.resume` плана.
+    pub tls_resumed: u64 = 0,
+    @std.Json(omit_empty: true) pub tls_ms: Option<MedP95> = .None,
+    pub dns: u64 = 0,
+    pub dns_failed: u64 = 0,
+    @std.Json(omit_empty: true) pub dns_ms: Option<MedP95> = .None,
+    @std.Json(omit_empty: true) pub by_address: Vec<AddressRow> = [],
+}
+
+/// `p95_ms` есть, если у имени цели больше одного адреса.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AddressRow {
+    pub address: str = "",
+    pub host: str = "",
+    pub opened: u64 = 0,
+    pub refused: u64 = 0,
+    pub reset: u64 = 0,
+    pub requests: u64 = 0,
+    @std.Json(omit_empty: true) pub p95_ms: Option<f64> = .None,
+}
+
+/// Что было в точке ряда: ответы 2xx, 3xx, 4xx, 5xx и запросы без ответа, частые причины провалов, [медиана, p95] фаз и
+/// байты сокетов.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimelineMore {
+    pub status: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub phases: Option<PointPhases> = .None,
+    @std.Json(omit_empty: true) pub bytes_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub bytes_out: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PointPhases {
+    @std.Json(omit_empty: true) pub connect: Vec<f64> = [],
+    @std.Json(omit_empty: true) pub wait: Vec<f64> = [],
+    @std.Json(omit_empty: true) pub receive: Vec<f64> = [],
+}
+
+/// Метрика заголовка Server-Timing у ответов шага; до восьми имён на шаг.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServerTimingRow {
+    pub step: str,
+    pub name: str,
+    pub n: u64 = 0,
+    pub med_ms: f64 = 0.0,
+    pub p95_ms: f64 = 0.0,
+    pub p99_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub hist: Option<Hist> = .None,
+}
+
+/// Ответ номер `hop` цепочки переходов; `kind: auth` — вызов входа, на который запрос повторён.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HopRow {
+    pub step: str,
+    pub hop: u64,
+    @std.Json(omit_empty: true) pub kind: str = "",
+    pub requests: u64 = 0,
+    @std.Json(omit_empty: true) pub statuses: Map<str, u64> = Map.new(),
+    pub med_ms: f64 = 0.0,
+    pub p95_ms: f64 = 0.0,
+    pub p99_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub hist: Option<Hist> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UnmeasuredStep {
+    pub step: str,
+    pub workflow: str,
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EngineBuild {
+    pub name: str,
+    pub version: str,
+    @std.Json(omit_empty: true) pub commit: str = "",
+}
+
+/// Ужатый блок сводки. `level` — что осталось: scale гистограммы (−1 — убрана) или число строк; `was` — сколько строк было.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Reduced {
+    pub what: str,
+    pub level: i64,
+    @std.Json(omit_empty: true) pub was: Option<u64> = .None,
+}
+
+/// Живой экспорт клиенту: точки метрик и span, ушедшие и отброшенные, последняя ошибка.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Otlp {
+    /// Имя приёмника, когда их несколько.
+    @std.Json(omit_empty: true) pub name: str = "",
+    pub exported: OtlpCounts = OtlpCounts {},
+    pub dropped: OtlpCounts = OtlpCounts {},
+    @std.Json(omit_empty: true) pub last_error: str = "",
+    /// `cumulative`; у приращений поля нет.
+    @std.Json(omit_empty: true) pub temporality: str = "",
+    /// Запросов, не попавших в накопительные ряды из-за их предела.
+    @std.Json(omit_empty: true) pub series_dropped: Option<u64> = .None,
+    /// С порогами отбора: итераций, ушедших из-за порога или ошибки, и span, которым не нашлось места ждать.
+    @std.Json(omit_empty: true) pub kept_traces: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub trace_buffer_dropped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub check: Option<OtlpCheck> = .None,
+    /// Секунда нагрузки, на которой приёмник отказал ключу; 0 — до неё.
+    @std.Json(omit_empty: true) pub disabled_at_s: Option<f64> = .None,
+}
+
+/// Ответ приёмника на пустую отправку до нагрузки: `ok` или причина; у сигнала, который не шлют, поля нет.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OtlpCheck {
+    @std.Json(omit_empty: true) pub metrics: str = "",
+    @std.Json(omit_empty: true) pub traces: str = "",
+    /// События прогона: `/v1/logs` или Grafana.
+    @std.Json(omit_empty: true) pub logs: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct OtlpCounts { pub points: u64 = 0, pub spans: u64 = 0, pub seconds: u64 = 0 }
+
+/// Поиск ёмкости; `unit` — `rooms` у поиска комнат, иначе it/s.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummarySearch {
+    pub from: f64 = 0.0,
+    pub to: f64 = 0.0,
+    pub precision: f64 = 0.0,
+    @std.Json(omit_empty: true) pub last_pass: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub first_fail: Option<f64> = .None,
+    pub end: str = "",
+    pub decisions: Vec<SearchDecision> = [],
+    @std.Json(omit_empty: true) pub unit: str = "",
+    @std.Json(omit_empty: true) pub unit_names: Option<SummaryUnitNames> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryUnitNames { pub one: str = "", pub many: str = "" }
+
+/// По чему судилась ступень поиска комнат.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RoomStage {
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+    pub unanswered: u64 = 0,
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub rooms_played: u64 = 0,
+    pub rooms_failed: u64 = 0,
+    @std.Json(omit_empty: true) pub seated_s: Option<f64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SearchDecision {
+    pub stage: str = "",
+    pub start_s: f64 = 0.0,
+    @std.Json(omit_empty: true) pub rps: Option<f64> = .None,
+    pub outcome: str = "",
+    @std.Json(omit_empty: true) pub next_rps: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub pause_s: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub recovery_timeout: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub level: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub next_level: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub judged: Option<RoomStage> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Latency {
+    pub avg: f64 = 0.0,
+    pub min: f64 = 0.0,
+    pub med: f64 = 0.0,
+    pub p90: f64 = 0.0,
+    pub p95: f64 = 0.0,
+    pub p99: f64 = 0.0,
+    pub max: f64 = 0.0,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Triple { pub med: f64 = 0.0, pub p95: f64 = 0.0, pub p99: f64 = 0.0 }
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct MedP95 { pub med: f64 = 0.0, pub p95: f64 = 0.0 }
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct AvgMedP95 { pub avg: f64 = 0.0, pub med: f64 = 0.0, pub p95: f64 = 0.0 }
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct BrokenTriple { pub p10: f64 = 0.0, pub med: f64 = 0.0, pub p90: f64 = 0.0 }
+
+/// Фаза запроса, мс.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct PhaseTimes { pub med: f64 = 0.0, pub p95: f64 = 0.0, pub p99: f64 = 0.0 }
+
+/// Со второй версии `wait` начинается после последнего байта запроса, а не после заголовков.
+const TIMING_VERSION: u64 = 2
+
+/// Разбивка времени; `dns`, `connect`, `tls` и `dial` — только при новых соединениях.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Timing {
+    /// Ожидание соединения: только запросы, которым пришлось ждать.
+    @std.Json(omit_empty: true) pub blocked: Option<PhaseTimes> = .None,
+    @std.Json(omit_empty: true) pub dns: Option<PhaseTimes> = .None,
+    @std.Json(omit_empty: true) pub connect: Option<PhaseTimes> = .None,
+    @std.Json(omit_empty: true) pub tls: Option<PhaseTimes> = .None,
+    @std.Json(omit_empty: true) pub dial: Option<PhaseTimes> = .None,
+    /// Отправка тела; `wait` начинается после неё.
+    @std.Json(omit_empty: true) pub send: Option<PhaseTimes> = .None,
+    pub wait: PhaseTimes = PhaseTimes {},
+    pub receive: PhaseTimes = PhaseTimes {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimingHist {
+    @std.Json(omit_empty: true) pub blocked: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub dial: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub send: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub wait: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub receive: Option<Hist> = .None,
+}
+
+/// Память под тела ответов, байт: предел, наибольшее занятое, сколько мс чтение ждало места (по потокам в сумме) и сколько
+/// ответов ждало. Есть, когда чтение ждало или предел назвал флаг.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResponseMemory { pub limit: u64, pub peak: u64 = 0, pub paused_ms: f64 = 0.0, pub paused_reads: u64 = 0 }
+
+/// Чего не хватило генератору: сколько секунд ступени и худшее значение. `dispatch`, `cpu_quota` — мс; `cpu`, `thread`,
+/// `memory` — % занятости; `files`, `ports` — % плана, который не ушёл; `below_plan` — % начатого; `network` — % повторов.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageCause { pub code: str, pub seconds: u64 = 0, pub worst: f64 = 0.0 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageSummary {
+    pub id: str = "",
+    pub duration_s: f64 = 0.0,
+    pub start_rps: f64 = 0.0,
+    pub target_rps: f64 = 0.0,
+    pub requests: u64 = 0,
+    pub business_operations: u64 = 0,
+    pub failed_rate: f64 = 0.0,
+    pub latency_ms: Triple = Triple {},
+    /// Доля плана, которую покрывают числа ступени: ставит Worker при склейке регионов.
+    @std.Json(omit_empty: true) pub share: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub err_latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub timing_hist: Option<TimingHist> = .None,
+    @std.Json(omit_empty: true) pub new_conns: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub bytes_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub traffic: Option<TrafficRow> = .None,
+    @std.Json(omit_empty: true) pub connections: Option<ConnectionStats> = .None,
+    @std.Json(omit_empty: true) pub planned: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub unsent_dispatch: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub unsent_slot: Option<u64> = .None,
+    /// Доля плана потерянной машины после потери: ставит склейка прогона с `onPartLost: continue`.
+    @std.Json(omit_empty: true) pub unsent_part_lost: Option<u64> = .None,
+    /// Старты закрытой модели, которые ждали потолка частоты, а не пользователя.
+    @std.Json(omit_empty: true) pub rate_capped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub dispatch_delay_p99_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub slot_wait_p99_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub steps: Vec<StageStep> = [],
+    @std.Json(omit_empty: true) pub groups: Vec<GroupRow> = [],
+    @std.Json(omit_empty: true) pub timing_ms: Option<Timing> = .None,
+    pub seconds: u64 = 0,
+    pub invalid_seconds: u64 = 0,
+    /// Наибольшее опоздание самого генератора в недостоверных секундах.
+    @std.Json(omit_empty: true) pub lateness_ms: Option<f64> = .None,
+    pub unreliable: bool = false,
+    @std.Json(omit_empty: true) pub causes: Vec<StageCause> = [],
+    @std.Json(omit_empty: true) pub stream: Option<StreamSummary> = .None,
+    @std.Json(omit_empty: true) pub websocket: Option<WebsocketSummary> = .None,
+    @std.Json(omit_empty: true) pub media: Option<MediaSummary> = .None,
+    @std.Json(omit_empty: true) pub voice: Option<VoiceSummary> = .None,
+    @std.Json(omit_empty: true) pub adaptive_hold: Option<StageHold> = .None,
+    @std.Json(omit_empty: true) pub iterations_cut: Option<u64> = .None,
+    /// Итерации, начатые в ступени; у комнат — по участникам.
+    @std.Json(omit_empty: true) pub outcomes: Option<Outcomes> = .None,
+    /// `false` — ступень не входит в `measured`.
+    @std.Json(omit_empty: true) pub measure: Option<bool> = .None,
+    /// Отрезок готовой формы расписания.
+    @std.Json(omit_empty: true) pub shape: str = "",
+    /// Сценарий со своим расписанием и начало ступени: такие ступени идут рядом, а не подряд.
+    @std.Json(omit_empty: true) pub workflow: str = "",
+    @std.Json(omit_empty: true) pub start_s: Option<f64> = .None,
+    /// Ступень создала команда на ходу.
+    @std.Json(omit_empty: true) pub manual: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub burst: Option<StageBurst> = .None,
+    /// Население закрытой модели: по плану и среднее настоящее.
+    @std.Json(omit_empty: true) pub users_start: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub users_end: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub users_avg: Option<f64> = .None,
+    /// Счёт проверок, по которым судят условия: не ужимается.
+    @std.Json(omit_empty: true) pub judged_checks: Vec<JudgedChecks> = [],
+    /// Проверки с провалами в этой ступени.
+    @std.Json(omit_empty: true) pub checks: Vec<CheckRow> = [],
+    /// Сценарии, группы, метки и пределы, названные в условиях; у прогона без таких условий поля нет.
+    @std.Json(omit_empty: true) pub scopes: Vec<ScopeSummary> = [],
+    /// Условия с `during`: сколько отрезков полки в норме.
+    @std.Json(omit_empty: true) pub time_share: Vec<TimeShareRow> = [],
+}
+
+/// Остановка: кто (`signal`, `command`, `service`), срок доработки, сколько итераций после неё доработало и сколько оборвано.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StopRow { pub by: str = "", pub grace_ms: u64 = 0, pub finished: u64 = 0, pub cut: u64 = 0 }
+/// Число итераций прогона: `not_started` не начаты до срока, `cut` оборваны.
+@derive(std.Json, std.Eq, std.Show)
+pub struct IterationBudget { pub planned: u64 = 0, pub started: u64 = 0, pub finished: u64 = 0, pub cut: u64 = 0, pub not_started: u64 = 0 }
+
+/// Нагрузка, заданная в запросах в секунду: `target` — просили, `actual` — первых попыток за расписание, `retries` — повторов.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RequestRate { pub target: f64 = 0.0, pub actual: f64 = 0.0, pub retries: u64 = 0 }
+
+/// Залпы ступени: `spread_ms` — от первого до последнего настоящего старта, наихудший залп.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageBurst {
+    pub size: u64 = 0,
+    pub count: u64 = 0,
+    pub spread_ms: f64 = 0.0,
+    pub unsent_slot: u64 = 0,
+}
+
+/// Чем закрылась ступень нужной длины: `pass`, `fail`, `not_delivered`, `unstable`, `hold_max`, `stopped`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageHold {
+    pub end: str = "",
+    pub min_s: f64 = 0.0,
+    pub max_s: f64 = 0.0,
+    @std.Json(omit_empty: true) pub unstable_reason: str = "",
+}
+
+/// Итог проверки. `blamed` — сколько провалов запроса отнесено к ней, `not_run` — ответа не было или он бизнес-отказ.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CheckRow {
+    /// Только в строках ступени.
+    @std.Json(omit_empty: true) pub operation: str = "",
+    pub name: str = "",
+    /// `warn`; нет — провал проверки проваливает запрос.
+    @std.Json(omit_empty: true) pub severity: str = "",
+    pub passed: u64 = 0,
+    pub failed: u64 = 0,
+    @std.Json(omit_empty: true) pub skipped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub not_run: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub blamed: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StepLogCount { pub step: str = "", pub count: u64 = 0 }
+
+/// Провалы выражений `$$fn`: шаг, место, функция или знак и вид; значений здесь нет.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExpressionFailures {
+    pub step: str = "",
+    pub place: str = "",
+    @std.Json(rename: "fn") pub func: str = "",
+    pub kind: str = "",
+    pub count: u64 = 0,
+}
+
+/// Необязательный выход, которого не было в ответе: `defaulted` раз взято `default`, `absent` раз выход пропущен.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OutputMisses { pub operation: str = "", pub output: str = "", pub defaulted: u64 = 0, pub absent: u64 = 0 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CheckRef { pub operation: str = "", pub name: str = "" }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageStep {
+    pub operation: str = "",
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    @std.Json(omit_empty: true) pub transport: Vec<TransportFailure> = [],
+    pub latency_ms: MedP95 = MedP95 {},
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub intended_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub bytes_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub traffic: Option<TrafficRow> = .None,
+    @std.Json(omit_empty: true) pub stream: Option<StreamSummary> = .None,
+    @std.Json(omit_empty: true) pub websocket: Option<StepReplies> = .None,
+    @std.Json(omit_empty: true) pub voice: Option<VoiceSummary> = .None,
+    @std.Json(omit_empty: true) pub grpc: Option<GrpcSummary> = .None,
+}
+
+/// Байт сообщений gRPC: в кадрах и распакованных.
+@derive(std.Json, std.Eq, std.Show, std.Default, Copy)
+pub struct GrpcBytes { pub sent: u64 = 0, pub received: u64 = 0, pub received_unpacked: u64 = 0 }
+
+/// Коды вызовов gRPC шага.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrpcSummary {
+    @std.Json(omit_empty: true) pub codes: Map<str, u64> = Map.new(),
+    /// DEADLINE_EXCEEDED: кто прервал вызов.
+    @std.Json(omit_empty: true) pub deadline_client: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub deadline_server: Option<u64> = .None,
+    /// `ErrorInfo.reason` из подробностей ошибок.
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64> = Map.new(),
+    pub bytes: GrpcBytes = GrpcBytes {},
+    @std.Json(omit_empty: true) pub stream: Option<GrpcStreamSummary> = .None,
+}
+
+/// Потоки gRPC шага: сообщения, времена и чем кончились.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrpcStreamSummary {
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    @std.Json(omit_empty: true) pub repeats: Option<RepeatsSummary> = .None,
+    @std.Json(omit_empty: true) pub undecoded: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub answer_skipped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub answer_unanswered: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub first_message_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub first_message_hist: Option<Hist> = .None,
+    /// От точки `messageTime`: начала вызова, своей последней отправки или прежнего сообщения.
+    @std.Json(omit_empty: true) pub message_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub message_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub gap_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub gap_hist: Option<Hist> = .None,
+    pub stream_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub stream_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub reply_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub endings: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub tally: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub moves: Map<str, MoveSummary> = Map.new(),
+    /// Есть, если хоть одно сообщение ждало, пока цель освободит окно.
+    @std.Json(omit_empty: true) pub send_queue: Option<SendQueueSummary> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StepReplies {
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub answer_unanswered: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryOperation {
+    pub operation: str = "",
+    pub method: str = "",
+    pub path: str = "",
+    pub requests: u64 = 0,
+    pub latency_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub intended_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub err_latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub timing_ms: Option<Timing> = .None,
+    @std.Json(omit_empty: true) pub timing_hist: Option<TimingHist> = .None,
+    @std.Json(omit_empty: true) pub resent: Option<ResentCount> = .None,
+    @std.Json(omit_empty: true) pub new_conns: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub bytes_in: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub traffic: Option<TrafficRow> = .None,
+    @std.Json(omit_empty: true) pub wire: Option<WireRow> = .None,
+    @std.Json(omit_empty: true) pub stream: Option<StreamSummary> = .None,
+    @std.Json(omit_empty: true) pub voice: Option<VoiceSummary> = .None,
+    @std.Json(omit_empty: true) pub client_retry: Option<ClientRetryCounts> = .None,
+    @std.Json(omit_empty: true) pub checks: Vec<CheckRow> = [],
+    /// `basic` — своих гистограмм нет; `full` — они уходят последними.
+    @std.Json(omit_empty: true) pub measure: str = "",
+    @std.Json(omit_empty: true) pub redirects: Option<RedirectCount> = .None,
+    @std.Json(omit_empty: true) pub grpc: Option<GrpcSummary> = .None,
+    @std.Json(omit_empty: true) pub graphql: Option<GraphqlCount> = .None,
+    /// Шаг MCP: исходы вызовов, чем отвечал сервер и что стало с сессиями.
+    @std.Json(omit_empty: true) pub mcp: Option<McpSummary> = .None,
+    /// Самый большой выход шага; есть, если у сценария свои пределы выходов.
+    @std.Json(omit_empty: true) pub outputs_max_bytes: Option<u64> = .None,
+    /// Сжатые ответы: сколько вышло из распакованных, сколько каких и сколько распаковалось не до конца.
+    @std.Json(omit_empty: true) pub bytes_decoded: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub encodings: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub decode_partial: Option<u64> = .None,
+    /// По каким соединениям шли запросы; в ужатии уходит вместе с `timing_hist`.
+    @std.Json(omit_empty: true) pub connection: Option<OperationConnection> = .None,
+    /// Запросы, которые сценарий оборвал сам: в `requests` они есть, во времени и ошибках — нет.
+    @std.Json(omit_empty: true) pub aborted: Option<u64> = .None,
+    /// Медленные сети клиента: какое ожидание они добавили (в `latency_ms` его нет) и сколько ответов пришло по каждой.
+    @std.Json(omit_empty: true) pub network: Option<NetworkRow> = .None,
+    /// Ответы по версии HTTP.
+    @std.Json(omit_empty: true) pub http_versions: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NetworkRow { pub delay_ms: MedP95 = MedP95 {}, pub profiles: Map<str, u64> = Map.new() }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OperationConnection {
+    /// «версия шифр группа» → запросов.
+    @std.Json(omit_empty: true) pub tls: Map<str, u64> = Map.new(),
+    pub addresses: Vec<OperationAddress> = [],
+}
+
+/// Сверх предела — строка `other`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OperationAddress { pub address: str, pub requests: u64, pub failed: u64, pub p95_ms: f64 }
+
+/// Счёт шага не по HTTP: сообщения, байты, соединения и коды протокола.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireRow {
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub opened: u64 = 0,
+    @std.Json(omit_empty: true) pub codes: Map<str, u64> = Map.new(),
+    /// Счётчики протокола: `lost`, `late`, `untimed` — отправок без подтверждения, в перцентили они не идут.
+    @std.Json(omit_empty: true) pub counts: Map<str, u64> = Map.new(),
+    /// Время команд конвейера от начала шага до ответа, до 16 имён.
+    @std.Json(omit_empty: true) pub commands: Map<str, MedP95> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StepFailures {
+    pub operation: str = "",
+    pub method: str = "",
+    pub path: str = "",
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub reasons: Map<str, u64> = Map.new(),
+    /// Сбои сети за причинами `no_response` и `timeout`; строк больше предела — видна разность с `failed`.
+    @std.Json(omit_empty: true) pub transport: Vec<TransportFailure> = [],
+    @std.Json(omit_empty: true) pub output_limit: Option<SummaryOutputLimit> = .None,
+    /// Самые частые тексты ошибок; `texts_other` — ответы с остальными текстами.
+    @std.Json(omit_empty: true) pub texts: Vec<FailureText> = [],
+    @std.Json(omit_empty: true) pub texts_other: Option<u64> = .None,
+}
+
+/// Текстов ошибок на шаг.
+pub const ERROR_TEXTS: u64 = 5
+@derive(std.Json, std.Eq, std.Show)
+pub struct FailureText { pub reason: str = "", pub text: str = "", pub count: u64 = 0 }
+
+/// Коды и фазы — [[FaultCode]] и [[FaultPhase]]; `side` — `target` или `generator`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TransportFailure {
+    pub code: str,
+    pub phase: str,
+    pub side: str,
+    pub count: u64,
+    /// Первый случай; у шага ступени его нет.
+    @std.Json(omit_empty: true) pub sample: str = "",
+    /// Чем не подошёл сертификат сервера, у `certificate`.
+    @std.Json(omit_empty: true) pub certificate: Option<CertFault> = .None,
+}
+
+/// Output шага больше предела, в байтах UTF-8 его JSON.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SummaryOutputLimit { pub step: str = "", pub output: str = "", pub bytes: u64 = 0, pub limit: u64 = 0 }
+
+/// Прогон остановил или пометил сам сценарий; `count` — сколько раз сработало это действие.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScenarioStop { pub workflow: str = "", pub step: str = "", pub action: str = "", pub mode: str = "", pub verdict: str = "", pub reason: str = "", pub count: u64 = 0, pub at_s: f64 = 0.0 }
+
+/// Движок перестал нагружать цель: `no_response` или `certificate`; `not_ready` — не начал: `detail` называет службу и ответ.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TargetStop { pub reason: str = "", @std.Json(omit_empty: true) pub detail: str = "" }
+
+/// Прогон остановила нехватка самого генератора: `cause` — чего, `from_s` и `seconds` — где.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GeneratorStop { pub reason: str = "", pub cause: str = "", pub from_s: u64 = 0, pub seconds: u64 = 0 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SloStop {
+    @std.Json(omit_empty: true) pub stage_id: str = "",
+    pub breached: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimelinePoint {
+    pub t_s: f64 = 0.0,
+    pub seconds: f64 = 0.0,
+    pub sent: u64 = 0,
+    pub failed: u64 = 0,
+    pub rps: f64 = 0.0,
+    pub med_ms: f64 = 0.0,
+    pub p99_ms: f64 = 0.0,
+    pub in_flight: u64 = 0,
+    @std.Json(omit_empty: true) pub in_flight_avg: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub dispatch_delay_p99_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub slot_wait_p99_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub invalid_seconds: Option<u64> = .None,
+    /// Открытых соединений MQTT, наибольшее в точке.
+    @std.Json(omit_empty: true) pub mqtt_open: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub open_conns: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub more: Option<TimelineMore> = .None,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    /// Ряды по спискам `timeline_series`.
+    @std.Json(omit_empty: true) pub tx_total: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub tx: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub op_sent: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub op_failed: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub op_p95_ms: Vec<f64> = [],
+    /// Ряды игры: комнаты и участники — наибольшие в точке.
+    @std.Json(omit_empty: true) pub rooms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub players: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub moves_sent: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub messages: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub reply_p95_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub move_p95_ms: Vec<f64> = [],
+    /// Провалы проверок из `timeline_series.checks`.
+    @std.Json(omit_empty: true) pub check_failed: Vec<u64> = [],
+    /// Записи и их сумма у метрик из `timeline_series.metrics`.
+    @std.Json(omit_empty: true) pub metric_n: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub metric_sum: Vec<f64> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimelineSeries {
+    pub workflows: Vec<str> = [],
+    pub operations: Vec<str> = [],
+    @std.Json(omit_empty: true) pub moves: Vec<str> = [],
+    @std.Json(omit_empty: true) pub checks: Vec<CheckRef> = [],
+    @std.Json(omit_empty: true) pub metrics: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GeneratorHealth {
+    pub lag_p99_ms: f64 = 0.0,
+    pub sched_p99_max_ms: f64 = 0.0,
+    pub cpu_pct_max: f64 = 0.0,
+    /// Самый занятый поток, % одного ядра.
+    @std.Json(omit_empty: true) pub thread_pct_max: Option<f64> = .None,
+    pub rss_max_mb: f64 = 0.0,
+    pub invalid_seconds: u64 = 0,
+    /// Ядра и память, доступные процессу: от них считаются проценты.
+    @std.Json(omit_empty: true) pub cpus: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub memory_mb: Option<f64> = .None,
+    /// Сколько процесс держали по квоте контейнера: худшая секунда и число таких секунд.
+    @std.Json(omit_empty: true) pub throttled_ms_max: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub throttled_seconds: Option<u64> = .None,
+}
+
+/// Чем пример узнать в журналах цели.
+pub struct ExemplarNote { pub metadata: Vec<(str, str)>, pub iteration: u64, pub user: Option<u64> = .None }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Exemplar {
+    pub kind: str = "",
+    pub operation: str = "",
+    @std.Json(omit_empty: true) pub stage_id: str = "",
+    pub at_s: f64 = 0.0,
+    pub status: u64 = 0,
+    pub ms: f64 = 0.0,
+    pub trace_id: str = "",
+    pub sampled: bool = false,
+    /// `false` — заголовков трассы на проводе не было.
+    @std.Json(omit_empty: true) pub trace_sent: Option<bool> = .None,
+    pub timing_ms: ExemplarTiming = ExemplarTiming {},
+    /// «ip:порт» сервера.
+    @std.Json(omit_empty: true) pub remote: str = "",
+    @std.Json(omit_empty: true) pub error: Option<ExemplarError> = .None,
+    @std.Json(omit_empty: true) pub resent: Option<u64> = .None,
+    /// Что провалило запрос: проверка, критерий или выход.
+    @std.Json(omit_empty: true) pub check: Option<CheckDetail> = .None,
+    /// Метаданные шага и чей это запрос.
+    @std.Json(omit_empty: true) pub metadata: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true) pub iteration: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub user: Option<u64> = .None,
+    /// Запрос целиком — в файле образцов провалов.
+    @std.Json(omit_empty: true) pub captured: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExemplarError { pub code: str, pub phase: str }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExemplarTiming {
+    @std.Json(omit_empty: true) pub blocked: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub dns: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub connect: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub tls: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub send: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub wait: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub receive: Option<f64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StreamSummary {
+    pub requests: u64 = 0,
+    pub events: u64 = 0,
+    pub output_tokens: u64 = 0,
+    @std.Json(omit_empty: true) pub input_tokens: Option<u64> = .None,
+    pub tool_calls: u64 = 0,
+    @std.Json(omit_empty: true) pub itl_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub itl_gaps: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub tpot_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub tpot_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub no_tpot: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub finish: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub cost_micros: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub priced_streams: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub no_cost: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub usage: Option<UsageSummary> = .None,
+    pub first_event_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub first_event_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub no_first_event: Option<u64> = .None,
+    pub first_text_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub first_text_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub no_first_text: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub first_tool_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub first_tool_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub no_first_tool: Option<u64> = .None,
+    pub duration_ms: AvgMedP95 = AvgMedP95 {},
+    /// Потоки по исходу; `aborted` — открытые при остановке прогона: в `requests` их нет.
+    @std.Json(omit_empty: true) pub endings: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub tally: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub reconnects: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub reconnect_failed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub http1_streams: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub http2_streams: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub buffered_streams: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub requested_transport: str = "",
+    @std.Json(omit_empty: true) pub hold_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub broken_duration_ms: Option<BrokenTriple> = .None,
+    @std.Json(omit_empty: true) pub broken_duration_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub reply_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub reply_unanswered: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub moves: Map<str, MoveSummary> = Map.new(),
+    @std.Json(omit_empty: true) pub named: Option<NamedSessionsSummary> = .None,
+}
+
+/// Токены потоков, чей провайдер назвал кеш или рассуждения; длины — у всех, кто назвал вход и выход целиком.
+/// Доля кеша — `cache_read / cache_input`, доля рассуждений — `reasoning / reasoning_output`: делители только по назвавшим.
+@derive(std.Json, std.Eq, std.Show)
+pub struct UsageSummary {
+    @std.Json(omit_empty: true) pub cache_read: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub cache_write: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub cache_input: Option<u64> = .None,
+    pub cache_known: u64 = 0,
+    @std.Json(omit_empty: true) pub cache_hits: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub reasoning: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub reasoning_output: Option<u64> = .None,
+    pub reasoning_known: u64 = 0,
+    @std.Json(omit_empty: true) pub input_len: Option<MedP95> = .None,
+    @std.Json(omit_empty: true) pub input_len_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub output_len: Option<MedP95> = .None,
+    @std.Json(omit_empty: true) pub output_len_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub first_event_hit_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub first_event_hit_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub first_event_miss_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub first_event_miss_hist: Option<Hist> = .None,
+}
+
+/// Очередь отправки: байты в памяти генератора, пока цель не читает; `delayed` — записи при непустой очереди.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SendQueueSummary { pub max_bytes: u64 = 0, pub avg_bytes: u64 = 0, pub delayed: u64 = 0 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WebsocketSummary {
+    pub sessions: u64 = 0,
+    pub dropped: u64 = 0,
+    pub messages: u64 = 0,
+    pub connect_ms: Triple = Triple {},
+    pub reply_ms: Triple = Triple {},
+    pub session_ms: AvgMedP95 = AvgMedP95 {},
+    @std.Json(omit_empty: true) pub endings: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub repeats: Option<RepeatsSummary> = .None,
+    @std.Json(omit_empty: true) pub compression: Option<WsPack> = .None,
+    @std.Json(omit_empty: true) pub socketio: Option<SocketIoCount> = .None,
+    @std.Json(omit_empty: true) pub reconnect: Option<ReconnectSummary> = .None,
+    @std.Json(omit_empty: true) pub undecoded: Option<u64> = .None,
+    /// Двоичных среди `messages`.
+    @std.Json(omit_empty: true) pub binary: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub answer_skipped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub send_queue: Option<SendQueueSummary> = .None,
+    @std.Json(omit_empty: true) pub answer_unanswered: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub tally: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub moves: Map<str, MoveSummary> = Map.new(),
+    @std.Json(omit_empty: true) pub ping_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub ping_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub ping_lost: Option<u64> = .None,
+    /// Коды закрытия: `r1011` — прислал собеседник, `s1000` — закрыли мы, `r1006` — обрыв без кадра, `r1005` — кадр без кода.
+    @std.Json(omit_empty: true) pub closed: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub named: Option<NamedSessionsSummary> = .None,
+}
+
+/// Переподключения: обрывов, попыток, восстановлено, сессий, которые сдались.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReconnectSummary {
+    pub drops: u64 = 0,
+    pub attempts: u64 = 0,
+    pub restored: u64 = 0,
+    pub gave_up: u64 = 0,
+    /// Рукопожатия попыток: в `connect_ms` сессий только первые.
+    @std.Json(omit_empty: true) pub connect_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub downtime_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub downtime_hist: Option<Hist> = .None,
+}
+
+/// Повторы сценария: кругов начато, начато позже срока, повторов без своего `until`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepeatsSummary { pub rounds: u64 = 0, pub late: u64 = 0, pub unmet: u64 = 0 }
+
+fn repeats_summary(r: Repeats) -> Option<RepeatsSummary> { if r.rounds > 0 { .Some(RepeatsSummary { rounds: r.rounds, late: r.late, unmet: r.unmet }) } else { .None } }
+
+/// Сессии между шагами: открыто, оборвалось без ждущего шага, закрыто концом итерации, найдено и вытеснено в просмотре назад.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NamedSessionsSummary {
+    pub opened: u64 = 0,
+    pub dropped_idle: u64 = 0,
+    pub forgotten: u64 = 0,
+    pub lookback_hits: u64 = 0,
+    pub lookback_evicted: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MoveSummary {
+    pub step: str = "",
+    pub sent: u64 = 0,
+    pub replies: u64 = 0,
+    pub unanswered: u64 = 0,
+    pub reply_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub reply_hist: Option<Hist> = .None,
+}
+
+/// Участники комнат LiveKit: подключение и первый пакет, потери, p95 джиттера и RTT, средний битрейт на участника.
+@derive(std.Json, std.Eq, std.Show)
+pub struct MediaSummary {
+    pub step: str = "",
+    pub participants: u64 = 0,
+    pub cancelled: u64 = 0,
+    pub connect_ms: Triple = Triple {},
+    pub first_ms: Triple = Triple {},
+    pub packets: u64 = 0,
+    pub loss: f64 = 0.0,
+    pub jitter_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub rtt_ms: Option<f64> = .None,
+    pub in_kbps: f64 = 0.0,
+    pub out_kbps: f64 = 0.0,
+    pub tracks: MediaTrackCounts = MediaTrackCounts {},
+    @std.Json(omit_empty: true) pub failed: Map<str, u64> = Map.new(),
+    @std.Json(omit_empty: true) pub video: Option<MediaVideo> = .None,
+}
+
+/// Видео соседей отдельно от голоса; его битрейт входит и в общий.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct MediaVideo { pub packets: u64 = 0, pub loss: f64 = 0.0, pub in_kbps: f64 = 0.0 }
+
+/// Треков соседей ожидалось и пришло.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct MediaTrackCounts { pub expected: u64 = 0, pub received: u64 = 0 }
+
+/// Реплики голосовых звонков: исходы ходов, время до ответа агента и длина его речи.
+@derive(std.Json, std.Eq, std.Show)
+pub struct VoiceSummary {
+    /// Набор встроенных клипов, `CLIP_SET`.
+    pub clip_set: u64 = 0,
+    pub turns: u64 = 0,
+    pub completed: u64 = 0,
+    pub no_audio: u64 = 0,
+    pub timeout: u64 = 0,
+    pub turn_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub turn_hist: Option<Hist> = .None,
+    pub agent_speech_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub failed: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CacheHits {
+    pub operation: str = "",
+    pub method: str = "",
+    pub path: str = "",
+    pub requests: u64 = 0,
+    pub hits: u64 = 0,
+    pub sources: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Background {
+    pub workflow: str = "",
+    pub iterations: u64 = 0,
+    pub requests: u64 = 0,
+    pub failed_rate: f64 = 0.0,
+    pub latency_ms: Triple = Triple {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowLatency {
+    pub workflow: str = "",
+    pub iterations: u64 = 0,
+    pub duration_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub duration_hist: Option<Hist> = .None,
+    /// Чем кончились начатые итерации; у комнат — по участникам.
+    @std.Json(omit_empty: true) pub outcomes: Option<Outcomes> = .None,
+    @std.Json(omit_empty: true) pub failed_at: Vec<FailedAt> = [],
+    /// Длительность только тех, что прошли все шаги.
+    @std.Json(omit_empty: true) pub completed_ms: Option<Triple> = .None,
+    @std.Json(omit_empty: true) pub completed_hist: Option<Hist> = .None,
+    /// Пользователи закрытой модели, которые ушли и не вернулись.
+    @std.Json(omit_empty: true) pub users_lost: Option<u64> = .None,
+    /// Итерации, которые шли дольше темпа.
+    @std.Json(omit_empty: true) pub pace_missed: Option<u64> = .None,
+    /// Память пользователей; `mode` — new, если никто не вернулся.
+    @std.Json(omit_empty: true) pub users: Option<UsersRow> = .None,
+    /// Подготовка и прощание: их запросов нет ни в ступенях, ни в SLO.
+    @std.Json(omit_empty: true) pub user_setup: Option<UserSetupRow> = .None,
+    @std.Json(omit_empty: true) pub user_teardown: Option<UserTeardownRow> = .None,
+    /// Сценарий, который ждал другого: когда начался или почему нет.
+    @std.Json(omit_empty: true) pub started_at_s: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub not_started: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UserSetupRow {
+    pub runs: u64 = 0,
+    pub failed: u64 = 0,
+    /// Повторы или обновления кончились: человек выбыл.
+    pub users_lost: u64 = 0,
+    /// Выбыли все, прогон на этом остановлен.
+    pub all_lost: bool = false,
+    pub renewed: u64 = 0,
+    pub duration_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub duration_hist: Option<Hist> = .None,
+    pub requests: u64 = 0,
+    pub failed_requests: u64 = 0,
+    @std.Json(omit_empty: true) pub failed_at: Vec<FailedAt> = [],
+}
+
+/// `missed` — с кем не успели проститься до конца прогона.
+@derive(std.Json, std.Eq, std.Show)
+pub struct UserTeardownRow { pub runs: u64 = 0, pub failed: u64 = 0, pub missed: u64 = 0 }
+
+/// `started` и `returned` — итерации новых и вернувшихся людей, в сумме все начатые.
+@derive(std.Json, std.Eq, std.Show)
+pub struct UsersRow {
+    pub mode: str = "",
+    pub keep: Vec<str> = [],
+    pub started: u64 = 0,
+    pub returned: u64 = 0,
+    pub state_bytes_max: u64 = 0,
+}
+
+/// Итог по измеряемым ступеням: поля и строки те же, что у всего прогона.
+@derive(std.Json, std.Eq, std.Show)
+pub struct MeasuredPart {
+    pub seconds: f64,
+    pub requests: u64,
+    pub failed_rate: f64,
+    pub rps_actual: f64,
+    pub latency_ms: Latency,
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+    @std.Json(omit_empty: true) pub operations: Vec<SummaryOperation> = [],
+    @std.Json(omit_empty: true) pub workflows: Vec<WorkflowLatency> = [],
+    pub excluded: Excluded,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Excluded { pub stages: Vec<str>, pub seconds: f64, pub requests: u64 }
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Outcomes {
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub refused: u64 = 0,
+    pub interrupted: u64 = 0,
+    /// Не начаты: у таблицы без повторов кончились строки.
+    @std.Json(omit_empty: true) pub skipped: Option<u64> = .None,
+    /// Сорваны помощником: до цели нагрузка не дошла.
+    @std.Json(omit_empty: true) pub helper_failed: Option<u64> = .None,
+}
+
+/// Прогон прошёл, но чего-то не проверил: `code` — причина, `count` — сколько итераций, запросов или ответов.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RunWarning {
+    pub code: str,
+    @std.Json(omit_empty: true) pub workflow: str = "",
+    @std.Json(omit_empty: true) pub step: str = "",
+    @std.Json(omit_empty: true) pub count: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FailedAt {
+    pub step: str,
+    pub count: u64,
+    /// Причина, если провалился не запрос: loop_limit, condition_failed и другие.
+    @std.Json(omit_empty: true) pub code: str = "",
+}
+
+/// Узел структурного workflow; лишние узлы складываются в `step: "other"`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FlowNodeRow {
+    pub workflow: str = "",
+    pub step: str = "",
+    @std.Json(omit_empty: true) pub skipped: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub retried: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub recovered: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub passes: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub limit: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pace_missed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub missed: Option<u64> = .None,
+    /// Проходов блока с `limit` и сколько их разрешено.
+    @std.Json(omit_empty: true) pub executed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub allowed: Option<u64> = .None,
+    /// Заходов шага-заглушки и сколько из них провалено.
+    @std.Json(omit_empty: true) pub simulated: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub simulated_failed: Option<u64> = .None,
+}
+
+pub fn FlowNodeRow.add(mut r: FlowNodeRow, what: NodeStat, n: u64) {
+    match what {
+        .Passes => r.passes = .Some((r.passes ?? 0) + n)
+        .Limit => r.limit = .Some((r.limit ?? 0) + n)
+        .Skipped => r.skipped = .Some((r.skipped ?? 0) + n)
+        .Retried => r.retried = .Some((r.retried ?? 0) + n)
+        .Recovered => r.recovered = .Some((r.recovered ?? 0) + n)
+        .Missed => r.missed = .Some((r.missed ?? 0) + n)
+        .Executed => r.executed = .Some((r.executed ?? 0) + n)
+        .Allowed => r.allowed = .Some(n)
+        .Simulated => r.simulated = .Some((r.simulated ?? 0) + n)
+        .SimulatedFailed => r.simulated_failed = .Some((r.simulated_failed ?? 0) + n)
+        .PaceMissed => r.pace_missed = .Some((r.pace_missed ?? 0) + n)
+    }
+}
+
+/// Повторы `client.retry`: все запросы таких шагов; повторённые шаги, прошедшие с повтора и исчерпавшие попытки.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct ClientRetryCounts {
+    pub attempts: u64 = 0,
+    pub retried: u64 = 0,
+    pub recovered: u64 = 0,
+    pub exhausted: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SoakQuarter {
+    pub quarter: str = "",
+    pub requests: u64 = 0,
+    pub failed_rate: f64 = 0.0,
+    pub latency_ms: Triple = Triple {},
+    @std.Json(omit_empty: true) pub latency_hist: Option<Hist> = .None,
+}
+
+/// Итог setup или teardown: без outputs, в них могут быть данные цели.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RoleResult {
+    pub ok: bool = false,
+    @std.Json(omit_empty: true) pub step: Option<str> = .None,
+    @std.Json(omit_empty: true) pub status: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub output_limit: Option<SummaryOutputLimit> = .None,
+    /// Только у строк `setups` и `teardowns`; `outcome` — ok, failed, skipped или timeout.
+    @std.Json(omit_empty: true) pub workflow: str = "",
+    @std.Json(omit_empty: true) pub outcome: str = "",
+    @std.Json(omit_empty: true) pub duration_ms: Option<f64> = .None,
+    /// `false` — провал снимает только её сценарии.
+    @std.Json(omit_empty: true) pub required: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DroppedWorkflow { pub workflow: str = "", pub reason: str = "" }
+
+/// Команда на ходу; `rate` — итераций в секунду, у закрытой модели — людей.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ControlRow { pub at_s: f64, pub command: str, @std.Json(omit_empty: true) pub rate: Option<f64> = .None }
+
+/// Начало сценария, который ждал другого.
+@derive(std.Eq, std.Show)
+pub struct ChainRow { pub workflow: str, pub started_at_s: Option<f64> = .None, pub not_started: str = "" }
+
+/// Итоги строк `setups` и `teardowns` и то, что из них следует.
+pub struct RoleRows {
+    pub setups: Vec<RoleResult> = [],
+    pub teardowns: Vec<RoleResult> = [],
+    pub dropped: Vec<DroppedWorkflow> = [],
+    pub chain: Vec<ChainRow> = [],
+    pub gathers: Vec<GatherRow> = [],
+    pub control: Vec<ControlRow> = [],
+    pub reused: bool = false,
+    /// Рядом шёл другой прогон.
+    pub parallel: bool = false,
+}
+
+pub fn Histogram.triple(h: Histogram) -> Triple { Triple { med: h.quantile_ms(0.5), p95: h.quantile_ms(0.95), p99: h.quantile_ms(0.99) } }
+fn Histogram.phase(h: Histogram) -> PhaseTimes { PhaseTimes { med: h.quantile_ms(0.5), p95: h.quantile_ms(0.95), p99: h.quantile_ms(0.99) } }
+pub fn Histogram.med_p95(h: Histogram) -> MedP95 { MedP95 { med: h.quantile_ms(0.5), p95: h.quantile_ms(0.95) } }
+pub fn Histogram.avg_med_p95(h: Histogram) -> AvgMedP95 {
+    AvgMedP95 { avg: h.avg_ms(), med: h.quantile_ms(0.5), p95: h.quantile_ms(0.95) }
+}

@@ -1,0 +1,72 @@
+/// Подпись JWT: векторы, длины, отказы ключей и повторное использование.
+namespace loadgen
+
+/// Ключ теста — просто число: к настоящим сервисам он не подходит.
+const JWT_EC: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}"
+
+fn jwt_block(alg: str, more: str) -> str { "{\"type\":\"jwt\",\"alg\":\"$alg\",\"key\":{\"secret\":\"CAPACITYLAB_SECRET_0\"}$more}" }
+
+fn jwt_part(token: str, i: u64) -> str {
+    let parts = token.split(".")
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(parts[i]), .UrlNoPad) catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn jwt_of(c: HttpCall) -> str { header_of(c, "Authorization").replace("Bearer ", "") }
+
+test "auth.jwt: RFC 7515 A.1" {
+    let input = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+    let key = JwtKey.of("HS256", "base64", "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow")?
+    assert jwt_base64(key.sign(input) ?? []) == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+}
+
+test "auth.jwt: ES256 signatures are always 64 bytes and verify" {
+    let d: [u8; 32] = [0; 32]
+    for i in 0..32 { d[i] = i.to_u8() }
+    let point: [u8; 65] = [0; 65]
+    vtls.p256_public_into(d, mut point)
+    let key = JwtKey.of("ES256", "", JWT_EC)?
+    for i in 0..600 {
+        let sig = key.sign("message $i") ?? []
+        assert sig.len() == 64
+        if i < 20 { vtls.ecdsa_verify_raw(point, std.bytes.of_str("message $i"), sig)? }
+    }
+}
+
+test "auth.jwt: registered claims are filled, the named ones win, one token serves the iteration" {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let one = auth_step(jwt_block("HS256", ",\"kid\":\"k1\",\"ttlMs\":60000,\"claims\":{\"iss\":\"load\",\"n\":7,\"exp\":4102444800}"))
+    let r = run_secret(simple_plan("$one,${one.replace("\"s1\"", "\"s2\"")}", "")?, secret) { _c, _n => json_answer(200, "{}") }
+    let token = jwt_of(r.calls[0])
+    assert jwt_part(token, 0) == "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}"
+    let claims = parse_val(jwt_part(token, 1))?
+    assert field_str(claims, "iss") == "load" && jwt_part(token, 1).contains("\"n\":7,\"exp\":4102444800,")
+    assert field_str(claims, "jti").len() == 36 && claims.field("iat") is .Some(.Num { .. })
+    for c in r.calls { assert jwt_of(c) == token }
+    // `reuse: expiry` спрашивает кеш потока и отдаёт ему новый токен.
+    let kept = run_secret(simple_plan(auth_step(jwt_block("HS256", ",\"reuse\":\"expiry\",\"header\":\"X-Gate\",\"prefix\":\"\"")), "")?, secret) { _c, _n => json_answer(200, "{}") }
+    assert kept.tokens.len() == 1 && header_of(kept.calls[0], "X-Gate") == kept.tokens[0].text
+}
+
+test "auth.jwt: the cache forgets what is about to expire and the oldest" {
+    let c = TokenCache.new()
+    c.keep(JwtToken { key: "a", text: "one", renew_ms: 100 })
+    assert c.find("a", 99) == .Some("one") && c.find("a", 100) is .None
+    for i in 0..10_000 { c.keep(JwtToken { key: "k$i", text: "t", renew_ms: 100 }) }
+    assert c.find("a", 1) is .None && c.find("k0", 1) is .Some(_)
+}
+
+test "auth.jwt: a wrong key refuses the plan and is not shown" {
+    let short = "0123456789abcdef"
+    for t in [("HS256", short.clone(), "at least 32 bytes"), ("HS512", "0123456789abcdef0123456789abcdef", "at least 64 bytes"), ("RS256", JWT_EC, "RSA"), ("ES256", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", "not a readable"),
+              ("none", short.clone(), "not supported"), ("None", short.clone(), "not supported"), ("RS256", "{\"kty\":\"RSA\",\"n\":\"AQAB\",\"e\":\"AQAB\",\"d\":\"AQAB\"}", "CRT")] {
+        let got = auth_error(jwt_block(t.0, ""), t.1)
+        assert got.contains(t.2) && !got.contains(short)
+    }
+}
+
+test "a JWT is masked wherever it appears" {
+    let r = Redactor.new([], [])
+    assert !r.text("got eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.c2lnbmF0dXJl back").contains("eyJ")
+    assert r.text("eyJust a word. and. more") == "eyJust a word. and. more"
+}

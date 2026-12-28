@@ -1,0 +1,21 @@
+/// Прототип ядра генератора нагрузки CapacityLab на Blood.
+Package {
+    name: "loadgen"
+    src: "src"
+    // Предел открытых файлов и опции сокета: в стандартной библиотеке setrlimit закрыт, а SO_LINGER нет.
+    ffi: .Some { value: Ffi { symbols: ["getrlimit", "setrlimit", "setsockopt", "ioctl"] } }
+    entry: "loadgen.main"
+    deps: [
+        Dep { name: "vtls", source: .Path { path: "vendor/vtls" }, caps: [.Fs] }
+        Dep { name: "vtls.io", source: .Path { path: "vendor/vtls/io" }, caps: [.Fs, .Net] }
+        Dep { name: "ice", source: .Path { path: "vendor/ice" } }
+        Dep { name: "dtls", source: .Path { path: "vendor/dtls" }, caps: [.Fs] }
+        Dep { name: "rtp", source: .Path { path: "vendor/rtp" } }
+        Dep { name: "opus", source: .Path { path: "vendor/opus" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,330 @@
+/// Правила пула соединений: срок простоя, возраст, предел на цель. Соединение принадлежит аренде итерации; когда мест
+/// нет, простаивающее переходит к тому, кто ждёт дольше всех.
+namespace loadgen
+
+/// `pool` плана. `on` — план их задал: без этого сеть ведёт себя как всегда и лишней работы не делает.
+@derive(Copy, std.Eq, std.Show)
+pub struct PoolRules {
+    pub on: bool = false,
+    pub idle: u64 = IDLE_CONN_NS,
+    /// Возраст соединения и предел соединений на цель; 0 — без предела.
+    pub age: u64 = 0,
+    pub max: u64 = 0,
+    /// TCP keepalive, секунд; 0 — без проверок.
+    pub alive: u64 = 0,
+    /// Общих соединений HTTP/2 с целью; 0 — соединения берутся по итерациям, как обычно.
+    pub channels: u64 = 0,
+    /// Предел потоков сервера занят на всех: ждать, а не открывать соединение сверх `channels`.
+    pub wait: bool = false,
+}
+
+/// Правила одной цели; адреса без строки живут по общим.
+pub struct TargetPool { pub host: str, pub port: u16, pub rules: PoolRules }
+
+/// Почему мы закрыли соединение сами.
+@derive(Copy, std.Eq, std.Show)
+enum ConnWhy { Other, Idle, Aged }
+
+/// Места одной цели и очередь тех, кому места не хватило.
+struct Slot {
+    host: str,
+    port: u16,
+    max: u64,
+    open: u64 = 0,
+    /// Запросы по порядку; отменённые остаются и отсеиваются, когда до них доходит очередь.
+    queue: std.VecDeque<u64> = std.VecDeque.new(),
+    /// Простаивающие соединения и их поколения; занятые и закрытые отсеиваются так же.
+    idle: Vec<(u32, u32)> = [],
+    /// Соединения HTTP/2.
+    multi: Vec<u32> = [],
+    /// Уже стоит в `Net.hungry`.
+    awake: bool = false,
+}
+
+pub fn Net.pool_rules(n: Net, host: str, port: u16) -> PoolRules {
+    for t in n.target_rules { if t.port == port && t.host == host { return t.rules } }
+    n.rules
+}
+
+/// Аренда простаивает не меньше, чем её соединения.
+fn Net.lease_patience(n: Net) -> u64 {
+    let most = if n.rules.on { std.num.max(IDLE_LEASE_NS, n.rules.idle) } else { IDLE_LEASE_NS }
+    for t in n.target_rules { most = std.num.max(most, t.rules.idle) }
+    most
+}
+
+fn Net.slot_for(mut n: Net, host: str, port: u16, max: u64) -> u64 {
+    for s in 0..n.slots.len() { if n.slots[s].port == port && n.slots[s].host == host { return s } }
+    n.slots.push(Slot { host: host.clone(), port, max })
+    n.slots.len() - 1
+}
+
+/// У цели могло освободиться место: очередь посмотрит [[Net.serve_slots]].
+fn Net.wake_slot(mut n: Net, s: u64) {
+    if n.slots[s].awake || n.slots[s].queue.len() == 0 { return }
+    n.slots[s].awake = true
+    n.hungry.push(s)
+}
+
+/// Общие каналы: сперва открываются все `channels`, затем запрос берёт самый свободный; `false` — потоков нет, а сверх каналов нельзя.
+fn Net.take_channel(mut n: Net, id: u64, refused: u64, rules: PoolRules, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let open: u64 = 0
+    let best: Option<u64> = .None
+    let least: u64 = 0
+    for c in n.leases[n.calls[i].lease.to_u64()].conns {
+        let c = c.to_u64()
+        if n.conns[c].key != n.calls[i].key || n.retired(c, now) || (n.conns[c].h2 is .Some(h) && h.draining()) { continue }
+        open += 1
+        if c == refused { continue }
+        let load = match n.conns[c].link {
+            .Clear { .. } | .Secure { .. } => match n.conns[c].h2 {
+                .Some(h) => { if !n.has_stream(c) { continue }; h.active() }
+                .None => { if n.conns[c].call != NO_CALL { continue }; 0 }
+            }
+            _ => { if n.conns[c].waiting.len() >= n.h2.max_streams.to_u64() { continue }; n.conns[c].waiting.len() }
+        }
+        if best is .Some(b) && (load > least || (load == least && n.conns[c].taken >= n.conns[b].taken)) { continue }
+        best = .Some(c)
+        least = load
+    }
+    if open >= rules.channels {
+        let .Some(c) = best else {
+            if rules.wait { return false }
+            n.open_conn(id, now)
+            return true
+        }
+        n.conns[c].taken += 1
+        if n.conns[c].link is .Clear { .. } || n.conns[c].link is .Secure { .. } {
+            n.reuses += 1
+            n.start(id, c, now)
+        } else {
+            n.conns[c].waiting.push(id)
+            n.calls[i].conn = c.to_u32()
+        }
+        return true
+    }
+    n.open_conn(id, now)
+    true
+}
+
+/// Поток освободится — запрос пойдёт первым из ждущих.
+fn Net.wait_stream(mut n: Net, id: u64, rules: PoolRules) {
+    let i = id & 0xffff_ffff
+    let s = n.slot_for(n.calls[i].host.clone(), n.calls[i].port, rules.channels)
+    n.calls[i].slot = s + 1
+    if n.calls[i].queued { n.slots[s].queue.push_front(id) } else {
+        n.calls[i].queued = true
+        n.counts.stream_waited += 1
+        n.slots[s].queue.push_back(id)
+    }
+    // Отказал один канал, а на другом место ещё могло быть.
+    if n.leases[n.calls[i].lease.to_u64()].conns.any(|c| n.conns[c.to_u64()].key == n.calls[i].key && n.has_stream(c.to_u64())) { n.wake_slot(s) }
+}
+
+/// PING раз в `alive`, пока на канале есть потоки; ответ библиотека съедает сама.
+fn Net.ping_due(mut n: Net, c: u64, now: u64) -> bool {
+    if n.conns[c].ping_at == 0 || n.conns[c].ping_at > now || n.conns[c].h2_calls.len() == 0 { return false }
+    n.conns[c].tx.push_bytes([0u8, 0, 8, 6, 0, 0, 0, 0, 0, 0x63, 0x61, 0x70, 0x61, 0x63, 0x69, 0x74, 0x79])
+    n.arm_ping(c, now)
+    true
+}
+
+fn Net.arm_ping(mut n: Net, c: u64, now: u64) {
+    let r = n.conns[c].rules
+    if r.channels == 0 || r.alive == 0 || n.conns[c].h2 is .None { return }
+    // Первый вызов после простоя начинает отсчёт заново.
+    if n.conns[c].ping_at <= now || n.conns[c].h2_calls.len() == 0 { n.conns[c].ping_at = now + r.alive * 1_000_000_000 }
+    n.timers.set(conn_timer(c), .Some(n.conns[c].ping_at))
+}
+
+/// Раздаёт освободившиеся места по очереди.
+fn Net.serve_slots(mut n: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if n.waking.len() > 0 { n.serve_leases(now) }
+    if n.hungry.len() == 0 { return }
+    for s in std.mem.take(mut n.hungry) {
+        n.slots[s].awake = false
+        while n.slots[s].queue.pop_front() is .Some(id) {
+            let .Some(i) = n.live_call(id) else { continue }
+            if n.calls[i].slot != s + 1 { continue }
+            if n.host_full(i) {
+                n.wait_for_host(id)
+                continue
+            }
+            if !n.seat_call(s, id, now) {
+                n.slots[s].queue.push_front(id)
+                break
+            }
+        }
+    }
+}
+
+/// Сажает запрос: новое соединение, чужое простаивающее или поток общего HTTP/2; `false` — мест нет.
+priv fn Net.seat_call(mut n: Net, s: u64, id: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = id & 0xffff_ffff
+    let rules = n.rules_of_call(i)
+    if rules.channels > 0 {
+        n.calls[i].slot = 0
+        if n.take_channel(id, NO_CONN, rules, now) { return true }
+        n.calls[i].slot = s + 1
+        return false
+    }
+    while n.slots[s].open >= n.slots[s].max {
+        if n.take_idle(s, i) is .Some(c) {
+            if n.fits(c, i, now) && (replayable(n.calls[i].req) || !n.gone(c)) {
+                n.move_conn(c, n.calls[i].lease)
+                n.calls[i].slot = 0
+                n.reuses += 1
+                n.start(id, c, now)
+                return true
+            }
+            n.drop_conn(c)
+            continue
+        }
+        for c in n.slots[s].multi.clone() {
+            let c = c.to_u64()
+            if !n.fits(c, i, now) || !n.has_stream(c) { continue }
+            // Соединение теперь общее: конец чьей-то итерации его не закроет.
+            let shared = n.shared_lease(n.leases[n.conns[c].lease.to_u64()].pool)
+            n.move_conn(c, shared)
+            n.calls[i].slot = 0
+            n.reuses += 1
+            n.start(id, c, now)
+            return true
+        }
+        return false
+    }
+    n.calls[i].slot = 0
+    n.open_conn(id, now)
+    true
+}
+
+/// Простаивающее соединение цели: сначала лишнее своей аренды, затем любое из пулов, где соединения не привязаны к итерации.
+priv fn Net.take_idle(mut n: Net, s: u64, i: u64) -> Option<u64> {
+    for c in n.leases[n.calls[i].lease.to_u64()].conns { if n.conns[c.to_u64()].slot == s + 1 && n.at_rest(c.to_u64()) { return .Some(c.to_u64()) } }
+    while n.slots[s].idle.len() > 0 {
+        let (c, gen) = n.slots[s].idle.pop() ?? (0, 0)
+        let c = c.to_u64()
+        if !n.conns[c].used || n.conns[c].gen != gen { continue }
+        n.conns[c].listed = false
+        if n.at_rest(c) { return .Some(c) }
+    }
+    .None
+}
+
+/// Открыто, и запросов на нём нет.
+priv fn Net.at_rest(n: Net, c: u64) -> bool {
+    n.conns[c].used && n.conns[c].call == NO_CALL && n.conns[c].h2_calls.len() == 0 && n.conns[c].waiting.len() == 0 && (n.conns[c].link is .Clear { .. } || n.conns[c].link is .Secure { .. })
+}
+
+/// Мог ли запрос пойти по чужому соединению: тот же адрес и способ, тот же пул, тот же адрес отправителя и те же билеты.
+priv fn Net.fits(n: Net, c: u64, i: u64, now: u64) -> bool {
+    let (a, b) = (n.conns[c].lease.to_u64(), n.calls[i].lease.to_u64())
+    if n.conns[c].key != n.calls[i].key || n.calls[i].req.raw || n.retired(c, now) || n.leases[a].pool != n.leases[b].pool { return false }
+    let p = n.leases[b].pool.to_u64()
+    if n.pools[p].per_request || (n.pools[p].per_iteration && a != b) { return false }
+    n.leases[a].seat == n.leases[b].seat && n.leases[a].wallet == n.leases[b].wallet
+}
+
+priv fn Net.move_conn(mut n: Net, c: u64, lease: u32) {
+    let from = n.conns[c].lease
+    if from == lease { return }
+    drop_conn_id(mut n.leases[from.to_u64()].conns, c.to_u32())
+    n.conns[c].lease = lease
+    n.leases[lease.to_u64()].conns.push(c.to_u32())
+}
+
+/// Новых запросов соединение не берёт: вышел возраст или число запросов, которое назвал сервер.
+fn Net.retired(n: Net, c: u64, now: u64) -> bool { n.conns[c].spent || (n.conns[c].until > 0 && now >= n.conns[c].until) }
+
+/// Соединение открылось: отсюда считается возраст. Сдвиг до 10 % — чтобы все не закрылись разом.
+fn Net.begin_life(mut n: Net, c: u64, now: u64) {
+    let r = n.conns[c].rules
+    if r.age > 0 { n.conns[c].until = now + r.age + now / 1000 % (r.age / 10 + 1) }
+    let s = n.conns[c].slot
+    if s > 0 && n.conns[c].h2 is .Some(_) {
+        n.slots[s - 1].multi.push(c.to_u32())
+        n.wake_slot(s - 1)
+    }
+}
+
+/// Соединение осталось без запросов: до какого времени оно живёт и кому достанется.
+fn Net.rest(mut n: Net, c: u64, now: u64) {
+    let own = n.pool_of(c).per_iteration
+    let at: Option<u64> = if own { .None } else { .Some(now + n.conns[c].idle) }
+    n.conns[c].why = .Idle
+    if n.retired(c, now) {
+        at = .Some(now)
+        n.conns[c].why = if n.conns[c].spent { .Other } else { .Aged }
+    } else if n.conns[c].until > 0 && n.conns[c].until <= (at ?? n.conns[c].until) {
+        at = .Some(n.conns[c].until)
+        n.conns[c].why = .Aged
+    }
+    n.timers.set(conn_timer(c), at)
+    let s = n.conns[c].slot
+    if s == 0 { return }
+    if !own && !n.conns[c].listed {
+        n.conns[c].listed = true
+        let gen = n.conns[c].gen
+        // Закрытые отсеиваются при выдаче; без очереди до неё не доходит, и список чистится здесь.
+        if n.slots[s - 1].idle.len() > 2 * n.slots[s - 1].max + 16 { n.slots[s - 1].idle = n.slots[s - 1].idle.filter { x => n.conns[x.0.to_u64()].used && n.conns[x.0.to_u64()].gen == x.1 } }
+        n.slots[s - 1].idle.push((c.to_u32(), gen))
+    }
+    n.wake_slot(s - 1)
+}
+
+/// `Keep-Alive: timeout=N, max=M` ответа: закрываем на секунду раньше сервера, чтобы не послать запрос в закрытое.
+fn Net.heed_keep_alive(mut n: Net, c: u64, value: str) {
+    for part in value.split(",") {
+        let part = part.trim()
+        let cut = part.find("=") catch { _ => continue }
+        let x = std.num.parse_u64(part[cut + 1..part.len()].trim()) catch { _ => continue }
+        match std.text.ascii_lower_str(part[0..cut].trim()) {
+            "timeout" => n.conns[c].idle = std.num.min(n.conns[c].rules.idle, std.num.min(x, 86_400).saturating_sub(1) * 1_000_000_000)
+            "max" => if x == 0 { n.conns[c].spent = true }
+            _ => ()
+        }
+    }
+}
+
+/// Запрос ждёт не цели, а места у своей аренды.
+const HOST_WAIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// Хватит ли аренде соединений с этим хостом. HTTP/2 в счёт не идёт: там у каждого запроса свой поток.
+fn Net.host_full(n: Net, i: u64) -> bool {
+    let l = n.calls[i].lease.to_u64()
+    let most = n.pools[n.leases[l].pool.to_u64()].per_host
+    if most == 0 || n.calls[i].req.raw { return false }
+    let open: u64 = 0
+    for c in n.leases[l].conns {
+        let c = c.to_u64()
+        if n.conns[c].h2 is .None && n.conns[c].port == n.calls[i].port && n.conns[c].host == n.calls[i].host { open += 1 }
+    }
+    open >= most
+}
+
+fn Net.wait_for_host(mut n: Net, id: u64) {
+    let i = id & 0xffff_ffff
+    n.calls[i].slot = HOST_WAIT
+    n.leases[n.calls[i].lease.to_u64()].queue.push(id)
+}
+
+fn Net.wake_lease(mut n: Net, lease: u32) {
+    let l = lease.to_u64()
+    if n.leases[l].awake || n.leases[l].queue.len() == 0 { return }
+    n.leases[l].awake = true
+    n.waking.push(lease)
+}
+
+/// Все ждавшие идут заново по порядку: кому места нет, встаёт обратно.
+priv fn Net.serve_leases(mut n: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for l in std.mem.take(mut n.waking) {
+        n.leases[l.to_u64()].awake = false
+        for id in std.mem.take(mut n.leases[l.to_u64()].queue) {
+            let .Some(i) = n.live_call(id) else { continue }
+            if n.calls[i].slot != HOST_WAIT { continue }
+            n.calls[i].slot = 0
+            n.route(id, NO_CONN, now)
+        }
+    }
+}

@@ -1,0 +1,248 @@
+/// Форма и ссылка со страницы: шаг, который их прочёл, хранит готовое, а не HTML; отправляет другой.
+namespace loadgen
+
+const LINKS_MAX: u64 = 1000
+/// Больше страница одного шага не хранит: значения форм живут до конца итерации.
+const PAGE_KEPT_BYTES: u64 = 262144
+
+@derive(Copy, Eq)
+enum PageWant { Whole, Fields, Action, Method, Enctype, Links }
+
+/// Выход `type: form` или `type: links`. `Whole` — форма целиком для `http.form`: без неё значение говорит, что не нашлось.
+pub struct PageOutput { pick: FormPick, want: PageWant }
+
+/// `http.form` шага: откуда форма, какая и чем заменить её поля; `None` убирает поле.
+pub struct StepForm { from: Expr, pick: FormPick, fields: Vec<(str, Option<Expr>)> }
+/// `http.follow` шага.
+pub struct StepFollow { from: Expr, query: CssQuery, selector: str, which: Which, path: str, exclude: Vec<str>, exits: bool }
+
+/// Запрос со страницы: адрес и поля. `kind` пуст — тела нет.
+pub struct PageRequest { url: AnswerUrl, kind: str, pairs: Vec<(str, str)> }
+
+pub fn PageOutput.of(raw: Val, at_where: str) -> Option<PageOutput> fails { BadPlan } {
+    let kind = field_str(raw, "type")
+    if kind != "form" && kind != "links" { return .None }
+    if field_str(raw, "context") != "$$response.body" { fail BadPlan { detail: "$at_where: type $kind reads $$response.body" } }
+    let want: PageWant = if kind == "links" { .Links } else {
+        match field_str(raw, "part") { "" | "fields" => .Fields, "whole" => .Whole, "action" => .Action, "method" => .Method, "enctype" => .Enctype, _ => fail BadPlan { detail: "$at_where: wrong part of a form" } }
+    }
+    .Some(PageOutput { pick: FormPick.of(raw, at_where)?, want })
+}
+
+pub fn StepForm.of(mut l: Layout, site: ExprSite, v: Val) -> StepForm fails { BadPlan } {
+    let fields: Vec<(str, Option<Expr>)> = []
+    let given = v.field("fields") ?? Val.Undefined
+    for name in obj_keys(given) {
+        let x = given.field(name) ?? Val.Undefined
+        fields.push((form_lines(name), if x is .Null { .None } else { .Some(Expr.compile(mut l, site, x)?) }))
+    }
+    StepForm { from: Expr.compile(mut l, site, v.field("from") ?? Val.Undefined)?, pick: FormPick.of(v, site.at_where)?, fields }
+}
+
+pub fn StepFollow.of(mut l: Layout, site: ExprSite, v: Val) -> StepFollow fails { BadPlan } {
+    let selector = field_str(v, "selector")
+    let which = Which.of(v, site.at_where)? ?? Which.First
+    if which == .All || which == .Count || which is .Sample { .. } { fail site.bad("http.follow.match is first, last, random or a number from 0") }
+    for k in obj_keys(v) { if !(k is "from" | "selector" | "match" | "path" | "exclude") { fail site.bad("http.follow: unknown field ${quoted(k)}") } }
+    let path = field_str(v, "path")
+    StepFollow { from: Expr.compile(mut l, site, v.field("from") ?? Val.Undefined)?, query: css_query(selector, site.at_where)?, which, exclude: plan_strs(v, "exclude")?, exits: names_exit(selector) || names_exit(path), selector, path }
+}
+
+/// Слова пути, за которыми кончается сессия.
+const EXIT_WORDS: [str; 8] = ["logout", "log-out", "logoff", "signout", "sign-out", "signoff", "выход", "%d0%b2%d1%8b%d1%85%d0%be%d0%b4"]
+
+fn names_exit(text: str) -> bool {
+    let own = text.lower()
+    for w in EXIT_WORDS { if own.contains(w) { return true } }
+    false
+}
+
+/// Отбирают ли ссылки; без этого `first`, `last` и номер считают все ссылки страницы, как раньше.
+priv fn StepFollow.sifts(x: StepFollow) -> bool { x.which == .Random || !x.path.is_empty() || x.exclude.len() > 0 }
+
+/// Своя ли это ссылка: тот же источник, путь по маскам и не выход из сессии.
+priv fn StepFollow.takes(x: StepFollow, home: str, url: str) -> bool {
+    if !url.starts_with(home) { return false }
+    let path = url[home.len() - 1..find_at(url, "?", home.len()) ?? url.len()].clone()
+    (x.path.is_empty() || path_matches(x.path, path)) && !x.exclude.any(|m| path_matches(m, path)) && (x.exits || !names_exit(path))
+}
+
+/// `https://host:port/` адреса.
+fn origin_of(url: str) -> str { let at = find_at(url, "://", 0) ?? return url.clone(); url[0..(find_at(url, "/", at + 3) ?? return "$url/") + 1].clone() }
+
+/// Адрес страницы, от которого считаются её ссылки, — с её `<base>`.
+fn HtmlPage.links_from(p: HtmlPage, own: str) -> str { if p.base() is .Some(href) { resolve_reference(own, js_trim(href)) } else { own.clone() } }
+
+priv fn HtmlPage.links_absolute(p: HtmlPage, q: CssQuery, own: str) -> Vec<Val> {
+    let from = p.links_from(own)
+    let out: Vec<Val> = []
+    for x in p.links(q) {
+        // Якорь этой же страницы: браузер по нему ничего не запрашивает.
+        if js_trim(x).starts_with("#") { continue }
+        let u = resolve_reference(from, js_trim(x))
+        if u.starts_with("http://") || u.starts_with("https://") { out.push(Val.str(u[0..find_at(u, "#", 0) ?? u.len()].clone())) }
+    }
+    out
+}
+
+/// Без `action` форма идёт на адрес самой страницы.
+priv fn HtmlPage.form_address(p: HtmlPage, form: PageForm, own: str) -> str {
+    let u = if form.action is .Some(x) { resolve_reference(p.links_from(own), js_trim(x)) } else { own.clone() }
+    u[0..find_at(u, "#", 0) ?? u.len()].clone()
+}
+
+priv fn PageForm.whole(form: PageForm, action: str) -> Val {
+    let o = Obj.new()
+    o.set("action", Val.str(action))
+    o.set("method", Val.str(form.method))
+    o.set("enctype", Val.str(form.enctype))
+    o.set("pairs", Val.List { items: [Val.List { items: [Val.str(x.0), Val.str(x.1)] } for x in form.pairs] })
+    Val.object(move o)
+}
+
+/// Поля объектом: у повторённого имени — список.
+priv fn PageForm.object(form: PageForm) -> Val {
+    let o = Obj.new()
+    for x in form.pairs {
+        let next = if o.get(x.0) is .Some(was) {
+            let items: Vec<Val> = if was is .List { items } { items.clone() } else { [was.to_owned()] }
+            items.push(Val.str(x.1))
+            Val.List { items }
+        } else { Val.str(x.1) }
+        o.set(x.0, move next)
+    }
+    Val.object(move o)
+}
+
+/// Значение выхода; `Undefined` — такой формы нет.
+fn Flow.page_output(mut f: Flow, e: Engine, p: Program, frame: u64, x: PageOutput) -> Val fails { Fault } {
+    let at = f.answer_frame(frame)
+    let page = f.frames[at].answer.build_tree(false)?
+    let own = f.page_home(e, p)?
+    if x.want == .Links {
+        let items = f.frames[at].answer.page[page].links_absolute(x.pick.query, own)
+        if items.len() > LINKS_MAX { fail plain_fault("extract_limit") }
+        return Val.List { items }
+    }
+    let rng = f.extract_stream(e, p)
+    let found = f.frames[at].answer.page[page].form(x.pick, mut rng)
+    f.extract_rng = [move rng]
+    let form = match move found {
+        .Ok(form) => form
+        .Err(why) => {
+            if x.want != .Whole { return Val.Undefined }
+            let o = Obj.new()
+            o.set("missing", Val.str(why))
+            return Val.object(move o)
+        }
+    }
+    for h in form.hidden { f.keep_private(h) }
+    let action = f.frames[at].answer.page[page].form_address(form, own)
+    match x.want { .Whole => form.whole(action), .Action => Val.str(action), .Method => Val.str(form.method), .Enctype => Val.str(form.enctype), _ => form.object() }
+}
+
+/// Значение выхода шага до преобразований.
+fn Flow.output_value(mut f: Flow, e: Engine, p: Program, frame: u64, o: StepOutput) -> Val fails { Fault } {
+    if o.page is .Some(x) { return f.page_output(e, p, frame, x)? }
+    f.eval(e, p, frame, o.value)?
+}
+
+/// Целая страница в пределы выхода не укладывается: у неё свой.
+fn PageOutput.kept(x: PageOutput) -> bool { x.want == .Whole || x.want == .Links }
+fn page_too_big(v: Val) -> bool { (v.byte_len() ?? 0) > PAGE_KEPT_BYTES }
+
+priv fn page_refusal(code: FaultCode, sample: str) -> NetFault { NetFault { code, phase: .Send, sample: sample.clone() } }
+
+/// Запрос формы или ссылки; ошибка — почему его не будет.
+fn Flow.page_request(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> Result<PageRequest, NetFault> fails { Fault } {
+    let op = e.ops[r.op]
+    let home = "${target_of(f.start.spin, e, p, op)?.base}/"
+    if r.follow is .Some(x) {
+        let v = f.eval(e, p, frame, x.from)?
+        let links: Vec<Val> = if v is .List { items } { items.clone() } else {
+            page_of((v.as_str() ?? fail plain_fault("extract_context")).to_owned(), false)?.links_absolute(x.query, f.source_url(frame, x.from, home))
+        }
+        let all = links.len()
+        if x.sifts() {
+            let own = origin_of(home)
+            links.retain(|u| x.takes(own, u.as_str() ?? ""))
+        }
+        let .One { at } = f.choose(e, p, x.which, links.len())? else { return .Err(page_refusal(.LinkNotFound, "$all links for ${x.selector}${if all > links.len() { ", ${links.len()} after the filter" } else { "" }}")) }
+        return f.page_target(e, op, links[at].as_str() ?? "\0", home, "", [])
+    }
+    let .Some(x) = r.form else { fail plain_fault("form_rejected") }
+    let v = f.eval(e, p, frame, x.from)?
+    let whole = if v is .Obj { .. } { v.clone() } else {
+        let page = page_of((v.as_str() ?? fail plain_fault("extract_context")).to_owned(), false)?
+        let rng = f.extract_stream(e, p)
+        let found = page.form(x.pick, mut rng)
+        f.extract_rng = [move rng]
+        match move found {
+            .Ok(form) => { for h in form.hidden { f.keep_private(h) }; form.whole(page.form_address(form, f.source_url(frame, x.from, home))) }
+            .Err(why) => return .Err(page_refusal(form_code(why), e.redactor.text(why)))
+        }
+    }
+    let missing = field_str(whole, "missing")
+    if !missing.is_empty() { return .Err(page_refusal(form_code(missing), e.redactor.text(missing))) }
+    let method = field_str(whole, "method")
+    if method != op.method { return .Err(page_refusal(.AddressNotAllowed, "the form sends $method, the operation is ${op.method}")) }
+    let pairs: Vec<(str, str)> = []
+    if whole.field("pairs") is .Some(.List { items }) {
+        for y in items { if y is .List { items: two } { pairs.push(((two[0].as_str() ?? "").to_owned(), (two[1].as_str() ?? "").to_owned())) } }
+    }
+    for field in x.fields {
+        let own: Vec<(str, str)> = []
+        if field.1 is .Some(q) {
+            let given = f.request_value(e, p, frame, q)?
+            if given is .List { items } { for y in items { own.push((field.0.clone(), form_lines(parameter_text(y)?))) } } else if !(given is .Null) { own.push((field.0.clone(), form_lines(parameter_text(given)?))) }
+        }
+        // Новое значение — на месте прежнего, новое имя — в конце.
+        let at = pairs.len()
+        for i in 0..pairs.len() { if pairs[i].0 == field.0 { at = i; break } }
+        let next: Vec<(str, str)> = []
+        for i in 0..pairs.len() {
+            if i == at { for y in own { next.push(y.clone()) } }
+            if pairs[i].0 != field.0 { next.push(pairs[i].clone()) }
+        }
+        if at == pairs.len() { for y in own { next.push(y.clone()) } }
+        pairs = move next
+    }
+    let action = field_str(whole, "action")
+    if method == "GET" { return f.page_target(e, op, "${action[0..find_at(action, "?", 0) ?? action.len()]}?${form_text(pairs)}", home, "", []) }
+    f.page_target(e, op, action, home, if field_str(whole, "enctype") == "multipart/form-data" { "multipart" } else { "urlencoded" }, pairs)
+}
+
+/// Форма нашлась, но отправить её нельзя, — другая причина.
+priv fn form_code(why: str) -> FaultCode { if why.starts_with("no ") { .FormNotFound } else { .FormRejected } }
+
+/// Адрес ответа, из которого взят текст страницы.
+priv fn Flow.source_url(f: Flow, frame: u64, from: Expr, home: str) -> str {
+    let own = if from.source() is .Some(slot) { f.output_url(frame, slot) } else { "" }
+    if own.is_empty() { home.clone() } else { own }
+}
+
+/// Запрос всегда уходит от имени операции: её путь обязан подойти, иначе отчёт считал бы чужое.
+priv fn Flow.page_target(f: Flow, e: Engine, op: OpTemplate, raw: str, home: str, kind: str, pairs: Vec<(str, str)>) -> Result<PageRequest, NetFault> {
+    match e.answer_url(raw, home, home) {
+        .Ok(url) => {
+            let path = url.target[0..find_at(url.target, "?", 0) ?? url.target.len()].clone()
+            if !address_fits(op.path, path) { return .Err(page_refusal(.AddressNotAllowed, e.redactor.text("$path is not ${op.path}"))) }
+            .Ok(PageRequest { url, kind: kind.clone(), pairs: pairs.clone() })
+        }
+        .Err(why) => .Err(if why.code == .ForbiddenTarget { page_refusal(.AddressNotAllowed, why.sample) } else { why })
+    }
+}
+
+/// Подходит ли путь под шаблон операции: `{имя}` — любой непустой кусок без `/`.
+fn address_fits(template: str, path: str) -> bool {
+    let want: Vec<str> = [x.clone() for x in template[0..find_at(template, "?", 0) ?? template.len()].clone().split("/")]
+    let have: Vec<str> = [x.clone() for x in path.split("/")]
+    if want.len() != have.len() { return false }
+    for i in 0..want.len() {
+        let open = find_at(want[i], "{", 0) ?? { if want[i] != have[i] { return false }; continue }
+        let close = want[i].rfind("}") ?? { return false }
+        let tail = want[i][close + 1..want[i].len()].clone()
+        if have[i].len() <= open + tail.len() || !have[i].starts_with(want[i][0..open].clone()) || !have[i].ends_with(tail) { return false }
+    }
+    true
+}

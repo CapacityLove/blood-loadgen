@@ -1,0 +1,16 @@
+/// Самоконтроль после остановки цикла.
+namespace loadgen
+
+test "a loop that stood still gives every second it catches up the same numbers" {
+    provide { std.sys.Host } {
+        let s = Sampler.new(0)
+        // Порядка 100 мс процессора: у счётчика ядра шаг 10 мс.
+        let x: u64 = 1
+        for i in 0..60_000_000u64 { x = (x ^ i) & 0xffff }
+        s.passes.record_ns(6_000_000_000 + x)
+        let one = s.sample(6 * SECOND_NS)
+        assert one.cpu_pct > 0.0 && one.sched_p99_ms > 1000.0
+        for i in 1..6u64 { assert s.sample(6 * SECOND_NS + i * 1000) == one }
+        assert !(s.sample(7 * SECOND_NS) == one)
+    }
+}

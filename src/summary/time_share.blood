@@ -1,0 +1,253 @@
+/// Доля времени в норме (`during`): ступень режется на отрезки, каждый судится сам, условие — по счёту хороших.
+namespace loadgen
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(deny_unknown_fields)
+pub struct TimeShare { pub share: f64, @std.Json(rename: "sliceSeconds") pub slice_seconds: u64 }
+
+/// Отрезков у прогона не больше этого: у части прогона каждый уходит в сводку.
+const TIME_SLICES_MAX: u64 = 3600
+
+fn StopCondition.check_time_share(c: StopCondition) fails { BadStopConditions } {
+    let .Some(t) = c.time_share else { return }
+    if !(t.share >= 0.5 && t.share <= 0.9999) || t.slice_seconds < 1 || t.slice_seconds > 3600 {
+        fail BadStopConditions { detail: "stopConditions: \"${c.label}\": timeShare takes share 0.5..0.9999 and sliceSeconds 1..3600" }
+    }
+    if c.limits.len() > 0 || c.each is .Some(_) { fail BadStopConditions { detail: "stopConditions: \"${c.label}\": timeShare goes with percentiles and errorRatio only, without each" } }
+}
+
+/// Утверждение об отрезке: `good` из `n` замеров, а нужно не меньше доли `target`.
+@derive(Copy, std.Eq, std.Show)
+struct SliceCount { good: u64 = 0, n: u64 = 0 }
+
+/// Закрытый отрезок `k`: счёт по утверждениям условия и измеренное значение первого из них.
+@derive(std.Eq, std.Show)
+struct TimeSlice { k: u64, counts: Vec<SliceCount>, value: f64 = 0.0 }
+
+@derive(std.Eq, std.Show, Copy)
+enum SliceEnd { Good, Bad, Few }
+
+fn time_slice_end(counts: Vec<SliceCount>, targets: Vec<f64>) -> SliceEnd {
+    let end = SliceEnd.Good
+    for i in 0..counts.len() {
+        if counts[i].n < min_sample(targets[i]) { return .Few }
+        if counts[i].good.to_f64() < targets[i] * counts[i].n.to_f64() - 1e-9 { end = .Bad }
+    }
+    end
+}
+
+/// Доли, которых требуют утверждения условия, по порядку: границы, потом ошибки.
+fn StopCondition.slice_targets(c: StopCondition) -> Vec<f64> {
+    let out = c.bounds.map { b => b.target() }
+    if c.error_ratio > 0.0 { out.push(1.0 - c.error_ratio) }
+    out
+}
+
+fn SloWindow.slice(w: SloWindow, c: StopCondition, k: u64) -> TimeSlice {
+    let out = TimeSlice { k, counts: [] }
+    for b in c.bounds {
+        let s = w.samples.by[b.metric.index()]
+        let n = s.total()
+        // Неответ хуже любого предела: перцентиль — среди всех замеров.
+        if out.counts.len() == 0 && s.hist.count > 0 { out.value = s.hist.quantile_ms(std.f64.min(1.0, b.target() * n.to_f64() / s.hist.count.to_f64())) }
+        out.counts.push(SliceCount { good: s.hist.count - s.hist.above(b.max_ms * 1000.0), n })
+    }
+    if c.error_ratio > 0.0 {
+        if c.bounds.len() == 0 { out.value = r3(100.0 * ratio(w.failed, w.requests)) }
+        out.counts.push(SliceCount { good: w.requests - w.failed, n: w.requests })
+    }
+    out
+}
+
+/// Условие с `during`: окна шириной в отрезок и закрытые отрезки по ступеням.
+struct TimeShareWatch { cond: StopCondition, share: TimeShare, eval: SloEval, slices: Vec<Vec<TimeSlice>>, told: bool = false }
+
+@derive(std.Default)
+struct TimeShares { rows: Vec<TimeShareWatch> = [] }
+
+/// Полка ли ступень: разгон, спад и `measure: false` в долю времени не входят.
+fn SummaryStage.is_hold(s: SummaryStage) -> bool {
+    s.measure && !s.hold_ramp && s.start_rps == s.target_rps && !(s.users is .Some(u) && u.start_users != u.users)
+}
+
+fn TimeShares.new(conds: Vec<StopCondition>, stages: u64, timeout: u64, checks: Vec<Vec<CheckName>>, scopes: (Vec<StopCondition>) -> ScopePlan) -> TimeShares {
+    let out = TimeShares {}
+    for c in conds {
+        let .Some(share) = c.time_share else { continue }
+        let eval = SloEval.new(.Some(StopConditions { window_seconds: share.slice_seconds, conditions: [c.clone()] }), timeout, checks, scopes([c.clone()]))
+        eval.slicing = true
+        out.rows.push(TimeShareWatch { cond: c.clone(), share, eval: move eval, slices: Vec.from_fn(stages) { _i => [] } })
+    }
+    out
+}
+
+/// Старты, которым не досталось слота: для условия на все запросы сценария они хуже любого предела.
+fn TimeShares.lost(mut t: TimeShares, stages: [SummaryStage], stage: u64, workflow: str, n: u64, at: u64) {
+    if n == 0 { return }
+    for i in 0..t.rows.len() {
+        let c = t.rows[i].cond
+        if c.operations is .Some(_) || c.group != "" || c.labels.len() > 0 || !listed(c.workflows, workflow) || c.bound(.Latency) is .None { continue }
+        if t.rows[i].eval.window(stages, stage, at) is .Some(k) { t.rows[i].eval.open[k].wins[0].samples.miss(.Latency, n) }
+    }
+}
+
+/// Закрывает отрезки, кончившиеся к `now`; `true` — среди них есть нарушившие.
+fn TimeShares.close(mut t: TimeShares, stages: [SummaryStage], now: Option<u64>) -> bool {
+    let bad = false
+    for i in 0..t.rows.len() {
+        t.rows[i].eval.close(stages, now)
+        let targets = t.rows[i].cond.slice_targets()
+        for x in std.mem.take(mut t.rows[i].eval.sliced) {
+            bad = bad || time_slice_end(x.1.counts, targets) == .Bad
+            while t.rows[i].slices.len() <= x.0 { t.rows[i].slices.push([]) }
+            t.rows[i].slices[x.0].push(x.1.clone())
+        }
+    }
+    bad
+}
+
+fn TimeShares.merge(mut t: TimeShares, move o: TimeShares) {
+    let from = std.mem.take(mut o.rows)
+    let i: u64 = 0
+    for x in move from {
+        let TimeShareWatch { eval, .. } = move x
+        t.rows[i].eval.merge(move eval)
+        i += 1
+    }
+}
+
+/// Счёт отрезков ступени: судит [[judge_time_share]].
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimeShareRow {
+    pub condition: str = "",
+    pub slice_s: u64 = 0,
+    /// Целых отрезков прошло; `good` в норме, `few` с малой выборкой, `excluded` по вине генератора.
+    pub slices: u64 = 0,
+    pub good: u64 = 0,
+    pub few: u64 = 0,
+    pub excluded: u64 = 0,
+    @std.Json(omit_empty: true) pub worst: Option<WorstSlice> = .None,
+    /// У части прогона — сами отрезки: сложить можно только их.
+    @std.Json(omit_empty: true) pub part: Option<TimeSharePart> = .None,
+}
+
+/// Худший отрезок: его начало от начала ступени и значение первого утверждения условия, мс или % ошибок.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct WorstSlice { pub t_s: u64 = 0, pub value: f64 = 0.0 }
+
+/// `cells` — строки `[k, хороших, всего, …, значение]`, по паре на утверждение; `excluded` — номера негодных.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimeSharePart { pub targets: Vec<f64> = [], pub cells: Vec<Vec<f64>> = [], pub excluded: Vec<u64> = [] }
+
+/// Строка ступени из закрытых отрезков: прошло `slices` целых, `spoiled` — негодные.
+fn time_share_row(c: str, slice_s: u64, targets: Vec<f64>, closed: Vec<TimeSlice>, slices: u64, spoiled: Vec<u64>, part: bool) -> TimeShareRow {
+    let out = TimeShareRow { condition: c.clone(), slice_s, slices, excluded: spoiled.len() }
+    let bad: u64 = 0
+    for x in closed {
+        if x.k >= slices || spoiled.contains(x.k) { continue }
+        match time_slice_end(x.counts, targets) {
+            .Good => out.good += 1
+            .Bad => {
+                bad += 1
+                if out.worst is .None || (out.worst is .Some(w) && x.value > w.value) { out.worst = .Some(WorstSlice { t_s: x.k * slice_s, value: x.value }) }
+            }
+            .Few => ()
+        }
+    }
+    // Отрезок без единого запроса окна не открывал: он тоже `few`.
+    out.few = slices.saturating_sub(out.good + bad + out.excluded)
+    if part {
+        let cells = closed.map { x =>
+            let row: Vec<f64> = [x.k.to_f64()]
+            for n in x.counts { row.push(n.good.to_f64()); row.push(n.n.to_f64()) }
+            row.push(x.value)
+            row
+        }
+        out.part = .Some(TimeSharePart { targets: targets.clone(), cells, excluded: spoiled.clone() })
+    }
+    out
+}
+
+/// Доля, выше которой уже не подняться: всё оставшееся окажется хорошим.
+fn TimeShareRow.lost(r: TimeShareRow, share: f64, planned: u64) -> bool {
+    let bad = r.slices - r.good - r.few - r.excluded
+    let best = planned.saturating_sub(bad + r.few + r.excluded)
+    bad > 0 && best.to_f64() < share * (best + bad).to_f64() - 1e-9
+}
+
+fn Collector.time_share_rows(c: Collector, stage: u64, invalid: Vec<bool>) -> Vec<TimeShareRow> {
+    let st = c.cfg.stages[stage]
+    if !st.is_hold() || st.waits { return [] }
+    let end = std.num.min(st.start + st.duration, c.seconds.items.len() * SECOND_NS)
+    c.shares.rows.map { w =>
+        let width = w.share.slice_seconds
+        let slices = end.saturating_sub(st.start) / (width * SECOND_NS)
+        let spoiled = Vec.from_fn(slices) { k => k }.filter { k =>
+            let from = st.start / SECOND_NS + k * width
+            let bad: u64 = 0
+            for i in from..std.num.min(from + width, invalid.len()) { if invalid[i] { bad += 1 } }
+            bad.to_f64() > INVALID_STAGE_SHARE * width.to_f64()
+        }
+        time_share_row(w.cond.label, width, w.cond.slice_targets(), if stage < w.slices.len() { w.slices[stage] } else { [] }, slices, spoiled, c.cfg.part)
+    }
+}
+
+/// Останавливает прогон, когда доля времени уже не наберётся. Часть прогона видит только свои ответы и не судит.
+fn Collector.judge_time_shares(mut c: Collector, sec: u64) {
+    let .Some(stop) = c.cfg.stop else { return }
+    if c.cfg.part { return }
+    let (_, invalid) = c.self_check([])
+    let i = stage_at(c.cfg.stages, sec * SECOND_NS)
+    let breached: Vec<str> = []
+    // Отрезок ступени закрывается и после её конца, когда приходят ответы.
+    for stage in i.saturating_sub(1)..=std.num.min(i, c.cfg.stages.len() - 1) {
+        let rows = c.time_share_rows(stage, invalid)
+        for k in 0..rows.len() {
+            let (share, cond, told, closed) = (c.shares.rows[k].share, c.shares.rows[k].cond.clone(), c.shares.rows[k].told, c.shares.rows[k].slices[stage].len())
+            // Отрезки, чьи ответы ещё идут, в строке — `few`: до закрытия они могут стать хорошими.
+            let open = rows[k].slices.saturating_sub(closed)
+            let sure = TimeShareRow { few: std.num.max(rows[k].few, open) - open, slices: rows[k].slices - open, ..rows[k].clone() }
+            if told || !sure.lost(share.share, c.cfg.stages[stage].duration / (share.slice_seconds * SECOND_NS)) { continue }
+            c.shares.rows[k].told = true
+            let bad = sure.slices - sure.good - sure.few - sure.excluded
+            let text = "$bad of ${sure.slices} slices of ${share.slice_seconds} s out of target, ${fixed(100.0 * share.share, 2)}% of the time was asked"
+            if cond.severity == .Warn { c.slo.warned.push("${cond.label}: $text") } else { breached.push("${cond.label}: $text") }
+        }
+    }
+    if breached.len() > 0 && c.slo.stop is .None && (sec + 1) >= stop.delay_seconds { c.slo.stop = .Some(SloStop { stage_id: c.cfg.stages[i].id.clone(), breached }) }
+}
+
+/// Строки одного условия у частей прогона: ответы одного отрезка складываются, негодный у одной негоден у всех.
+fn merged_time_share(rows: Vec<TimeShareRow>) -> TimeShareRow {
+    let first = rows[0]
+    let targets: Vec<f64> = if first.part is .Some(p) { p.targets.clone() } else { [] }
+    let slices = rows.fold(first.slices) { n, r => std.num.min(n, r.slices) }
+    let sums: Map<u64, TimeSlice> = Map.new()
+    let spoiled: Vec<u64> = []
+    for r in rows {
+        let .Some(p) = r.part else { continue }
+        for k in p.excluded { if k < slices && !spoiled.contains(k) { spoiled.push(k) } }
+        for cell in p.cells {
+            if cell.len() != 2 * targets.len() + 2 { continue }
+            let k = cell[0].to_u64()
+            let own = TimeSlice { k, counts: Vec.from_fn(targets.len()) { i => SliceCount { good: cell[1 + 2 * i].to_u64(), n: cell[2 + 2 * i].to_u64() } }, value: cell[cell.len() - 1] }
+            if sums.lookup(k) is .Some(x) {
+                for i in 0..targets.len() { own.counts[i] = SliceCount { good: own.counts[i].good + x.counts[i].good, n: own.counts[i].n + x.counts[i].n } }
+                own.value = std.f64.max(own.value, x.value)
+            }
+            sums.insert(k, own)
+        }
+    }
+    time_share_row(first.condition, first.slice_s, targets, sums.values(), slices, spoiled, false)
+}
+
+/// Исход условия с `during`: доля хороших среди измеренных отрезков. Измерено меньше половины — судить не о чем.
+fn judge_time_share(st: StageSummary, c: StopCondition, t: TimeShare) -> Option<ConditionVerdict> {
+    if st.uneven() { return .None }
+    let .Some(i) = st.time_share.find_index(|r| r.condition == c.label) else { return .Some(unmeasured(c.label, t.share)) }
+    let r = st.time_share[i]
+    let n = r.slices - r.few - r.excluded
+    if r.slices == 0 || 2 * n < r.slices { return .Some(unmeasured(c.label, t.share)) }
+    let outcome: VerdictOutcome = if r.good.to_f64() >= t.share * n.to_f64() - 1e-9 { .Pass } else { .Fail }
+    .Some(ConditionVerdict { label: c.label.clone(), outcome, good: r.good, n, target: t.share })
+}

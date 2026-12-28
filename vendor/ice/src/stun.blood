@@ -1,0 +1,288 @@
+/// STUN and TURN messages (RFC 8489, 8656): zero-copy parsing and writing.
+namespace ice
+
+const STUN_COOKIE: u32 = 0x2112_a442
+const STUN_HEADER: u64 = 20
+const STUN_FINGERPRINT_XOR: u32 = 0x5354_554e
+
+const STUN_BINDING: u16 = 0x001
+const TURN_ALLOCATE: u16 = 0x003
+const TURN_REFRESH: u16 = 0x004
+const TURN_SEND: u16 = 0x006
+const TURN_DATA: u16 = 0x007
+const TURN_PERMISSION: u16 = 0x008
+const TURN_CHANNEL: u16 = 0x009
+
+const AT_MAPPED: u16 = 0x0001
+const AT_USERNAME: u16 = 0x0006
+const AT_INTEGRITY: u16 = 0x0008
+const AT_ERROR: u16 = 0x0009
+const AT_CHANNEL: u16 = 0x000c
+const AT_LIFETIME: u16 = 0x000d
+const AT_XOR_PEER: u16 = 0x0012
+const AT_DATA: u16 = 0x0013
+const AT_REALM: u16 = 0x0014
+const AT_NONCE: u16 = 0x0015
+const AT_XOR_RELAYED: u16 = 0x0016
+const AT_TRANSPORT: u16 = 0x0019
+const AT_XOR_MAPPED: u16 = 0x0020
+const AT_PRIORITY: u16 = 0x0024
+const AT_USE_CANDIDATE: u16 = 0x0025
+const AT_FINGERPRINT: u16 = 0x8028
+const AT_CONTROLLED: u16 = 0x8029
+const AT_CONTROLLING: u16 = 0x802a
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StunClass { Request, Indication, Success, Failure }
+
+/// A slice of the original packet: `[from, to)`. Empty means the attribute is absent.
+@derive(Copy, std.Eq, std.Show)
+pub struct StunSpan {
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+}
+
+/// A parsed message. The bytes stay in the packet; `StunSpan` points at them.
+@derive(Copy)
+pub struct StunMsg {
+    pub class: StunClass,
+    pub method: u16,
+    pub id: [u8; 12],
+    pub username: StunSpan = StunSpan {},
+    pub realm: StunSpan = StunSpan {},
+    pub nonce: StunSpan = StunSpan {},
+    pub data: Option<StunSpan> = .None,
+    /// 0 means no ERROR-CODE.
+    pub error: u16 = 0,
+    pub mapped: Option<std.sys.SocketAddr> = .None,
+    pub peer: Option<std.sys.SocketAddr> = .None,
+    pub relayed: Option<std.sys.SocketAddr> = .None,
+    pub priority: Option<u32> = .None,
+    pub lifetime: Option<u32> = .None,
+    pub controlling: Option<u64> = .None,
+    pub controlled: Option<u64> = .None,
+    pub use_candidate: bool = false,
+    /// Start of MESSAGE-INTEGRITY; 0 means the attribute is absent.
+    pub integrity_at: u64 = 0,
+    /// FINGERPRINT is present and valid (an invalid one is a parse error).
+    pub fingerprint: bool = false,
+}
+
+fn ice_same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
+
+/// Parses exactly one message spanning all of `b`. Any malformed bytes give `None`.
+pub fn stun_parse(b: [u8]) -> Option<StunMsg> {
+    if b.len < STUN_HEADER || b[0] > 3 || std.bytes.load_u32_be(b, 4) != STUN_COOKIE { return .None }
+    let size = std.bytes.load_u16_be(b, 2).to_u64()
+    if size % 4 != 0 || size + STUN_HEADER != b.len { return .None }
+    let head = std.bytes.load_u16_be(b, 0)
+    let class: StunClass = match head & 0x0110 {
+        0 => .Request
+        0x0010 => .Indication
+        0x0100 => .Success
+        _ => .Failure
+    }
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12 { id[i] = b[8 + i] }
+    let m = StunMsg { class, method: (head & 0x000f) | ((head & 0x00e0) >> 1) | ((head & 0x3e00) >> 2), id }
+    let at: u64 = STUN_HEADER
+    while at < b.len {
+        // The size is a multiple of four, so an attribute header always fits.
+        let kind = std.bytes.load_u16_be(b, at)
+        let from = at + 4
+        let to = from + std.bytes.load_u16_be(b, at + 2).to_u64()
+        let next = (to + 3) / 4 * 4
+        if next > b.len { return .None }
+        let v = b[from..to]
+        if kind == AT_FINGERPRINT {
+            if v.len != 4 || next != b.len { return .None }
+            if std.bytes.load_u32_be(v, 0) != std.hash.crc32(b[..at]) ^ STUN_FINGERPRINT_XOR { return .None }
+            m.fingerprint = true
+        } else if m.integrity_at == 0 && !m.take(kind, StunSpan { from, to }, v, at) {
+            return .None
+        }
+        at = next
+    }
+    .Some(m)
+}
+
+/// Stores an attribute in its field; a repeated attribute does not change the first value. `false` means it is malformed.
+priv fn StunMsg.take(mut m: StunMsg, kind: u16, span: StunSpan, v: [u8], at: u64) -> bool {
+    match kind {
+        AT_INTEGRITY => {
+            if v.len != 20 { return false }
+            m.integrity_at = at
+        }
+        AT_USERNAME => if m.username.to == 0 { m.username = span }
+        AT_REALM => if m.realm.to == 0 { m.realm = span }
+        AT_NONCE => if m.nonce.to == 0 { m.nonce = span }
+        AT_DATA => if m.data is .None { m.data = .Some(span) }
+        AT_ERROR => {
+            if v.len < 4 { return false }
+            let class = (v[2] & 7).to_u16()
+            if class < 3 || class > 6 || v[3] > 99 { return false }
+            if m.error == 0 { m.error = class * 100 + v[3].to_u16() }
+        }
+        AT_XOR_MAPPED => {
+            let .Some(a) = stun_addr(v, m.id, true) else { return false }
+            m.mapped = .Some(a)
+        }
+        AT_MAPPED => {
+            let .Some(a) = stun_addr(v, m.id, false) else { return false }
+            if m.mapped is .None { m.mapped = .Some(a) }
+        }
+        AT_XOR_PEER => {
+            let .Some(a) = stun_addr(v, m.id, true) else { return false }
+            if m.peer is .None { m.peer = .Some(a) }
+        }
+        AT_XOR_RELAYED => {
+            let .Some(a) = stun_addr(v, m.id, true) else { return false }
+            if m.relayed is .None { m.relayed = .Some(a) }
+        }
+        AT_PRIORITY => {
+            if v.len != 4 { return false }
+            if m.priority is .None { m.priority = .Some(std.bytes.load_u32_be(v, 0)) }
+        }
+        AT_LIFETIME => {
+            if v.len != 4 { return false }
+            if m.lifetime is .None { m.lifetime = .Some(std.bytes.load_u32_be(v, 0)) }
+        }
+        AT_CONTROLLING => {
+            if v.len != 8 { return false }
+            if m.controlling is .None { m.controlling = .Some(std.bytes.load_u64_be(v, 0)) }
+        }
+        AT_CONTROLLED => {
+            if v.len != 8 { return false }
+            if m.controlled is .None { m.controlled = .Some(std.bytes.load_u64_be(v, 0)) }
+        }
+        AT_USE_CANDIDATE => m.use_candidate = true
+        // Unknown attributes are skipped, as in pion.
+        _ => ()
+    }
+    true
+}
+
+priv fn stun_addr(v: [u8], id: [u8; 12], xored: bool) -> Option<std.sys.SocketAddr> {
+    if v.len < 8 { return .None }
+    let mask: [u8; 16] = [0u8; 16]
+    if xored {
+        std.bytes.store_u32_be_slice(mut mask, 0, STUN_COOKIE)
+        for i in 0..12 { mask[4 + i] = id[i] }
+    }
+    let port = std.bytes.load_u16_be(v, 2) ^ std.bytes.load_u16_be(mask, 0)
+    if v[1] == 1 && v.len == 8 {
+        let bits = std.bytes.load_u32_be(v, 4) ^ std.bytes.load_u32_be(mask, 0)
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), port))
+    }
+    if v[1] == 2 && v.len == 20 {
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0..16 { ip[i] = v[4 + i] ^ mask[i] }
+        return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port))
+    }
+    .None
+}
+
+/// Verifies MESSAGE-INTEGRITY. `false` when the attribute is absent.
+pub fn stun_verify(b: [u8], m: StunMsg, key: [u8]) -> bool {
+    if m.integrity_at == 0 { return false }
+    // The HMAC is computed as if MESSAGE-INTEGRITY were the last attribute: the header length runs up to its end.
+    let head = std.bytes.Bytes.with_capacity(m.integrity_at)
+    head.push_bytes(b[..m.integrity_at])
+    head.put_u16_be(2, (m.integrity_at + 24 - STUN_HEADER).to_u16())
+    std.crypto.hmac_sha1_verify(key, head.view_of(), b[m.integrity_at + 4..m.integrity_at + 24])
+}
+
+/// Starts a message in `out`, clearing it first.
+pub fn stun_begin(mut out: std.bytes.Bytes, class: StunClass, method: u16, id: [u8; 12]) {
+    out.clear()
+    let bits: u16 = match class {
+        .Request => 0
+        .Indication => 0x0010
+        .Success => 0x0100
+        .Failure => 0x0110
+    }
+    out.push_u16_be(bits | (method & 0x000f) | ((method & 0x0070) << 1) | ((method & 0x0f80) << 2))
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_COOKIE)
+    out.push_bytes(id)
+}
+
+/// Appends an attribute with padding and updates the message length.
+pub fn stun_put(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_be(kind)
+    out.push_u16_be(value.len.to_u16())
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.put_u16_be(2, (out.len() - STUN_HEADER).to_u16())
+}
+
+pub fn stun_put_u32(mut out: std.bytes.Bytes, kind: u16, value: u32) {
+    let v: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut v, 0, value)
+    stun_put(mut out, kind, v)
+}
+
+pub fn stun_put_u64(mut out: std.bytes.Bytes, kind: u16, value: u64) {
+    let v: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut v, 0, value)
+    stun_put(mut out, kind, v)
+}
+
+/// XORed address (RFC 8489 §14.2); the transaction ID is taken from the start of `out`.
+pub fn stun_put_addr(mut out: std.bytes.Bytes, kind: u16, addr: std.sys.SocketAddr) {
+    let v: [u8; 20] = [0u8; 20]
+    for i in 0..16 { v[4 + i] = out.byte(4 + i) }
+    std.bytes.store_u16_be_slice(mut v, 2, addr.port() ^ (STUN_COOKIE >> 16).to_u16())
+    match addr.ip() {
+        .V4(ip) => {
+            v[1] = 1
+            std.bytes.store_u32_be_slice(mut v, 4, ip.bits() ^ STUN_COOKIE)
+            stun_put(mut out, kind, v[..8])
+        }
+        .V6(ip) => {
+            v[1] = 2
+            let raw = ip.octets()
+            for i in 0..16 { v[4 + i] = v[4 + i] ^ raw[i] }
+            stun_put(mut out, kind, v)
+        }
+    }
+}
+
+/// ERROR-CODE with a reason.
+pub fn stun_put_error(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let v = std.bytes.Bytes.with_capacity(32)
+    v.push_u16_be(0)
+    v.push_byte((code / 100).to_u8())
+    v.push_byte((code % 100).to_u8())
+    v.push_str(reason)
+    stun_put(mut out, AT_ERROR, v.view_of())
+}
+
+/// Appends MESSAGE-INTEGRITY under `key` and FINGERPRINT: the message is ready to send.
+pub fn stun_seal(mut out: std.bytes.Bytes, key: [u8]) {
+    out.put_u16_be(2, (out.len() + 24 - STUN_HEADER).to_u16())
+    let mac = std.crypto.hmac_sha1(key, out.view_of())
+    stun_put(mut out, AT_INTEGRITY, mac)
+    stun_mark(mut out)
+}
+
+/// Appends FINGERPRINT only.
+pub fn stun_mark(mut out: std.bytes.Bytes) {
+    out.put_u16_be(2, (out.len() + 8 - STUN_HEADER).to_u16())
+    let crc = std.hash.crc32(out.view_of()) ^ STUN_FINGERPRINT_XOR
+    stun_put_u32(mut out, AT_FINGERPRINT, crc)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IceKind { Stun, Channel, Media, Other }
+
+/// What a packet holds, judging by its first byte (RFC 7983): DTLS and SRTP/SRTCP are `Media`.
+@inline
+pub fn ice_kind(b: [u8]) -> IceKind {
+    if b.len == 0 { return .Other }
+    let x = b[0]
+    if x >= 128 && x < 192 || x >= 20 && x < 64 { return .Media }
+    if x < 4 { return .Stun }
+    if x >= 64 && x < 80 { return .Channel }
+    .Other
+}

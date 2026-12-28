@@ -1,0 +1,235 @@
+/// Записи Kafka: пачка версии 2, выбор раздела, как у официального клиента, и чтение чисел протокола.
+namespace loadgen
+
+const KAFKA_BATCH_HEAD: u64 = 61
+/// Больше распакованная пачка не бывает: дальше — порча или бомба.
+const KAFKA_UNPACKED: u64 = 67_108_864
+
+/// Читает поля протокола; за концом байт — нули и `bad`.
+pub struct KafkaReader { b: Vec<u8>, at: u64 = 0, pub bad: bool = false }
+
+pub fn KafkaReader.new(move b: Vec<u8>) -> KafkaReader { KafkaReader { b } }
+pub fn KafkaReader.left(r: KafkaReader) -> u64 { r.b.len() - r.at }
+
+priv fn KafkaReader.number(mut r: KafkaReader, size: u64) -> u64 {
+    if size > r.left() {
+        r.bad = true
+        r.at = r.b.len()
+        return 0
+    }
+    let n: u64 = 0
+    for i in r.at..r.at + size { n = (n << 8) | r.b[i].to_u64() }
+    r.at += size
+    n
+}
+pub fn KafkaReader.i8(mut r: KafkaReader) -> u64 { r.number(1) }
+pub fn KafkaReader.i16(mut r: KafkaReader) -> u64 { r.number(2) }
+pub fn KafkaReader.i32(mut r: KafkaReader) -> u64 { r.number(4) }
+pub fn KafkaReader.i64(mut r: KafkaReader) -> u64 { r.number(8) }
+pub fn KafkaReader.bytes(mut r: KafkaReader, n: u64) -> Vec<u8> {
+    if n > r.left() {
+        r.bad = true
+        r.at = r.b.len()
+        return []
+    }
+    r.at += n
+    r.b[r.at - n..r.at].to_vec()
+}
+/// Строка; длина −1 (`null`) — пустая.
+pub fn KafkaReader.text(mut r: KafkaReader) -> str {
+    let n = r.i16()
+    if n >= 0x8000 { return "" }
+    std.text.from_utf8_lossy(r.bytes(n))
+}
+/// Байты с длиной в четыре байта; `null` — пустые.
+pub fn KafkaReader.blob(mut r: KafkaReader) -> Vec<u8> {
+    let n = r.i32()
+    if n >= 0x8000_0000 { return [] }
+    r.bytes(n)
+}
+/// Длина списка; `null` — ноль.
+pub fn KafkaReader.count(mut r: KafkaReader) -> u64 {
+    let n = r.i32()
+    if n >= 0x8000_0000 { return 0 }
+    if n > r.left() { r.bad = true; return 0 }
+    n
+}
+/// Число переменной длины со знаком в младшем бите.
+pub fn KafkaReader.varint(mut r: KafkaReader) -> i64 {
+    let n: u64 = 0
+    for i in 0..10 {
+        let x = r.i8()
+        n |= (x & 127) << (7 * i)
+        if x < 128 { return if n & 1 == 0 { (n >> 1).to_i64() } else { -1 - (n >> 1).to_i64() } }
+    }
+    r.bad = true
+    0
+}
+/// Байты с длиной переменной длины; `None` — `null`.
+pub fn KafkaReader.field(mut r: KafkaReader) -> Option<Vec<u8>> {
+    let n = r.varint()
+    if n < 0 { return .None }
+    .Some(r.bytes(n.to_u64()))
+}
+
+fn push_kafka_varint(mut out: Vec<u8>, n: i64) {
+    let left: u64 = if n < 0 { ((-1 - n).to_u64() << 1) | 1 } else { n.to_u64() << 1 }
+    while left >= 128 {
+        out.push(((left & 127) | 128).to_u8())
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn push_kafka_field(mut out: Vec<u8>, b: Option<Vec<u8>>) {
+    if b is .Some(x) {
+        push_kafka_varint(mut out, x.len().to_i64())
+        out.push_bytes(x)
+    } else { push_kafka_varint(mut out, -1) }
+}
+
+pub fn push_kafka_text(mut out: Vec<u8>, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+/// Запись темы. `None` у ключа и значения — `null`.
+pub struct KafkaRecord {
+    pub key: Option<Vec<u8>> = .None,
+    pub value: Option<Vec<u8>> = .None,
+    pub headers: Vec<(str, Vec<u8>)> = [],
+    pub offset: u64 = 0,
+    /// Время записи, мс.
+    pub at_ms: u64 = 0,
+}
+
+/// Запись для пачки, где она `n`-я и позже первой на `later` мс.
+pub fn KafkaRecord.packed(r: KafkaRecord, n: u64, later: u64) -> Vec<u8> {
+    let b: Vec<u8> = [0]
+    push_kafka_varint(mut b, later.to_i64())
+    push_kafka_varint(mut b, n.to_i64())
+    push_kafka_field(mut b, r.key)
+    push_kafka_field(mut b, r.value)
+    push_kafka_varint(mut b, r.headers.len().to_i64())
+    for h in r.headers {
+        push_kafka_field(mut b, .Some(std.bytes.of_str(h.0)))
+        push_kafka_field(mut b, .Some(h.1.clone()))
+    }
+    let out: Vec<u8> = []
+    push_kafka_varint(mut out, b.len().to_i64())
+    out.push_bytes(b)
+    out
+}
+
+/// Пачка из уже упакованных записей.
+pub fn kafka_batch(records: Vec<u8>, count: u64, first_ms: u64, last_ms: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    // Свойства: без сжатия, время ставит отправитель.
+    b.push_u16_be(0)
+    b.push_u32_be((count - 1).to_u32())
+    b.push_u64_be(first_ms)
+    b.push_u64_be(last_ms)
+    // Без номера производителя: повтор после обрыва может дать дубль.
+    b.push_u64_be(0xffff_ffff_ffff_ffff)
+    b.push_u16_be(0xffff)
+    b.push_u32_be(0xffff_ffff)
+    b.push_u32_be(count.to_u32())
+    b.push_bytes(records)
+    let out: Vec<u8> = []
+    out.push_u64_be(0)
+    out.push_u32_be((b.len() + 9).to_u32())
+    out.push_u32_be(0xffff_ffff)
+    out.push(2)
+    out.push_u32_be(std.hash.crc32c(b))
+    out.push_bytes(b)
+    out
+}
+
+/// Что вышло из байтов Fetch: записи и смещение, с которого читать дальше.
+pub struct KafkaChunk { pub records: Vec<KafkaRecord> = [], pub next: u64 = 0, pub code: str = "" }
+
+/// Разбирает подряд идущие пачки; хвост, обрезанный пределом Fetch, пропускает. Записи раньше `from` — не наши.
+pub fn kafka_records(b: Vec<u8>, from: u64) -> KafkaChunk {
+    let out = KafkaChunk { next: from }
+    let at: u64 = 0
+    while at + 17 <= b.len() {
+        // Вид формата у старых и новых сообщений на одном месте, а старое короче заголовка пачки.
+        if b[at + 16] != 2 { out.code = "unsupported_message_format"; return out }
+        let size = std.bytes.load_u32_be(b[at..], 8).to_u64()
+        if size + 12 < KAFKA_BATCH_HEAD { out.code = "corrupt_message"; return out }
+        if size + 12 > b.len() - at { break }
+        let r = KafkaReader.new(b[at..at + 12 + size].to_vec())
+        let base = r.i64()
+        let _ = r.bytes(9)
+        let crc = r.i32()
+        if std.hash.crc32c(b[at + 21..at + 12 + size]).to_u64() != crc { out.code = "corrupt_message"; return out }
+        let flags = r.i16()
+        let last = r.i32()
+        let first_ms = r.i64()
+        let last_ms = r.i64()
+        let _ = r.bytes(14)
+        let count = r.i32()
+        at += size + 12
+        out.next = std.num.max(out.next, base + last + 1)
+        // Служебные пачки транзакций записей не несут.
+        if flags & 0x20 != 0 { continue }
+        match flags & 7 {
+            0 => ()
+            1 => {
+                let plain = std.bytes.Bytes.new()
+                let d = BodyDecoder.new("gzip", KAFKA_UNPACKED, false, false)
+                let _ = d.feed(r.bytes(size + 12 - KAFKA_BATCH_HEAD), mut plain)
+                d.finish(mut plain)
+                if d.over || d.why != "" { out.code = "corrupt_message"; return out }
+                r = KafkaReader { b: plain.into_vec() }
+            }
+            codec => {
+                // Смолчать нельзя: пропущенная пачка выглядела бы потерей.
+                out.code = "unsupported_codec_${match codec { 2 => "snappy", 3 => "lz4", 4 => "zstd", _ => "$codec" }}"
+                return out
+            }
+        }
+        for _ in 0..count {
+            let _ = r.varint()
+            let _ = r.i8()
+            let later = r.varint()
+            let offset = base + r.varint().to_u64()
+            let key = r.field()
+            let value = r.field()
+            let headers: Vec<(str, Vec<u8>)> = []
+            let n = r.varint()
+            for _ in 0..n {
+                if r.bad { break }
+                let name = r.field() ?? []
+                headers.push((std.text.from_utf8_lossy(name), r.field() ?? []))
+            }
+            if r.bad { out.code = "corrupt_message"; return out }
+            if offset >= from { out.records.push(KafkaRecord { key, value, headers, offset, at_ms: if flags & 8 != 0 { last_ms } else { (first_ms.to_i64() + later).to_u64() } }) }
+        }
+    }
+    out
+}
+
+/// Раздел по ключу — murmur2, как у официального клиента: иначе ключи лягут не туда, где их ждёт приложение.
+pub fn kafka_murmur2(b: [u8]) -> u32 {
+    let m: u32 = 0x5bd1_e995
+    let h: u32 = 0x9747_b28c ^ b.len().to_u32()
+    let words = b.len() / 4
+    for i in 0..words {
+        let k = b[i * 4].to_u32() | (b[i * 4 + 1].to_u32() << 8) | (b[i * 4 + 2].to_u32() << 16) | (b[i * 4 + 3].to_u32() << 24)
+        k = std.u32.wrapping_mul(k, m)
+        k = k ^ (k >> 24)
+        k = std.u32.wrapping_mul(k, m)
+        h = std.u32.wrapping_mul(h, m) ^ k
+    }
+    let rest = b.len() % 4
+    let tail = words * 4
+    if rest > 2 { h = h ^ (b[tail + 2].to_u32() << 16) }
+    if rest > 1 { h = h ^ (b[tail + 1].to_u32() << 8) }
+    if rest > 0 { h = std.u32.wrapping_mul(h ^ b[tail].to_u32(), m) }
+    h = h ^ (h >> 13)
+    h = std.u32.wrapping_mul(h, m)
+    h ^ (h >> 15)
+}
+
+pub fn kafka_partition(key: [u8], partitions: u64) -> u64 { (kafka_murmur2(key) & 0x7fff_ffff).to_u64() % partitions }

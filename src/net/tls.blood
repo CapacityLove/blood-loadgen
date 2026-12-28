@@ -1,0 +1,280 @@
+/// TLS к цели: чего просит план (`tls`), билеты возобновления, что согласовано и какой сертификат показан.
+namespace loadgen
+
+/// Группы обмена ключами по именам плана; порядок — как предлагать, первая уходит с готовым ключом.
+priv const GROUP_NAMES: [(str, vtls.Group); 5] = [("X25519MLKEM768", .X25519MLKEM768), ("X25519", .X25519), ("P-256", .Secp256r1), ("P-384", .Secp384r1), ("P-521", .Secp521r1)]
+/// Билетов на `host:port` у одного владельца: OpenSSL присылает по два на соединение.
+const MAX_TICKETS: u64 = 4
+/// Строк `tls_connections` вместе с `other`.
+const MAX_TLS_ROWS: u64 = 16
+const MAX_CERTIFICATES: u64 = 8
+/// Имён сертификата в отчёте; больше — число остальных.
+const MAX_CERT_NAMES: u64 = 10
+const DAY_S: i64 = 86_400
+
+pub struct TlsWish {
+    pub tls12: bool = true,
+    pub tls13: bool = true,
+    /// Коды IANA; пусто — все.
+    pub suites: Vec<u16> = [],
+    pub groups: Vec<vtls.Group> = usual_groups(),
+    pub resume: bool = false,
+    /// Копить строки журнала ключей.
+    pub keylog: bool = false,
+}
+
+fn usual_groups() -> Vec<vtls.Group> { OFFERED_GROUPS.to_vec() }
+
+fn group_name(g: vtls.Group) -> str {
+    for x in GROUP_NAMES { if x.1 == g { return x.0.clone() } }
+    ""
+}
+
+/// Версии — «1.2» и «1.3», пусто — без предела; списки — имена, пусто — как обычно.
+pub fn TlsWish.of(min: str, max: str, ciphers: Vec<str>, groups: Vec<str>) -> TlsWish fails { BadPlan } {
+    if min == "1.3" && max == "1.2" { fail BadPlan { detail: "plan: tls: min 1.3 is above max 1.2" } }
+    let w = TlsWish { tls12: min != "1.3", tls13: max != "1.2" }
+    let known = vtls.cipher_names()
+    for name in ciphers {
+        let found = known.find_index { k => k.1 == name }
+        let .Some(i) = found else { fail BadPlan { detail: "plan: tls: unknown cipher ${quoted(name)}; known: ${std.text.join(known.map { k => k.1.clone() }, ", ")}" } }
+        if w.suites.contains(known[i].0) { fail BadPlan { detail: "plan: tls: cipher $name is listed twice" } }
+        w.suites.push(known[i].0)
+    }
+    if ciphers.len() > 0 {
+        if w.tls12 && !w.suites.any({ c => !vtls.cipher_is_new(c) }) { fail BadPlan { detail: "plan: tls: no cipher of TLS 1.2 in the list: add one or set min to 1.3" } }
+        if w.tls13 && !w.suites.any({ c => vtls.cipher_is_new(c) }) { fail BadPlan { detail: "plan: tls: no cipher of TLS 1.3 in the list: add one or set max to 1.2" } }
+        for c in w.suites {
+            if vtls.cipher_is_new(c) && !w.tls13 || !vtls.cipher_is_new(c) && !w.tls12 { fail BadPlan { detail: "plan: tls: cipher ${cipher_name(c)} belongs to a version that is turned off" } }
+        }
+    }
+    if groups.len() > 0 {
+        w.groups = []
+        for name in groups {
+            let g: Option<vtls.Group> = for x in GROUP_NAMES { if x.0 == name { break .Some(x.1) } } else { .None }
+            let .Some(group) = g else { fail BadPlan { detail: "plan: tls: unknown group ${quoted(name)}; known: ${std.text.join([x.0.clone() for x in GROUP_NAMES], ", ")}" } }
+            if w.groups.any({ x => x == group }) { fail BadPlan { detail: "plan: tls: group $name is listed twice" } }
+            w.groups.push(group)
+        }
+        if !w.tls13 && w.groups.all({ g => g == .X25519MLKEM768 }) { fail BadPlan { detail: "plan: tls: X25519MLKEM768 works only in TLS 1.3" } }
+    }
+    w
+}
+
+/// Соединение, по которому пришёл ответ; без TLS `version` пуста.
+pub struct LinkFacts { pub version: str = "", pub cipher: str = "", pub remote: str = "" }
+
+/// «1.3 TLS_AES_128_GCM_SHA256 X25519»; у возобновления 1.2 группы нет.
+fn peer_text(p: vtls.PeerInfo) -> str {
+    let new = p.version == 0x0304
+    let group = if p.resumed && !new { "" } else { group_name(p.group) }
+    "${if new { "1.3" } else { "1.2" }} ${cipher_name(p.cipher)}${if group.is_empty() { "" } else { " $group" }}"
+}
+
+fn cipher_name(code: u16) -> str {
+    for k in vtls.cipher_names() { if k.0 == code { return k.1.clone() } }
+    ""
+}
+
+fn TlsWish.versions(w: TlsWish) -> str { if w.tls12 && w.tls13 { "1.2, 1.3" } else if w.tls13 { "1.3" } else { "1.2" } }
+
+/// Чем не сошлись с сервером, если ошибка об этом говорит.
+fn TlsWish.refusal(w: TlsWish, e: vtls.Error) -> Option<str> {
+    match e {
+        .Alert { code: 70, .. } | .Protocol { rule: .VersionDowngrade, .. } => .Some("the server accepted none of the offered versions (${w.versions()})")
+        .Alert { code: 40, at: .ServerHello } | .Alert { code: 71, at: .ServerHello } => {
+            let suites = if w.suites.is_empty() { "every known one" } else { std.text.join(w.suites.map { c => cipher_name(c) }, ", ") }
+            .Some("the server accepted none of the offered ciphers ($suites) or groups (${std.text.join(w.groups.map { g => group_name(g) }, ", ")})")
+        }
+        .Truncated { at: .ServerHello } | .Io { .. } => w.big_hello()
+        _ => .None
+    }
+}
+
+/// ClientHello с ML-KEM не влезает в один пакет: на нём спотыкаются иные балансировщики.
+fn TlsWish.big_hello(w: TlsWish) -> Option<str> {
+    if w.tls13 && w.groups.len() > 0 && w.groups[0] == .X25519MLKEM768 { .Some("no answer to a ClientHello with X25519MLKEM768, which takes two packets: try without this group") } else { .None }
+}
+
+// --- Билеты.
+
+struct TicketSlot { peer: str, tickets: Vec<vtls.Ticket> = [] }
+
+/// Билеты одного владельца: потока или пользователя.
+pub struct TicketWallet { slots: Vec<TicketSlot> = [] }
+
+fn TicketWallet.take(mut w: TicketWallet, peer: str, now: std.time.Timestamp) -> Option<vtls.Ticket> {
+    let .Some(i) = w.slots.find_index({ s => s.peer == peer }) else { return .None }
+    w.slots[i].tickets = w.slots[i].tickets.filter { t => t.fresh(now) }
+    let n = w.slots[i].tickets.len()
+    if n == 0 { return .None }
+    // Билет TLS 1.3 — на одно соединение, 1.2 годится и следующим.
+    if !w.slots[i].tickets[n - 1].once() { return .Some(w.slots[i].tickets[n - 1].clone()) }
+    w.slots[i].tickets.try_remove(n - 1)
+}
+
+fn TicketWallet.put(mut w: TicketWallet, peer: str, list: Vec<vtls.Ticket>) {
+    let i = w.slots.find_index({ s => s.peer == peer }) ?? w.slots.len()
+    if i == w.slots.len() { w.slots.push(TicketSlot { peer: peer.clone() }) }
+    for t in list {
+        // Новый билет 1.2 заменяет прежний.
+        if !t.once() || w.slots[i].tickets.any({ x => !x.once() }) { w.slots[i].tickets = [] }
+        if w.slots[i].tickets.len() == MAX_TICKETS { let _ = w.slots[i].tickets.try_remove(0) }
+        w.slots[i].tickets.push(t.clone())
+    }
+}
+
+// --- Что вышло.
+
+/// Сертификат цели `host` («имя:порт»); `unverified` — его не проверяли. `names` — первые имена, остальные — числом.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CertificateInfo {
+    pub host: str, pub subject: str, pub names: Vec<str>, pub issuer: str, pub not_after: str, pub days_left: i64, pub chain_len: u64,
+    @std.Json(omit_empty: true) pub names_more: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub unverified: Option<bool> = .None,
+}
+
+/// Соединения с одной версией, шифром и группой; у возобновления 1.2 группы нет. Сверх предела — `cipher: "other"`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TlsRow { pub version: str, pub cipher: str, pub group: str, pub connections: u64 }
+
+/// Счёт потока с прошлой передачи.
+pub struct TlsTally {
+    pub rows: Vec<TlsRow> = [],
+    pub full: Histogram = Histogram {},
+    pub resumed: Histogram = Histogram {},
+    pub certificates: Vec<CertificateInfo> = [],
+}
+
+fn TlsTally.count(mut t: TlsTally, version: str, cipher: str, group: str, n: u64) {
+    for r in mut t.rows { if r.version == version && r.cipher == cipher && r.group == group { r.connections += n; return } }
+    if t.rows.len() + 1 >= MAX_TLS_ROWS && cipher != ADDRESS_OTHER { t.count("", ADDRESS_OTHER, "", n); return }
+    t.rows.push(TlsRow { version: version.clone(), cipher: cipher.clone(), group: group.clone(), connections: n })
+}
+
+fn TlsTally.show_certificate(mut t: TlsTally, x: CertificateInfo) {
+    if t.certificates.len() < MAX_CERTIFICATES && !t.certificates.any({ y => y.host == x.host }) { t.certificates.push(x.clone()) }
+}
+
+fn TlsTally.merge(mut t: TlsTally, o: TlsTally) {
+    for r in o.rows { t.count(r.version, r.cipher, r.group, r.connections) }
+    t.full.merge(o.full)
+    t.resumed.merge(o.resumed)
+    for x in o.certificates { t.show_certificate(x) }
+}
+
+fn TlsTally.sorted_rows(t: TlsTally) -> Vec<TlsRow> {
+    let out = t.rows.clone()
+    out.sort_by(|a, b| b.connections.cmp(a.connections))
+    out
+}
+
+fn TlsTally.handshakes(t: TlsTally) -> Option<TlsHandshakes> {
+    if t.full.count + t.resumed.count == 0 { return .None }
+    .Some(TlsHandshakes {
+        full: t.full.count, resumed: t.resumed.count,
+        full_ms: if t.full.count > 0 { .Some(t.full.triple()) } else { .None }, resumed_ms: if t.resumed.count > 0 { .Some(t.resumed.triple()) } else { .None },
+    })
+}
+
+/// Рукопожатие удалось за `ns`.
+fn TlsTally.shaken(mut t: TlsTally, p: vtls.PeerInfo, ns: u64) {
+    let new = p.version == 0x0304
+    t.count(if new { "1.3" } else { "1.2" }, cipher_name(p.cipher), if p.resumed && !new { "" } else { group_name(p.group) }, 1)
+    if p.resumed { t.resumed.record_ns(ns) } else { t.full.record_ns(ns) }
+}
+
+/// Поля сертификата для отчёта; `None` — не разобрался (так бывает только у непроверенного).
+fn certificate_info(host: str, der: [u8], chain_len: u64, unverified: bool, wall_s: i64) -> Option<CertificateInfo> {
+    let c = vtls.Cert.parse(der) catch { _ => return .None }
+    let names = if c.san is .Some(s) { san_names(der[s.off..s.off + s.len]) } else { [] }
+    let more = names.len().saturating_sub(MAX_CERT_NAMES)
+    names.truncate(MAX_CERT_NAMES)
+    let left = c.not_after - wall_s
+    .Some(CertificateInfo {
+        host: host.clone(), subject: dn_text(der[c.subject.off..c.subject.off + c.subject.len]), names, issuer: dn_text(der[c.issuer.off..c.issuer.off + c.issuer.len]),
+        not_after: std.time.format_rfc3339(std.time.Timestamp { ns: c.not_after * 1_000_000_000 }), days_left: if left < 0 { (left + 1) / DAY_S - 1 } else { left / DAY_S }, chain_len,
+        names_more: if more > 0 { .Some(more) } else { .None }, unverified: if unverified { .Some(true) } else { .None },
+    })
+}
+
+/// Чем не подошёл сертификат сервера. Строки — чужие данные: без управляющих символов и не длиннее `CERT_TEXT_MAX`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CertFault { pub code: str, pub subject: str, pub issuer: str, pub not_after: str }
+const CERT_TEXT_MAX: u64 = 256
+
+fn cert_fault(e: vtls.Error) -> Option<CertFault> {
+    let .Cert { fault, depth, seen } = e else { return .None }
+    let c = vtls.Cert.parse(seen.der.view_of()) catch { _ => return .Some(CertFault { code: "invalid", subject: "", issuer: "", not_after: "" }) }
+    let der = seen.der.view_of()
+    let (subject, issuer) = (der[c.subject.off..c.subject.off + c.subject.len], der[c.issuer.off..c.issuer.off + c.issuer.len])
+    let code = match fault {
+        .Expired => "expired"
+        .NotYetValid => "not_yet_valid"
+        .NameMismatch => "name_mismatch"
+        // `openssl req -x509` пишет самоподписанному листу `CA:TRUE`: до поиска издателя дело не доходит.
+        _ if depth == 0 && subject == issuer => "self_signed"
+        // Лист без промежуточных, и издатель нам незнаком.
+        .UnknownIssuer => if seen.sent == 1 { "incomplete_chain" } else { "unknown_issuer" }
+        _ => "invalid"
+    }
+    .Some(CertFault { code, subject: cert_text(dn_text(subject)), issuer: cert_text(dn_text(issuer)), not_after: std.time.format_rfc3339(std.time.Timestamp { ns: c.not_after * 1_000_000_000 }) })
+}
+
+fn cert_text(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let n: u32 = ch
+        // Управляющие, разделители строк и перемена направления письма.
+        if n < 32 || (n >= 127 && n < 160) || n == 0x2028 || n == 0x2029 || (n >= 0x202a && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) { continue }
+        if out.len() > CERT_TEXT_MAX - 4 { break }
+        out.push_char(ch)
+    }
+    out
+}
+
+/// Заголовок DER в `at`: тег, начало и конец значения.
+priv fn der_at(b: [u8], at: u64) -> Option<(u8, u64, u64)> {
+    if at + 2 > b.len { return .None }
+    let first = b[at + 1].to_u64()
+    if first < 128 { return if at + 2 + first <= b.len { .Some((b[at], at + 2, at + 2 + first)) } else { .None } }
+    let wide = first - 128
+    if wide == 0 || wide > 4 || at + 2 + wide > b.len { return .None }
+    let len: u64 = 0
+    for i in 0..wide { len = len * 256 + b[at + 2 + i].to_u64() }
+    if at + 2 + wide + len <= b.len { .Some((b[at], at + 2 + wide, at + 2 + wide + len)) } else { .None }
+}
+
+/// Имя X.500 вида `C=US, O=Org, CN=name`; незнакомые части пропущены.
+priv fn dn_text(name: [u8]) -> str {
+    let out: Vec<str> = []
+    let .Some((_, from, end)) = der_at(name, 0) else { return "" }
+    let at = from
+    while at < end && der_at(name, at) is .Some((_, set, set_end)) {
+        at = set_end
+        let .Some((_, pair, _)) = der_at(name, set) else { continue }
+        let .Some((_, oid, oid_end)) = der_at(name, pair) else { continue }
+        let .Some((_, text, text_end)) = der_at(name, oid_end) else { continue }
+        // 2.5.4.x
+        if oid_end - oid != 3 || name[oid] != 0x55 || name[oid + 1] != 4 { continue }
+        let key = match name[oid + 2] { 3 => "CN", 6 => "C", 7 => "L", 8 => "ST", 10 => "O", 11 => "OU", _ => "" }
+        if key != "" { out.push("$key=${std.text.from_utf8_lossy(name[text..text_end])}") }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Имена и адреса из subjectAltName; `list` — содержимое GeneralNames.
+priv fn san_names(list: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < list.len && der_at(list, at) is .Some((tag, from, end)) {
+        at = end
+        let v = list[from..end]
+        if tag == 0x82 { out.push(std.text.from_utf8_lossy(v)) }
+        if tag == 0x87 && v.len == 4 { out.push("${v[0]}.${v[1]}.${v[2]}.${v[3]}") }
+        if tag == 0x87 && v.len == 16 {
+            out.push("${std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(v, 0), lo: std.bytes.load_u64_be(v, 8) })}")
+        }
+    }
+    out
+}

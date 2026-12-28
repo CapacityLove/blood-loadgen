@@ -1,0 +1,355 @@
+/// Вердикт ступени по сводке: сначала самоконтроль генератора, затем каждый SLO по интервалу Уилсона на счётчиках
+/// гистограммы; и вердикт ступени поиска комнат по её выборке.
+namespace loadgen
+
+/// Правило без SLO: ошибок меньше 1% и запущено не меньше 95% заданных итераций, с запасом на итерации у границ.
+const MAX_HEALTHY_FAILED_RATE: f64 = 0.01
+const MIN_HEALTHY_DELIVERED: f64 = 0.95
+const BOUNDARY_SLACK_ITERATIONS: u64 = 2
+
+/// Порог ошибок ступени, для которой доля ошибок не задана: быстрые отказы не должны дать зелёную задержку. Граница
+/// включена; `errorRatio: 1` его выключает.
+const DEFAULT_ERROR_RATIO: f64 = 0.05
+pub const DEFAULT_ERRORS_LABEL: str = "errors (default)"
+
+/// Масштаб гистограммы ответов ступени комнат в сводке: по ней же судит движок.
+pub const ROOM_HIST_SCALE: i64 = 5
+const ROOMS_FAIL_SHARE: f64 = 0.1
+
+/// `elapsed` — длительность ступени, с (`None` — вся `duration_s`); `invalid_seconds` — недостоверные секунды.
+pub struct VerdictOptions {
+    pub elapsed: Option<f64> = .None,
+    pub invalid_seconds: f64 = 0.0,
+    pub conditions: Vec<StopCondition> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConditionVerdict {
+    pub label: str = "",
+    pub outcome: VerdictOutcome,
+    pub good: u64 = 0,
+    pub n: u64 = 0,
+    pub target: f64 = 0.0,
+    /// `warn` — виден, но в исход ступени не входит: `severity: warn` и мало ответов у одного из имён `each`.
+    @std.Json(omit_empty: true) pub level: str = "",
+    /// У предела из `limits`: измеренное, сколько замеров нужно и чем нарушен.
+    @std.Json(omit_empty: true) pub value: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub needed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub why: str = "",
+}
+
+const LEVEL_WARN: str = "warn"
+fn ConditionVerdict.counts(c: ConditionVerdict) -> bool { c.level == "" }
+/// Условие нарушено, и это провал ступени.
+pub fn ConditionVerdict.fails(c: ConditionVerdict) -> bool { c.outcome == .Fail && c.counts() }
+
+/// Почему генератор не довёз ступень.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Undelivered {
+    @std.Json(rename: "invalidSeconds") pub invalid_seconds: f64 = 0.0,
+    pub seconds: f64 = 0.0,
+    @std.Json(rename: "unsentDispatch") pub unsent_dispatch: u64 = 0,
+    pub planned: f64 = 0.0,
+    @std.Json(rename: "unsentPartLost", omit_empty: true) pub unsent_part_lost: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StageVerdict {
+    pub outcome: VerdictOutcome,
+    pub conditions: Vec<ConditionVerdict> = [],
+    @std.Json(rename: "notDelivered", omit_empty: true) pub not_delivered: Option<Undelivered> = .None,
+}
+
+/// Худший исход: «не определено» не прячет «мало данных» другого SLO; `none` — условий нет.
+pub fn worst_outcome(conditions: Vec<ConditionVerdict>, none: VerdictOutcome) -> VerdictOutcome {
+    let worst: Option<VerdictOutcome> = .None
+    for c in conditions {
+        if c.counts() { worst = .Some(if worst is .Some(o) { std.num.min(o, c.outcome) } else { c.outcome }) }
+    }
+    worst ?? none
+}
+
+/// Ограничивает ли условие долю ошибок всех запросов.
+fn StopCondition.bounds_errors(c: StopCondition) -> bool { !c.narrow() && c.operations is .None && (c.error_ratio > 0.0 || c.limits.any({ l => l.metric == "errors" && l.stat == "share" && l.op is .Lt | .Le | .Between })) }
+
+/// Провал по [[DEFAULT_ERROR_RATIO]], если ни одно условие без `workflows` и `operations` не задаёт долю ошибок.
+/// `conditions` — все условия ступени, а не то, которое судят сейчас.
+fn default_errors(failed: u64, requests: u64, failed_rate: f64, conditions: Vec<StopCondition>) -> Option<ConditionVerdict> {
+    if failed_rate < DEFAULT_ERROR_RATIO || conditions.any({ c => c.severity == .Fail && c.bounds_errors() }) { return .None }
+    .Some(ConditionVerdict { label: DEFAULT_ERRORS_LABEL.clone(), outcome: .Fail, good: requests - failed, n: requests, target: 1.0 - DEFAULT_ERROR_RATIO })
+}
+
+fn StageSummary.failed(st: StageSummary) -> u64 { std.f64.round(st.failed_rate * st.requests.to_f64()).to_u64() }
+
+/// Провалило ли ступень условие клиента: порог ошибок по умолчанию грубый, без выборки, и до конца полки не судит.
+pub fn StageVerdict.fails_early(v: StageVerdict) -> bool {
+    v.outcome == .Fail && v.conditions.any({ c => c.fails() && c.label != DEFAULT_ERRORS_LABEL })
+}
+
+/// Исход ступени. SLO, для которого в сводке нет замеров, — `Unmeasured`, а не pass.
+pub fn stage_verdict(st: StageSummary, opt: VerdictOptions) -> StageVerdict {
+    let v = judge_stage(st, opt)
+    if v.not_delivered is .Some(_) || v.conditions.len() == 0 { v } else { conclude_stage(st, v.conditions, opt.conditions) }
+}
+
+/// То же без порога ошибок по умолчанию: `opt.conditions` может быть частью условий ступени.
+pub fn judge_stage(st: StageSummary, opt: VerdictOptions) -> StageVerdict {
+    let elapsed = opt.elapsed ?? st.duration_s
+    let conditions = judge_conditions(st, opt.conditions, 0.0, st.unsent_slot ?? 0, ScopeJudge { elapsed, ramp: st.uneven() })
+    let nd = undelivered(st, elapsed, opt.invalid_seconds)
+    if nd is .Some(_) {
+        // Цель — узкое место: задержка выше порога больше, чем опоздал сам генератор. Тики без слота не в счёт: их мог не
+        // отправить и опоздавший генератор; ответы отсчитываются от своей отправки, а не от тика.
+        // Правило — только для опоздавших стартов: при других причинах ответы могли пролежать в буфере генератора.
+        if st.lateness_ms is .Some(late) && st.causes.all({ c => c.is_late_start() }) && (judge_conditions(st, latency_only(opt.conditions), late, 0, ScopeJudge { elapsed, raise_ms: late, slot: false, late: true }).any { c => c.fails() }) {
+            return StageVerdict { outcome: .Fail, conditions, not_delivered: nd }
+        }
+        return StageVerdict { outcome: .NotDelivered, not_delivered: nd }
+    }
+    if conditions.len() == 0 { return StageVerdict { outcome: if healthy(st, elapsed) { .Pass } else { .Fail } } }
+    StageVerdict { outcome: worst_outcome(conditions, .Pass), conditions }
+}
+
+/// Провал SLO целиком объясняет простой самого генератора: недостоверных секунд мало для «не довёз», но они больше
+/// `INVALID_STAGE_SHARE` короткой ступени, и с порогами, поднятыми на `lateness_ms`, провала нет.
+pub fn StageVerdict.excused(v: StageVerdict, st: StageSummary, opt: VerdictOptions) -> bool {
+    let .Some(late) = st.lateness_ms else { return false }
+    let elapsed = opt.elapsed ?? st.duration_s
+    v.outcome == .Fail && v.not_delivered is .None && v.conditions.any({ c => c.fails() }) && opt.invalid_seconds > INVALID_STAGE_SHARE * elapsed
+        && st.causes.all({ c => c.is_late_start() }) && !judge_conditions(st, opt.conditions, late, st.unsent_slot ?? 0, ScopeJudge { elapsed, raise_ms: late, ramp: st.uneven() }).any({ c => c.fails() })
+        && default_errors(st.failed(), st.requests, st.failed_rate, opt.conditions) is .None
+}
+
+/// Исход ступени по исходам её SLO и порогу ошибок. Замеров нет, потому что запросы падают, — провал цели, а не «не измерен».
+pub fn conclude_stage(st: StageSummary, conditions: Vec<ConditionVerdict>, all: Vec<StopCondition>) -> StageVerdict {
+    let out = conditions.clone()
+    if default_errors(st.failed(), st.requests, st.failed_rate, all) is .Some(e) { out.push(e) }
+    let o = worst_outcome(out, .Pass)
+    StageVerdict { outcome: if o == .Unmeasured && st.failed_rate >= MAX_HEALTHY_FAILED_RATE { .Fail } else { o }, conditions: out }
+}
+
+pub fn latency_only(conditions: Vec<StopCondition>) -> Vec<StopCondition> {
+    // Доля времени негодные секунды уже выбросила.
+    conditions.filter { c => c.time_share is .None }.map { c => StopCondition {
+        label: c.label.clone(),
+        // Строки сужённого условия сверяются с его границами по месту.
+        bounds: if c.narrow() { c.bounds.clone() } else { c.bounds.filter { b => b.metric != .Reply } },
+        limits: c.limits.filter { l => !l.on_checks() },
+        group: c.group.clone(),
+        labels: c.labels.clone(),
+        workflows: c.workflows.clone(),
+        operations: c.operations.clone(),
+        each: c.each,
+        severity: c.severity,
+    } }
+}
+
+/// Минимум ответов ступени, при котором pass возможен: наибольший по SLO без `workflows`; без них — как у p95. У групп
+/// минимум свой — по проходам.
+pub fn min_answers(conditions: Vec<StopCondition>) -> u64 {
+    let n: u64 = 0
+    for c in conditions {
+        if c.workflows is .Some(_) || c.severity == .Warn || c.time_share is .Some(_) { continue }
+        for b in c.bounds { n = std.num.max(n, min_sample(b.target())) }
+        if c.error_ratio > 0.0 && c.error_ratio < 1.0 { n = std.num.max(n, min_sample(1.0 - c.error_ratio)) }
+        for l in c.limits { if !l.on_checks() && (try l.compile()) is .Ok(x) && !(x.source is .Group { .. }) { n = std.num.max(n, x.needed()) } }
+        for l in c.check_limits() { n = std.num.max(n, min_sample(l.target())) }
+    }
+    if n == 0 { min_sample(0.95) } else { n }
+}
+
+/// Заданные итерации за первые `elapsed` секунд: частота растёт линейно, для доли плана `share`.
+pub fn planned_iterations(st: StageSummary, elapsed: f64) -> f64 {
+    if st.duration_s <= 0.0 { return 0.0 }
+    let ramp = (st.target_rps - st.start_rps) * elapsed * elapsed / (2.0 * st.duration_s)
+    (st.share ?? 1.0) * (st.start_rps * elapsed + ramp)
+}
+
+fn healthy(st: StageSummary, elapsed: f64) -> bool {
+    st.failed_rate < MAX_HEALTHY_FAILED_RATE
+        && (st.business_operations + BOUNDARY_SLACK_ITERATIONS).to_f64() >= MIN_HEALTHY_DELIVERED * planned_iterations(st, elapsed)
+}
+
+const PART_LOST_SHARE: f64 = 0.05
+
+/// `unsent_slot` сюда не входит: это поведение цели, оно идёт в SLO.
+fn undelivered(st: StageSummary, seconds: f64, invalid_seconds: f64) -> Option<Undelivered> {
+    let unsent_dispatch = st.unsent_dispatch ?? 0
+    let planned = if st.planned is .Some(n) { n.to_f64() } else { planned_iterations(st, seconds) }
+    // Доля потерянной машины: `planned` — план оставшихся.
+    let lost = (st.unsent_part_lost ?? 0).to_f64()
+    if lost <= PART_LOST_SHARE * (planned + lost) && !seconds_unreliable(seconds, invalid_seconds) && !dispatch_unreliable(planned, unsent_dispatch) && !st.causes.any({ c => c.decides() }) { return .None }
+    .Some(Undelivered { invalid_seconds, seconds, unsent_dispatch, planned, unsent_part_lost: st.unsent_part_lost })
+}
+
+/// Замеры метрики: всего, из них хороших, и неответы.
+struct Measured { hist: Option<Hist>, missed: u64 }
+
+/// Ступень целиком или один её шаг; `slot` — тики без слота, которые идут в нарушения этой части.
+struct StagePart {
+    latency: Option<Hist>,
+    stream: Option<StreamSummary>,
+    voice: Option<VoiceSummary>,
+    replies: Option<Hist>,
+    unanswered: u64,
+    slot: u64,
+}
+
+/// Откуда метрика берёт гистограмму и число неответов; `None` — замеров нет.
+fn StagePart.samples(p: StagePart, m: Metric) -> Option<Measured> {
+    let st = p.stream.clone() ?? StreamSummary {}
+    match m {
+        .Latency => measured(p.latency, .None, p.slot)
+        .FirstEvent => measured(st.first_event_hist, st.no_first_event, p.slot)
+        // Поток без текста или вызова инструмента — не нарушение: их в ответе могло и не быть.
+        .FirstText => measured(st.first_text_hist, st.no_first_text.map { move _n => 0 }, 0)
+        .FirstTool => measured(st.first_tool_hist, st.no_first_tool.map { move _n => 0 }, 0)
+        .Tpot => measured(st.tpot_hist, st.no_tpot, 0)
+        .Turn => {
+            let .Some(v) = p.voice else { return .None }
+            .Some(Measured { hist: v.turn_hist.clone(), missed: v.no_audio + v.timeout })
+        }
+        // Ответы на команды двухканального потока или на сообщения WebSocket.
+        .Reply => {
+            let own = measured(st.reply_hist, st.reply_unanswered, 0)
+            if own is .Some(_) { own } else { measured(p.replies, nonzero(p.unanswered), 0) }
+        }
+    }
+}
+
+fn measured(hist: Option<Hist>, missed: Option<u64>, slot: u64) -> Option<Measured> {
+    if hist is .None && missed is .None { return .None }
+    .Some(Measured { hist: hist.clone(), missed: (missed ?? 0) + slot })
+}
+
+fn verdict_of(label: str, good: u64, n: u64, target: f64) -> ConditionVerdict {
+    ConditionVerdict { label: label.clone(), outcome: judge_share(good, n, target), good, n, target }
+}
+
+fn unmeasured(label: str, target: f64) -> ConditionVerdict { ConditionVerdict { label: label.clone(), outcome: .Unmeasured, target } }
+
+fn StagePart.judge(p: StagePart, label: str, b: Bound, raise_ms: f64) -> Option<ConditionVerdict> {
+    let .Some(m) = p.samples(b.metric) else { return .None }
+    let (good, n): (u64, u64) = if m.hist is .Some(h) { (h.count_at_most(b.max_ms + raise_ms), h.total()) } else { (0, 0) }
+    .Some(verdict_of(label, good, n + m.missed, b.target()))
+}
+
+/// Исходы SLO ступени: у каждой границы свой, по всем запросам или по шагам `operations`, и доля ошибок. Пороги границ
+/// подняты на `raise_ms`. Сценарии, группы, метки и `limits` судят [[judge_scopes]]. Тики без слота — нарушения у всех запросов и у
+/// первого шага workflow (у него `intended_hist`), но не ошибки: ответа не было.
+pub fn judge_conditions(st: StageSummary, conditions: Vec<StopCondition>, raise_ms: f64, slot: u64, how: ScopeJudge) -> Vec<ConditionVerdict> {
+    let ws = st.websocket
+    let whole = StagePart {
+        latency: st.latency_hist.clone(),
+        stream: st.stream.clone(),
+        voice: st.voice.clone(),
+        replies: if ws is .Some(w) { w.reply_hist.clone() } else { .None },
+        unanswered: if ws is .Some(w) { w.answer_unanswered ?? 0 } else { 0 },
+        slot,
+    }
+    let out: Vec<ConditionVerdict> = []
+    for c in conditions {
+        let own = out.len()
+        if c.time_share is .Some(t) {
+            if judge_time_share(st, c, t) is .Some(v) { out.push(ConditionVerdict { level: if c.severity == .Warn { LEVEL_WARN.clone() } else { "" }, ..v.clone() }) }
+            continue
+        }
+        if !c.narrow() { st.judge_bounds(whole, c, raise_ms, slot, mut out) }
+        for v in judge_scopes(st, c, how) { out.push(v.clone()) }
+        if !c.narrow() { for v in judge_limits(c, st.judged_checks) { out.push(v.clone()) } }
+        // Редкая операция среди рассуженных ступень не проваливает.
+        let judged = false
+        for i in own..out.len() { if out[i].outcome != .TooFew { judged = true } }
+        for i in own..out.len() {
+            if c.severity == .Warn || (c.each is .Some(_) && judged && out[i].outcome == .TooFew) { out[i].level = LEVEL_WARN.clone() }
+        }
+    }
+    out
+}
+
+/// Границы и доля ошибок условия на всю ступень или на операции.
+priv fn StageSummary.judge_bounds(st: StageSummary, whole: StagePart, c: StopCondition, raise_ms: f64, slot: u64, mut out: Vec<ConditionVerdict>) {
+    for b in c.bounds {
+        let before = out.len()
+        if c.operations is .None {
+            if whole.judge(c.label, b, raise_ms) is .Some(v) { out.push(v) }
+            else if b.metric == .Latency && by_percentile(st, c.label, b, raise_ms) is .Some(v) { out.push(v) }
+        }
+        // Шаги судятся по одному: хорошие ответы соседнего шага не прячут, что у этого замера нет.
+        for s in st.steps {
+            if !names_operation(c, s) { continue }
+            let label = "${c.label} (${s.operation})"
+            if step_part(s, slot).judge(label, b, raise_ms) is .Some(v) { out.push(v) }
+            else if s.requests > 0 { out.push(unmeasured(label, b.target())) }
+        }
+        if out.len() == before { out.push(unmeasured(c.label, b.target())) }
+    }
+    let target = 1.0 - c.error_ratio
+    let before = out.len()
+    if c.error_ratio > 0.0 && c.operations is .None {
+        out.push(verdict_of(c.label, st.requests - st.failed(), st.requests, target))
+    }
+    for s in st.steps {
+        if c.error_ratio > 0.0 && names_operation(c, s) { out.push(verdict_of("${c.label} (${s.operation})", s.requests - s.failed, s.requests, target)) }
+    }
+    if c.error_ratio > 0.0 && out.len() == before { out.push(unmeasured(c.label, target)) }
+}
+
+fn names_operation(c: StopCondition, s: StageStep) -> bool { c.operations is .Some(ops) && ops.contains(s.operation) }
+
+fn step_part(s: StageStep, slot: u64) -> StagePart {
+    let first = s.intended_hist is .Some(_)
+    let ws = s.websocket
+    StagePart {
+        latency: if first { s.intended_hist.clone() } else { s.latency_hist.clone() },
+        stream: s.stream.clone(),
+        voice: s.voice.clone(),
+        replies: if ws is .Some(w) { w.reply_hist.clone() } else { .None },
+        unanswered: if ws is .Some(w) { w.answer_unanswered ?? 0 } else { 0 },
+        slot: if first { slot } else { 0 },
+    }
+}
+
+/// Сводка без гистограммы ступени: только перцентиль, без интервала.
+fn by_percentile(st: StageSummary, label: str, b: Bound, raise_ms: f64) -> Option<ConditionVerdict> {
+    let ms = match b.percentile { 50 => st.latency_ms.med, 95 => st.latency_ms.p95, 99 => st.latency_ms.p99, _ => return .None }
+    let n = st.requests
+    if n == 0 { return .None }
+    let holds = ms <= b.max_ms + raise_ms
+    let outcome: VerdictOutcome = if n < min_sample(b.target()) { .TooFew } else if holds { .Pass } else { .Fail }
+    .Some(ConditionVerdict { label: label.clone(), outcome, good: if holds { n } else { 0 }, n, target: b.target() })
+}
+
+/// Сколько павших после рассадки комнат проваливает ступень: не меньше двух и не меньше 10% сыгранных.
+pub fn rooms_fail_limit(played: u64) -> u64 { std.num.max(2, std.f64.ceil(ROOMS_FAIL_SHARE * played.to_f64() - 1e-9).to_u64()) }
+
+/// Цели поиска комнат: reply_pXX и errors без `workflows` и `operations`.
+pub fn room_judged(c: StopCondition) -> bool {
+    c.severity == .Fail && !c.narrow() && c.operations is .None && (c.bound(.Reply) is .Some(_) || c.error_ratio > 0.0)
+}
+
+/// Исход ступени поиска комнат: худший из целей и правила комнат.
+pub fn room_stage_verdict(st: RoomStage, conditions: Vec<StopCondition>) -> StageVerdict {
+    let out: Vec<ConditionVerdict> = []
+    let reply = conditions.any { c => room_judged(c) && c.bound(.Reply) is .Some(_) }
+    for c in conditions {
+        if !room_judged(c) { continue }
+        if c.bound(.Reply) is .Some(b) {
+            let (good, n): (u64, u64) = if st.reply_hist is .Some(h) { (h.count_at_most(b.max_ms), h.total()) } else { (0, 0) }
+            out.push(verdict_of(c.label, good, n + st.unanswered, b.target()))
+        }
+        if c.error_ratio > 0.0 {
+            let v = verdict_of(c.label, st.requests - st.failed, st.requests, 1.0 - c.error_ratio)
+            // Партия держит сессии всю игру, концов сессий мало: без выборки errors не мешает пройти по reply_pXX.
+            if reply && v.outcome == .TooFew { v.outcome = .Pass }
+            out.push(v)
+        }
+    }
+    if default_errors(st.failed, st.requests, ratio(st.failed, st.requests), conditions) is .Some(e) { out.push(e) }
+    if st.rooms_failed >= rooms_fail_limit(st.rooms_played) {
+        out.push(ConditionVerdict {
+            label: "rooms", outcome: .Fail, good: st.rooms_played - st.rooms_failed, n: st.rooms_played, target: 1.0 - ROOMS_FAIL_SHARE,
+        })
+    }
+    StageVerdict { outcome: worst_outcome(out, .TooFew), conditions: out }
+}

@@ -1,0 +1,53 @@
+syntax = "proto3";
+package known;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+enum Color {
+  COLOR_NONE = 0;
+  COLOR_RED = 1;
+}
+message Inner {
+  int32 a = 1;
+  // Члены oneof — последними: так их пишет и Go.
+  oneof way {
+    string left = 10;
+    Inner right = 11;
+  }
+}
+message M {
+  google.protobuf.Timestamp at = 1;
+  google.protobuf.Duration wait = 2;
+  google.protobuf.Struct object = 3;
+  google.protobuf.Value value = 4;
+  google.protobuf.ListValue list = 5;
+  google.protobuf.FieldMask mask = 6;
+  google.protobuf.Any any = 7;
+  google.protobuf.Empty empty = 8;
+  google.protobuf.Int64Value big = 9;
+  google.protobuf.StringValue text = 10;
+  google.protobuf.BoolValue flag = 11;
+  google.protobuf.DoubleValue real = 12;
+  google.protobuf.BytesValue blob = 13;
+  google.protobuf.UInt32Value small = 14;
+  map<string, int64> by_name = 15;
+  map<int32, Inner> by_number = 16;
+  map<bool, Color> by_flag = 17;
+  map<string, google.protobuf.Timestamp> times = 18;
+  repeated google.protobuf.Duration waits = 19;
+  repeated google.protobuf.Value values = 20;
+  Inner inner = 21;
+  double d = 22;
+  float f = 23;
+  bytes raw = 24;
+  Color color = 25;
+  optional int32 maybe = 26;
+  uint64 u64 = 27;
+  sint64 s64 = 28;
+}

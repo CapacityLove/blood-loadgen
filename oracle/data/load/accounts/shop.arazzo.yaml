@@ -1,0 +1,20 @@
+arazzo: "1.1.0"
+info: {title: accounts, version: "1"}
+sourceDescriptions: [{name: shop, url: ./a.yaml, type: openapi}]
+workflows:
+  - workflowId: signin
+    summary: Sign in
+    inputs: {type: object, properties: {who: {}}}
+    steps:
+      - stepId: login
+        operationPath: "{$sourceDescriptions.shop.url}#/paths/~1login/post"
+        requestBody: {contentType: application/json, payload: {login: "$inputs.who#/login", password: "$inputs.who#/password"}}
+        successCriteria: [{condition: "$statusCode == 200"}]
+x-capacitylab-load:
+  schema: capacitylab.workload-arazzo/1
+  model: {kind: open, nominalRate: 2}
+  mix: {signin: 1}
+  objective: {kind: none}
+  units: {signin: {one: login, many: logins}}
+  correlation: {loadRunIdHeader: x-capacitylab-load-run-id, profile: capacitylab_target_telemetry, traceContext: w3c}
+  inputs: {signin: {who: {kind: row, data: accounts, order: once}}}

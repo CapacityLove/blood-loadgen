@@ -1,0 +1,1395 @@
+/// Сборка сводки: итоги из клеток, затем печать на масштабах, которые помещаются в предел размера.
+namespace loadgen
+
+const MAX_EXEMPLARS: u64 = 600
+const MAX_TIMELINE: u64 = 300
+const MAX_STATUSES: u64 = 16
+const MAX_BACKGROUND: u64 = 8
+const MAX_CACHE_ROWS: u64 = 64
+const MAX_WORKFLOW_ROWS: u64 = 64
+/// Строк в `flow_nodes` вместе с `other`.
+const MAX_FLOW_NODES: u64 = 256
+/// Кодировок у операции вместе с `other`.
+const MAX_ENCODINGS: u64 = 8
+/// Строк в `auxiliary` вместе с `other`.
+const MAX_AUXILIARY: u64 = 64
+/// Шагов в `failed_at`; остальные — `other`.
+const MAX_FAILED_AT: u64 = 16
+
+/// Окно суда задержки отправки: секунды подряд, пока тиков меньше 100, но не длиннее 5 с.
+const DISPATCH_WINDOW_TICKS: u64 = 100
+const DISPATCH_WINDOW_SECONDS: u64 = 5
+const INVALID_STAGE_SHARE: f64 = 0.05
+/// Одна поздняя секунда короткой ступени — шум.
+const MIN_INVALID_SECONDS: f64 = 3.0
+const UNSENT_DISPATCH_SHARE: f64 = 0.01
+
+/// Недостоверных секунд больше 5% и не меньше 3.
+pub fn seconds_unreliable(seconds: f64, invalid: f64) -> bool {
+    seconds > 0.0 && invalid >= MIN_INVALID_SECONDS && invalid / seconds > INVALID_STAGE_SHARE
+}
+
+/// `unsent_dispatch` больше 1% плана.
+pub fn dispatch_unreliable(planned: f64, unsent_dispatch: u64) -> bool {
+    planned > 0.0 && unsent_dispatch.to_f64() / planned > UNSENT_DISPATCH_SHARE
+}
+
+/// Ступень недостоверна по вине генератора. Ожидание слота и тики без слота сюда не входят: это поведение цели.
+pub fn stage_unreliable(seconds: u64, invalid: u64, planned: u64, unsent_dispatch: u64) -> bool {
+    seconds_unreliable(seconds.to_f64(), invalid.to_f64()) || dispatch_unreliable(planned.to_f64(), unsent_dispatch)
+}
+
+/// Что остаётся от шагов внутри ступени в большом плане. Операции из SLO уходят последними: по ним судят ступень.
+@derive(std.Eq, std.Show, Copy)
+enum StageRows { All, SloHists, SloRowsOnly }
+
+/// Масштабы гистограмм (−1 — опущены) и пределы списков.
+@derive(std.Eq, std.Show, Copy)
+struct Scales {
+    run: i64 = 7,
+    stage: i64 = 7,
+    stage_step: i64 = 4,
+    iterations: u64 = MAX_ITERATIONS,
+    exemplars: u64 = MAX_EXEMPLARS,
+    timeline: u64 = MAX_TIMELINE,
+    reasons: u64 = MAX_REASONS,
+    /// Коды, причины, фазы и байты во времени.
+    timeline_more: bool = true,
+    series: bool = true,
+    misses: bool = true,
+    expressions: bool = true,
+    timing_hist: i64 = 3,
+    timeline_hist: i64 = 3,
+    flow_nodes: bool = true,
+    workflow_hist: i64 = 4,
+    /// Гистограммы и строк на набор у меток.
+    label_hist: i64 = 3,
+    label_rows: u64 = 64,
+    /// Строки Server-Timing и переходов.
+    extra_rows: bool = true,
+    custom_points: bool = true,
+    groups_stage_hist: i64 = 4,
+    groups_hist: i64 = 4,
+    groups_stage_rows: bool = true,
+    /// `auxiliary`: 2 — всё, 1 — без причин, 0 — по строке на назначение.
+    auxiliary: i64 = 2,
+    /// Сбои сети по ступеням: у шага всего прогона они остаются.
+    stage_transport: bool = true,
+    rows: StageRows = StageRows.All,
+    /// Строки проверок в ступенях и строки без провалов в операциях.
+    checks_stage_rows: bool = true,
+    checks_rows: bool = true,
+    /// Тексты ошибок шагов.
+    texts: bool = true,
+    /// Подробности у примеров ошибок.
+    details: bool = true,
+    /// Гистограммы шагов с `measure: full`: 2 — полные, 1 — самые грубые, 0 — как у всех.
+    full: u64 = 2,
+    /// Последнее: итог прогона и строки ступеней без шагов.
+    minimal: bool = false,
+}
+
+/// Масштабы строки шага: прогон, ступень и фазы.
+fn Scales.of_step(s: Scales, m: StepMeasure) -> (i64, i64, i64) {
+    let top = Scales {}
+    match m {
+        .Basic => (-1, -1, -1)
+        .Full if s.full == 2 => (top.run, top.stage_step, top.timing_hist)
+        .Full if s.full == 1 => (0, 0, -1)
+        _ => (s.run, s.stage_step, s.timing_hist)
+    }
+}
+
+/// Место под поле `reduced` ужатой сводки: тридцать две строки.
+const REDUCED_BYTES: u64 = 2048
+
+/// Следующий шаг вниз; `None` — ужимать больше нечего.
+fn Scales.next(s: Scales) -> Option<Scales> {
+    if s.iterations > 0 { return .Some(Scales { iterations: if s.iterations > FEW_ITERATIONS { FEW_ITERATIONS } else { 0 }, ..s }) }
+    if s.custom_points { return .Some(Scales { custom_points: false, ..s }) }
+    if s.timeline_more { return .Some(Scales { timeline_more: false, ..s }) }
+    if s.series { return .Some(Scales { series: false, ..s }) }
+    if s.misses { return .Some(Scales { misses: false, ..s }) }
+    if s.label_hist >= 0 { return .Some(Scales { label_hist: if s.label_hist > 2 { 2 } else { -1 }, ..s }) }
+    if s.timing_hist >= 0 { return .Some(Scales { timing_hist: -1, ..s }) }
+    if s.timeline_hist >= 0 { return .Some(Scales { timeline_hist: if s.timeline_hist > 2 { 2 } else { -1 }, ..s }) }
+    if s.flow_nodes { return .Some(Scales { flow_nodes: false, ..s }) }
+    if s.groups_stage_hist >= 0 { return .Some(Scales { groups_stage_hist: if s.groups_stage_hist > 3 { 3 } else { -1 }, ..s }) }
+    if s.groups_hist >= 0 { return .Some(Scales { groups_hist: if s.groups_hist > 3 { 3 } else { -1 }, ..s }) }
+    if s.workflow_hist >= 0 { return .Some(Scales { workflow_hist: if s.workflow_hist > 3 { 3 } else { -1 }, ..s }) }
+    if s.auxiliary > 0 { return .Some(Scales { auxiliary: s.auxiliary - 1, ..s }) }
+    if s.stage_step > 3 { return .Some(Scales { stage_step: s.stage_step - 1, ..s }) }
+    if s.stage > 6 { return .Some(Scales { stage: s.stage - 1, ..s }) }
+    if s.run > s.stage { return .Some(Scales { run: s.run - 1, ..s }) }
+    // На набор от четырёх строк: у предельного плана в 128 наборов ниже восьми есть что убирать.
+    if s.label_rows > 0 { return .Some(Scales { label_rows: s.label_rows / 2, ..s }) }
+    if s.extra_rows { return .Some(Scales { extra_rows: false, ..s }) }
+    if s.stage_transport { return .Some(Scales { stage_transport: false, ..s }) }
+    if s.stage_step > 0 { return .Some(Scales { stage_step: s.stage_step - 1, ..s }) }
+    if s.stage > 0 { return .Some(Scales { stage: s.stage - 1, ..s }) }
+    if s.run > 0 { return .Some(Scales { run: s.run - 1, ..s }) }
+    if s.checks_stage_rows { return .Some(Scales { checks_stage_rows: false, ..s }) }
+    if s.checks_rows { return .Some(Scales { checks_rows: false, ..s }) }
+    if s.texts { return .Some(Scales { texts: false, ..s }) }
+    if s.details { return .Some(Scales { details: false, ..s }) }
+    if s.expressions { return .Some(Scales { expressions: false, ..s }) }
+    if s.groups_stage_rows { return .Some(Scales { groups_stage_rows: false, ..s }) }
+    if s.exemplars > 0 { return .Some(Scales { exemplars: s.exemplars.saturating_sub(100), ..s }) }
+    if s.timeline > 100 { return .Some(Scales { timeline: std.num.max(s.timeline - 100, 100), ..s }) }
+    if s.reasons > 1 { return .Some(Scales { reasons: std.num.max(s.reasons / 4, 1), ..s }) }
+    if s.rows == .All { return .Some(Scales { rows: StageRows.SloHists, ..s }) }
+    if s.rows == .SloHists { return .Some(Scales { rows: StageRows.SloRowsOnly, ..s }) }
+    if s.stage_step >= 0 { return .Some(Scales { stage_step: -1, ..s }) }
+    if s.full > 0 { return .Some(Scales { full: s.full - 1, ..s }) }
+    if !s.minimal { return .Some(Scales { minimal: true, ..s }) }
+    .None
+}
+
+/// Даже минимальная сводка больше [[SUMMARY_MAX_BYTES]]: при пределах имён плана недостижимо.
+@derive(std.Eq, std.Show, Copy)
+pub struct SummaryTooLarge {}
+
+pub struct BuiltSummary { pub summary: Summary, pub json: str, pub minimal: bool = false }
+
+/// Итоги, которые от масштаба не зависят.
+struct Totals { run: Cell, stages: Vec<Cell>, steps: Vec<Cell>, own: Vec<Overload>, invalid: Vec<bool>, open: Vec<u64> }
+
+/// Собирает сводку. `stats` — учёт диспетчера по ступеням плана, `duration` — длительность нагрузки, нс.
+pub fn Collector.build(mut c: Collector, stats: [Stage], duration: u64) -> BuiltSummary fails { SummaryTooLarge } {
+    c.build_within(stats, duration, SUMMARY_MAX_BYTES)?
+}
+
+/// То же с другим пределом размера: раннер оставляет место своим блокам. Минимальная сводка отдаётся и сверх `limit`.
+pub fn Collector.build_within(mut c: Collector, stats: [Stage], duration: u64, limit: u64) -> BuiltSummary fails { SummaryTooLarge } {
+    c.reduce(stats, duration, limit, REDUCED_BYTES)?
+}
+
+/// `reserve` — место под `reduced`; сверка с Go, где поля нет, даёт ноль.
+fn Collector.reduce(mut c: Collector, stats: [Stage], duration: u64, limit: u64, reserve: u64) -> BuiltSummary fails { SummaryTooLarge } {
+    c.slo.close(c.cfg.stages, .None)
+    let _late = c.shares.close(c.cfg.stages, .None)
+    let totals = c.totals(stats)
+    let scales = Scales {}
+    let full = c.render(totals, stats, duration, scales)
+    let json = go_json(full)
+    let groups = c.group_stage_total()
+    if json.len() <= limit && groups > group_stage_rows_of(full) {
+        full.reduced = [Reduced { what: "groups_stage_rows", level: group_stage_rows_of(full).to_i64(), was: .Some(groups) }]
+        json = go_json(full)
+    }
+    if json.len() <= limit { return BuiltSummary { summary: full, json } }
+    while scales.next() is .Some(next) {
+        scales = next
+        let summary = c.render(totals, stats, duration, scales)
+        if scales.minimal { summary = minimal_summary(summary) } else if go_json(summary).len() + reserve > limit { continue }
+        summary.reduced = reduced_of(full, summary, scales)
+        if groups > group_stage_rows_of(summary) { summary.reduced.push(Reduced { what: "groups_stage_rows", level: group_stage_rows_of(summary).to_i64(), was: .Some(groups) }) }
+        let text = go_json(summary)
+        // Без резерва сводку ужимает только сверка с Go: поля `reduced` там нет, в предел оно не входит.
+        if reserve > 0 && text.len() > SUMMARY_MAX_BYTES { break }
+        return BuiltSummary { summary, json: text, minimal: scales.minimal }
+    }
+    fail SummaryTooLarge {}
+}
+
+/// Чем ужатая сводка отличается от полной; чего в прогоне не было, то и не названо.
+fn reduced_of(full: Summary, s: Summary, sc: Scales) -> Vec<Reduced> {
+    let out: Vec<Reduced> = []
+    let top = Scales {}
+    if full.timeline.any({ p => p.metric_n.len() > 0 }) && !s.timeline.any({ p => p.metric_n.len() > 0 }) { out.push(Reduced { what: "custom_points", level: 0 }) }
+    if full.timeline.any({ p => p.more is .Some(_) }) && !s.timeline.any({ p => p.more is .Some(_) }) { out.push(Reduced { what: "timeline_more", level: 0 }) }
+    if full.timeline_series is .Some(_) && s.timeline_series is .None {
+        out.push(Reduced { what: "series", level: 0 })
+        if full.timeline_series is .Some(x) && x.checks.len() > 0 { out.push(Reduced { what: "checks_series", level: 0, was: .Some(x.checks.len()) }) }
+    }
+    if full.flow_nodes.len() > 0 && s.flow_nodes.len() == 0 { out.push(Reduced { what: "flow_nodes", level: 0, was: .Some(full.flow_nodes.len()) }) }
+    let hists: Vec<(str, bool, i64, i64)> = [
+        ("labels_hist", full.labels.len() > 0, top.label_hist, sc.label_hist),
+        ("custom_hist", full.custom.any({ x => x.kind == "histogram" && x.value.count > 0 }), top.label_hist, sc.label_hist),
+        ("server_timing_hist", full.server_timing.len() > 0, top.label_hist, sc.label_hist),
+        ("hops_hist", full.hops.len() > 0, top.label_hist, sc.label_hist),
+        ("timing_hist", full.timing_hist is .Some(_), top.timing_hist, sc.timing_hist),
+        ("timeline_hist", full.timeline.any({ p => p.latency_hist is .Some(_) }), top.timeline_hist, sc.timeline_hist),
+        ("groups_stage_hist", group_stage_rows_of(full) > 0, top.groups_stage_hist, sc.groups_stage_hist),
+        ("groups_hist", full.groups.len() > 0, top.groups_hist, sc.groups_hist),
+        ("workflow_hist", full.workflows.len() > 0, top.workflow_hist, sc.workflow_hist),
+        ("auxiliary", full.auxiliary.len() > 0, top.auxiliary, sc.auxiliary),
+        ("stage_step_hist", full.stages.any({ x => x.steps.len() > 0 }), top.stage_step, sc.stage_step),
+        ("stage_hist", full.stages.any({ x => x.requests > 0 }), top.stage, sc.stage),
+        ("scopes_hist", full.stages.any({ x => x.scopes.any({ s => s.limits.any({ l => l.value_hist is .Some(_) }) }) }), top.stage, sc.stage),
+        ("run_hist", full.requests > 0, top.run, sc.run),
+        ("full_steps_hist", full.operations.any({ x => x.measure == "full" }), 2, sc.full.to_i64()),
+    ]
+    for (what, had, was, now) in hists {
+        let level = if sc.minimal { -1 } else { now }
+        if had && level < was { out.push(Reduced { what: what.clone(), level }) }
+    }
+    let rows: Vec<(str, u64, u64)> = [
+        ("labels", label_rows_of(full), label_rows_of(s)),
+        ("custom_stages", custom_stages_of(full), custom_stages_of(s)),
+        ("server_timing", full.server_timing.len(), s.server_timing.len()), ("hops", full.hops.len(), s.hops.len()),
+        ("stage_transport", transport_rows(full), transport_rows(s)),
+        ("output_misses", full.output_misses.len(), s.output_misses.len()),
+        ("checks_stage_rows", stage_check_rows_of(full), stage_check_rows_of(s)), ("checks_rows", check_rows_of(full), check_rows_of(s)),
+        ("error_texts", texts_of(full), texts_of(s)),
+        ("check_details", details_of(full), details_of(s)),
+        ("expression_failures", full.expression_failures.len(), s.expression_failures.len()),
+        ("step_logs", full.step_logs.len(), s.step_logs.len()),
+        ("iterations", full.iterations.len(), s.iterations.len()), ("exemplars", full.exemplars.len(), s.exemplars.len()), ("timeline", full.timeline.len(), s.timeline.len()), ("reasons", most_reasons(full), most_reasons(s)),
+        ("wire_codes", most_codes(full), most_codes(s)),
+    ]
+    for (what, was, now) in rows { if now < was { out.push(Reduced { what: what.clone(), level: now.to_i64(), was: .Some(was) }) } }
+    // Число строк прежнее, а `rows` ниже полного — гистограммы остались только у шагов с целью.
+    let steps = step_rows(full)
+    if steps > 0 && (sc.minimal || sc.rows != .All) { out.push(Reduced { what: "stage_rows", level: step_rows(s).to_i64(), was: .Some(steps) }) }
+    if sc.minimal { out.push(Reduced { what: "minimal", level: 0 }) }
+    out
+}
+
+/// Самые нагруженные адреса; остальные — одной строкой.
+fn address_rows(all: Vec<AddressCount>) -> Vec<SummaryAddress> {
+    let list = all.filter { a => a.requests > 0 }
+    list.sort_by(|a, b| b.requests.cmp(a.requests))
+    let out: Vec<SummaryAddress> = []
+    let rest = SummaryAddress { host: "", address: ADDRESS_OTHER, connections: 0, requests: 0 }
+    for a in list {
+        if a.address != ADDRESS_OTHER && (out.len() + 1 < MAX_ADDRESS_ROWS || list.len() <= MAX_ADDRESS_ROWS) {
+            out.push(SummaryAddress { host: a.host.clone(), address: a.address.clone(), connections: a.connections, requests: a.requests })
+            continue
+        }
+        rest.connections += a.connections
+        rest.requests += a.requests
+    }
+    if rest.requests > 0 { out.push(rest) }
+    out
+}
+
+/// Байты шагов; у шага внутри ступени `wire` нет.
+fn traffic_row(t: Traffic, wire: bool) -> Option<TrafficRow> {
+    if t.wire_in + t.wire_out == 0 { return .None }
+    .Some(TrafficRow { body_in: t.body_in, body_out: t.body_out, wire_in: if wire { .Some(t.wire_in) } else { .None }, wire_out: if wire { .Some(t.wire_out) } else { .None } })
+}
+
+/// Всё, что прошло через сокеты прогона, и что из этого не разошлось по шагам.
+fn Collector.run_traffic(c: Collector, steps: Traffic) -> Option<TrafficRow> {
+    if c.net.wire_in + c.net.wire_out + c.net.media_in + c.net.media_out == 0 { return .None }
+    .Some(TrafficRow {
+        body_in: steps.body_in, body_out: steps.body_out, wire_in: .Some(c.net.wire_in), wire_out: .Some(c.net.wire_out),
+        overhead_in: .Some(c.net.wire_in.saturating_sub(steps.wire_in)), overhead_out: .Some(c.net.wire_out.saturating_sub(steps.wire_out)),
+        media_in: nonzero(c.net.media_in), media_out: nonzero(c.net.media_out),
+    })
+}
+
+fn NetCounts.row(n: NetCounts, open_max: u64) -> Option<ConnectionStats> {
+    if n.opened + n.refused + n.timeout + n.reused + n.dns + open_max == 0 { return .None }
+    .Some(ConnectionStats {
+        open_max, opened: n.opened, closed_local: n.closed_local, closed_idle: nonzero(n.closed_idle), closed_age: nonzero(n.closed_age), stream_waited: nonzero(n.stream_waited), goaway: nonzero(n.goaway), closed_remote: n.closed_remote, reset: n.reset, refused: n.refused, timeout: n.timeout,
+        reused_requests: n.reused, tls_full: n.tls_full, tls_resumed: n.tls_resumed, tls_ms: if n.tls.count > 0 { .Some(n.tls.med_p95()) } else { .None },
+        dns: n.dns, dns_failed: n.dns_failed, dns_ms: if n.dns_took.count > 0 { .Some(n.dns_took.med_p95()) } else { .None },
+    })
+}
+
+/// Память под тела ответов: есть, когда чтение ждало или предел назвал флаг.
+fn Collector.body_memory(c: Collector) -> Option<ResponseMemory> {
+    let limit = c.cfg.body_room
+    if limit == 0 || (!c.cfg.body_room_named && c.net.held_reads == 0) { return .None }
+    let peak: u64 = 0
+    for i in 0..c.seconds.items.len() { peak = std.num.max(peak, c.seconds.items[i].bodies) }
+    .Some(ResponseMemory { limit, peak, paused_ms: r3(c.net.held_ns.to_f64() / 1e6), paused_reads: c.net.held_reads })
+}
+
+/// Больше всего открытых соединений по ступеням; последнее число — весь прогон.
+fn Collector.open_max(c: Collector) -> Vec<u64> {
+    let n = c.cfg.stages.len()
+    let out = Vec.filled<u64>(n + 1, 0)
+    for i in 0..c.seconds.items.len() {
+        let open = c.seconds.items[i].open
+        if open == 0 { continue }
+        out[n] = std.num.max(out[n], open)
+        if n == 0 { continue }
+        let owned = c.cfg.stages.any({ s => s.workflow != "" })
+        let at: Vec<u64> = []
+        if owned { at = stages_over(c.cfg.stages, i * SECOND_NS) } else { at.push(stage_at(c.cfg.stages, i * SECOND_NS)) }
+        for st in at { out[st] = std.num.max(out[st], open) }
+    }
+    out
+}
+
+/// Строк адресов у `connections` вместе с `_other`.
+const MAX_CONNECTION_ROWS: u64 = 16
+
+/// Сверх предела остаются строки с наименьшим хешем: у всех частей прогона это одни и те же адреса.
+fn connection_rows(list: Vec<AddressCount>, spread: bool) -> Vec<AddressRow> {
+    let all = list.clone()
+    all.sort_by { (a: AddressCount, b: AddressCount) -> Ordering => address_place(a.host, a.address).cmp(address_place(b.host, b.address)) }
+    let out: Vec<AddressRow> = []
+    let rest = AddressCount { host: "", address: "_other" }
+    for i in 0..all.len() {
+        if all[i].address == ADDRESS_OTHER || (all.len() > MAX_CONNECTION_ROWS && i >= MAX_CONNECTION_ROWS - 1) { rest.merge(all[i]); continue }
+        out.push(all[i].row(spread))
+    }
+    out.sort_by { (a: AddressRow, b: AddressRow) -> Ordering => if a.requests == b.requests { "${a.host} ${a.address}".cmp("${b.host} ${b.address}") } else { b.requests.cmp(a.requests) } }
+    if rest.requests + rest.opened + rest.refused > 0 { out.push(rest.row(spread)) }
+    out
+}
+
+fn address_place(host: str, address: str) -> u64 { slice_hash(["host", "address"], [host.clone(), address.clone()]) }
+
+fn AddressCount.row(a: AddressCount, spread: bool) -> AddressRow {
+    AddressRow {
+        address: a.address.clone(), host: a.host.clone(), opened: a.opened, refused: a.refused, reset: a.reset, requests: a.requests,
+        p95_ms: if spread && a.took.count > 0 { .Some(a.took.quantile_ms(0.95)) } else { .None },
+    }
+}
+
+/// Самые нагруженные адреса шага, остальные — вместе.
+fn StepLinks.row(s: StepLinks) -> Option<OperationConnection> {
+    if s.addresses.len() == 0 { return .None }
+    let all = s.addresses.clone()
+    all.sort_by { (a: AddressCount, b: AddressCount) -> Ordering => if a.requests == b.requests { a.address.cmp(b.address) } else { b.requests.cmp(a.requests) } }
+    let out: Vec<AddressCount> = []
+    let rest = AddressCount { host: "", address: ADDRESS_OTHER }
+    for a in all { if a.address == ADDRESS_OTHER || (all.len() > MAX_CONNECTION_ROWS && out.len() + 1 >= MAX_CONNECTION_ROWS) { rest.merge(a) } else { out.push(a.clone()) } }
+    if rest.requests > 0 { out.push(rest) }
+    let tls: Map<str, u64> = Map.new()
+    for x in s.tls { tls.insert(x.0.clone(), x.1) }
+    .Some(OperationConnection { tls: cap_counts(tls, MAX_CONNECTION_ROWS), addresses: out.map { a => OperationAddress { address: a.address.clone(), requests: a.requests, failed: a.failed, p95_ms: a.took.quantile_ms(0.95) } } })
+}
+
+/// Подробности точки: секунды `from .. to`, слитые в `p`.
+fn Collector.point_more(c: Collector, p: Second, reasons: Map<str, u64>, from: u64, to: u64) -> Option<TimelineMore> {
+    if p.sent == 0 && p.wire_in + p.wire_out == 0 { return .None }
+    let pairs = Vec.from_fn(3) { i => c.phases.med_p95(i, from, to) }
+    .Some(TimelineMore {
+        status: Vec.from_fn(5) { i => p.codes[i] },
+        reasons: cap_counts(reasons, if c.cfg.part { PART_REASONS } else { POINT_REASONS }),
+        phases: if pairs.any({ x => x.len() > 0 }) { .Some(PointPhases { connect: pairs[0].clone(), wait: pairs[1].clone(), receive: pairs[2].clone() }) } else { .None },
+        bytes_in: nonzero(p.wire_in),
+        bytes_out: nonzero(p.wire_out),
+    })
+}
+
+/// Самые частые строки служебных запросов; остальные одного назначения — в его `other`.
+fn Collector.auxiliary_rows(c: Collector, level: i64) -> Vec<AuxiliaryRow> {
+    let list = c.auxiliary.clone()
+    list.sort_by(|a, b| b.requests.cmp(a.requests))
+    let whole = level > 0 && list.len() <= MAX_AUXILIARY
+    // Назначений мало: место под `other` каждого оставлено.
+    let keep = if level == 0 { 0 } else { MAX_AUXILIARY - 8 }
+    let shown: Vec<AuxiliaryStat> = []
+    for i in 0..list.len() {
+        if whole || i < keep { shown.push(list[i].clone()); continue }
+        let at = shown.len()
+        for k in 0..shown.len() { if shown[k].step == NO_STEP && shown[k].name.is_empty() && shown[k].purpose == list[i].purpose { at = k } }
+        if at == shown.len() { shown.push(AuxiliaryStat { purpose: list[i].purpose, step: NO_STEP }) }
+        shown[at].merge(list[i])
+    }
+    shown.map { a =>
+        let t = a.took.triple()
+        AuxiliaryRow {
+            purpose: variant_name("${a.purpose}"), operation: if !a.name.is_empty() { a.name.clone() } else if a.step < c.cfg.steps.len() { c.cfg.steps[a.step].name.clone() } else { "other" },
+            requests: a.requests, failed: a.failed, bytes_in: a.bytes_in, duration: AuxiliaryTimes { p50: t.med, p95: t.p95, p99: t.p99 },
+            reasons: if level > 1 { cap_counts(a.reasons, MAX_REASONS) } else { Map.new() },
+        }
+    }
+}
+
+fn Collector.network_row(c: Collector, x: Cell) -> Option<NetworkRow> {
+    if x.slow_net.len() == 0 { return .None }
+    let out = NetworkRow { delay_ms: x.slow_net[0].added.med_p95() }
+    for row in x.slow_net[0].rows {
+        if c.cfg.networks.find(|n| n.0 == row.0) is .Some(n) { bump(mut out.profiles, n.1, row.1) }
+    }
+    .Some(out)
+}
+
+fn Collector.preflight_use(c: Collector) -> Option<PreflightUse> {
+    let out = c.preflights
+    for a in c.auxiliary { if a.purpose == .Preflight { out.sent += a.requests } }
+    if out.sent + out.cached == 0 { .None } else { .Some(out) }
+}
+
+fn resent_count(r: Resent) -> Option<ResentCount> {
+    if r.total() == 0 { return .None }
+    .Some(ResentCount { stale: r.stale.to_u64(), refused: r.refused.to_u64(), expect: nonzero(r.expect.to_u64()) })
+}
+
+fn most_reasons(s: Summary) -> u64 {
+    let n: u64 = 0
+    for f in s.failures { n = std.num.max(n, f.reasons.len()) }
+    n
+}
+fn most_codes(s: Summary) -> u64 {
+    let n: u64 = 0
+    for x in s.operations { if x.wire is .Some(w) { n = std.num.max(n, w.codes.len()) } }
+    n
+}
+fn transport_rows(s: Summary) -> u64 { s.stages.fold(0) { n, x => n + x.steps.fold(0) { k, y => k + y.transport.len() } } }
+fn custom_stages_of(s: Summary) -> u64 { s.custom.fold(0) { n, x => n + x.stages.len() } }
+fn label_rows_of(s: Summary) -> u64 { s.labels.fold(0) { n, x => n + x.rows.len() } }
+fn step_rows(s: Summary) -> u64 { s.stages.fold(0) { n, x => n + x.steps.len() } }
+
+/// Итог прогона, ступени без шагов и распределений, setup, teardown, причина остановки и self-check.
+fn minimal_summary(s: Summary) -> Summary {
+    Summary {
+        client_retry: s.client_retry,
+        warnings: s.warnings.clone(),
+        unmeasured_steps: s.unmeasured_steps.clone(),
+        measured: if s.measured is .Some(m) { .Some(MeasuredPart { operations: [], workflows: [], latency_hist: .None, ..m.clone() }) } else { .None },
+        schema: s.schema.clone(), precision: s.precision.clone(), requests: s.requests, failed_rate: s.failed_rate, rps_actual: s.rps_actual,
+        duration_s: s.duration_s, latency_ms: s.latency_ms, statuses: s.statuses.clone(), business_operations: s.business_operations,
+        slo_stop: s.slo_stop.clone(), slo_warned: s.slo_warned.clone(), slo_skipped_windows: s.slo_skipped_windows, iterations_cut: s.iterations_cut, stop: s.stop.clone(), iteration_budget: s.iteration_budget.clone(), request_rate: s.request_rate.clone(), planned: s.planned, unsent_dispatch: s.unsent_dispatch, unsent_slot: s.unsent_slot, resent: s.resent, generator: s.generator.clone(),
+        generator_errors: s.generator_errors.clone(), proxies: s.proxies.clone(), judged_checks: s.judged_checks.clone(),
+        traffic: s.traffic,
+        connections: if s.connections is .Some(x) { .Some(ConnectionStats { by_address: [], ..x.clone() }) } else { .None },
+        setup: s.setup.clone(), teardown: s.teardown.clone(), setups: s.setups.clone(), teardowns: s.teardowns.clone(), workflows_dropped: s.workflows_dropped.clone(), control: s.control.clone(), setup_reused: s.setup_reused,
+        gathers: s.gathers.clone(), throttle: s.throttle.clone(), target_addresses: s.target_addresses.clone(),
+        custom: s.custom.map { x => x.coarser(-1, false) }, parallel_run: s.parallel_run, generator_stop: s.generator_stop.clone(),
+        captures: s.captures.clone(), detail: s.detail.clone(), samples: s.samples.clone(),
+        preflights: s.preflights,
+        helpers: s.helpers.map { x => HelperRow { latency_hist: .None, wait_hist: .None, ..x.clone() } },
+        stores: s.stores.map { x => SummaryStore { wait_hist: .None, ..x.clone() } },
+        deliveries: s.deliveries.map { x => SummaryDelivery { latency_hist: .None, ..x.clone() } },
+        groups: s.groups.map { x => GroupRow { duration_hist: .None, response_hist: .None, ..x.clone() } },
+        stages: s.stages.map { x => StageSummary {
+            id: x.id.clone(), duration_s: x.duration_s, start_rps: x.start_rps, target_rps: x.target_rps, requests: x.requests,
+            business_operations: x.business_operations, failed_rate: x.failed_rate, latency_ms: x.latency_ms, planned: x.planned,
+            unsent_dispatch: x.unsent_dispatch, unsent_slot: x.unsent_slot, rate_capped: x.rate_capped, seconds: x.seconds,
+            judged_checks: x.judged_checks.clone(), time_share: x.time_share.clone(), invalid_seconds: x.invalid_seconds, lateness_ms: x.lateness_ms, unreliable: x.unreliable, causes: x.causes.clone(), outcomes: x.outcomes, measure: x.measure, shape: x.shape.clone(), workflow: x.workflow.clone(), start_s: x.start_s, burst: x.burst.clone(), users_start: x.users_start, users_end: x.users_end, users_avg: x.users_avg,
+            scopes: x.scopes.map { s => ScopeSummary { limits: s.limits.map { l => LimitRow { value_hist: .None, ..l.clone() } }, ..s.clone() } },
+        } },
+    }
+}
+
+/// Блоки полок и поиска не помещаются даже рядом с минимальной сводкой: уходит самый большой, пока не поместится.
+pub fn Summary.drop_blocks(mut s: Summary, limit: u64) -> str {
+    let text = go_json(s)
+    while text.len() > limit {
+        let search = go_json(s.search).len()
+        let holds = s.stages.fold(0) { n, x => n + go_json(x.adaptive_hold).len() }
+        if s.search is .Some(_) && search >= holds { s.search = .None }
+        else if s.stages.any({ x => x.adaptive_hold is .Some(_) }) { for x in mut s.stages { x.adaptive_hold = .None } }
+        else if s.search is .Some(_) { s.search = .None }
+        else if s.otlp is .Some(_) { s.otlp = .None; s.otlp_by_receiver = [] }
+        else { break }
+        text = go_json(s)
+    }
+    text
+}
+
+fn Collector.totals(c: Collector, stats: [Stage]) -> Totals {
+    let (own, invalid) = c.self_check(stats)
+    let t = Totals {
+        run: Cell {},
+        stages: Vec.from_fn(c.cfg.stages.len()) { _i => Cell {} },
+        steps: Vec.from_fn(c.cfg.steps.len()) { _i => Cell {} },
+        own,
+        invalid,
+        open: c.open_max(),
+    }
+    for cell in c.cells {
+        t.run.merge(cell)
+        t.stages[cell.stage].merge(cell)
+        t.steps[cell.step].merge(cell)
+    }
+    t
+}
+
+fn Collector.render(c: Collector, t: Totals, stats: [Stage], duration: u64, sc: Scales) -> Summary {
+    let seconds = ns_to_s(duration)
+    let statuses: Map<str, u64> = Map.new()
+    let codes = c.statuses.keys_view()
+    for i in 0..codes.len() { statuses.insert(std.text.show(codes[i]), c.statuses.values_view()[i]) }
+    let iterations = c.iterations.fold(0) { n, x => n + x }
+    let run = t.run.actual
+    let (points, generator) = c.timeline(t.invalid, stats, sc.timeline, sc.timeline_hist, sc.timeline_more)
+    let series: Option<TimelineSeries> = if sc.series { c.series.timeline(mut points, c.cfg.steps) } else { .None }
+    // Комнаты, ходы и общий p95 остаются всегда, p95 по ходам уходит вместе с рядами.
+    if c.game.timeline(mut points) is .Some(moves) {
+        if sc.series { series = .Some(TimelineSeries { moves, ..series ?? TimelineSeries {} }) }
+        else { for p in mut points { p.move_p95_ms = [] } }
+    }
+    if sc.series {
+        let failing = c.check_series.timeline(mut points, c.cfg.steps)
+        if failing.len() > 0 { series = .Some(TimelineSeries { checks: failing, ..series ?? TimelineSeries {} }) }
+    }
+    if sc.series && sc.custom_points {
+        let own = c.custom_timeline(mut points)
+        if own.len() > 0 { series = .Some(TimelineSeries { metrics: own, ..series ?? TimelineSeries {} }) }
+    }
+    let stream = t.run.stream.build(sc.run)
+    if stream is .Some(_) { stream = .Some(c.run_stream(t, stream ?? StreamSummary {}, sc)) }
+    Summary {
+        schema: SUMMARY_SCHEMA.clone(),
+        precision: "exact",
+        requests: t.run.requests,
+        failed_rate: ratio(t.run.failed, t.run.requests),
+        rps_actual: if seconds > 0.0 { r3(t.run.requests.to_f64() / seconds) } else { 0.0 },
+        duration_s: r3(seconds),
+        latency_ms: latency_of(run),
+        variables: c.cfg.variables.clone(),
+        environment: c.cfg.environment.clone(),
+        preview: c.cfg.preview.clone(),
+        pause_factor: if c.cfg.pause_factor == 1.0 { .None } else { .Some(c.cfg.pause_factor) },
+        statuses: cap_counts(statuses, MAX_STATUSES),
+        business_operations: nonzero(iterations),
+        failures: c.failures(t, sc),
+        slo_stop: c.slo.stop.clone(),
+        slo_warned: c.slo.warned.clone(),
+        slo_skipped_windows: nonzero(c.slo.skipped),
+        iterations_cut: nonzero(c.overdue_total()),
+        iteration_budget: if c.cfg.budget > 0 { .Some(c.budget_row(sum_stats(stats, c) { s => s.sent })) } else { .None },
+        request_rate: c.request_rate(t.run, duration),
+        planned: if stats.len() > 0 { .Some(sum_stats(stats, c) { s => s.planned }) } else { .None },
+        unsent_dispatch: sum_stats(stats, c) { s => s.unsent_dispatch },
+        unsent_slot: sum_stats(stats, c) { s => s.unsent_slot },
+        latency_hist: run.encode(sc.run),
+        err_latency_hist: t.run.failed_actual.encode(sc.run),
+        timing_version: if t.run.timing.receive.count > 0 { .Some(TIMING_VERSION) } else { .None },
+        timing_ms: t.run.timing.summary(),
+        timing_hist: t.run.timing.hists(sc.timing_hist),
+        resent: resent_count(t.run.resent),
+        new_conns: .Some(t.run.timing.new_conns),
+        addresses: if c.spread { address_rows(c.addresses) } else { [] },
+        dns_select: if c.spread { c.cfg.dns_select.name() } else { "" },
+        tls_connections: c.tls.sorted_rows(),
+        tls_handshakes: c.tls.handshakes(),
+        certificates: c.tls.certificates.clone(),
+        dns: dns_rows(c.dns),
+        overrides: c.cfg.overrides.clone(),
+        families: if c.cfg.family_named || c.families.v6 > 0 { .Some(c.families) } else { .None },
+        generator_errors: c.own_faults.map { f => GeneratorError { code: f.code.name(), count: f.n, first_s: f.first, sample: f.sample.clone() } },
+        proxies: c.proxy_rows(),
+        bytes_in: nonzero(t.run.bytes_in),
+        traffic: c.run_traffic(t.run.traffic),
+        pools: c.pools.map { p => p.clone() },
+        response_memory: c.body_memory(),
+        connections: if c.net.row(t.open[c.cfg.stages.len()]) is .Some(x) { .Some(ConnectionStats { by_address: connection_rows(c.addresses, c.spread), ..x.clone() }) } else { .None },
+        stages: c.stage_rows(t, stats, sc),
+        operations: c.operation_rows(t.steps, sc),
+        timeline: points,
+        timeline_series: series,
+        generator,
+        output_misses: if sc.misses { miss_rows(c.cfg.steps, t.steps) } else { [] },
+        expression_failures: if sc.expressions { expression_rows(c.expressions.filter({ x => x.func != NAUGHTY })) } else { [] },
+        step_logs: if sc.expressions { message_rows(c.messages) } else { [] },
+        exemplars: c.exemplars(t, sc.exemplars, sc.details),
+        iterations: c.iteration_rows(sc.iterations),
+        capabilities_used: c.cfg.capabilities.clone(),
+        workflows: c.workflow_rows(c.durations, c.ends, sc.workflow_hist),
+        data: c.data_rows(),
+        preflights: c.preflight_use(),
+        helpers: c.helper_rows(std.num.min(sc.run, 3)),
+        stores: c.stores.map { x => store_row(x, std.num.min(sc.run, 3)) },
+        deliveries: c.deliveries.map { x => delivery_row(x, std.num.min(sc.run, 3)) },
+        data_skew: c.cfg.skewed.clone(),
+        naughty: if sc.expressions { naughty_rows(c.expressions) } else { [] },
+        stream,
+        // Ходы — на масштабе шага внутри ступени: 16 гистограмм по ~1 KB.
+        websocket: t.run.ws.build(sc.run, sc.stage_step),
+        media: c.media.build(),
+        voice: t.run.voice.build(sc.run),
+        room_members_max: nonzero(c.room_members_max),
+        cache_hits: c.cache_rows(t),
+        setup: c.setup.clone(),
+        teardown: c.teardown.clone(),
+        setups: c.role_rows.setups.clone(), teardowns: c.role_rows.teardowns.clone(), workflows_dropped: c.role_rows.dropped.clone(), control: c.role_rows.control.clone(), setup_reused: if c.role_rows.reused { .Some(true) } else { .None }, parallel_run: if c.role_rows.parallel { .Some(true) } else { .None },
+        background_iterations: if c.background.len() > 0 { .Some(c.background.fold(0) { n, b => n + b.iterations }) } else { .None },
+        background: c.background_rows(),
+        groups: c.group_rows(sc.groups_hist),
+        judged_checks: c.judged_checks(.None),
+        gathers: c.role_rows.gathers.clone(),
+        target_addresses: c.spot_rows(),
+        throttle: Vec.from_fn(c.caps.len()) { k => c.caps[k].row(c.cfg.caps[k]) },
+        flow_nodes: if sc.flow_nodes { c.flow_node_rows() } else { [] },
+        auxiliary: c.auxiliary_rows(sc.auxiliary),
+        browser_cache: if c.cached.hits + c.cached.stored + c.cached.revalidated == 0 { .None } else { .Some(c.cached) },
+        resources: if c.resources.loaded + c.resources.foreign + c.resources.filtered + c.resources.over == 0 { .None } else { .Some(SummaryResources { loaded: c.resources.loaded, skipped: SkippedResources { foreign: c.resources.foreign, filtered: c.resources.filtered, over_limit: c.resources.over } }) },
+        soak_quarters: c.quarter_rows(sc.stage),
+        client_retry: retry_row(t.run.retry),
+        labels: c.label_sets(sc),
+        custom: c.custom_rows(sc),
+        server_timing: if sc.extra_rows { c.server_rows(sc.label_hist) } else { [] },
+        server_timing_invalid: nonzero(c.server_invalid),
+        hops: if sc.extra_rows { c.hop_rows(sc.label_hist) } else { [] },
+        unmeasured_steps: c.unmeasured_rows(),
+        measured: c.measured(duration, sc),
+        warnings: c.warnings(),
+    }
+}
+
+fn latency_of(h: Histogram) -> Latency {
+    Latency {
+        avg: h.avg_ms(),
+        min: r3(h.min / 1000.0),
+        med: h.quantile_ms(0.5),
+        p90: h.quantile_ms(0.9),
+        p95: h.quantile_ms(0.95),
+        p99: h.quantile_ms(0.99),
+        max: r3(h.max / 1000.0),
+    }
+}
+
+fn Collector.budget_row(c: Collector, started: u64) -> IterationBudget {
+    let cut = c.stage_ends.fold(0) { n, x => n + x.interrupted }
+    IterationBudget { planned: c.cfg.budget, started, finished: started.saturating_sub(cut), cut, not_started: c.cfg.budget.saturating_sub(started) }
+}
+
+/// Меньше строк — то же правило хеша, поэтому ужатые по-разному части складываются.
+fn Collector.label_sets(c: Collector, sc: Scales) -> Vec<LabelSet> {
+    let out: Vec<LabelSet> = []
+    for s in c.slices {
+        if s.rows.len() == 0 && s.other.requests == 0 { continue }
+        if s.rows.len() <= sc.label_rows {
+            let set = s.build(sc.label_hist)
+            set.limit = std.num.min(set.limit, sc.label_rows)
+            out.push(move set)
+            continue
+        }
+        let less = SliceSet.new(s.spec.clone(), sc.label_rows)
+        less.merge(s)
+        out.push(less.build(sc.label_hist))
+    }
+    out
+}
+
+/// Итог без ступеней с `measure: false`; `None` — таких нет. Запрос принадлежит ступени, где началась его итерация.
+fn Collector.measured(c: Collector, duration: u64, sc: Scales) -> Option<MeasuredPart> {
+    if !c.partial { return .None }
+    let run = Cell {}
+    let steps: Vec<Cell> = Vec.from_fn(c.cfg.steps.len()) { _i => Cell {} }
+    let skipped: u64 = 0
+    for cell in c.cells {
+        if !c.cfg.stages[cell.stage].measure {
+            skipped += cell.requests
+            continue
+        }
+        run.merge(cell)
+        steps[cell.step].merge(cell)
+    }
+    let seconds = c.stage_seconds(true, duration)
+    let out: Vec<str> = []
+    for s in c.cfg.stages { if !s.measure { out.push(s.id.clone()) } }
+    .Some(MeasuredPart {
+        seconds: r3(seconds), requests: run.requests, failed_rate: ratio(run.failed, run.requests),
+        rps_actual: if seconds > 0.0 { r3(run.requests.to_f64() / seconds) } else { 0.0 },
+        latency_ms: latency_of(run.actual), latency_hist: run.actual.encode(sc.run),
+        operations: c.operation_rows(steps, sc),
+        workflows: c.workflow_rows(c.measured_durations, c.measured_ends, sc.workflow_hist),
+        excluded: Excluded { stages: out, seconds: r3(c.stage_seconds(false, duration)), requests: skipped },
+    })
+}
+
+fn Collector.request_rate(c: Collector, run: Cell, duration: u64) -> Option<RequestRate> {
+    let .Some(target) = c.cfg.request_rate else { return .None }
+    let seconds = c.stage_seconds(true, duration) + c.stage_seconds(false, duration)
+    let first = run.requests.saturating_sub(run.repeats).to_f64()
+    .Some(RequestRate { target, actual: if seconds > 0.0 { r3(first / seconds) } else { 0.0 }, retries: run.repeats })
+}
+
+/// Время ступеней, входящих или не входящих в замер, в пределах прогона; наложения считаются раз.
+fn Collector.stage_seconds(c: Collector, measure: bool, duration: u64) -> f64 {
+    let spans: Vec<(u64, u64)> = []
+    for s in c.cfg.stages { if s.measure == measure && !s.waits { spans.push((std.num.min(s.start, duration), std.num.min(s.start + s.duration, duration))) } }
+    spans.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let total: u64 = 0
+    let until: u64 = 0
+    for (from, to) in spans {
+        total += to.saturating_sub(std.num.max(from, until))
+        until = std.num.max(until, to)
+    }
+    ns_to_s(total)
+}
+
+fn retry_row(r: ClientRetryCounts) -> Option<ClientRetryCounts> { if r.attempts == 0 { .None } else { .Some(r) } }
+
+/// Сумма по ступеням плана: лишний учёт диспетчера не в счёт.
+fn sum_stats(stats: [Stage], c: Collector, field: |Stage| -> u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(stats.len(), c.cfg.stages.len()) { n += field(stats[i]) }
+    n
+}
+
+fn Collector.run_stream(c: Collector, t: Totals, move out: StreamSummary, sc: Scales) -> StreamSummary {
+    let s = t.run.stream
+    s.add_meta(mut out)
+    // Обрывы разных шагов вместе ничего не говорят.
+    if (t.steps.count { x => x.stream.requests > 0 || x.stream.endings.len() > 0 }) == 1 { s.add_broken(mut out) }
+    out.moves = s.moves.build(sc.stage_step)
+    out
+}
+
+fn TimingStat.summary(t: TimingStat) -> Option<Timing> {
+    if t.receive.count == 0 { return .None }
+    let out = Timing { wait: t.wait.phase(), receive: t.receive.phase() }
+    if t.blocked.count > 0 { out.blocked = .Some(t.blocked.phase()) }
+    if t.send.count > 0 { out.send = .Some(t.send.phase()) }
+    if t.new_conns > 0 {
+        out.dns = .Some(t.dns.phase())
+        out.connect = .Some(t.connect.phase())
+        out.tls = .Some(t.tls.phase())
+        out.dial = .Some(t.dial.phase())
+    }
+    .Some(out)
+}
+
+fn TimingStat.hists(t: TimingStat, scale: i64) -> Option<TimingHist> {
+    if scale < 0 || t.receive.count == 0 { return .None }
+    .Some(TimingHist { blocked: t.blocked.encode(scale), dial: t.dial.encode(scale), send: t.send.encode(scale), wait: t.wait.encode(scale), receive: t.receive.encode(scale) })
+}
+
+fn Collector.failures(c: Collector, t: Totals, sc: Scales) -> Vec<StepFailures> {
+    let out: Vec<StepFailures> = []
+    for i in 0..t.steps.len() {
+        if t.steps[i].failed == 0 { continue }
+        out.push(StepFailures {
+            operation: c.cfg.steps[i].name.clone(),
+            method: c.cfg.steps[i].method.clone(),
+            path: c.cfg.steps[i].path.clone(),
+            requests: t.steps[i].requests,
+            failed: t.steps[i].failed,
+            reasons: cap_counts(t.steps[i].reason_counts(), sc.reasons),
+            transport: t.steps[i].transport(std.num.min(sc.reasons, MAX_TRANSPORT), true),
+            output_limit: t.steps[i].output_limit.clone(),
+            texts: if sc.texts { merged_texts(t.steps[i].texts).0 } else { [] }, texts_other: if sc.texts { nonzero(t.steps[i].texts_other) } else { .None },
+        })
+    }
+    out
+}
+
+fn Collector.operation_rows(c: Collector, steps: Vec<Cell>, sc: Scales) -> Vec<SummaryOperation> {
+    let checks = check_rows(c.cfg.steps, steps, CHECK_ROWS_MAX, !sc.checks_rows)
+    let out: Vec<SummaryOperation> = []
+    for i in 0..steps.len() {
+        let x = steps[i]
+        let level = c.cfg.steps[i].measure
+        // Операция, у которой все шаги `off`, живёт только в `unmeasured_steps`.
+        if level == .Off { continue }
+        let (run, _, phases) = sc.of_step(level)
+        out.push(SummaryOperation {
+            checks: checks[i].clone(),
+            operation: c.cfg.steps[i].name.clone(),
+            method: c.cfg.steps[i].method.clone(),
+            path: c.cfg.steps[i].path.clone(),
+            requests: x.requests,
+            latency_ms: x.actual.triple(),
+            latency_hist: x.actual.encode(run),
+            intended_hist: x.intended.encode(run),
+            err_latency_hist: x.failed_actual.encode(run),
+            timing_ms: x.timing.summary(),
+            timing_hist: x.timing.hists(phases),
+            resent: resent_count(x.resent),
+            new_conns: .Some(x.timing.new_conns),
+            bytes_in: nonzero(x.bytes_in),
+            traffic: traffic_row(x.traffic, true),
+            wire: x.wire_row(sc.reasons),
+            stream: x.stream.build_op(run),
+            voice: x.voice.build(run),
+            client_retry: retry_row(x.retry),
+            bytes_decoded: nonzero(x.bytes_decoded), encodings: cap_counts(x.encodings, MAX_ENCODINGS), decode_partial: nonzero(x.decode_partial), http_versions: version_counts(x.http1, x.http2), aborted: nonzero(x.aborted), network: c.network_row(x),
+            measure: match level { .Full => "full", .Basic => "basic", _ => "" },
+            redirects: if x.redirects.responses == 0 { .None } else { .Some(x.redirects) },
+            graphql: x.graphql,
+            mcp: x.mcp_row(),
+            grpc: x.grpc.build(sc.run, sc.stage_step),
+            outputs_max_bytes: nonzero(x.largest),
+            connection: if phases < 0 || i >= c.named_links.len() { .None } else { c.named_links[i].row() },
+        })
+    }
+    out
+}
+
+fn Collector.stage_rows(c: Collector, t: Totals, stats: [Stage], sc: Scales) -> Vec<StageSummary> {
+    let judged = c.cfg.steps.map { s => c.cfg.slo.any { x => x.operations is .Some(ops) && ops.contains(s.name) } }
+    let checks: Vec<Vec<CheckRow>> = if sc.checks_stage_rows { c.stage_check_rows() } else { [] }
+    let groups = c.group_stage_rows(sc)
+    let so_far: Vec<Vec<f64>> = []
+    let scopes: Vec<Vec<ScopeSummary>> = []
+    if !c.scopes.idle() { for i in 0..t.stages.len() { scopes.push(c.scopes.summary(c.scope_cells, i * c.scopes.rows.len(), mut so_far, sc.stage, c.cfg.stages[i].measure)) } }
+    Vec.from_fn(t.stages.len()) { i =>
+        let x = t.stages[i]
+        let cfg = c.cfg.stages[i]
+        let stream = x.stream.build(sc.stage)
+        if stream is .Some(_) { stream = .Some(StreamSummary { moves: x.stream.moves.build(-1), ..stream ?? StreamSummary {} }) }
+        let out = StageSummary {
+            id: cfg.id.clone(),
+            checks: if i < checks.len() { checks[i].clone() } else { [] },
+            groups: groups[i].clone(),
+            judged_checks: c.judged_checks(.Some(i)),
+            duration_s: r3(ns_to_s(cfg.duration)),
+            start_rps: cfg.start_rps,
+            target_rps: cfg.target_rps,
+            requests: x.requests,
+            business_operations: c.iterations[i],
+            failed_rate: ratio(x.failed, x.requests),
+            latency_ms: x.actual.triple(),
+            latency_hist: x.actual.encode(sc.stage),
+            err_latency_hist: x.failed_actual.encode(sc.stage),
+            timing_hist: x.timing.hists(sc.timing_hist),
+            new_conns: .Some(x.timing.new_conns),
+            bytes_in: nonzero(x.bytes_in),
+            traffic: traffic_row(x.traffic, true),
+            connections: c.stage_net[i].row(t.open[i]),
+            steps: c.stage_steps(i, judged, sc),
+            timing_ms: x.timing.summary(),
+            seconds: t.own[i].bad.len(),
+            invalid_seconds: t.own[i].seconds(),
+            lateness_ms: t.own[i].lateness(),
+            causes: t.own[i].causes.clone(),
+            stream,
+            websocket: x.ws.build(sc.stage, -1),
+            media: c.stage_media[i].build(),
+            voice: x.voice.build(sc.stage),
+            outcomes: outcomes_row(c.stage_ends[i]), iterations_cut: nonzero(c.overdue[i]),
+            measure: if cfg.measure { .None } else { .Some(false) },
+            shape: cfg.shape.clone(),
+            scopes: if i < scopes.len() { scopes[i].clone() } else { [] },
+            time_share: c.time_share_rows(i, t.invalid),
+            workflow: cfg.workflow.clone(),
+            manual: if cfg.manual { .Some(true) } else { .None },
+            start_s: if (cfg.workflow == "" && !c.steered()) || cfg.waits { .None } else { .Some(r3(ns_to_s(cfg.start))) },
+        }
+        if i < stats.len() {
+            let d = stats[i]
+            out.planned = .Some(d.planned)
+            out.unsent_dispatch = .Some(d.unsent_dispatch)
+            out.unsent_slot = .Some(d.unsent_slot)
+            out.rate_capped = nonzero(d.rate_capped)
+            out.dispatch_delay_p99_ms = .Some(d.dispatch_delay.quantile_ms(0.99))
+            out.slot_wait_p99_ms = .Some(d.slot_wait.quantile_ms(0.99))
+            if cfg.burst > 0 {
+                let spread: u64 = 0
+                for s in d.bursts { spread = std.num.max(spread, s.last - s.first) }
+                out.burst = .Some(StageBurst { size: cfg.burst, count: cfg.bursts, spread_ms: r3(ns_to_ms(spread)), unsent_slot: d.unsent_slot })
+            }
+            if cfg.users is .Some(u) {
+                out.users_start = .Some(u.start_users)
+                out.users_end = .Some(u.users)
+                out.users_avg = .Some(r2(d.user_ns.to_f64() / std.num.max(cfg.duration, 1).to_f64()))
+            }
+            out.unreliable = stage_unreliable(out.seconds, out.invalid_seconds, d.planned, d.unsent_dispatch) || out.causes.any({ x => x.decides() })
+        }
+        out
+    }
+}
+
+fn Collector.stage_steps(c: Collector, stage: u64, judged: Vec<bool>, sc: Scales) -> Vec<StageStep> {
+    let out: Vec<StageStep> = []
+    for j in 0..judged.len() {
+        let slot = c.cell_at[stage * judged.len() + j]
+        let level = c.cfg.steps[j].measure
+        if slot == 0 || (sc.rows == .SloRowsOnly && !judged[j] && !(level == .Full && sc.full > 0)) { continue }
+        let x = c.cells[slot - 1]
+        // По шагу из условия судят ступень: без гистограммы судить нечем.
+        let (_, own, _) = sc.of_step(if level == .Basic && judged[j] { .Plain } else { level })
+        let scale = if sc.rows == .All || judged[j] || level == .Full { own } else { -1 }
+        let stream = x.stream.build(scale)
+        // Без гистограммы неотвеченные без ответивших дали бы ложный провал.
+        let websocket: Option<StepReplies> = if scale < 0 || (x.reply.count == 0 && x.unanswered == 0) { .None }
+            else { .Some(StepReplies { reply_hist: x.reply.encode(scale), answer_unanswered: nonzero(x.unanswered) }) }
+        if x.requests == 0 && stream is .None && websocket is .None { continue }
+        out.push(StageStep {
+            operation: c.cfg.steps[j].name.clone(),
+            requests: x.requests,
+            failed: x.failed,
+            transport: if sc.stage_transport { x.transport(MAX_TRANSPORT, false) } else { [] },
+            latency_ms: x.actual.med_p95(),
+            latency_hist: x.actual.encode(scale),
+            intended_hist: if j == 0 { x.intended.encode(scale) } else { .None },
+            bytes_in: nonzero(x.bytes_in),
+            traffic: traffic_row(x.traffic, false),
+            stream,
+            websocket,
+            voice: x.voice.build(scale),
+            grpc: x.grpc.build(scale, -1),
+        })
+    }
+    out
+}
+
+fn Collector.cache_rows(c: Collector, t: Totals) -> Vec<CacheHits> {
+    let out: Vec<CacheHits> = []
+    for i in 0..t.steps.len() {
+        if !t.steps[i].cached { continue }
+        out.push(CacheHits {
+            operation: c.cfg.steps[i].name.clone(),
+            method: c.cfg.steps[i].method.clone(),
+            path: c.cfg.steps[i].path.clone(),
+            requests: t.steps[i].requests,
+            hits: t.steps[i].cache.values().fold(0) { n, x => n + x },
+            sources: sorted_map(t.steps[i].cache),
+        })
+    }
+    // Предел выталкивает нулевые строки первыми.
+    out.sort_by { (a: CacheHits, b: CacheHits) -> Ordering => b.hits.cmp(a.hits) }
+    out.truncate(MAX_CACHE_ROWS)
+    out
+}
+
+fn delivery_row(x: DeliveryUse, scale: i64) -> SummaryDelivery {
+    SummaryDelivery {
+        name: x.name.clone(), sent: x.n.sent, delivered: x.n.delivered, lost: x.n.lost, late: x.n.late, duplicates: x.n.duplicates,
+        // Чужие ключи соседних машин — норма, и ранние вытесняют тоже они.
+        foreign: if x.alone { .Some(x.n.foreign) } else { .None }, evicted: if x.alone { x.n.evicted } else { 0 },
+        duplicate_keys: nonzero(x.n.twice), pending: nonzero(x.n.pending),
+        latency_ms: if x.n.took.count > 0 { .Some(x.n.took.triple()) } else { .None }, latency_hist: x.n.took.encode(scale),
+    }
+}
+
+fn store_row(x: StoreUse, scale: i64) -> SummaryStore {
+    let map = x.kind == "map"
+    SummaryStore {
+        name: x.name.clone(), kind: x.kind.clone(), put: x.n.put, seeded: x.n.seeded, taken: x.n.taken, returned: x.n.returned, dropped: x.n.dropped, left: x.left, max: x.n.max,
+        hits: if map { .Some(x.n.hits) } else { .None }, misses: if map { .Some(x.n.misses) } else { .None }, waited_out: x.n.waited_out, waiting: x.n.waiting,
+        wait_ms: if x.n.wait.count > 0 { .Some(x.n.wait.triple()) } else { .None }, wait_hist: x.n.wait.encode(scale),
+    }
+}
+
+fn Collector.data_rows(c: Collector) -> Vec<DataUse> {
+    let out: Vec<DataUse> = []
+    for i in 0..c.tables.len() {
+        let t = c.cfg.tables[i]
+        let n = c.tables[i]
+        let used = std.num.min(n.given, t.rows)
+        out.push(DataUse {
+            workflow: t.workflow.clone(), input: t.input.clone(), rows: t.rows, used, left: t.rows - used, rounds: r3(n.given.to_f64() / t.rows.to_f64()), skipped: n.skipped,
+            exhausted_at_s: if n.out_at > 0 { .Some(r3(n.out_at.to_f64() / 1e9)) } else { .None },
+        })
+    }
+    out
+}
+
+fn Collector.overdue_total(c: Collector) -> u64 {
+    let sum: u64 = 0
+    for n in c.overdue { sum += n }
+    sum
+}
+
+fn outcomes_row(o: Outcomes) -> Option<Outcomes> { if o.total() == 0 && o.skipped is .None && o.helper_failed is .None { .None } else { .Some(o) } }
+
+/// Частые первыми, `other` последним.
+fn failed_rows(m: Map<str, u64>) -> Vec<FailedAt> {
+    let rows = cap_counts(m, MAX_FAILED_AT + 1).entries()
+    rows.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => if a.0 == "other" { .Greater } else if b.0 == "other" { .Less } else if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    // Причина записана после имени шага через пробел.
+    rows.map { r =>
+        let parts = r.0.split(" ")
+        FailedAt { step: parts[0].clone(), count: r.1, code: if parts.len() > 1 { parts[1].clone() } else { "" } }
+    }
+}
+
+fn Collector.workflow_rows(c: Collector, durations: Vec<Histogram>, ends: Vec<EndStat>, scale: i64) -> Vec<WorkflowLatency> {
+    let out: Vec<WorkflowLatency> = []
+    for i in 0..c.workflows.len() {
+        let h = durations[i]
+        let e = ends[i]
+        let turn = c.role_rows.chain.filter { x => x.workflow == c.workflows[i] }
+        if (h.count == 0 && e.ends.total() == 0 && e.care.runs == 0 && turn.len() == 0) || out.len() == MAX_WORKFLOW_ROWS { continue }
+        out.push(WorkflowLatency {
+            workflow: c.workflows[i].clone(), iterations: h.count, duration_ms: h.triple(), duration_hist: h.encode(scale),
+            outcomes: outcomes_row(e.ends), failed_at: failed_rows(e.failed_at),
+            completed_ms: if e.completed.count > 0 { .Some(e.completed.triple()) } else { .None }, completed_hist: e.completed.encode(scale),
+            users_lost: if e.users_lost > 0 { .Some(e.users_lost) } else { .None }, pace_missed: nonzero(e.pace_missed),
+            users: if c.cfg.kept.get_view_str(c.workflows[i]) is .Some(keep) { .Some(UsersRow { mode: if keep.len() == 0 || e.users_returned == 0 { "new" } else { "persistent" }, keep: keep.to_owned(), started: e.users_started, returned: e.users_returned, state_bytes_max: e.user_bytes }) } else { .None },
+            user_setup: if e.care.runs == 0 { .None } else { .Some(UserSetupRow {
+                runs: e.care.runs, failed: e.care.failed, users_lost: e.care.lost, renewed: e.care.renewed, duration_ms: e.care.took.triple(), duration_hist: e.care.took.encode(scale),
+                requests: e.care.requests, failed_requests: e.care.failed_requests, failed_at: failed_rows(e.care.failed_at),
+            }) },
+            user_teardown: if e.care.teardowns + e.care.teardowns_missed == 0 { .None } else { .Some(UserTeardownRow { runs: e.care.teardowns, failed: e.care.teardowns_failed, missed: e.care.teardowns_missed }) },
+            started_at_s: if turn.len() > 0 { turn[0].started_at_s } else { .None }, not_started: if turn.len() > 0 { turn[0].not_started.clone() } else { "" },
+        })
+    }
+    out
+}
+
+/// По workflow и шагу; лишние строки — одной `other`.
+fn Collector.flow_node_rows(c: Collector) -> Vec<FlowNodeRow> {
+    let all = c.nodes.entries()
+    all.sort_by { (a: (str, Vec<(NodeStat, u64)>), b: (str, Vec<(NodeStat, u64)>)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<FlowNodeRow> = []
+    let rest = FlowNodeRow { step: "other" }
+    for (at, list) in all {
+        if out.len() < MAX_FLOW_NODES - 1 || all.len() == MAX_FLOW_NODES {
+            let names = at.split(" ")
+            let row = FlowNodeRow { workflow: names[0].clone(), step: names[1].clone() }
+            for x in list { row.add(x.0, x.1) }
+            out.push(move row)
+        } else { for x in list { rest.add(x.0, x.1) } }
+    }
+    if all.len() > MAX_FLOW_NODES { out.push(move rest) }
+    out
+}
+
+fn Collector.background_rows(c: Collector) -> Vec<Background> {
+    Vec.from_fn(std.num.min(c.background.len(), MAX_BACKGROUND)) { i =>
+        let b = c.background[i]
+        Background {
+            workflow: b.workflow.clone(),
+            iterations: b.iterations,
+            requests: b.requests,
+            failed_rate: ratio(b.failed, b.requests),
+            latency_ms: b.latency.triple(),
+        }
+    }
+}
+
+fn Collector.quarter_rows(c: Collector, scale: i64) -> Vec<SoakQuarter> {
+    if c.soak == 0 { return [] }
+    Vec.from_fn(4) { i =>
+        let q = c.quarters[i]
+        SoakQuarter {
+            quarter: "q${i + 1}",
+            requests: q.requests,
+            failed_rate: ratio(q.failed, q.requests),
+            latency_ms: q.latency.triple(),
+            latency_hist: q.latency.encode(scale),
+        }
+    }
+}
+
+/// Ступень, в которую попадает момент; после последней — последняя.
+fn stage_at(stages: Vec<SummaryStage>, at: u64) -> u64 {
+    // После команды на ходу ступени стоят не по порядку: идёт та, что кончится раньше других.
+    if stages.any({ s => s.manual }) {
+        let best = NO_STAGE
+        for i in 0..stages.len() {
+            let end = stages[i].start + stages[i].duration
+            if stages[i].duration > 0 && at < end && (best == NO_STAGE || end < stages[best].start + stages[best].duration) { best = i }
+        }
+        if best != NO_STAGE { return best }
+        best = 0
+        for i in 0..stages.len() { if stages[i].start + stages[i].duration >= stages[best].start + stages[best].duration { best = i } }
+        return best
+    }
+    for i in 0..stages.len() { if at < stages[i].start + stages[i].duration { return i } }
+    stages.len().saturating_sub(1)
+}
+
+/// Нагрузку меняли на ходу.
+fn Collector.steered(c: Collector) -> bool { c.role_rows.control.len() > 0 }
+
+/// Все ступени, которые идут в миг `at`: у сценариев со своими расписаниями их бывает несколько.
+fn stages_over(stages: Vec<SummaryStage>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..stages.len() { if !stages[i].waits && at >= stages[i].start && at < stages[i].start + stages[i].duration { out.push(i) } }
+    out
+}
+
+/// Ступень и её место в прогоне, если самоконтроль судит секунду `i`. Секунды после последней ступени (хвост ответов),
+/// паузы между ступенями поиска и переходы полок никому не засчитываются.
+fn Collector.judged_stages(c: Collector, i: u64) -> Vec<u64> {
+    let stages = c.cfg.stages
+    if stages.len() == 0 || c.seconds.items[i].self_sample is .None { return [] }
+    if stages.any({ s => s.workflow != "" }) {
+        return stages_over(stages, i * SECOND_NS).filter { st => (i * SECOND_NS - stages[st].start) / SECOND_NS >= stages[st].settling }
+    }
+    // В поиске ступени после последней назначенной не начинались.
+    let last = stages[if c.set > 0 { c.set - 1 } else { stages.len() - 1 }]
+    let at = i * SECOND_NS
+    let st = stage_at(stages, at)
+    if at >= last.start + last.duration || at < stages[st].start || (at - stages[st].start) / SECOND_NS < stages[st].settling { return [] }
+    [st]
+}
+
+/// Суд о секундах каждой ступени и недостоверные секунды прогона.
+fn Collector.self_check(c: Collector, stats: [Stage]) -> (Vec<Overload>, Vec<bool>) {
+    let late = c.late_seconds()
+    let bad = Vec.filled(late.len(), false)
+    let rows: Vec<Vec<SelfSecond>> = Vec.from_fn(c.cfg.stages.len()) { _i => [] }
+    let at: Vec<Vec<u64>> = Vec.from_fn(c.cfg.stages.len()) { _i => [] }
+    let all = Vec.from_fn(late.len()) { i => c.seconds.items[i].own }
+    drop_bursts(mut all, Vec.from_fn(late.len()) { i => c.judged_stages(i).len() > 0 })
+    for i in 0..late.len() {
+        let own = all[i]
+        if late[i] { own.late_ms = r3(std.f64.max(c.sched_ms(i), c.seconds.items[i].dispatch.quantile_ms(0.99))) }
+        let judged = c.judged_stages(i)
+        for st in judged {
+            add_second(mut rows[st], own.clone())
+            at[st].push(i)
+        }
+        if judged.len() == 0 {
+            // Вне ступеней причин нет, но секунда с поздними стартами недостоверна и здесь; переход полки — нет.
+            let st = stage_at(c.cfg.stages, i * SECOND_NS)
+            bad[i] = late[i] && (st >= c.cfg.stages.len() || c.cfg.stages[st].settling == 0)
+        }
+    }
+    let out: Vec<Overload> = []
+    for st in 0..rows.len() {
+        let starts = if st < stats.len() {
+            let d = stats[st]
+            StageStarts { planned: d.planned, sent: d.sent, unsent_dispatch: d.unsent_dispatch, unsent_slot: d.unsent_slot, rate_capped: d.rate_capped }
+        } else { StageStarts {} }
+        let o = overload(rows[st], starts, 1)
+        for k in 0..o.bad.len() { bad[at[st][k]] = bad[at[st][k]] || o.bad[k] }
+        out.push(o)
+    }
+    (out, bad)
+}
+
+/// Нехватка генератора к концу секунды `sec` по последним `span`; `None` — секунда вне ступеней или в переходе полки.
+pub fn Collector.strain(c: Collector, sec: u64, span: u64) -> Option<Strain> {
+    if sec >= c.seconds.items.len() || c.judged_stages(sec).len() == 0 { return .None }
+    // Окна опоздания идут по пять секунд: с кратной пяти они те же, что у ступени.
+    let from = sec.saturating_sub(span) / DISPATCH_WINDOW_SECONDS * DISPATCH_WINDOW_SECONDS
+    let late = c.late_seconds(from)
+    let rows: Vec<SelfSecond> = []
+    let start: u64 = 0
+    for i in from..=sec {
+        if c.judged_stages(i).len() == 0 { start = rows.len(); continue }
+        let own = c.seconds.items[i].own
+        if late[i] { own.late_ms = r3(std.f64.max(c.sched_ms(i), c.seconds.items[i].dispatch.quantile_ms(0.99))) }
+        add_second(mut rows, own, start)
+    }
+    .Some(strain_of(rows))
+}
+
+fn Collector.sched_ms(c: Collector, i: u64) -> f64 { if c.seconds.items[i].self_sample is .Some(own) { own.sched_p99_ms } else { 0.0 } }
+
+/// Опоздали ли старты секунды: p99 цикла генератора больше 5 мс вместе с поздним стартом, или опоздало её окно тиков.
+/// Окно — секунды одной ступени подряд, пока тиков меньше 100, но не длиннее 5 с. Полное окно опоздало, если p99 его
+/// задержки отправки больше 5 мс, неполное — если поздних тиков хотя бы два; недостоверны в нём только секунды с
+/// поздним тиком. Медленный цикл без поздних стартов никому не помешал.
+fn Collector.late_seconds(c: Collector, from: u64 = 0) -> Vec<bool> {
+    let n = c.seconds.items.len()
+    let out = Vec.filled(n, false)
+    let i = from
+    while i < n {
+        let window = Histogram {}
+        let late_ticks: u64 = 0
+        let stage = stage_at(c.cfg.stages, i * SECOND_NS)
+        let j = i
+        while j < n && j - i < DISPATCH_WINDOW_SECONDS && window.count < DISPATCH_WINDOW_TICKS && stage_at(c.cfg.stages, j * SECOND_NS) == stage {
+            window.merge(c.seconds.items[j].dispatch)
+            late_ticks += c.seconds.items[j].late_ticks
+            j += 1
+        }
+        let late = if window.count >= DISPATCH_WINDOW_TICKS { window.quantile_ms(0.99) > INVALID_SECOND_MS } else { late_ticks >= 2 }
+        for k in i..j {
+            if c.seconds.items[k].self_sample is .None { continue }
+            out[k] = c.seconds.items[k].late_ticks > 0 && (late || c.sched_ms(k) > INVALID_SECOND_MS)
+        }
+        i = j
+    }
+    out
+}
+
+/// Опоздание стартов одной секунды, мс; 0 — вовремя. Живая оценка [[Collector.late_seconds]]: окна нет.
+pub fn Collector.late_start_ms(c: Collector, sec: u64) -> f64 {
+    if sec >= c.seconds.items.len() || c.seconds.items[sec].late_ticks == 0 { return 0.0 }
+    let late = std.f64.max(c.sched_ms(sec), c.seconds.items[sec].dispatch.quantile_ms(0.99))
+    if late > INVALID_SECOND_MS { r3(late) } else { 0.0 }
+}
+
+/// Посекундный учёт, ужатый до `limit` точек, и поле `generator`.
+fn Collector.timeline(c: Collector, invalid: Vec<bool>, stats: [Stage], limit: u64, hist_scale: i64, more: bool) -> (Vec<TimelinePoint>, Option<GeneratorHealth>) {
+    let n = c.seconds.items.len()
+    let width = std.num.max((n + limit - 1) / limit, 1)
+    let points: Vec<TimelinePoint> = []
+    let health = GeneratorHealth {}
+    let sampled = false
+    let t: u64 = 0
+    while t < n {
+        let end = std.num.min(t + width, n)
+        let p = Second {}
+        let bad: u64 = 0
+        let mqtt: u64 = 0
+        let checked = false
+        let avg_sum: f64 = 0.0
+        let avg_n: f64 = 0.0
+        let open: u64 = 0
+        let reasons: Map<str, u64> = Map.new()
+        for i in t..end {
+            let s = c.seconds.items[i]
+            mqtt = std.num.max(mqtt, s.mqtt_open)
+            p.merge(s)
+            open = std.num.max(open, s.open)
+            if more { for x in s.reasons { bump(mut reasons, x.0, x.1) } }
+            if s.in_flight_avg is .Some(a) {
+                avg_sum += a
+                avg_n += 1.0
+            }
+            let .Some(own) = s.self_sample else { continue }
+            checked = true
+            if invalid[i] { bad += 1 }
+            health.sched_p99_max_ms = std.f64.max(health.sched_p99_max_ms, own.sched_p99_ms)
+            health.cpu_pct_max = std.f64.max(health.cpu_pct_max, own.cpu_pct)
+            if s.own.thread > 0.0 { health.thread_pct_max = .Some(std.f64.max(health.thread_pct_max ?? 0.0, s.own.thread)) }
+            health.rss_max_mb = std.f64.max(health.rss_max_mb, own.rss_mb)
+            if own.throttled_ms > 0.0 {
+                health.throttled_seconds = .Some((health.throttled_seconds ?? 0) + 1)
+                health.throttled_ms_max = .Some(std.f64.max(health.throttled_ms_max ?? 0.0, own.throttled_ms))
+            }
+        }
+        let seconds = (end - t).to_f64()
+        points.push(TimelinePoint {
+            t_s: t.to_f64(),
+            seconds,
+            sent: p.sent,
+            failed: p.failed,
+            rps: r3(p.sent.to_f64() / seconds),
+            med_ms: p.actual.quantile_ms(0.5),
+            p99_ms: p.actual.quantile_ms(0.99),
+            in_flight: p.in_flight,
+            in_flight_avg: if avg_n > 0.0 { .Some(r2(avg_sum / avg_n)) } else { .None },
+            dispatch_delay_p99_ms: if p.dispatch.count > 0 { .Some(p.dispatch.quantile_ms(0.99)) } else { .None },
+            slot_wait_p99_ms: if p.slot_wait.count > 0 { .Some(p.slot_wait.quantile_ms(0.99)) } else { .None },
+            invalid_seconds: if checked { .Some(bad) } else { .None },
+            mqtt_open: if mqtt > 0 { .Some(mqtt) } else { .None },
+            latency_hist: p.actual.encode(hist_scale),
+            open_conns: nonzero(open),
+            more: if more { c.point_more(p, reasons, t, end) } else { .None },
+        })
+        health.invalid_seconds += bad
+        sampled = sampled || checked
+        t = end
+    }
+    if !sampled { return (points, .None) }
+    let lag = Histogram {}
+    for s in stats { lag.merge(s.dispatch_delay) }
+    health.lag_p99_ms = lag.quantile_ms(0.99);
+    (points, .Some(health))
+}
+
+/// 10 медленных и 10 первых ошибок на шаг, 2 медленных на шаг и ступень, без повторов. Больше `limit` — отбрасываются
+/// самые быстрые.
+/// Строк `expression_failures` на прогон: сперва частые.
+const EXPRESSION_ROWS_MAX: u64 = 20
+
+fn expression_rows(list: Vec<ExpressionFailures>) -> Vec<ExpressionFailures> {
+    let out = list.clone()
+    out.sort_by { (a: ExpressionFailures, b: ExpressionFailures) -> Ordering => {
+        if a.count != b.count { b.count.cmp(a.count) } else { "${a.step} ${a.place} ${a.func} ${a.kind}".cmp("${b.step} ${b.place} ${b.func} ${b.kind}") }
+    } }
+    out.truncate(EXPRESSION_ROWS_MAX)
+    out
+}
+
+/// Строк `naughty` на прогон: сперва частые.
+const NAUGHTY_ROWS_MAX: u64 = 50
+
+fn naughty_rows(list: Vec<ExpressionFailures>) -> Vec<NaughtyFailures> {
+    let out: Vec<NaughtyFailures> = []
+    for x in list { if x.func == NAUGHTY { out.push(NaughtyFailures { step: x.step.clone(), input: x.place.clone(), string: std.num.parse_u64(x.kind) ?? 0, failed: x.count }) } }
+    out.sort_by { (a: NaughtyFailures, b: NaughtyFailures) -> Ordering => {
+        if a.failed != b.failed { b.failed.cmp(a.failed) } else if a.string != b.string { a.string.cmp(b.string) } else { "${a.step} ${a.input}".cmp("${b.step} ${b.input}") }
+    } }
+    out.truncate(NAUGHTY_ROWS_MAX)
+    out
+}
+
+/// Строк `step_logs` на прогон.
+const MESSAGE_ROWS_MAX: u64 = 100
+
+fn message_rows(list: Vec<StepLogCount>) -> Vec<StepLogCount> {
+    let out = list.clone()
+    out.sort_by { (a: StepLogCount, b: StepLogCount) -> Ordering => { if a.count != b.count { b.count.cmp(a.count) } else { a.step.cmp(b.step) } } }
+    out.truncate(MESSAGE_ROWS_MAX)
+    out
+}
+
+/// Строк `output_misses` на прогон: сперва те, где выхода не было чаще.
+const MISS_ROWS_MAX: u64 = 100
+
+fn miss_rows(steps: Vec<SummaryStep>, cells: Vec<Cell>) -> Vec<OutputMisses> {
+    let out: Vec<OutputMisses> = []
+    for i in 0..cells.len() { for m in cells[i].misses { out.push(OutputMisses { operation: steps[i].name.clone(), output: m.output.clone(), defaulted: m.defaulted, absent: m.absent }) } }
+    out.sort_by { (a: OutputMisses, b: OutputMisses) -> Ordering => {
+        let (x, y) = (a.defaulted + a.absent, b.defaulted + b.absent)
+        if x != y { y.cmp(x) } else { "${a.operation} ${a.output}".cmp("${b.operation} ${b.output}") }
+    } }
+    out.truncate(MISS_ROWS_MAX)
+    out
+}
+
+/// Примеров с подробностями на прогон.
+const DETAILS_MAX: u64 = 100
+
+fn texts_of(s: Summary) -> u64 { let n: u64 = 0; for f in s.failures { n += f.texts.len() }; n }
+fn details_of(s: Summary) -> u64 { s.exemplars.filter { x => x.check is .Some(_) }.len() }
+
+priv fn Collector.note_of(c: Collector, p: Pick) -> Option<ExemplarNote> {
+    if !c.cfg.notes { return .None }
+    let slot = c.cell_at[p.stage * c.cfg.steps.len() + p.step]
+    if slot > 0 { for d in c.cells[slot - 1].notes { if d.0 == p.seq { return .Some(d.1.clone()) } } }
+    .None
+}
+
+fn Collector.exemplars(c: Collector, t: Totals, limit: u64, details: bool) -> Vec<Exemplar> {
+    let seen: std.Set<u64> = std.Set.new()
+    let errors: std.Set<u64> = std.Set.new()
+    let picks: Vec<Pick> = []
+    for i in 0..t.steps.len() {
+        for p in t.steps[i].errors {
+            errors.insert(p.seq)
+            if seen.insert(p.seq) { picks.push(p) }
+        }
+        for p in t.steps[i].slow { if seen.insert(p.seq) { picks.push(p) } }
+        for st in 0..c.cfg.stages.len() {
+            let slot = c.cell_at[st * t.steps.len() + i]
+            if slot == 0 { continue }
+            let slow = c.cells[slot - 1].slow
+            for k in 0..std.num.min(slow.len(), SLOW_PER_STEP_STAGE) { if seen.insert(slow[k].seq) { picks.push(slow[k]) } }
+        }
+    }
+    if picks.len() > limit {
+        picks.sort_by { (a: Pick, b: Pick) -> Ordering => b.actual.cmp(a.actual) }
+        picks.truncate(limit)
+    }
+    picks.sort_by { (a: Pick, b: Pick) -> Ordering => a.seq.cmp(b.seq) }
+    let left = if details { DETAILS_MAX } else { 0 }
+    let found: Vec<Option<CheckDetail>> = []
+    for p in picks {
+        let slot = c.cell_at[p.stage * t.steps.len() + p.step]
+        let one: Option<CheckDetail> = .None
+        if left > 0 && slot > 0 { for d in c.cells[slot - 1].details { if d.0 == p.seq { one = .Some(d.1.clone()) } } }
+        if one is .Some(_) { left -= 1 }
+        found.push(move one)
+    }
+    Vec.from_fn(picks.len()) { i => let p = picks[i]; let own = c.note_of(p); Exemplar {
+        metadata: if own is .Some(n) { let m: Map<str, str> = Map.new(); for x in n.metadata { m.insert(x.0.clone(), x.1.clone()) }; m } else { Map.new() },
+        iteration: if own is .Some(n) { .Some(n.iteration) } else { .None }, user: if own is .Some(n) { n.user } else { .None },
+        check: found[i].clone(),
+        kind: if errors.contains(p.seq) { "error" } else { "slow" },
+        operation: c.cfg.steps[p.step].name.clone(),
+        stage_id: c.cfg.stages[p.stage].id.clone(),
+        at_s: r3(ns_to_s(p.at)),
+        status: std.num.min(p.status, 999),
+        ms: r3(ns_to_ms(p.actual)),
+        trace_id: hex16(p.trace_id),
+        sampled: p.sampled,
+        remote: if p.timing.remote is .Some(a) { "$a" } else { "" },
+        trace_sent: if p.untraced { .Some(false) } else { .None },
+        timing_ms: ExemplarTiming {
+            blocked: phase_ms(p.timing.blocked),
+            dns: phase_ms(p.timing.dns),
+            connect: phase_ms(p.timing.connect),
+            tls: phase_ms(p.timing.tls),
+            send: phase_ms(p.timing.send ?? 0),
+            wait: phase_ms(p.timing.ttfb),
+            receive: phase_ms(p.timing.download),
+        },
+        error: if p.fault is .Some((code, phase)) { .Some(ExemplarError { code: code.name(), phase: phase.name() }) } else { .None },
+        resent: nonzero(p.timing.resent.total().to_u64()),
+    } }
+}
+
+/// Миллисекунды; нулевая часть опускается.
+fn phase_ms(ns: u64) -> Option<f64> { if ns == 0 { .None } else { .Some(r3(ns_to_ms(ns))) } }
+
+fn hex16(bytes: [u8; 16]) -> str {
+    let out = ""
+    for i in 0..16 {
+        let hi = (bytes[i] >> 4).to_u64()
+        let lo = (bytes[i] & 15).to_u64()
+        out.push(HEX_LOWER[hi..hi + 1])
+        out.push(HEX_LOWER[lo..lo + 1])
+    }
+    out
+}
+
+priv fn version_counts(one: u64, two: u64) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if one > 0 { out.insert("1.1", one) }
+    if two > 0 { out.insert("2", two) }
+    out
+}

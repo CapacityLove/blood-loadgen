@@ -1,0 +1,172 @@
+/// Строки с вставками `{$session.x}` в командах потока и проверка адреса команды: тот же origin и префикс пути (SSRF).
+namespace loadgen
+
+priv const MAX_COMMAND_PATH: u64 = 4096
+priv const MAX_TEMPLATE_PARTS: u64 = 64
+
+pub enum TemplatePart { Text { text: str }, Slot { name: str } }
+
+/// Части строки; `None` — их больше 64 или `{` не закрыта, а `open_ok` не разрешает считать её текстом.
+pub fn template_parts(text: str, open_ok: bool) -> Option<Vec<TemplatePart>> {
+    let out: Vec<TemplatePart> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let open = text.find_from("{", i) ?? text.len()
+        let close = if open < text.len() { text.find_from("}", open) ?? text.len() } else { open }
+        if open < text.len() && close == text.len() && !open_ok { return .None }
+        if open > i { out.push(.Text { text: text[i..open].clone() }) }
+        if open < close && close < text.len() {
+            out.push(.Slot { name: text[open + 1..close].clone() })
+        } else if open < text.len() {
+            out.push(.Text { text: text[open..text.len()].clone() })
+        }
+        i = close + 1
+    }
+    if out.len() > MAX_TEMPLATE_PARTS { .None } else { .Some(move out) }
+}
+
+/// Строка, число или булево текстом; прочее — `None`.
+pub fn scalar_text(v: Val) -> Option<str> {
+    if v is .Str { .. } | .Num { .. } | .Bool { .. } { .Some(v.js_string()) } else { .None }
+}
+
+/// Подставляет ссылки; вставка, которая не ссылка, остаётся как есть.
+pub fn SessionState.fill_text(st: SessionState, text: str) -> Option<str> {
+    if session_ref(text) { return scalar_text(st.lookup_ref(text) ?? return .None) }
+    let out = ""
+    let parts = template_parts(text, true) ?? return .None
+    for p in parts {
+        match p {
+            .Text { text: t } => out.push(t)
+            .Slot { name } => {
+                if session_ref(name) { out.push(scalar_text(st.lookup_ref(name) ?? return .None) ?? return .None) }
+                else { out.push("{$name}") }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn SessionState.fill_json(st: SessionState, v: Val) -> Option<Val> {
+    match v {
+        .Str { value } => {
+            if session_ref(value) { return .Some((st.lookup_ref(value) ?? return .None).to_owned()) }
+            .Some(Val.Str { value: st.fill_text(value) ?? return .None })
+        }
+        .List { items } => {
+            let out: Vec<Val> = []
+            for x in items { out.push(st.fill_json(x) ?? return .None) }
+            .Some(Val.List { items: move out })
+        }
+        .Obj { value } => {
+            let out = Obj.new()
+            for i in 0..value.len() { out.set(value.keys[i], st.fill_json(value.vals[i]) ?? return .None) }
+            .Some(Val.object(move out))
+        }
+        _ => .Some(v.clone())
+    }
+}
+
+/// Экранирование как url.PathEscape (`query` = false) и url.QueryEscape.
+priv fn url_escape(mut out: str, s: str, query: bool) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+            || c == '.' || c == '~' || (!query && (c == '$' || c == '&' || c == '+' || c == '=' || c == ':' || c == '@'))
+        if plain { out.push(s[i..i + 1]) }
+        else if query && c == ' ' { out.push("+") }
+        else { out.push("%${hex_upper(c >> 4)}${hex_upper(c & 15)}") }
+    }
+}
+
+priv fn hex_upper(d: u8) -> str { "0123456789ABCDEF"[d.to_u64()..d.to_u64() + 1].clone() }
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn is_control(c: u8) -> bool { c < 0x20 || c == 0x7f }
+
+/// Вставка в путь или в query не меняет строение адреса.
+priv fn slot_ok(val: str, in_query: bool) -> bool {
+    if !in_query && (val == "" || val == "." || val == "..") { return false }
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if is_control(c) || c == '#' || (!in_query && (c == '/' || c == '\\' || c == '?')) { return false }
+    }
+    true
+}
+
+priv fn SessionState.fill_path(st: SessionState, raw: str) -> Option<str> {
+    if raw.starts_with("$$") { return if session_ref(raw) { scalar_text(st.lookup_ref(raw) ?? return .None) } else { .None } }
+    let out = ""
+    let in_query = false
+    let parts = template_parts(raw, false) ?? return .None
+    for p in parts {
+        match p {
+            .Text { text } => {
+                in_query = in_query || text.contains("?")
+                out.push(text)
+            }
+            .Slot { name } => {
+                if !name.starts_with("$$") {
+                    out.push("{$name}")
+                    continue
+                }
+                if !session_ref(name) { return .None }
+                let val = scalar_text(st.lookup_ref(name) ?? return .None) ?? return .None
+                if !slot_ok(val, in_query) { return .None }
+                url_escape(mut out, val, in_query)
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Путь без обхода каталогов и закодированных управляющих символов.
+priv fn path_ok(path: str) -> bool {
+    let decoded: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) != '%' {
+            decoded.push(path.byte(i))
+            i += 1
+            continue
+        }
+        if i + 2 >= path.len() { return false }
+        let hi = hex_value(path.byte(i + 1)) ?? return false
+        let lo = hex_value(path.byte(i + 2)) ?? return false
+        let c = hi * 16 + lo
+        if is_control(c) || c == '\\' { return false }
+        // Закодированный '/' не делит путь на сегменты.
+        decoded.push(if c == '/' { 'x' } else { c })
+        i += 3
+    }
+    for seg in std.text.from_utf8_lossy(decoded).split("/") { if seg == "." || seg == ".." { return false } }
+    true
+}
+
+/// Адрес команды; `None` — ссылка не вычислилась или путь ведёт за пределы базы.
+pub fn SessionState.command_url(st: SessionState, raw: str, base: str) -> Option<str> {
+    let after = (base.find("://") catch { std.NotFound { .. } => return .None }) + 3
+    let scheme = std.text.ascii_lower_str(base[0..after].clone())
+    if scheme != "http://" && scheme != "https://" { return .None }
+    let slash = std.text.find_byte_from(base, after) { c => c == '/' || c == '?' || c == '#' } ?? base.len()
+    let tail = std.text.find_byte_from(base, slash) { c => c == '?' || c == '#' } ?? base.len()
+    let host_from = (base[0..slash].clone().rfind("@") ?? after - 1) + 1
+    if host_from >= slash { return .None }
+    let prefix = std.text.trim_bytes(base[slash..tail]) { c => c == '/' }
+
+    let url = st.fill_path(raw) ?? return .None
+    if url.len() > MAX_COMMAND_PATH || !url.starts_with("/") || url.starts_with("//") { return .None }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if is_control(c) || c == '\\' || c == '#' || c == ' ' { return .None }
+    }
+    let path = url[0..url.find("?") ?? url.len()].clone()
+    if !path_ok(path) || !(prefix.is_empty() || path == "/$prefix" || path.starts_with("/$prefix/")) { return .None }
+    .Some("$scheme${base[host_from..slash]}$url")
+}

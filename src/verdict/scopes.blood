@@ -1,0 +1,146 @@
+/// Суд по строкам условий: сценарий, группа, метка и пределы сверх прежних границ.
+namespace loadgen
+
+struct ScopeJudge { elapsed: f64, raise_ms: f64 = 0.0, slot: bool = true, ramp: bool = false,
+    /// Только пределы, которые мог нарушить один опоздавший генератор.
+    late: bool = false }
+
+priv fn ScopeSummary.place(s: ScopeSummary) -> str {
+    if s.workflow != "" && s.operation != "" { "${s.workflow} ${s.operation}" } else { "${s.workflow}${s.operation}" }
+}
+
+/// Нижние пределы штук и частоты судит только ровная ступень замера.
+fn StageSummary.uneven(st: StageSummary) -> bool { st.start_rps != st.target_rps || st.measure == .Some(false) }
+
+/// Исходы условия `c` по его строкам в ступени.
+fn judge_scopes(st: StageSummary, c: StopCondition, how: ScopeJudge) -> Vec<ConditionVerdict> {
+    if !c.scoped() { return [] }
+    let rows = st.scopes.filter { r => r.condition == c.label }
+    // Сводка прежнего движка или не хватило строк: условие на сценарий только останавливало прогон.
+    if rows.len() == 0 && c.only_workflows() { return [] }
+    let out: Vec<ConditionVerdict> = []
+    let limits = c.scope_limits()
+    for k in 0..limits.len() {
+        let l = limits[k]
+        if how.late && (!l.lateness() || !(l.op is .Lt | .Le)) { continue }
+        let before = out.len()
+        if l.adds() {
+            for g in added(rows, c.each, k, l) {
+                let label = if g.0 == "" { c.label.clone() } else { "${c.label} (${g.0})" }
+                out.push(l.judge_sum(label, g.1, how))
+            }
+        } else {
+            for r in rows {
+                if k >= r.limits.len() || r.limits[k].metric != l.metric || r.limits[k].stat != l.stat_name { continue }
+                let x = r.limits[k]
+                let slot = if how.slot && l.slots() { r.unsent_slot ?? 0 } else { 0 }
+                let place = r.place()
+                let label = if place == "" { c.label.clone() } else { "${c.label} ($place)" }
+                if x.n + slot > 0 { out.push(l.judge(label, x, slot, how.raise_ms)) }
+                else if r.requests > 0 || x.left_out is .Some(_) { out.push(unmeasured(label, l.target())) }
+            }
+        }
+        if out.len() == before { out.push(unmeasured(c.label, l.target())) }
+    }
+    if how.late || !c.narrow() || c.error_ratio == 0.0 { return out }
+    let before = out.len()
+    let target = 1.0 - c.error_ratio
+    for r in rows {
+        if r.requests == 0 { continue }
+        let place = r.place()
+        out.push(verdict_of(if place == "" { c.label.clone() } else { "${c.label} ($place)" }, r.requests - r.failed, r.requests, target))
+    }
+    if out.len() == before { out.push(unmeasured(c.label, target)) }
+    out
+}
+
+/// Счётчики предела `k`, сложенные по строкам: у `each` — по его именам.
+priv fn added(rows: Vec<ScopeSummary>, each: Option<Each>, k: u64, l: ScopeLimit) -> Vec<(str, LimitRow)> {
+    let out: Vec<(str, LimitRow)> = []
+    for r in rows {
+        if k >= r.limits.len() || r.limits[k].metric != l.metric || r.limits[k].stat != l.stat_name { continue }
+        let name = match each { .Some(.Operation) => r.operation.clone(), .Some(.Workflow) => r.workflow.clone(), .None => "" }
+        let i = out.find_index({ x => x.0 == name }) ?? out.len()
+        if i == out.len() { out.push((name, LimitRow {})) }
+        out[i].1.n += r.limits[k].n
+        out[i].1.sum = .Some((out[i].1.sum ?? 0.0) + (r.limits[k].sum ?? 0.0))
+        out[i].1.so_far = .Some((out[i].1.so_far ?? 0.0) + (r.limits[k].so_far ?? 0.0))
+    }
+    out
+}
+
+/// Доля, с которой сравнивают; у прямого сравнения её нет.
+priv fn ScopeLimit.target(l: ScopeLimit) -> f64 {
+    match l.stat {
+        .Percentile { share } => if l.caps() { share } else { 1.0 - share }
+        .Share => if l.caps() { 1.0 - (if l.op == .Between { l.high } else { l.value }) } else { l.value }
+        _ => 0.0
+    }
+}
+
+/// Прямое сравнение: интервала у среднего, максимума и счётчика нет.
+priv fn ScopeLimit.direct(l: ScopeLimit, label: str, v: f64, n: u64, raise: f64) -> ConditionVerdict {
+    let holds = l.holds(v, raise)
+    ConditionVerdict {
+        label: label.clone(), outcome: if n < l.needed() { .TooFew } else if holds { .Pass } else { .Fail }, good: if holds { n } else { 0 }, n,
+        value: .Some(fine(v)), needed: if l.needed() > 1 { .Some(l.needed()) } else { .None }, why: if holds { "" } else { l.broken(v) },
+    }
+}
+
+/// Штуки и частота. Верхний предел штук — с начала прогона, нижний — за ступень; разгон нижнего не доказывает.
+priv fn ScopeLimit.judge_sum(l: ScopeLimit, label: str, x: LimitRow, how: ScopeJudge) -> ConditionVerdict {
+    if l.floors() && how.ramp { return unmeasured(label, 0.0) }
+    let own = x.sum ?? 0.0
+    if l.stat == .Rate {
+        if how.elapsed <= 0.0 { return unmeasured(label, 0.0) }
+        return l.direct(label, own / how.elapsed, x.n, 0.0)
+    }
+    let run = x.so_far ?? own
+    if l.op == .Between { return if run > l.high { l.direct(label, run, x.n, 0.0) } else { l.direct(label, own, x.n, 0.0) } }
+    l.direct(label, if l.caps() { run } else { own }, x.n, 0.0)
+}
+
+/// Один замер: перцентиль и доля — по интервалу Уилсона, прочее прямым сравнением.
+priv fn ScopeLimit.judge(l: ScopeLimit, label: str, x: LimitRow, slot: u64, raise_ms: f64) -> ConditionVerdict {
+    let raise = if l.lateness() { raise_ms } else { 0.0 }
+    match l.stat {
+        .Percentile { share } => {
+            let answered = x.n - (x.missed ?? 0)
+            if answered > 0 && x.value_hist is .None { return unmeasured(label, l.target()) }
+            let h = x.value_hist.clone() ?? Hist {}
+            let n = x.n + slot
+            let top = if l.op == .Between { l.high } else { l.value }
+            let v = if h.total() == 0 { Option<f64>.None } else { h.report_quantile(share) }
+            let out = if l.caps() { verdict_of(label, h.count_at_most(top + raise), n, share) } else { verdict_of(label, n - h.count_at_most(l.value), n, 1.0 - share) }
+            if l.op == .Between {
+                let low = verdict_of(label, n - h.count_at_most(l.value), n, 1.0 - share)
+                if low.outcome < out.outcome { out = low }
+            }
+            out.value = if v is .Some(ms) { .Some(fine(ms)) } else { .None }
+            out.needed = .Some(l.needed())
+            if out.outcome == .Fail { out.why = if v is .Some(ms) && !l.holds(ms) { l.broken(ms) } else { "${l.title()} ${out.good} of ${out.n} within the limit" } }
+            out
+        }
+        .Share => {
+            let hits = std.f64.round(x.sum ?? 0.0).to_u64()
+            let v = ratio(hits, x.n)
+            let top = if l.op == .Between { l.high } else { l.value }
+            // Ноль случаев интервалом не доказать, а один случай его опровергает; доля 1 — так же снизу.
+            if l.caps() && top == 0.0 || l.floors() && l.value == 1.0 { return l.direct(label, v, x.n, 0.0) }
+            let out = if l.caps() { verdict_of(label, x.n - hits, x.n, 1.0 - top) } else { verdict_of(label, hits, x.n, l.value) }
+            if l.op == .Between {
+                let low = verdict_of(label, hits, x.n, l.value)
+                if low.outcome < out.outcome { out = low }
+            }
+            out.value = .Some(fine(v))
+            out.needed = .Some(l.needed())
+            if out.outcome == .Fail { out.why = l.broken(v) }
+            out
+        }
+        .Avg => l.direct(label, (x.sum ?? 0.0) / std.num.max(x.n, 1).to_f64(), x.n, raise)
+        .Min => l.direct(label, x.min ?? 0.0, x.n, 0.0)
+        .Max => l.direct(label, x.max ?? 0.0, x.n, raise)
+        .Last => l.direct(label, x.last ?? 0.0, x.n, 0.0)
+        .Count | .Sum | .Rate => l.direct(label, x.sum ?? 0.0, x.n, 0.0)
+    }
+}

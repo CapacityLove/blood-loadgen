@@ -1,0 +1,49 @@
+/// Задание движка `{ run_id, plan, secrets }`: от Worker или из файлов офлайн-раннера.
+namespace loadgen
+
+pub struct BadJob { pub detail: str }
+
+pub struct JobPayload {
+    pub run_id: str,
+    pub plan: Val,
+    /// Печатать нельзя.
+    pub secrets: Map<str, str>,
+    /// Регион машины; офлайн — `local`.
+    pub site: str = "local",
+    /// Допуска в задании больше нет: всегда пусто.
+    pub in_flight: Map<str, u64> = Map.new(),
+    /// Имя машины в отчёте прогона на своих машинах.
+    pub part_name: str = "",
+    /// Только офлайн: см. [[EngineOptions]].
+    pub proxy_env: Vec<str> = [],
+    pub branches: Vec<str> = [],
+    pub all_branches: bool = false,
+}
+
+/// Тело задания Worker. Текст ошибки значений задания не содержит.
+pub fn JobPayload.parse(text: str) -> JobPayload fails { BadJob } {
+    let v = parse_val(text) catch { BadJson { at } => fail BadJob { detail: "job: invalid JSON at byte $at" } }
+    let .Some(plan) = v.field("plan") else { fail no_plan() }
+    if plan.is_absent() { fail no_plan() }
+    let run_id = match v.field("run_id") { .Some(.Str { value }) => value.clone(), .Some(.Null) | .None => "", _ => fail BadJob { detail: "job: run_id must be a string" } }
+    let secrets: Map<str, str> = Map.new()
+    if v.field("secrets") is .Some(s) { secrets = secret_map(s) ?? fail BadJob { detail: "job: secrets must be an object of strings" } }
+    JobPayload { run_id, plan: plan.to_owned(), secrets: move secrets, part_name: row_text(v, "part_name") }
+}
+
+priv fn no_plan() -> BadJob { BadJob { detail: "job: no plan (capacitylab.load-plan/1) in the job" } }
+
+/// `null` вместо объекта — секретов нет, вместо значения — пустая строка, как у encoding/json.
+priv fn secret_map(v: Val) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    if v.is_absent() { return .Some(out) }
+    let .Some(o) = v.as_obj() else { return .None }
+    for i in 0..o.len() {
+        match o.vals[i] {
+            .Str { value } => { out.insert(o.keys[i].clone(), value.clone()) }
+            .Null => { out.insert(o.keys[i].clone(), "") }
+            _ => return .None
+        }
+    }
+    .Some(out)
+}

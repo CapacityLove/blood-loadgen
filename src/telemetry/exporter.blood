@@ -1,0 +1,595 @@
+/// Живой экспорт OTLP/HTTP клиенту: метрики раз в секунду и span. Ввода-вывода нет: [[OtlpExporter]] отдаёт запросы
+/// (`take_actions`), исполнитель возвращает ответы (`answer`) и время (`advance`, не позже `wake`).
+///
+/// Экспорт не влияет на нагрузку и не валит прогон: очереди ограничены, лишнее отбрасывается и считается, ошибка
+/// остаётся в сводке. Заголовки — секреты: их значений нет ни в журнале, ни в сводке.
+namespace loadgen
+
+/// Секунд метрик в очереди: молчащий приёмник не копит память, при полной очереди уходит старейшее окно.
+const OTLP_PENDING: u64 = 10
+/// Накопительных рядов на машину.
+const OTLP_TOTALS_MAX: u64 = 2000
+const OTLP_SPAN_QUEUE: u64 = 4096
+const OTLP_SPAN_BATCH: u64 = 512
+/// Span ошибок вне доли за секунду: при сплошных ошибках цели экспорт не съедает генератор и приёмник.
+const OTLP_ERROR_SPANS: u64 = 1000
+const OTLP_TIMEOUT_NS: u64 = 5_000_000_000
+const OTLP_BUDGET: str = "the end-of-run budget ran out"
+
+pub struct OtlpConfig {
+    /// Базовый адрес; `/v1/metrics` и `/v1/traces` добавляются.
+    pub endpoint: str,
+    /// Заголовки приёмника со значениями из секретов.
+    pub headers: Vec<(str, str)> = [],
+    /// Чем подписать каждую отправку.
+    pub aws: Option<OtlpAws> = .None,
+    /// Доля трасс, чьи span уходят; медленные и ошибки уходят всегда.
+    pub export_ratio: f64,
+    /// Доля трасс с флагом sampled у запросов к цели.
+    pub propagate_sampled: f64,
+    pub run_id: str,
+    pub cloud_region: str = "",
+    pub machine: str = "",
+    pub redactor: Redactor = Redactor.new([], []),
+    /// Слать суммы с начала прогона, а не приращения.
+    pub cumulative: bool = false,
+    /// Секунд между отправками метрик.
+    pub interval: u64 = 1,
+    /// Потоков у прогона: они делят предел рядов.
+    pub threads: u64 = 1,
+    pub metrics: bool = true,
+    pub traces: bool = true,
+    pub select: OtlpSelect = OtlpSelect {},
+    pub service: str = "",
+    /// Имя приёмника, когда их несколько.
+    pub name: str = "",
+    /// Секунд без единой удачной отправки, после которых прогон встаёт; 0 — экспорт не обязателен.
+    pub max_loss: u64 = 0,
+    /// Пороги отбора целых трасс; заданы — плавающий p99 не действует.
+    pub limits: TraceLimits = TraceLimits {},
+    /// Слать события прогона журналом; `events_asked` — план просил сам, и об отказе скажут.
+    pub events: bool = true,
+    pub events_asked: bool = false,
+    /// Атрибуты ресурса сверх своих.
+    pub attrs: Vec<OtlpAttr> = [],
+}
+
+/// Окно, ждущее отправки: тело (без gzip), точек и секунд в нём.
+struct OtlpBatch { body: Vec<u8>, points: u64, seconds: u64 }
+
+/// Отправка приёмнику: POST, перенаправлений нет (заголовки-секреты ушли бы на другой хост), адрес проходит тот же
+/// запрет частных сетей, что и цель. Тело — `body()`: сжатие можно унести с горячего пути.
+pub struct OtlpCall {
+    pub id: u64,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub payload: Vec<u8>,
+    pub timeout_ns: u64,
+}
+
+/// Подпись AWS отправок: правила и ключи.
+pub struct OtlpAws { pub spec: SigV4Spec, pub login: SigV4Login }
+/// 403 на подписанную отправку.
+const OTLP_AWS_REFUSED: str = "AWS signature or token refused"
+
+/// Заголовки подписи уже сжатого тела; без неё — ни одного.
+pub fn OtlpExporter.signature(e: OtlpExporter, mut keys: SigV4Keys, c: OtlpCall, body: Vec<u8>, wall_ns: u64) -> Vec<(str, str)> {
+    let .Some(aws) = e.config.aws else { return [] }
+    let u = http.parse_url(c.url) catch { _ => return [] }
+    let view = SignView { method: "POST", scheme: "https", authority: authority_of(u.host, u.port, u.scheme is http.Scheme.Https), target: u.target.clone(), headers: c.headers.clone(), body_len: body.len(), body: body.clone() }
+    aws.spec.sign(mut keys, aws.login, view, (wall_ns / 1_000_000).to_i64()).headers
+}
+
+/// Тело запроса: gzip.
+pub fn OtlpCall.body(c: OtlpCall) -> Vec<u8> { std.compress.gzip.compress(c.payload) }
+
+pub enum OtlpAction {
+    Send { call: OtlpCall }
+    /// Бюджет конца прогона вышел: оборвать отправку.
+    Forget { id: u64 }
+    Log { text: str }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OtlpFailure { Refused, Reset, Dns, Tls, Timeout, Other }
+
+pub enum OtlpAnswer {
+    /// `protobuf` — Content-Type ответа `application/x-protobuf`.
+    Status { code: u64, protobuf: bool, body: Vec<u8> }
+    Failed { kind: OtlpFailure, detail: str }
+}
+
+/// Метрики в полёте.
+@derive(Copy)
+priv struct OtlpSent { id: u64, points: u64, seconds: u64 }
+
+@derive(Copy)
+priv struct OtlpClosing { traces_by: u64, by: u64 }
+
+pub struct OtlpExporter {
+    config: OtlpConfig,
+    live: bool = false,
+    base: str = "",
+    priv resource: Vec<OtlpAttr> = [],
+    store: OtlpStore,
+    /// Накопитель — если ряды накопительные.
+    priv totals: Vec<OtlpTotals> = [],
+    /// Порог медленного запроса, ns; 0 — нет.
+    priv slow: u64 = 0,
+    windows: Vec<OtlpBatch> = [],
+    spans: Vec<Vec<u8>> = [],
+    /// Отправки в полёте: номер и сколько в ней точек или span.
+    priv metrics_call: Option<OtlpSent> = .None,
+    priv spans_call: Option<(u64, u64)> = .None,
+    priv calls: u64 = 0,
+    priv next_window: Option<u64> = .None,
+    priv next_spans: u64 = 0,
+    priv exported: OtlpCounts = OtlpCounts {},
+    dropped: OtlpCounts = OtlpCounts {},
+    last_error: str = "",
+    logged: bool = false,
+    /// Время последней точки накопительных рядов, unix ns.
+    priv point_at: u64 = 0,
+    priv error_second: u64 = 0,
+    priv error_count: u64 = 0,
+    closing: Option<OtlpClosing> = .None,
+    closed: bool = false,
+    /// Итераций, ушедших из-за порога или ошибки, и span, не поместившихся в буфер.
+    kept: u64 = 0,
+    unkept: u64 = 0,
+    /// События прогона: очередь, отправленные и ждущие ответа.
+    logs: Vec<OtlpEvent> = [],
+    logs_sent: Vec<OtlpEvent> = [],
+    logs_call: Option<u64> = .None,
+    next_logs: u64 = 0,
+    /// Проверка приёмника и потеря связи с ним ([[OtlpExporter.check]]).
+    probes: Vec<(u64, OtlpSignal)> = [],
+    seen: OtlpVerdict = OtlpVerdict {},
+    metrics_health: OtlpHealth = OtlpHealth {},
+    traces_health: OtlpHealth = OtlpHealth {},
+    /// Когда приёмник отказал ключу и экспорт сигнала кончился.
+    off_at: Option<u64> = .None,
+    actions: Vec<OtlpAction> = [],
+}
+
+/// `wall_ns` — unix-время начала первого окна. Плохой адрес прогон не валит: экспорта нет, ошибка — в сводке.
+pub fn OtlpExporter.new(move c: OtlpConfig, wall_ns: u64) -> OtlpExporter {
+    let select = std.mem.take(mut c.select)
+    let totals: Vec<OtlpTotals> = if c.cumulative { [OtlpTotals.new(wall_ns, std.num.max(OTLP_TOTALS_MAX / c.threads, 1))] } else { [] }
+    let e = OtlpExporter { config: move c, store: OtlpStore { start: wall_ns, select: move select }, totals: move totals }
+    if !endpoint_ok(e.config.endpoint) {
+        e.note("otlp: the endpoint must be an https:// URL without credentials, query or fragment", true)
+        return e
+    }
+    e.live = true
+    e.base = e.config.endpoint.clone()
+    while e.base.ends_with("/") { e.base = e.base[0..e.base.len - 1].clone() }
+    e.resource = [
+        OtlpAttr.str("capacitylab.run.id", e.config.run_id), OtlpAttr.str("cloud.region", e.config.cloud_region),
+        OtlpAttr.str("service.instance.id", e.config.machine), OtlpAttr.str("service.name", if e.config.service == "" { "capacitylab-generator" } else { e.config.service }),
+    ]
+    for a in std.mem.take(mut e.config.attrs) { e.resource.push(a.clone()) }
+    e
+}
+
+fn endpoint_ok(url: str) -> bool {
+    if url.len < 9 || !std.text.eq_ignore_ascii_case(url[0..8], "https://") { return false }
+    let b: [u8] = url
+    let host: u64 = 0
+    let authority = true
+    for i in 8..b.len() {
+        if b[i] <= ' ' || b[i] == 0x7f || b[i] == '?' || b[i] == '#' { return false }
+        if b[i] == '/' { authority = false }
+        if authority { if b[i] == '@' { return false }; host += 1 }
+    }
+    host > 0
+}
+
+pub fn OtlpExporter.take_actions(mut e: OtlpExporter) -> Vec<OtlpAction> { std.mem.replace<Vec<OtlpAction>>(mut e.actions, []) }
+
+/// Доля по трассе: старшие 8 байт меньше `ratio`·2^64. Одна мера для флага и экспорта: при доле экспорта не больше
+/// доли флага каждая ушедшая трасса несёт и серверную половину.
+pub fn trace_below(trace: [u8; 16], ratio: f64) -> bool {
+    if ratio >= 1.0 { return true }
+    if ratio <= 0.0 { return false }
+    let x: u64 = 0
+    for i in 0..8u64 { x = x << 8 | trace[i].to_u64() }
+    x.to_f64() < ratio * 18446744073709551616.0
+}
+
+/// Флаг sampled в traceparent: один для всех запросов итерации.
+pub fn OtlpExporter.sampled(e: OtlpExporter, trace: [u8; 16]) -> bool { trace_below(trace, e.config.propagate_sampled) }
+
+/// Порог медленного запроса (p99 последних секунд): span не быстрее него уходят всегда.
+pub fn OtlpExporter.set_slow(mut e: OtlpExporter, ns: u64) { if ns > 0 && !e.config.limits.any() { e.slow = ns } }
+
+/// Учитывает ответ: метрики всегда, span — по доле трассы, медленный или с ошибкой.
+/// `parent` — корень итерации: span тогда не уходит, а отдаётся ждать её конца.
+pub fn OtlpExporter.record(mut e: OtlpExporter, r: OtlpRequest, parent: Option<[u8; 8]> = .None) -> Option<OtlpSpan> {
+    if !e.live || e.closed { return .None }
+    let export = e.config.traces && e.exports(r)
+    if e.config.metrics && !e.store.request(r, export) { e.refuse_row() }
+    if !export { return .None }
+    if parent is .Some(_) { return .Some(r.span_of(parent)) }
+    e.push_span(r.span_of(parent))
+    .None
+}
+
+pub fn OtlpRequest.span_of(r: OtlpRequest, parent: Option<[u8; 8]>) -> OtlpSpan {
+    let events: Vec<(str, u64)> = []
+    let at = r.start
+    let steps: Vec<(str, u64)> = [("connection_wait", r.blocked), ("dns", r.dns), ("connect", r.connect), ("tls", r.tls), ("request_sent", r.send), ("first_byte", r.ttfb)]
+    for s in steps { if s.1 > 0 { at += s.1; events.push((s.0.clone(), at)) } }
+    let attrs = r.attrs()
+    if r.resent > 0 { attrs.push(OtlpAttr.int("http.request.resend_count", r.resent.to_i64())) }
+    for x in r.metadata { attrs.push(OtlpAttr.str("capacitylab.meta.${x.0}", x.1)) }
+    OtlpSpan {
+        trace: r.trace, span: r.span, parent, name: "${r.method} ${r.template}", client: true, start: r.start, end: r.start + r.duration,
+        attrs: move attrs, events: move events, error: if r.failed { .Some(r.error_type.clone()) } else { .None },
+    }
+}
+
+/// Ряд не завёлся: у приращений это потерянная точка, у накопительных — запрос вне рядов.
+fn OtlpExporter.refuse_row(mut e: OtlpExporter) { if e.totals.len() > 0 { e.totals[0].dropped += 1 } else { e.dropped.points += 1 } }
+
+/// Трасса в доле экспорта: итерация уходит целиком.
+pub fn OtlpExporter.picks(e: OtlpExporter, trace: [u8; 16]) -> bool { e.live && !e.closed && e.config.traces && trace_below(trace, e.config.export_ratio) }
+pub fn OtlpExporter.drop_spans(mut e: OtlpExporter, n: u64) { e.dropped.spans += n }
+
+/// Спаны одной итерации: все или ни одного, без корня они ничего не говорят.
+pub fn OtlpExporter.push_trace(mut e: OtlpExporter, spans: Vec<OtlpSpan>) {
+    if !e.config.traces { return }
+    if !e.live || e.closed || e.spans.len() + spans.len() > OTLP_SPAN_QUEUE { e.dropped.spans += spans.len(); return }
+    for s in spans { e.spans.push(s.encode()) }
+}
+
+/// Уйдёт ли span удачного запроса.
+pub fn OtlpExporter.wants_span(e: OtlpExporter, trace: [u8; 16], took: u64) -> bool { e.live && e.config.traces && (e.config.limits.any() || trace_below(trace, e.config.export_ratio) || (e.slow > 0 && took >= e.slow)) }
+
+/// Запись своей метрики.
+pub fn OtlpExporter.metric(mut e: OtlpExporter, m: MetricSpec, workflow: str, step: str, stage: str, labels: Vec<(str, str)>, v: f64) {
+    if e.live && !e.closed && e.config.metrics && !e.store.metric(m, workflow, step, stage, labels, v) { e.refuse_row() }
+}
+
+priv fn OtlpExporter.exports(mut e: OtlpExporter, r: OtlpRequest) -> bool {
+    if trace_below(r.trace, e.config.export_ratio) || (e.slow > 0 && r.duration >= e.slow) { return true }
+    r.failed && e.error_place(r)
+}
+
+/// Есть ли место ошибке в пределе этой секунды.
+fn OtlpExporter.error_place(mut e: OtlpExporter, r: OtlpRequest) -> bool {
+    let second = (r.start + r.duration) / SECOND_NS
+    if second != e.error_second { e.error_second = second; e.error_count = 0 }
+    if e.error_count >= OTLP_ERROR_SPANS { e.dropped.spans += 1; return false }
+    e.error_count += 1
+    true
+}
+
+priv fn OtlpExporter.push_span(mut e: OtlpExporter, s: OtlpSpan) {
+    if !e.config.traces { return }
+    if e.spans.len() >= OTLP_SPAN_QUEUE { e.dropped.spans += 1; return }
+    e.spans.push(s.encode())
+}
+
+/// Тик диспетчера: опоздание отправки, ожидание слота и начатая итерация ступени.
+pub fn OtlpExporter.tick(mut e: OtlpExporter, stage: str, dispatch_delay: u64, slot_wait: u64) {
+    if e.live && e.config.metrics { e.store.tick(stage, dispatch_delay, slot_wait) }
+}
+
+/// Проход группы шагов кончился.
+pub fn OtlpExporter.group(mut e: OtlpExporter, workflow: str, path: str, end: GroupEnd, took: u64, response: Option<u64>) {
+    let outcome = match end { .Completed => "completed", .Failed => "failed", .Refused => "refused", .Cut => "cut" }
+    if e.live && !e.closed && e.config.metrics { e.store.group(workflow, path, outcome, took, response) }
+}
+
+/// Самоконтроль генератора за секунду.
+pub fn OtlpExporter.second(mut e: OtlpExporter, h: Health, in_flight: u64) {
+    if !e.live || !e.config.metrics { return }
+    // В окне из нескольких секунд датчики — последние, а итерации в полёте — наибольшие.
+    let most = if e.config.interval > 1 && e.store.self_.len() == 4 { std.num.max<f64>(e.store.self_[3], in_flight.to_f64()) } else { in_flight.to_f64() }
+    e.store.self_ = [h.cpu_pct / 100.0, h.rss_mb, h.sched_p99_ms, most]
+}
+
+/// Законченный отрезок прогона: ступень или сам прогон. Время — unix ns.
+pub struct OtlpMark {
+    pub name: str,
+    pub start: u64,
+    pub end: u64,
+    pub attrs: Vec<OtlpAttr> = [],
+    /// Пусто — без ошибки.
+    pub error: str = "",
+}
+
+/// Span прогона и внутри него span ступеней: в Grafana это готовые отметки. `rng` — для их id.
+pub fn OtlpExporter.finish(mut e: OtlpExporter, run: OtlpMark, stages: Vec<OtlpMark>, mut rng: Pcg) {
+    if !e.live || e.closed { return }
+    let trace: [u8; 16] = [0; 16]
+    let (a, b) = (span_id(rng.next_u64()), span_id(rng.next_u64()))
+    for i in 0..8u64 { trace[i] = a[i]; trace[i + 8] = b[i] }
+    let root = span_id(rng.next_u64())
+    for m in stages { e.push_mark(m, trace, span_id(rng.next_u64()), .Some(root)) }
+    e.push_mark(run, trace, root, .None)
+}
+
+/// Нулевой id недопустим.
+fn span_id(x: u64) -> [u8; 8] {
+    let v = std.num.max(x, 1)
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = (v >> (56 - 8 * i) & 0xff).to_u8() }
+    out
+}
+
+priv fn OtlpExporter.push_mark(mut e: OtlpExporter, m: OtlpMark, trace: [u8; 16], span: [u8; 8], parent: Option<[u8; 8]>) {
+    e.push_span(OtlpSpan {
+        trace, span, parent, name: m.name.clone(), start: m.start, end: m.end, attrs: m.attrs.clone(),
+        error: if m.error == "" { .None } else { .Some(m.error.clone()) },
+    })
+}
+
+/// Снимает последнее окно и досылает остаток не дольше `budget_ns`: span — не дольше половины, метрики — до конца.
+/// Итог — [[OtlpExporter.closed]].
+pub fn OtlpExporter.close(mut e: OtlpExporter, budget_ns: u64, now: u64, wall_ns: u64) {
+    if e.closing is .Some(_) { return }
+    e.closing = .Some(OtlpClosing { traces_by: now + budget_ns / 2, by: now + budget_ns })
+    if e.live {
+        e.collect(wall_ns)
+        e.farewell(wall_ns)
+    }
+    e.advance(now, wall_ns)
+}
+
+/// Блок `otlp` сводки; `None` — остаток ещё уходит. После итога счёт не меняется.
+pub fn OtlpExporter.closed(e: OtlpExporter) -> Option<Otlp> {
+    if e.closed { .Some(e.report()) } else { .None }
+}
+
+pub fn OtlpExporter.report(e: OtlpExporter) -> Otlp {
+    Otlp {
+        name: e.config.name.clone(), exported: e.exported, dropped: e.dropped, last_error: e.last_error.clone(), temporality: if e.config.cumulative { "cumulative" } else { "" },
+        check: if e.seen.check == (OtlpCheck {}) { .None } else { .Some(e.seen.check.clone()) },
+        series_dropped: if e.totals.len() > 0 && e.totals[0].dropped > 0 { .Some(e.totals[0].dropped) } else { .None },
+        kept_traces: if e.config.limits.any() { .Some(e.kept) } else { .None }, trace_buffer_dropped: if e.config.limits.any() { .Some(e.unkept) } else { .None },
+    }
+}
+
+/// Когда нужен следующий `advance`, если раньше не придёт ответ.
+pub fn OtlpExporter.wake(e: OtlpExporter) -> Option<u64> {
+    if !e.live || e.closed { return .None }
+    if e.logs_call is .None && e.logs.len() > 0 { return .Some(e.next_logs) }
+    if e.closing is .Some(c) { return .Some(if e.spans_call is .None && e.spans.len() == 0 { c.by } else { c.traces_by }) }
+    let next = e.next_window ?? 0
+    .Some(if e.spans_call is .None && e.spans.len() > 0 { std.num.min(next, e.next_spans) } else { next })
+}
+
+/// Снимает окно раз в секунду, даже пока прошлая отправка висит, и начинает отправки: у каждого сигнала одна.
+pub fn OtlpExporter.advance(mut e: OtlpExporter, now: u64, wall_ns: u64) {
+    if e.closed { return }
+    if !e.live { e.closed = e.closing is .Some(_); return }
+    if e.closing is .None {
+        let next = e.next_window ?? now + e.window_left(wall_ns)
+        if now >= next {
+            e.collect(wall_ns)
+            next = if e.config.interval == 1 { next + ((now - next) / SECOND_NS + 1) * SECOND_NS } else { now + e.window_left(wall_ns) }
+        }
+        e.next_window = .Some(next)
+    }
+    if e.closing is .Some(c) { e.cut(c, now) }
+    if e.metrics_call is .None && e.windows.len() > 0 {
+        let (points, seconds) = (e.windows[0].points, e.windows[0].seconds)
+        let body = std.mem.replace<Vec<u8>>(mut e.windows[0].body, [])
+        e.windows.drop_front(1)
+        e.metrics_health.sent = now
+        e.metrics_call = .Some(OtlpSent { id: e.send("/v1/metrics", move body, e.patience()), points, seconds })
+    }
+    let due = now >= e.next_spans || e.spans.len() >= OTLP_SPAN_BATCH || e.closing is .Some(_)
+    if e.spans_call is .None && e.spans.len() > 0 && due {
+        let n = std.num.min(e.spans.len(), OTLP_SPAN_BATCH)
+        let items: Vec<u8> = []
+        for i in 0..n { items.append_copy(e.spans[i]) }
+        e.spans.drop_front(n)
+        e.next_spans = now + SECOND_NS
+        e.traces_health.sent = now
+        e.spans_call = .Some((e.send("/v1/traces", otlp_request(e.resource.view_of(), items.view_of()), OTLP_TIMEOUT_NS), n))
+    }
+    e.send_logs(now)
+    e.closed = e.closing is .Some(_) && e.logs_call is .None && e.logs.len() == 0 && e.metrics_call is .None && e.spans_call is .None && e.windows.len() == 0 && e.spans.len() == 0
+}
+
+/// Бюджет конца вышел: висящее обрывается, недосланное считается отброшенным.
+priv fn OtlpExporter.cut(mut e: OtlpExporter, c: OtlpClosing, now: u64) {
+    if now >= c.traces_by && (e.spans_call is .Some(_) || e.spans.len() > 0) {
+        e.note("otlp: traces: $OTLP_BUDGET before the last spans were sent", false)
+        if e.spans_call is .Some(x) { e.actions.push(.Forget { id: x.0 }); e.dropped.spans += x.1 }
+        e.spans_call = .None
+        e.dropped.spans += e.spans.len()
+        e.spans = []
+    }
+    if now >= c.by {
+        if e.logs_call is .Some(id) { e.actions.push(.Forget { id }) }
+        e.logs_call = .None
+        e.logs = []
+    }
+    if now >= c.by && (e.metrics_call is .Some(_) || e.windows.len() > 0) {
+        e.note("otlp: metrics: $OTLP_BUDGET before the last points were sent", false)
+        if e.metrics_call is .Some(x) { e.actions.push(.Forget { id: x.id }); e.lose(x.points, x.seconds) }
+        e.metrics_call = .None
+        for w in e.windows { e.lose(w.points, w.seconds) }
+        e.windows = []
+    }
+}
+
+fn OtlpExporter.collect(mut e: OtlpExporter, wall_ns: u64) {
+    if !e.config.metrics { return }
+    let (from, list) = e.store.window(wall_ns)
+    let seconds = std.num.max((wall_ns - std.num.min(from, wall_ns) + SECOND_NS / 2) / SECOND_NS, 1)
+    if e.totals.len() == 0 { e.enqueue(move list, from, wall_ns, OTLP_DELTA, seconds); return }
+    e.totals[0].add(move list)
+    let at = e.later(wall_ns)
+    let sums = e.totals[0].due(at, false)
+    e.enqueue(move sums, e.totals[0].start, at, OTLP_CUMULATIVE, seconds)
+}
+
+/// Накопительные ряды закрываются точкой без значения.
+priv fn OtlpExporter.farewell(mut e: OtlpExporter, wall_ns: u64) {
+    if e.totals.len() == 0 || !e.config.metrics { return }
+    let at = e.later(wall_ns)
+    let ends = e.totals[0].due(at, true)
+    e.enqueue(move ends, e.totals[0].start, at, OTLP_CUMULATIVE, 0)
+}
+
+/// Время точек накопительного ряда растёт хотя бы на миллисекунду: Prometheus хранит миллисекунды и вторую точку на ту же отвергает.
+priv fn OtlpExporter.later(mut e: OtlpExporter, wall_ns: u64) -> u64 {
+    e.point_at = std.num.max(wall_ns, e.point_at + 1_000_000)
+    e.point_at
+}
+
+/// Пустое окно не шлём.
+priv fn OtlpExporter.enqueue(mut e: OtlpExporter, move list: Vec<OtlpMetric>, start: u64, now: u64, temporality: i32, seconds: u64) {
+    if list.len() == 0 { return }
+    let (body, points) = otlp_metrics(list, e.resource.view_of(), start, now, temporality)
+    // Отброшено старейшее окно, а не новое: последняя секунда прогона уходит.
+    if e.windows.len() >= std.num.max((OTLP_PENDING + e.config.interval - 1) / e.config.interval, 2) { e.lose(e.windows[0].points, e.windows[0].seconds); e.windows.drop_front(1) }
+    e.windows.push(OtlpBatch { body: move body, points, seconds })
+}
+
+/// До границы окна: секунда от начала, а у периода — кратное ему время unix, одно у всех машин.
+priv fn OtlpExporter.window_left(e: OtlpExporter, wall_ns: u64) -> u64 {
+    let every = e.config.interval * SECOND_NS
+    if e.config.interval == 1 { every } else { every - wall_ns % every }
+}
+
+/// Сколько ждать ответа на метрики: два периода, столько же окон держит очередь. Замолчавший приёмник стоит тогда одного окна, а не каждого.
+priv fn OtlpExporter.patience(e: OtlpExporter) -> u64 { std.num.max(OTLP_TIMEOUT_NS, 2 * e.config.interval * SECOND_NS) }
+
+fn OtlpExporter.lose(mut e: OtlpExporter, points: u64, seconds: u64) {
+    e.dropped.points += points
+    e.dropped.seconds += seconds
+}
+
+fn OtlpExporter.send(mut e: OtlpExporter, path: str, move payload: Vec<u8>, timeout_ns: u64) -> u64 {
+    e.calls += 1
+    let headers = e.config.headers.clone()
+    headers.push(("Content-Type", "application/x-protobuf"))
+    headers.push(("Content-Encoding", "gzip"))
+    e.actions.push(.Send { call: OtlpCall { id: e.calls, url: "${e.base}$path", headers: move headers, payload: move payload, timeout_ns } })
+    e.calls
+}
+
+/// Ответ приёмника; ответ на оборванную отправку не важен.
+pub fn OtlpExporter.answer(mut e: OtlpExporter, id: u64, a: OtlpAnswer, now: u64, wall_ns: u64) {
+    if e.probes.find_index({ p => p.0 == id }) is .Some(i) {
+        e.probed(i, a, now, wall_ns)
+    } else if e.logs_call == .Some(id) {
+        e.logs_answered(a, now)
+    } else if e.metrics_call is .Some(x) && x.id == id {
+        e.metrics_call = .None
+        let why = answer_error(a, "metrics", "${e.base}/v1/metrics", e.patience(), e.config.aws is .Some(_))
+        if why == "" || partly_taken(a) is .Some(_) {
+            // Взял не всё — это потеря точек, а не приёмника: прогон её не ждёт и за неё не встаёт.
+            let lost = std.num.min(partly_taken(a) ?? 0, x.points)
+            e.exported.points += x.points - lost
+            e.exported.seconds += x.seconds
+            e.metrics_health = OtlpHealth {}
+            e.dropped.points += lost
+            if why != "" { e.note(why, true) }
+        } else { e.lose(x.points, x.seconds); e.note(why, true); e.failed(.Metrics, a, now, wall_ns) }
+    } else if e.spans_call is .Some(y) && y.0 == id {
+        e.spans_call = .None
+        let why = answer_error(a, "traces", "${e.base}/v1/traces", OTLP_TIMEOUT_NS, e.config.aws is .Some(_))
+        if why == "" || partly_taken(a) is .Some(_) {
+            let lost = std.num.min(partly_taken(a) ?? 0, y.1)
+            e.exported.spans += y.1 - lost
+            e.traces_health = OtlpHealth {}
+            e.dropped.spans += lost
+            if why != "" { e.note(why, true) }
+        } else { e.dropped.spans += y.1; e.note(why, true); e.failed(.Traces, a, now, wall_ns) }
+    }
+    e.advance(now, wall_ns)
+}
+
+/// Почему отправка не удалась — словами экспортёров Go SDK; пусто — удалась.
+priv fn answer_error(a: OtlpAnswer, signal: str, url: str, waited: u64, aws: bool) -> str {
+    let metrics = signal == "metrics"
+    let (kind, detail): (str, str) = match a {
+        .Failed { kind, detail } => (match kind {
+            .Refused => "connection refused: ", .Reset => "connection reset: ", .Dns => "DNS: ", .Tls => "TLS: "
+            .Timeout => "timeout (no answer within ${waited / SECOND_NS}s): ", .Other => ""
+        }, detail.clone())
+        .Status { code, protobuf, body } => {
+            if code >= 200 && code < 300 {
+                let part = if protobuf { partial_error(body.view_of(), if metrics { "metric data points" } else { "spans" }) } else { "" }
+                if part == "" { return "" }
+                ("", part)
+            } else {
+                let text = std.text.from_utf8_lossy(body).trim()
+                let shown = if text == "" { "(empty)" } else { text }
+                let status = "$code ${http.reason(code.to_u16())}${if aws && code == 403 { ", $OTLP_AWS_REFUSED" } else { "" }}"
+                let retry = code == 429 || code == 502 || code == 503 || code == 504
+                ("HTTP $status: ", if retry { "retry-able request failure: body: $shown" } else { "failed to send ${if metrics { "metrics " } else { "" }}to $url: $status (body: $shown)" })
+            }
+        }
+    }
+    "otlp: $signal: $kind${if metrics { "failed to upload metrics" } else { "traces export" }}: $detail"
+}
+
+/// Сколько точек или span приёмник назвал отвергнутыми, а остальное взял; `None` — ответ не об этом.
+priv fn partly_taken(a: OtlpAnswer) -> Option<u64> {
+    let .Status { code, protobuf, body } = a else { return .None }
+    if code < 200 || code >= 300 || !protobuf { return .None }
+    let (rejected, message) = partial_success(body.view_of()) catch { proto.Error { .. } => return .None }
+    if rejected == 0 && message == "" { .None } else { .Some(std.num.max(rejected, 0).to_u64()) }
+}
+
+/// `partial_success` ответа: приёмник взял не всё.
+priv fn partial_error(body: [u8], what: str) -> str {
+    let (rejected, message) = partial_success(body) catch { proto.Error { .. } => return "the answer is not a valid protobuf message" }
+    if rejected == 0 && message == "" { return "" }
+    "OTLP partial success: ${if message == "" { "empty message" } else { message }} ($rejected $what rejected)"
+}
+
+priv fn partial_success(body: [u8]) -> (i64, str) fails { proto.Error } {
+    let (rejected, message): (i64, str) = (0, "")
+    {
+        let opts = proto.Options {}
+        let r = proto.Reader.new(body, opts)?
+        while r.next(body)? is .Some(f) {
+            if f.number() != 1 { continue }
+            let sub = r.child(body, f)?
+            while sub.next(body)? is .Some(g) {
+                if g.number() == 1 { rejected = sub.int64(body, g)? }
+                if g.number() == 2 { message = sub.string(body, g)? }
+            }
+        }
+    }
+    (rejected, message)
+}
+
+/// Запоминает ошибку без значений заголовков; `replace: false` — только если ошибки ещё нет. В журнал — первую.
+pub fn OtlpExporter.note(mut e: OtlpExporter, text: str, replace: bool) {
+    if !replace && e.last_error != "" { return }
+    e.last_error = e.clean(text)
+    if !e.logged { e.actions.push(.Log { text: "engine: otlp export${if e.config.name == "" { "" } else { " to ${e.config.name}" }} failed (the run goes on; counted in the summary): ${e.last_error}" }) }
+    e.logged = true
+}
+
+/// Без значений заголовков и секретов.
+fn OtlpExporter.clean(e: OtlpExporter, text: str) -> str {
+    let msg = text.clone()
+    for h in e.config.headers { if h.1 != "" { msg = msg.replace(h.1, "[redacted]") } }
+    printable(e.config.redactor.text(msg), 300)
+}
+
+/// Печатный текст не длиннее `max` байт: коллектор кладёт в ответ сырое тело protobuf.
+priv fn printable(s: str, max: u64) -> str {
+    let out = ""
+    for c in s.chars() {
+        let x = c
+        let hidden = x < 0x20 || (x >= 0x7f && x <= 0xa0) || x == 0xad || x == 0x1680 || (x >= 0x2000 && x <= 0x200f) || (x >= 0x2028 && x <= 0x202f)
+            || (x >= 0x205f && x <= 0x206f) || x == 0x3000 || (x >= 0xe000 && x <= 0xf8ff) || x == 0xfeff || (x >= 0xfff0 && x <= 0xfffb) || x == 0xfffd
+        if hidden { continue }
+        let one = std.text.from_scalar(c)
+        if out.len + one.len > max { break }
+        out.push(one)
+    }
+    out
+}

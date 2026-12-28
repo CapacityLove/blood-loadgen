@@ -1,0 +1,160 @@
+/// Извлечение: regex против Go, необязательные выходы.
+namespace loadgen
+
+fn regex_of(pattern: str, flags: str, move group: Val) -> TextRegex fails { BadPlan } {
+    let v = Obj.new()
+    v.set("selector", Val.str(pattern))
+    v.set("type", Val.str("regex"))
+    if !flags.is_empty() { v.set("flags", Val.str(flags)) }
+    if !group.is_undefined() { v.set("group", move group) }
+    TextRegex.of(Val.object(move v), "step s")?
+}
+
+test "extract: a regex finds what Go finds" {
+    let cases = provide { std.sys.Host } { parse_val(std.sys.Fs.read_text("testdata/golden/extract-regex.json")?)? }
+    let .Some(list) = cases.as_list() else { assert false; return }
+    assert list.len() >= 200
+    let bad: u64 = 0
+    for c in list {
+        let r = regex_of(field_str(c, "pattern"), field_str(c, "flags"), (c.field("group") ?? Val.Undefined).to_owned())?
+        let input = std.enc.base64_decode_vec(field_str(c, "input"), .Standard)?
+        let got = if r.find(input) is .Some(s) { Val.str(s) } else { Val.Null }
+        // `all` видит текст уже с заменами неверного UTF-8, поэтому такие входы сверяются только по первому.
+        if std.bytes.is_valid_utf8(input) && !r.every_text(std.text.from_utf8_lossy(input)).equal(c.field("all") ?? Val.Undefined) { bad += 1; provide { std.sys.Host } { std.sys.Stdio.eprintln("all: ${c.json()}") } }
+        if !got.equal(c.field("value") ?? Val.Undefined) { bad += 1; provide { std.sys.Host } { std.sys.Stdio.eprintln("${c.json()} / ${got.json()}") } }
+    }
+    assert bad == 0
+}
+
+test "extract: groups by name and refused selectors" {
+    let named = regex_of("(?P<a>x)(?P<b>y)", "", Val.str("b"))?
+    std.test.assert_eq("named", named.find(std.bytes.of_str("xy")) ?? "-", "y")
+    assert (try regex_of("(x)", "", Val.num(2.0))) is .Err(_)
+    assert (try regex_of("(x)", "", Val.str("a"))) is .Err(_)
+    assert (try regex_of("(?=x)x", "", Val.Undefined)) is .Err(_)
+    assert (try regex_of("(x)\\1", "", Val.Undefined)) is .Err(_)
+    assert (try regex_of("x", "ii", Val.Undefined)) is .Err(_)
+}
+
+test "extract: nested repeats take linear time" {
+    let r = regex_of("(a+)+$$", "", Val.Undefined)?
+    let body = "${"a".repeat(1048575)}b"
+    provide { std.sys.Host } {
+        let from = std.sys.Clock.now()
+        assert r.find(std.bytes.of_str(body)) is .None
+        std.sys.Stdio.eprintln("regex 1 MiB, ns: ${std.sys.Clock.now() - from}")
+    }
+}
+
+/// `исход|выход|пропуски` одного шага с выходом `v`.
+fn optional_run(output: str, body: str) -> str fails { BadPlan } {
+    let r = run_main(simple_plan(simple_step("\"outputs\":{\"v\":$output}"), "")?) { _c, _n => json_answer(200, body) }
+    let misses = r.records[0].misses.map { m => if m.defaulted { "defaulted" } else { "absent" } }
+    "${r.outcome.outcome}|${std.text.join(misses, ",")}"
+}
+
+test "extract: an optional output is not a failure" {
+    let promo = "{\"context\":\"~response.body\",\"type\":\"regex\",\"selector\":\"promo-([0-9]+)\""
+    assert optional_run("$promo}", "promo-17")? == "completed|"
+    assert optional_run("$promo}", "nothing")? == "failed|"
+    assert optional_run("$promo,\"default\":\"\"}", "nothing")? == "completed|defaulted"
+    assert optional_run("$promo,\"required\":false}", "nothing")? == "completed|absent"
+    let banner = "{\"context\":\"~response.body#/banner/id\",\"type\":\"value\""
+    assert optional_run("$banner,\"required\":false}", "{}")? == "completed|absent"
+    assert optional_run("$banner,\"default\":null}", "{\"banner\":{\"id\":null}}")? == "completed|"
+    // Страница ошибки вместо JSON — провал и с `default`.
+    assert optional_run("$banner,\"default\":1}", "502 Bad Gateway")? == "failed|"
+    assert load_error(simple_plan(simple_step("\"outputs\":{\"v\":$banner,\"default\":1,\"required\":true}}"), "")?).contains("never required")
+}
+
+const FIVE: str = "{\"items\":[{\"id\":1},{\"id\":2},{\"id\":3},{\"id\":4},{\"id\":5}]}"
+
+/// Значение выхода `v`, которое второй шаг послал в заголовке: `исход|значение`.
+fn sent_value(output: str, answer: HttpAnswer, iteration: str) -> str fails { BadPlan } {
+    let steps: Vec<str> = [node("a", "a", "[]", "\"outputs\":{\"v\":$output}", ""),
+        node("b", "g", "[\"a\"]", "\"parameters\":[{\"in\":\"header\",\"name\":\"X-V\",\"value\":\"~fn.json(~steps.a.outputs.v)\"}]", "")]
+    let leaves: Vec<str> = [leaf_id("main", "a"), leaf_id("main", "b")]
+    let e = load_test(Plan.decode(plan_text(structured_text("{\"main\":${wf_text(steps, "")}}", leaves, ""), "", ""))?)?
+    let program = e.scenario("main") ?? return "no program"
+    let start = plain_start()
+    start.iteration_key = iteration.clone()
+    let r = drive_flow(e, program, start, 0, false) { _c, _n => HttpAnswer { status: 200, header: answer.header.clone(), body: answer.body.clone(), bytes_in: answer.body.len() } }
+    let got = "-"
+    for c in r.calls { for h in c.header { if h.0 == "X-V" { got = h.1.clone() } } }
+    "${r.outcome.outcome}|$got"
+}
+
+test "extract: match chooses among the found" {
+    let ids = "{\"context\":\"~response.body\",\"type\":\"jsonpath\",\"selector\":\"~.items[*].id\",\"match\":"
+    let text = "{\"context\":\"~response.body\",\"type\":\"regex\",\"selector\":\"id.:([0-9])\",\"match\":"
+    let five = json_answer(200, FIVE)
+    let want: Vec<(str, str)> = [("\"first\"", "1"), ("\"last\"", "5"), ("4", "5"), ("\"count\"", "5"), ("\"all\"", "[1,2,3,4,5]")]
+    for w in want {
+        std.test.assert_eq(w.0, sent_value("$ids${w.0}}", five, "1")?, "completed|${w.1}")
+        let digits = if w.0 == "\"all\"" { "[\"1\",\"2\",\"3\",\"4\",\"5\"]" } else if w.0 == "\"count\"" { "5" } else { "\"${w.1}\"" }
+        std.test.assert_eq(w.0, sent_value("$text${w.0}}", five, "1")?, "completed|$digits")
+    }
+    let none = json_answer(200, "{\"items\":[]}")
+    for base in [ids.clone(), text.clone()] {
+        assert sent_value("${base}5}", five, "1")? == "failed|-"
+        assert sent_value("${base}5,\"default\":0}", five, "1")? == "completed|0"
+        assert sent_value("$base\"random\"}", none, "1")? == "failed|-"
+        assert sent_value("$base\"count\"}", none, "1")? == "completed|0"
+        assert sent_value("$base\"all\"}", none, "1")? == "completed|[]"
+        assert sent_value("$base{\"sample\":3,\"min\":1}}", none, "1")? == "failed|-"
+    }
+}
+
+test "extract: a random choice is even and repeats with its run" {
+    let ids = "{\"context\":\"~response.body\",\"type\":\"jsonpath\",\"selector\":\"~.items[*].id\",\"match\":"
+    let five = json_answer(200, FIVE)
+    let seen: Vec<u64> = [0, 0, 0, 0, 0]
+    for i in 0..2000 {
+        let got = sent_value("$ids\"random\"}", five, "$i")?
+        if i < 50 { assert got == sent_value("$ids\"random\"}", five, "$i")? }
+        seen[(got.byte(got.len() - 1) - '1').to_u64()] += 1
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("random of 5, 2000 draws: ${seen[0]} ${seen[1]} ${seen[2]} ${seen[3]} ${seen[4]}") }
+    // 20 ± 3 % — больше трёх сигм при 2000 попытках.
+    for n in seen { assert n > 340 && n < 460 }
+    for i in 0..50 {
+        let got = parse_val(sent_value("$ids{\"sample\":3}}", five, "$i")?.replace("completed|", ""))?
+        let .Some(list) = got.as_list() else { assert false; return }
+        assert list.len() == 3
+        assert (list[0].as_num() ?? 9.0) < (list[1].as_num() ?? 0.0) && (list[1].as_num() ?? 9.0) < (list[2].as_num() ?? 0.0)
+    }
+}
+
+test "extract: sources besides JSON" {
+    let ok = HttpAnswer { status: 200, header: [("Location", "https://a.test/cb?x=1&code=q%2F7"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")], body: bytes_of("OK") }
+    let cases: Vec<(str, str)> = [
+        ("\"~response.body\"", "\"OK\""), ("\"~response.bodyText\"", "\"OK\""), ("\"~response.bodyLength\"", "2"),
+        ("{\"context\":\"~response.header.Location\",\"type\":\"regex\",\"selector\":\"[?&]code=([^&]+)\"}", "\"q%2F7\""),
+        ("{\"context\":\"~response.headers\",\"type\":\"regex\",\"flags\":\"m\",\"selector\":\"^Set-Cookie: b=(.*)~\"}", "\"2\""),
+        ("{\"context\":\"~response.header.set-cookie\",\"type\":\"value\",\"match\":\"all\"}", "[\"a=1\",\"b=2\"]"),
+        ("{\"context\":\"~response.header.set-cookie\",\"type\":\"regex\",\"selector\":\"=(.)\",\"match\":\"last\"}", "\"2\""),
+    ]
+    for c in cases { std.test.assert_eq(c.0, sent_value(c.0, ok, "1")?, "completed|${c.1}") }
+    let json = json_answer(200, "{\"a\":[1],\"s\":\"x7\"}")
+    assert sent_value("\"~response.body\"", json, "1")? == "completed|{\"a\":[1],\"s\":\"x7\"}"
+    assert sent_value("{\"context\":\"~response.body#/s\",\"type\":\"regex\",\"selector\":\"[0-9]\"}", json, "1")? == "completed|\"7\""
+    assert sent_value("{\"context\":\"~response.body#/a\",\"type\":\"regex\",\"selector\":\"1\"}", json, "1")? == "failed|-"
+}
+
+/// Что даёт селектор с полями `more` на тексте.
+fn regex_value(pattern: str, more: str, text: str) -> str fails { BadPlan } {
+    let v = parse_val("{\"type\":\"regex\",\"selector\":${Val.str(pattern).json()}$more}") catch { _ => fail BadPlan { detail: "test json" } }
+    TextRegex.of(v, "step s")?.first(text).json()
+}
+
+test "extract: every group at once or a template" {
+    let all = regex_value("(?<a>\\d)(x)?", ",\"groups\":\"object\"", "-1-")?
+    assert parse_val(all)?.equal(parse_val("{\"a\":\"1\",\"1\":\"1\",\"2\":null}")?)
+    std.test.assert_eq("template", regex_value("(\\d+)-(?<name>\\w+)", ",\"template\":\"$$1:$${name} $$$$ $$0\"", "id 17-anna.")?, "\"17:anna $$ 17-anna\"")
+    // Группа не участвовала: значения нет, а не пустая строка.
+    std.test.assert_eq("absent", regex_value("(\\d)(x)?", ",\"template\":\"$$1$$2\"", "1")?, Val.Undefined.json())
+    assert (try regex_value("(x)", ",\"template\":\"$$2\"", "x")) is .Err(_)
+    assert (try regex_value("(x)", ",\"template\":\"$$1\",\"group\":1", "x")) is .Err(_)
+    assert (try regex_value("(x)", ",\"groups\":\"list\"", "x")) is .Err(_)
+    assert (try regex_value("x", ",\"groups\":\"object\"", "x")) is .Err(_)
+}

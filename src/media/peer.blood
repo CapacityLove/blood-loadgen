@@ -1,0 +1,461 @@
+/// Одно соединение WebRTC: ICE, DTLS, SRTP и дорожки. Автоматы — из пакетов `ice`, `dtls`, `rtp`; здесь они связаны между
+/// собой и с сокетами `Net`.
+namespace loadgen
+
+const FRAME_TICKS: u32 = 960
+
+pub struct PeerConfig {
+    /// Мы предлагаем, собеседник отвечает.
+    pub offers: bool,
+    /// Принимать видео VP8.
+    pub video: bool = false,
+    pub relay_only: bool = false,
+    pub lease: u32,
+    pub slot: u64,
+}
+
+@derive(Copy, Eq)
+pub enum PeerTrackKind { Microphone, Camera, Talk }
+
+/// Своя дорожка; её номер в `RtpSession.senders` — тот же.
+struct PeerTrack { kind: PeerTrackKind, cid: str }
+
+/// Пришедший пакет RTP; его данные — в `Peer.payload`.
+@derive(Copy)
+pub struct PeerPacket { pub line: u64, pub video: bool, pub seq: u16, pub ts: u32, pub clock: u32, pub size: u64, pub from: u64, pub to: u64 }
+
+/// Ответ на offer: описание и дорожки, которые он нам шлёт: id и видео ли это.
+pub struct PeerAnswer { pub sdp: str, pub tracks: Vec<(str, bool)> }
+
+/// Сервер ICE, имя которого ещё не разрешилось.
+struct PeerServer { url: ice.IceUrl, user: str, pass: str }
+
+pub struct Peer {
+    cfg: PeerConfig,
+    agent: ice.IceAgent,
+    socks: Vec<u64> = [],
+    /// Поток агента → запрос сети.
+    links: Vec<(u32, u64)> = [],
+    waiting: Vec<PeerServer> = [],
+    gathering: bool = true,
+    candidates: Vec<str> = [],
+    gathered: bool = false,
+    identity: dtls.DtlsIdentity,
+    session: u64,
+    version: u64 = 0,
+    remote_print: Option<[u8; 32]> = .None,
+    /// Мы начинаем рукопожатие DTLS.
+    client: bool = true,
+    tls: Vec<dtls.DtlsConn> = [],
+    /// Сообщения DTLS, пришедшие раньше, чем наша сторона увидела путь: собеседник повторит их только через секунду.
+    early: Vec<Vec<u8>> = [],
+    media: rtp.RtpSession,
+    keyed: bool = false,
+    tracks: Vec<PeerTrack> = [],
+    /// Имена дорожек собеседника по номеру `m=` в его описании.
+    names: Vec<str> = [],
+    /// Собеседник закрыл DTLS: звука больше не будет.
+    ended: bool = false,
+    told_end: bool = false,
+    plain: std.bytes.Bytes = std.bytes.Bytes.new(),
+    wire: std.bytes.Bytes = std.bytes.Bytes.new(),
+    frame: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Готовые к отправке сообщения DTLS.
+    out: Vec<Vec<u8>> = [],
+}
+
+/// `n` байт от ОС. Без них звонить нельзя: предсказуемый ключ хуже остановки, поэтому отказ ОС останавливает генератор.
+fn rtc_random(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let got = std.sys.Random.bytes(n) catch { _ => [] }
+    assert got.len() == n
+    got
+}
+
+/// Заполняет `out` байтами от ОС.
+fn rtc_fill(mut out: [u8]) needs { std.sys.Random } { let _ = std.slice.copy_bytes(mut out, rtc_random(out.len)) }
+
+/// Новое соединение: сокеты на всех адресах машины открыты сразу.
+pub fn Peer.new(move cfg: PeerConfig, mut net: Net, mut io: RtcIo, now: u64) -> Peer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if io.identity.len() == 0 {
+        let key: [u8; 48] = [0; 48]
+        rtc_fill(mut key)
+        io.identity.push(dtls.DtlsIdentity.generate(key, std.sys.Clock.wall().ns / 1_000_000_000, 30))
+        // IPv6 уже здесь, но первыми идут адреса IPv4.
+        let six = std.mem.replace<Vec<std.sys.IpAddr>>(mut io.ips, local_ips())
+        for ip in six { io.ips.push(ip) }
+    }
+    let seed: [u8; 32] = [0; 32]
+    rtc_fill(mut seed)
+    let agent = ice.IceAgent.new(ice.IceConfig { controlling: cfg.offers, relay_only: cfg.relay_only }, seed, now)
+    let p = Peer { cfg, agent, identity: io.identity[0].clone(), session: std.bytes.load_u64_be(rtc_random(8), 0) >> 2,
+        media: rtp.RtpSession.new("capacitylab", std.bytes.load_u32_be(rtc_random(4), 0) | 1) }
+    for ip in io.ips {
+        let .Some(got) = net.open_udp(ip) else { continue }
+        io.socks.insert(got.0, p.cfg.slot)
+        let _ = p.agent.add_socket(p.socks.len().to_u32(), std.sys.SocketAddr.from_ip(ip, got.1), now)
+        p.socks.push(got.0)
+    }
+    p
+}
+
+/// Адреса машины без петли; петля — если других нет.
+fn local_ips() -> Vec<std.sys.IpAddr> needs { std.sys.Net } {
+    let all = std.sys.Net.local_addrs() catch { _ => [] }
+    let out: Vec<std.sys.IpAddr> = []
+    for a in all { if a.bits() >> 24 != 127 { out.push(.V4(a)) } }
+    if out.len() == 0 { for a in all { out.push(.V4(a)) } }
+    out
+}
+
+/// Сколько сокетов UDP открывает одно соединение WebRTC: по одному на адрес.
+pub fn call_addresses() -> u64 needs { std.sys.Net, std.sys.Fs } { local_ips().len() + local_ips6().len() }
+
+/// Глобальные адреса IPv6 машины: std отдаёт только IPv4. Не Linux или нет IPv6 — пусто.
+pub fn local_ips6() -> Vec<std.sys.IpAddr> needs { std.sys.Fs } { [x.0 for x in local_names6()] }
+
+/// То же с именами интерфейсов.
+pub fn local_names6() -> Vec<(std.sys.IpAddr, str)> needs { std.sys.Fs } {
+    let table = std.sys.Fs.read("/proc/net/if_inet6") catch { _ => return [] }
+    let out: Vec<(std.sys.IpAddr, str)> = []
+    for line in std.text.from_utf8_lossy(table.view_of()).split("\n") {
+        // адрес, номер интерфейса, длина префикса, область (00 — глобальная), флаги (08 и 40 — занятый и непроверенный), имя
+        let f = line.split(" ").filter({ x => x != "" })
+        if f.len() < 6 || f[0].len() != 32 || f[3] != "00" || (std.num.parse_u64_radix(f[4], 16) ?? 0) & 0x48 != 0 { continue }
+        let words: Vec<str> = []
+        for i in 0..8u64 { words.push(f[0][i * 4..i * 4 + 4].clone()) }
+        out.push((std.sys.IpAddr.parse(std.text.join(words, ":")) catch { _ => continue }, f[5].clone()))
+    }
+    out
+}
+
+pub fn Peer.owns(p: Peer, sock: u64) -> bool { p.socks.contains(sock) }
+pub fn Peer.state(p: Peer) -> ice.IceState { p.agent.state() }
+pub fn Peer.rtt_ms(p: Peer) -> f64 { (p.agent.rtt_ns() ?? 0).to_f64() / 1e6 }
+/// Звук собеседника кончился; говорит об этом один раз.
+pub fn Peer.take_ended(mut p: Peer) -> bool {
+    if !p.ended || p.told_end { return false }
+    p.told_end = true
+    true
+}
+pub fn Peer.take_candidates(mut p: Peer) -> Vec<str> { std.mem.take(mut p.candidates) }
+/// Своих кандидатов больше не будет; говорит об этом один раз.
+pub fn Peer.take_gathered(mut p: Peer) -> bool { std.mem.replace<bool>(mut p.gathered, false) }
+/// Имя дорожки собеседника по номеру из `PeerPacket.line`.
+pub fn Peer.name_of(p: Peer, line: u64) -> str { if line < p.names.len() { p.names[line].clone() } else { "" } }
+pub fn Peer.payload(p: Peer, k: PeerPacket) -> [u8] { p.plain.view_range(k.from, k.to) }
+
+/// Сервер STUN или TURN; запрещённый и непонятный пропускаются.
+pub fn Peer.want_server(mut p: Peer, mut net: Net, mut io: RtcIo, raw: str, user: str, pass: str, now: u64) {
+    let url = ice.IceUrl.parse(raw) catch { _ => return }
+    let literal: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(url.host)?) } catch { _ => .None }
+    if literal is .Some(ip) {
+        if net.allows(ip, url.host, url.port) { let _ = p.agent.add_server(url, std.sys.SocketAddr.from_ip(ip, url.port), user, pass, now) }
+        return
+    }
+    let (asked, mine) = (false, false)
+    for n in io.names {
+        if n.0 != url.host { continue }
+        asked = true
+        mine = mine || n.1 == p.cfg.slot
+    }
+    if !mine { io.names.push((url.host.clone(), p.cfg.slot)) }
+    if !asked { net.ask(url.host) }
+    p.waiting.push(PeerServer { url, user: user.clone(), pass: pass.clone() })
+}
+
+/// Запрещённый адрес в любом месте ответа отказывает всему имени.
+pub fn Peer.resolved(mut p: Peer, net: Net, answer: DnsAnswer, now: u64) {
+    let pick: Option<std.sys.IpAddr> = .None
+    let refused = false
+    for a in answer.addrs {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        if !net.allows(ip, answer.host) { refused = true }
+        if ip is .V4(_) && !(pick is .Some(std.sys.IpAddr.V4(_))) || pick is .None { pick = .Some(ip) }
+    }
+    for w in move std.mem.take(mut p.waiting) {
+        if w.url.host != answer.host { p.waiting.push(move w); continue }
+        if !refused && pick is .Some(ip) { let _ = p.agent.add_server(w.url, std.sys.SocketAddr.from_ip(ip, w.url.port), w.user, w.pass, now) }
+    }
+}
+
+pub fn Peer.candidate(mut p: Peer, line: str, now: u64) { let _ = p.agent.add_remote(line, now) }
+
+/// Своя дорожка; добавляют до `offer`.
+pub fn Peer.add_track(mut p: Peer, kind: PeerTrackKind, cid: str) needs { std.sys.Random } {
+    let r = rtc_random(12)
+    let camera = kind == .Camera
+    let _ = p.media.add_sender(rtp.RtpSender.new(std.bytes.load_u32_be(r, 0) | 1, if camera { rtp.SDP_VP8 } else { rtp.SDP_OPUS },
+        if camera { 90000 } else { 48000 }, std.bytes.load_u16_be(r, 4), std.bytes.load_u32_be(r, 8), camera))
+    p.tracks.push(PeerTrack { kind, cid: cid.clone() })
+}
+
+priv fn Peer.side(mut p: Peer) -> rtp.SdpLocal {
+    p.version += 1
+    rtp.SdpLocal { session: p.session, version: p.version, ufrag: p.agent.ufrag(), pwd: p.agent.pwd(), fingerprint: p.identity.fingerprint.to_vec() }
+}
+
+/// Наше предложение: все добавленные дорожки.
+pub fn Peer.offer(mut p: Peer) -> str {
+    let list: Vec<rtp.SdpSend> = []
+    for i in 0..p.tracks.len() {
+        let t = p.tracks[i]
+        list.push(rtp.SdpSend { video: t.kind == .Camera, dir: if t.kind == .Talk { .SendRecv } else { .SendOnly }, stream: t.cid.clone(), track: t.cid.clone(),
+            ssrc: p.media.senders[i].ssrc })
+    }
+    rtp.sdp_offer(p.side(), list).text()
+}
+
+/// Запоминает, с кем говорим. `false` — описание без ICE или отпечатка SHA-256.
+priv fn Peer.meet(mut p: Peer, d: rtp.Sdp, now: u64) -> bool {
+    let who = d.peer()
+    let print: Option<[u8; 32]> = .None
+    for f in who.fingerprints {
+        if f.hash != "sha-256" || f.value.len() != 32 { continue }
+        let value: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut value, f.value)
+        print = .Some(value)
+    }
+    if print is .None || p.agent.set_remote(who.ufrag, who.pwd, d.ice_lite, now) is .Bad { return false }
+    p.remote_print = print
+    // Предлагали мы — роль DTLS выбрал собеседник; отвечаем — начинаем сами.
+    if p.tls.len() == 0 { p.client = !(p.cfg.offers && who.setup is .Some(.Active)) }
+    p.media.set_remote(d, p.cfg.video)
+    p.names.clear()
+    for m in d.media {
+        p.names.push(rtp.sdp_track_id(m))
+        for line in m.candidates { p.candidate(line, now) }
+    }
+    true
+}
+
+/// Ответ собеседника на наш offer; `false` — не разобрался.
+pub fn Peer.accept(mut p: Peer, answer: str, now: u64) -> bool {
+    let d = rtp.sdp_parse(answer) catch { _ => return false }
+    if !p.meet(d, now) { return false }
+    // Номер кодека выбирает отвечающий.
+    for i in 0..std.num.min(p.tracks.len(), d.media.len()) {
+        if d.media[i].codec(if p.tracks[i].kind == .Camera { "VP8" } else { "opus" }) is .Some(c) { p.media.senders[i].payload_type = c.payload_type }
+    }
+    true
+}
+
+/// Отвечает на offer собеседника; `None` — не разобрался.
+pub fn Peer.answer(mut p: Peer, offer: str, now: u64) -> Option<PeerAnswer> {
+    let d = rtp.sdp_parse(offer) catch { _ => return .None }
+    if !p.meet(d, now) { return .None }
+    let tracks: Vec<(str, bool)> = []
+    for t in rtp.sdp_offer_tracks(d, p.cfg.video) { tracks.push((t.id.clone(), t.video)) }
+    .Some(PeerAnswer { sdp: rtp.sdp_answer(p.side(), d, p.cfg.video).text(), tracks })
+}
+
+/// Датаграмма своего сокета.
+pub fn Peer.datagram(mut p: Peer, sock: u64, from: std.sys.SocketAddr, b: [u8], now: u64) -> Option<PeerPacket> needs { std.sys.Random } {
+    for i in 0..p.socks.len() {
+        if p.socks[i] != sock { continue }
+        if p.agent.datagram(i.to_u32(), from, b, now) is .Media { from: a, to: z } { return p.take_data(b[a..z], now) }
+    }
+    .None
+}
+
+/// Данные собеседника: DTLS, SRTCP или SRTP.
+priv fn Peer.take_data(mut p: Peer, b: [u8], now: u64) -> Option<PeerPacket> needs { std.sys.Random } {
+    if b.len < 12 { return .None }
+    if b[0] < 128 {
+        p.begin_tls(now)
+        if p.tls.len() > 0 {
+            p.tls[0].feed(b, now)
+            p.after_tls(now)
+        } else if p.early.len() < 16 { p.early.push(b.to_vec()) }
+        return .None
+    }
+    let got = p.media.receive(b, now, mut p.plain)
+    if got is .Media { track, header } {
+        let t = p.media.tracks[track]
+        return .Some(PeerPacket { line: t.line, video: t.video, seq: header.seq, ts: header.ts, clock: t.stats.clock, size: p.plain.len(), from: header.body_from, to: header.body_to })
+    }
+    .None
+}
+
+/// Начинает DTLS, когда есть путь и отпечаток собеседника.
+priv fn Peer.begin_tls(mut p: Peer, now: u64) needs { std.sys.Random } {
+    if p.tls.len() > 0 || !(p.agent.state() is .Connected) { return }
+    let .Some(print) = p.remote_print else { return }
+    // Адрес уже проверил ICE.
+    let cfg = dtls.DtlsConfig { hello_verify: false }
+    let random: [u8; 64] = [0; 64]
+    rtc_fill(mut random)
+    p.tls.push(dtls.DtlsConn.new(if p.client { .Client } else { .Server }, p.identity, print, cfg, random, now))
+    for d in std.mem.take(mut p.early) { p.tls[0].feed(d, now) }
+    p.after_tls(now)
+}
+
+priv fn Peer.after_tls(mut p: Peer, now: u64) {
+    while p.tls[0].poll_transmit() is .Some(d) { p.out.push(d) }
+    match p.tls[0].state() {
+        .Connected => if !p.keyed && p.tls[0].srtp_keys() is .Some(k) && rtp.SrtpProfile.from_dtls(k.profile) is .Some(profile) {
+            let material: Vec<u8> = []
+            material.push_bytes(k.client_key)
+            material.push_bytes(k.server_key)
+            material.push_bytes(k.client_salt[0..k.salt_len])
+            material.push_bytes(k.server_salt[0..k.salt_len])
+            p.media.set_keys(profile, material, p.client, now)
+            p.keyed = true
+        }
+        .Closed | .Failed { .. } => p.ended = true
+        .Handshaking => {}
+    }
+}
+
+pub fn Peer.wake_at(p: Peer) -> u64 {
+    let at = std.num.min(p.agent.next_at(), if p.keyed { p.media.next_deadline() } else { std.u64.MAX })
+    if p.tls.len() > 0 && p.tls[0].next_timeout() is .Some(t) { std.num.min(at, t) } else { at }
+}
+
+pub fn Peer.wake(mut p: Peer, mut net: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if now >= p.agent.next_at() { p.agent.tick(now) }
+    p.begin_tls(now)
+    if p.tls.len() > 0 && p.tls[0].next_timeout() is .Some(t) && now >= t {
+        p.tls[0].on_timeout(now)
+        p.after_tls(now)
+    }
+    if p.keyed && now >= p.media.next_deadline() {
+        let packets = std.bytes.Bytes.new()
+        let ends: Vec<u64> = []
+        p.media.poll(now, std.sys.Clock.wall().ns.to_u64(), mut packets, mut ends)
+        let _ = p.ship_all(mut net, packets, ends, now)
+    }
+}
+
+/// Отправляет пакеты, сложенные подряд; `false` — пары нет.
+priv fn Peer.ship_all(mut p: Peer, mut net: Net, packets: std.bytes.Bytes, ends: Vec<u64>, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let from: u64 = 0
+    let sent = false
+    for to in ends {
+        sent = p.ship(mut net, packets.view_range(from, to), now)
+        from = to
+    }
+    sent
+}
+
+/// Исполняет просьбы ICE и отправляет накопленное.
+pub fn Peer.flush(mut p: Peer, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if p.gathering && p.waiting.len() == 0 {
+        p.gathering = false
+        p.agent.gather_done()
+    }
+    while true {
+        p.begin_tls(now)
+        let .Some(a) = p.agent.take() else { break }
+        match move a {
+            .Send { route, bytes } => p.carry(mut net, route, bytes.view_of(), now)
+            .Connect { conn, to, tls, name } => {
+                let host = if tls && name != "" { name } else { "${to.ip()}" }
+                let place = if host.contains(":") { "[$host]" } else { host }
+                let id = net.send(p.cfg.lease, NetCall { method: "GET", url: "${if tls { "https" } else { "http" }}://$place:${to.port()}/", raw: true, sink: .Stream }, now)
+                io.nets.insert(id, p.cfg.slot)
+                p.links.push((conn, id))
+            }
+            .Hangup { conn } => p.hang_up(mut net, mut io, conn, now)
+            .Ask { ip } => p.agent.allow(ip, net.allows(ip), now)
+            .Candidate { line } => p.candidates.push(line)
+            .Gathered => p.gathered = true
+            .State(_) | .Selected(_) | .ServerFailed { .. } => {}
+        }
+    }
+    for d in std.mem.take(mut p.out) { let _ = p.ship(mut net, d, now) }
+}
+
+priv fn Peer.hang_up(mut p: Peer, mut net: Net, mut io: RtcIo, conn: u32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for l in p.links {
+        if l.0 != conn { continue }
+        net.cancel(l.1, now)
+        let _ = io.nets.remove(l.1)
+    }
+    p.links.retain({ l => l.0 != conn })
+}
+
+priv fn Peer.carry(p: Peer, mut net: Net, route: ice.IceRoute, bytes: [u8], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match route {
+        .Datagram { sock, to } => if sock.to_u64() < p.socks.len() { net.send_udp(p.socks[sock.to_u64()], to, bytes) }
+        .Stream { conn } => for l in p.links { if l.0 == conn { let _ = net.write(l.1, bytes, false, now) } }
+    }
+}
+
+/// Отправляет готовый пакет по выбранной паре; `false` — пары нет.
+priv fn Peer.ship(mut p: Peer, mut net: Net, bytes: [u8], now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(s) = p.agent.send_media(bytes, mut p.frame) else { return false }
+    p.carry(mut net, s.route, if s.framed { p.frame.view_of() } else { bytes }, now)
+    true
+}
+
+/// Событие потока TURN или TCP-пары; `false` — поток чужой.
+pub fn Peer.stream_event(mut p: Peer, id: u64, e: NetEvent, now: u64) -> bool {
+    for l in p.links {
+        if l.1 != id { continue }
+        match e {
+            .Head { .. } => p.agent.conn_up(l.0, now)
+            .Data { bytes, .. } => p.agent.stream_in(l.0, bytes.view_of())
+            .End { .. } => {
+                p.agent.conn_down(l.0, now)
+                p.links.retain({ x => x.1 != id })
+            }
+            _ => {}
+        }
+        return true
+    }
+    false
+}
+
+/// Следующий пакет RTP из потоков.
+pub fn Peer.next_packet(mut p: Peer, now: u64) -> Option<PeerPacket> needs { std.sys.Random } {
+    let whole = std.bytes.Bytes.new()
+    for i in 0..p.links.len() {
+        while i < p.links.len() && p.agent.stream_next(p.links[i].0, mut whole, now) {
+            if p.take_data(whole.view_of(), now) is .Some(k) { return .Some(k) }
+        }
+    }
+    .None
+}
+
+priv fn Peer.track_of(p: Peer, camera: bool) -> Option<u64> {
+    for i in 0..p.tracks.len() { if (p.tracks[i].kind == .Camera) == camera { return .Some(i) } }
+    .None
+}
+
+/// Отправляет кадр Opus в 20 мс; `false` — соединение ещё не готово.
+pub fn Peer.send_audio(mut p: Peer, mut net: Net, frame: [u8], now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = p.track_of(false) ?? return false
+    let packet = std.mem.replace<std.bytes.Bytes>(mut p.wire, std.bytes.Bytes.new())
+    packet.clear()
+    let sent = p.media.audio(i, frame, FRAME_TICKS, now, mut packet) && p.ship(mut net, packet.view_of(), now)
+    p.wire = packet
+    sent
+}
+
+/// Отправляет кадр VP8, нарезанный на пакеты.
+pub fn Peer.send_video(mut p: Peer, mut net: Net, frame: [u8], ticks: u32, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = p.track_of(true) ?? return false
+    let packets = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    p.media.vp8(i, frame, ticks, now, mut packets, mut ends) && p.ship_all(mut net, packets, ends, now)
+}
+
+pub fn Peer.close(mut p: Peer, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let packets = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    p.media.bye(mut packets, mut ends)
+    let _ = p.ship_all(mut net, packets, ends, now)
+    p.media.wipe()
+    if p.tls.len() > 0 {
+        p.tls[0].close()
+        while p.tls[0].poll_transmit() is .Some(d) { let _ = p.ship(mut net, d, now) }
+        p.tls[0].wipe()
+    }
+    p.agent.close()
+    p.flush(mut net, mut io, now)
+    for s in p.socks {
+        net.close_socket(s)
+        let _ = io.socks.remove(s)
+    }
+    p.socks = []
+}

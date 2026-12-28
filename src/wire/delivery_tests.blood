@@ -1,0 +1,63 @@
+namespace loadgen
+
+priv fn delivery_book() -> DeliveryBook {
+    DeliveryBook.new(DeliverySpec { name: "order", key: .Pointer { path: "/id" }, endpoint: 0, topic: "t", qos: 0, v5: false, timeout: 1000 })
+}
+
+test "доставка: дошло, повтор, чужое, опоздание, потеря" {
+    let b = delivery_book()
+    b.sent("a", 100, 0, 0, 0, 110)
+    b.sent("b", 100, 0, 0, 7, 110)
+    b.sent("a", 120, 0, 0, 8, 120)
+    b.arrived("a", 350)
+    b.arrived("a", 360)
+    b.tick(1099)
+    std.test.assert_eq("счёт", [b.n.sent, b.n.delivered, b.n.lost, b.n.duplicates, b.n.twice], [2, 1, 0, 1, 1])
+    b.tick(1100)
+    b.arrived("b", 1101)
+    b.arrived("b", 1102)
+    b.arrived("x", 1103)
+    b.arrived("", 1103)
+    b.close()
+    std.test.assert_eq("счёт", [b.n.lost, b.n.late, b.n.duplicates, b.n.foreign, b.waiting()], [1, 1, 2, 2, 0])
+    std.test.assert_eq("счёт", [(x.ticket, x.why.clone()) for x in b.take_news()], [(8, "duplicate_key"), (7, "delivery_lost")])
+    std.test.assert_eq("счёт", b.take_marks(), [(0, 250, false), (0, 0, true)])
+}
+
+test "доставка: сообщение раньше записи об отправке" {
+    let b = delivery_book()
+    b.arrived("a", 200)
+    b.arrived("a", 210)
+    b.arrived("z", 5000)
+    b.sent("a", 100, 0, 0, 0, 300)
+    b.sent("z", 100, 0, 0, 0, 5001)
+    std.test.assert_eq("счёт", [b.n.delivered, b.n.duplicates, b.n.late, b.n.lost, b.n.foreign], [1, 1, 1, 1, 0])
+    // Кончившийся ключ можно отправить снова.
+    b.sent("a", 6000, 0, 0, 0, 6000)
+    b.arrived("a", 6100)
+    std.test.assert_eq("счёт", [b.n.sent, b.n.delivered], [3, 2])
+}
+
+test "доставка: ранних не больше предела, старые уходят чужими" {
+    let b = delivery_book()
+    for i in 0..DELIVERY_EARLY + 5 { b.arrived("k$i", 10) }
+    std.test.assert_eq("счёт", [b.n.evicted, b.n.foreign], [5, 0])
+    b.sent("k0", 5, 0, 0, 0, 20)
+    b.sent("k9", 5, 0, 0, 0, 20)
+    std.test.assert_eq("счёт", b.n.delivered, 1)
+    b.tick(11 + DELIVERY_EARLY_NS)
+    std.test.assert_eq("счёт", b.n.foreign, DELIVERY_EARLY - 1)
+}
+
+test "доставка: старый конец ключа не вытесняет новый" {
+    let b = delivery_book()
+    for n in 0..2u64 { b.sent("a", n, 0, 0, 0, n); b.arrived("a", n) }
+    for i in 0..DELIVERY_KEPT - 1 { b.sent("k$i", 5, 0, 0, 0, 5); b.arrived("k$i", 5) }
+    // Из памяти ушёл только первый конец ключа `a`: второй ещё узнают.
+    b.arrived("a", 6)
+    std.test.assert_eq("повтор", [b.n.duplicates, b.early_live], [1, 0])
+    b.sent("z", 7, 0, 0, 0, 7)
+    b.arrived("z", 7)
+    b.arrived("a", 8)
+    std.test.assert_eq("ушёл и второй", [b.n.duplicates, b.early_live], [1, 1])
+}

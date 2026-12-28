@@ -1,0 +1,823 @@
+namespace loadgen
+
+/// Сессия с сервером в памяти: сервер шлёт кадры без маски, отправленное клиентом копится разобранным.
+priv struct WsRig {
+    spec: WsSpec,
+    s: WsSession,
+    now: u64,
+    /// Запрос рукопожатия.
+    request: str = "",
+    /// Кадры клиента: опкод и тело.
+    sent: Vec<(u8, Vec<u8>)> = [],
+    barriers: Vec<str> = [],
+    closed: bool = false,
+    live: Vec<str> = [],
+}
+
+priv fn ws_spec_of(text: str) -> WsSpec fails { BadPlan } {
+    let v = parse_val(text) catch { _ => fail BadPlan { detail: "bad JSON: $text" } }
+    let s = WsSpec.parse(v) catch { e => fail BadPlan { detail: e.detail } }
+    s ?? fail BadPlan { detail: "no spec" }
+}
+
+priv fn WsRig.pump(mut r: WsRig, move out: Vec<SessionAct>) {
+    for a in move out {
+        match a {
+            .Open { call } => r.request = std.text.from_utf8_lossy(call.body.flat([]))
+            .Write { bytes, .. } => r.take_frame(bytes)
+            .Barrier { name } => r.barriers.push(name)
+            .Close => r.closed = true
+            .Opened => r.live.push("opened")
+            .Received => r.live.push("received")
+            .Sent { name, .. } => r.live.push("sent:$name")
+            .Reply { name, took, .. } => r.live.push("reply:$name:${took / MS}")
+            .Unanswered { .. } => r.live.push("unanswered")
+            .Abandoned { .. } => r.live.push("abandoned")
+            .Media { path } => r.live.push("media:$path")
+            .Part { end } => r.live.push("part:$end")
+            _ => r.live.push("?")
+        }
+    }
+}
+
+priv fn WsRig.take_frame(mut r: WsRig, bytes: [u8]) {
+    let n = (bytes[1] & 0x7f).to_u64()
+    let at: u64 = 2
+    if n == 126 { n = std.bytes.load_u16_be(bytes, 2).to_u64(); at = 4 }
+    else if n == 127 { n = std.bytes.load_u64_be(bytes, 2); at = 10 }
+    let body: Vec<u8> = []
+    for i in 0..n { body.push(bytes[at + 4 + i] ^ bytes[at + i % 4]) }
+    r.sent.push((bytes[0] & 15, body))
+}
+
+priv fn ws_dial(move spec: WsSpec, move env: WsEnv, body: str) -> WsRig {
+    let out: Vec<SessionAct> = []
+    let s = WsSession.start(spec, env, NetCall { method: "GET", url: "http://target.test/ws", body: NetBody.text(body) }, "target.test", "/ws", 7, 0, mut out)
+    let r = WsRig { spec, s, now: 0 }
+    r.pump(out)
+    r
+}
+
+priv fn WsRig.accept(mut r: WsRig) {
+    let from = (r.request.find("Sec-WebSocket-Key: ") ?? 0) + 19
+    let key = r.request[from..r.request.find_from("\r\n", from) ?? 0].clone()
+    r.bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+}
+
+priv fn ws_open(text: str, move env: WsEnv, body: str) -> WsRig fails { BadPlan } {
+    let r = ws_dial(ws_spec_of(text)?, env, body)
+    r.accept()
+    r
+}
+
+priv fn WsRig.bytes(mut r: WsRig, bytes: [u8]) {
+    let out: Vec<SessionAct> = []
+    r.s.receive(r.spec, r.spec, bytes, r.now, mut out)
+    r.pump(out)
+}
+
+priv fn WsRig.server(mut r: WsRig, opcode: u8, body: [u8]) {
+    r.bytes(std.bytes.Bytes.into_vec(http.ws_encode_frame(true, opcode, body, .None)))
+}
+
+priv fn WsRig.text(mut r: WsRig, s: str) { r.server(http.WS_OPCODE_TEXT, s) }
+
+/// Ждёт до `t` миллисекунд от начала.
+priv fn WsRig.at(mut r: WsRig, t: u64) {
+    while r.s.wake_at(r.spec) is .Some(at) && at <= t * MS {
+        r.now = std.num.max<u64>(at, r.now)
+        let out: Vec<SessionAct> = []
+        r.s.wake(r.spec, r.spec, r.now, mut out)
+        r.pump(out)
+    }
+    r.now = t * MS
+}
+
+/// Тексты, отправленные с прошлого вызова; бинарный кадр — "bin", закрытие — "close:код".
+priv fn WsRig.took(mut r: WsRig) -> str {
+    let out: Vec<str> = []
+    for f in std.mem.take(mut r.sent) {
+        out.push(match f.0 {
+            1 => std.text.from_utf8_lossy(f.1)
+            2 => "bin"
+            8 => if f.1.is_empty() { "close" } else { "close:${std.bytes.load_u16_be(f.1, 0)}" }
+            10 => "pong:${std.text.from_utf8_lossy(f.1)}"
+            _ => "?"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "ws: spec and conditions" {
+    let s = ws_spec_of(r#"{"subprotocol":"graphql-ws","heartbeat":{"everyMs":1000,"send":"hb"},
+        "answers":[{"when":{"pointer":"/type","equals":"ping"},"send":"{\"type\":\"pong\"}"}],
+        "messages":[{"reply":{"contains":"ack"},"timeoutMs":500},{"holdMs":2000},{"expect":{"exactly":"bye"},"timeoutMs":100},{"timeoutMs":10}]}"#)?
+    assert s.subprotocol.len() == 1 && s.subprotocol[0] == "graphql-ws" && s.heartbeat_every == SECOND
+    assert s.answers.len() == 1 && s.messages.len() == 4 && !s.messages[0].reply.is_empty() && s.messages[1].hold == 2 * SECOND
+    assert !s.messages[2].expect.is_empty() && s.messages[3].reply.is_empty() && s.messages[3].timeout == 10 * MS
+    let st = SessionState {}
+    let ping = s.answers[0].when.clone()
+    assert st.matches(ping, Frame.of_text("{\"type\":\"pong\"}\u{1e}{\"type\":\"ping\"}\u{1e}", true))
+    assert !st.matches(ping, Frame.of_text("{\"type\":\"pong\"}", true))
+    assert st.matches(s.messages[2].expect, Frame.of_text("hello\nbye", true))
+    assert !st.matches(s.messages[2].expect, Frame.of_text("goodbye", true))
+    assert WsSpec.parse(.Undefined)? is .None
+    assert session_failure(END_CLOSED_EARLY) == "closed_early" && session_failure(END_BROKEN) == "stream_error"
+    assert session_failure(END_HELD) == "" && session_failure(END_REFUSED) == ""
+    // Имя хода без reply — engine_feature.
+    assert (try WsSpec.parse(parse_val(r#"{"messages":[{"name":"start","timeoutMs":1000,"expect":{"contains":"x"}}]}"#)?)) is .Err(e)
+        && e.detail.contains("engine_feature")
+}
+
+test "ws: messages from the body, replies and the closing handshake" {
+    let r = ws_open(r#"{"messages":[{"reply":{"contains":"ack"},"timeoutMs":500},{"timeoutMs":10},{"timeoutMs":10}]}"#,
+        WsEnv { observe: true }, r#"["a",{"b":1}]"#)?
+    assert r.request.starts_with("GET /ws HTTP/1.1\r\nHost: target.test\r\nUpgrade: websocket\r\n")
+    assert r.took() == "a"
+    r.at(30)
+    r.text("nope")
+    r.text("ack 1")
+    assert r.took() == "{\"b\":1} null close:1000" && r.closed && r.s.finished()
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.status == 101 && res.received == 2 && res.replies.len() == 1 && res.replies[0] == 30 * MS
+    assert std.text.join(r.live, " ") == "opened sent: received received reply::30"
+}
+
+test "ws: the speaker nominates on its own turn" {
+    let text = r#"{"capture":[{"when":{"pointer":"/role/seat","present":true},"set":{"my_seat":"/role/seat"}}],
+        "answers":[{"when":[{"pointer":"/phase","equals":"DAY"},{"pointer":"/speaker","equals":"$session.my_seat"}],
+            "value":{"nominate":{"$random":{"min":1,"max":10}}}}],
+        "messages":[{"expect":{"pointer":"/game_end","present":true},"timeoutMs":5000}]}"#
+    for seat in [3u64, 5] {
+        let r = ws_open(text, WsEnv {}, "[null]")?
+        r.text("{\"role\":{\"seat\":$seat}}")
+        r.text("{\"phase\":\"DAY\",\"speaker\":3}")
+        let got = r.took()
+        assert got.starts_with("{\"nominate\":") == (seat == 3) && got.is_empty() == (seat == 5)
+        r.text("{\"game_end\":{}}")
+        assert r.s.result.end == END_DONE
+    }
+}
+
+test "ws: a capture while waiting at the barrier" {
+    let r = ws_open(r#"{"capture":[{"when":{"pointer":"/type","equals":"role"},"set":{"role":"/role"}}],
+        "answers":[{"when":{"pointer":"/type","equals":"ask"},"value":{"role":"$session.role"}}],
+        "messages":[{"barrier":"seated","timeoutMs":5000},{"expect":{"contains":"bye"},"timeoutMs":5000}]}"#, WsEnv { seat: 1 }, "[]")?
+    assert r.barriers.len() == 1 && r.barriers[0] == "seated"
+    r.text(r#"{"type":"role","role":"RIVAL"}"#)
+    r.at(150)
+    let out: Vec<SessionAct> = []
+    r.s.barrier_opened(r.spec, r.spec, "seated", r.now, mut out)
+    r.pump(out)
+    r.text(r#"{"type":"ask"}"#)
+    assert r.took() == r#"{"role":"RIVAL"}"#
+    r.text("bye")
+    assert r.s.result.end == END_DONE
+}
+
+test "ws: a seeded random is shared by a room and a round" {
+    let template = parse_val(r#"{"$random":{"min":1,"max":10,"seed":["$room.id","$message#/round"]}}"#)?
+    let st = SessionState {}
+    st.values.insert("$$room.id", Val.str("room-1"))
+    let rng = std.rand.seeded(1)
+    let picks: Vec<str> = []
+    for round in [2u64, 2, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let v = st.render(template, Frame.of_text("{\"round\":$round}", true))
+        picks.push((draw_randoms(v ?? Val.Undefined, mut rng) ?? Val.Null).json())
+    }
+    assert picks[0] == picks[1] && picks[1] == picks[2]
+    assert picks.any({ p => p != picks[0] })
+}
+
+test "ws: a token in the subprotocol" {
+    let text = r#"{"subprotocol":["bearer","$steps.login.outputs.token"],"messages":[{"holdMs":10}]}"#
+    let env = WsEnv {}
+    env.values.insert("$$steps.login.outputs.token", Val.str("eyJabc.def-1"))
+    let r = ws_open(text, env, "[]")?
+    assert r.request.contains("\r\nSec-WebSocket-Protocol: bearer, eyJabc.def-1\r\n")
+    r.at(10)
+    assert r.s.result.end == END_DONE
+    let bad = WsEnv {}
+    bad.values.insert("$$steps.login.outputs.token", Val.str("a b"))
+    let b = ws_dial(ws_spec_of(text)?, bad, "[]")
+    assert b.s.result.end == END_REFUSED && b.request.is_empty() && !b.s.result.upgraded
+}
+
+test "ws: a delayed answer" {
+    let r = ws_open(r#"{"answers":[{"when":{"contains":"go"},"value":"late","after":{"minMs":500,"maxMs":500}}],
+        "messages":[{"holdMs":1000}]}"#, WsEnv {}, "[]")?
+    r.text("go")
+    r.at(499)
+    assert r.took() == ""
+    r.at(500)
+    assert r.took() == "late"
+    r.at(700)
+    r.text("go")
+    r.at(5000)
+    assert r.took() == "close:1000" && r.s.result.end == END_DONE && r.s.result.answer_skipped == 0
+}
+
+test "ws: a timeout in minutes" {
+    let text = r#"{"messages":[{"expect":{"pointer":"/game_end","present":true},"timeoutMs":1200000}]}"#
+    let r = ws_open(text, WsEnv {}, "[]")?
+    r.at(660000)
+    r.text(r#"{"game_end":{"winner":"town"}}"#)
+    assert r.s.result.end == END_DONE && r.s.result.session == 660 * SECOND
+    let late = ws_open(text, WsEnv {}, "[]")?
+    late.at(1200000)
+    assert late.s.result.end == END_TIMEOUT && late.s.result.status == 0 && late.took() == "close:1000"
+}
+
+test "ws: answers are measured and rejections counted" {
+    let r = ws_open(r#"{"tally":{"errors":{"pointer":"/error","present":true}},
+        "answers":[{"when":{"pointer":"/turn","present":true},"value":{"move":"$message#/turn"},
+            "reply":{"match":{"pointer":"/ack","present":true},"timeoutMs":2000}}],
+        "messages":[{"expect":{"contains":"end"},"timeoutMs":60000}]}"#, WsEnv { observe: true }, "[]")?
+    for turn in 1..3 {
+        r.text("{\"turn\":$turn}")
+        assert r.took() == "{\"move\":$turn}"
+        r.at(r.now / MS + 40)
+        r.text("{\"ack\":true}")
+    }
+    r.text("{\"turn\":3}")
+    r.text("{\"error\":{}}")
+    r.at(3080)
+    r.text("{\"turn\":4}")
+    r.text("{\"error\":{}}")
+    r.text("end")
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.tally.get_view_str("errors") is .Some(n) && n == 2
+    assert res.replies.len() == 2 && res.replies[0] == 40 * MS && res.answer_unanswered == 1
+    let sent = r.live.filter({ x => x.starts_with("sent") }).len()
+    let closed = r.live.filter({ x => x.starts_with("reply") || x == "unanswered" || x == "abandoned" }).len()
+    assert sent == 4 && closed == 4
+}
+
+test "ws: protobuf frames" {
+    let codec = r##"{"protobuf":{"send":"Up","receive":"Down","messages":{"Up":{"fields":[{"name":"id","number":1,"type":"int32"},{"name":"lobby","number":2,"type":"string"}]},"Down":{"fields":[{"name":"id","number":1,"type":"int32"}]}}}}"##
+    let r = ws_open("{\"codec\":$codec,\"messages\":[{\"reply\":{\"pointer\":\"/id\",\"equals\":1},\"timeoutMs\":5000}]}", WsEnv {}, r#"[{"id":1,"lobby":"L-1"}]"#)?
+    assert r.sent.len() == 1 && r.sent[0].0 == 2 && std.bytes.eq(r.sent[0].1, [8, 1, 18, 3, 76, 45, 49])
+    // Текстовый кадр при кодеке не разбирается.
+    r.text(r#"{"id":1}"#)
+    r.server(http.WS_OPCODE_BINARY, [8, 1])
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.undecoded == 1 && res.received == 2 && res.replies.len() == 1
+}
+
+test "ws: a message outside the schema ends the session at once" {
+    let codec = r##"{"protobuf":{"send":"Up","receive":"Down","messages":{"Up":{"fields":[{"name":"qty","number":1,"type":"uint32"}]},"Down":{"fields":[{"name":"id","number":1,"type":"int32"}]}}}}"##
+    let r = ws_open("{\"codec\":$codec,\"messages\":[{\"reply\":{\"pointer\":\"/id\",\"equals\":1},\"timeoutMs\":5000}]}", WsEnv {}, r#"[{"qty":-1}]"#)?
+    let res: view WsResult = r.s.result
+    assert res.end == END_ENCODE && session_failure(res.end) == "encode_failed" && res.replies.len() == 0
+    assert r.sent.len() == 1 && r.sent[0].0 == http.WS_OPCODE_CLOSE && r.now == 0
+    std.test.assert_eq("why", res.encode_fail, "protobuf: field qty takes uint32, -1 is out of range")
+}
+
+test "ws: a barrier that never opens, foreign seats and no room" {
+    let text = r#"{"messages":[{"timeoutMs":1000,"seats":[0]},{"barrier":"seated","timeoutMs":60000}]}"#
+    let r = ws_open(text, WsEnv { seat: 2 }, r#"["start"]"#)?
+    r.at(60000)
+    assert r.s.result.end == END_ROOM_WAIT && session_failure(END_ROOM_WAIT) == "room_wait" && r.took() == "close:1000"
+    let alone = ws_open(text, WsEnv {}, r#"["start"]"#)?
+    assert alone.s.result.end == END_DONE && alone.took() == "start close:1000"
+}
+
+test "ws: moves are measured by name" {
+    let r = ws_open(r#"{"answers":[
+        {"name":"skip","when":{"pointer":"/speak","present":true},"value":{"skip":1},"reply":{"match":{"pointer":"/ack","equals":"skip"},"timeoutMs":5000}},
+        {"name":"kill","when":{"pointer":"/night","present":true},"value":{"kill":1},"reply":{"match":{"pointer":"/ack","equals":"kill"},"timeoutMs":5000}}],
+        "messages":[{"name":"join","reply":{"contains":"joined"},"timeoutMs":5000},{"expect":{"contains":"end"},"timeoutMs":60000}]}"#, WsEnv {}, "[1]")?
+    r.text("\"joined\"")
+    r.text(r#"{"speak":1}"#)
+    r.at(50)
+    r.text(r#"{"ack":"skip"}"#)
+    r.text(r#"{"night":1}"#)
+    r.at(2050)
+    r.text(r#"{"ack":"kill"}"#)
+    r.text(r#"{"night":1}"#)
+    r.at(8050)
+    r.text(r#"{"night":0,"x":"end"}"#)
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.replies.len() == 3 && res.answer_unanswered == 1
+    assert res.moves.get_view_str("skip") is .Some(skip) && skip.sent == 1 && skip.replies.len() == 1 && skip.replies[0] == 50 * MS
+    assert res.moves.get_view_str("kill") is .Some(kill) && kill.sent == 3 && kill.replies.len() == 1 && kill.replies[0] == 2 * SECOND && kill.unanswered == 1
+    assert res.moves.get_view_str("join") is .Some(join) && join.sent == 1 && join.replies.len() == 1
+}
+
+test "ws: endings" {
+    let wait = r#"{"messages":[{"reply":{"contains":"never"},"timeoutMs":1000}]}"#
+    // Сервер закрыл сам: код уходит обратно эхом.
+    let r = ws_open(wait, WsEnv {}, "[1]")?
+    let _ = r.took()
+    r.server(http.WS_OPCODE_CLOSE, [3, 233])
+    assert r.s.result.end == END_CLOSED_EARLY && r.took() == "close:1001" && r.s.result.answer_unanswered == 1 && r.s.result.upgraded
+    // Обрыв.
+    let cut = ws_open(wait, WsEnv {}, "[1]")?
+    let out: Vec<SessionAct> = []
+    cut.s.closed(cut.spec, cut.spec, "EOF", cut.now, mut out)
+    assert cut.s.result.end == END_CLOSED_EARLY && cut.s.result.err is .None && cut.s.result.status == 0
+    // Отказ в апгрейде.
+    let no = ws_dial(ws_spec_of(wait)?, WsEnv {}, "[1]")
+    no.bytes("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n\r\n")
+    assert no.s.result.end == END_REFUSED && no.s.result.status == 503 && !no.s.result.upgraded
+    assert no.s.result.header.len() == 1 && no.s.result.header[0].0 == "Retry-After"
+    // Рукопожатие не пришло.
+    let slow = ws_dial(ws_spec_of(wait)?, WsEnv {}, "[1]")
+    slow.at(60000)
+    assert slow.s.result.end == END_REFUSED && slow.s.result.status == 0 && slow.s.result.err is .Some(_) && slow.closed
+    // Сообщение больше предела.
+    let big = ws_open(wait, WsEnv {}, "[1]")?
+    let _ = big.took()
+    big.bytes([0x81, 127, 0, 0, 0, 0, 0, 0x10, 0, 1])
+    assert big.s.result.end == END_CLOSED_EARLY && big.took() == "close:1009"
+    // Остановка прогона: ход брошен, а не неотвечен, если ждал меньше порога.
+    for bound in [0u64, 10, 100] {
+        let stop = ws_open(wait, WsEnv { reply_bound: bound * MS, observe: true }, "[1]")?
+        stop.at(50)
+        let acts: Vec<SessionAct> = []
+        stop.s.cancel(stop.spec, stop.spec, stop.now, mut acts)
+        stop.pump(acts)
+        assert stop.s.result.end == END_ABORTED && stop.s.result.answer_unanswered == (if bound == 10 { 1 } else { 0 })
+        assert stop.live[stop.live.len() - 1] == (if bound == 10 { "unanswered" } else { "abandoned" })
+    }
+}
+
+test "ws: hold wins over reply, heartbeats and pings go on" {
+    let r = ws_open(r#"{"heartbeat":{"everyMs":300,"send":"hb"},"answers":[{"when":{"contains":"ping"},"send":"pong"}],
+        "messages":[{"holdMs":1000,"reply":{"contains":"x"},"timeoutMs":10}]}"#, WsEnv {}, "[1]")?
+    r.server(http.WS_OPCODE_PING, std.bytes.of_str("p1"))
+    r.text("ping")
+    r.at(999)
+    assert r.took() == "pong:p1 pong hb hb hb"
+    r.at(1000)
+    assert r.s.result.end == END_DONE && r.s.result.replies.is_empty() && r.took() == "close:1000"
+}
+
+test "ws: frames split at every byte, fragments and protocol errors" {
+    let wire: Vec<u8> = []
+    wire.push_bytes([0x01, 2, 'h', 'e', 0x89, 1, 'x', 0x80, 3, 'l', 'l', 'o', 0x8a, 0, 0x82, 126, 0, 200])
+    for _ in 0..200 { wire.push('z') }
+    wire.push_bytes([0x88, 0])
+    let d = WsDecoder {}
+    let seen: Vec<str> = []
+    for b in wire {
+        d.feed([b])
+        while true {
+            match d.next() {
+                .More => break
+                .Message { text, data } => seen.push("$text:${data.len()}")
+                .Ping { .. } => seen.push("ping")
+                .Pong { .. } => seen.push("pong")
+                .Close { code } => { seen.push("close:$code"); break }
+                .Bad { why, .. } => { seen.push(why); break }
+                .Torn => { seen.push("torn"); break }
+            }
+        }
+    }
+    assert std.text.join(seen, " ") == "ping true:5 pong false:200 close:0"
+    let bad: Vec<(Vec<u8>, str)> = [([0xc1, 0], "RSV set"), ([0x83, 0], "bad opcode"), ([0x80, 0], "continuation after FIN"),
+        ([0x81, 0x80], "bad MASK"), ([0x09, 0], "FIN not set on control"), ([0x89, 126], "len > 125 for control"),
+        ([0x88, 2, 3, 238], "bad close code 1006")]
+    for b in bad {
+        let one = WsDecoder {}
+        one.feed(b.0)
+        assert one.next() is .Bad { code, why } && code == 1002 && why == b.1
+    }
+}
+
+test "a pong answers only the ping it repeats" {
+    let p = PingClock {}
+    p.sent([1], 10 * MS)
+    let took: Vec<u64> = []
+    for x in [(2u8, 20u64), (1u8, 40u64), (1u8, 50u64)] { if p.answered([x.0], x.1 * MS) is .Some(t) { took.push(t / MS) } }
+    std.test.assert_eq("one round trip", took, [30])
+    p.sent([3], 60 * MS)
+    p.sent([4], 70 * MS)
+    assert !p.expire(20 * MS, 79 * MS)
+    assert p.expire(20 * MS, 80 * MS)
+    std.test.assert_eq("lost", p.lost, 1)
+    assert p.answered([4], 85 * MS) == .Some(15 * MS)
+    for i in 0..20u8 { p.sent([i], 90 * MS) }
+    std.test.assert_eq("at most 16 wait", p.lost, 5)
+}
+
+priv fn ws_named(op: str, text: str) -> WsSpec fails { BadPlan } {
+    let v = parse_val(text) catch { _ => fail BadPlan { detail: "bad JSON: $text" } }
+    let n = PlanSession { name: "feed", op: op.clone(), messages: if op == "open" { 3 } else { 0 }, age: 10 * SECOND }
+    WsSpec.parse(v, .Undefined, .Some(n))? ?? fail BadPlan { detail: "no spec" }
+}
+
+/// Шаг `use`: свой сценарий на открытой сессии.
+priv fn WsRig.use(mut r: WsRig, part: WsSpec, body: str) {
+    let out: Vec<SessionAct> = []
+    r.s.resume(r.spec, part, Map.new(), body, r.now, mut out)
+    r.pump(out)
+}
+
+test "ws: a session between steps lives on, looks back, and counts each step apart" {
+    let spec = ws_named("open", r#"{"messages":[{"reply":{"contains":"ok"},"timeoutMs":100}],"answers":[{"when":{"exactly":"ping"},"send":"pong"}]}"#)?
+    let r = ws_dial(spec, WsEnv {}, "[\"sub\"]")
+    r.accept()
+    r.at(5)
+    r.text("ok")
+    assert r.live == ["part:done"] && !r.s.finished() && r.took() == "sub"
+    let opened = r.s.take_part(r.spec, END_DONE, r.now)
+    assert opened.part == .Opened && opened.status == 101 && opened.named.opened == 1 && opened.received == 1 && opened.replies == [5 * MS]
+    // Предел — три сообщения: «a» вытеснено, «ping» забрало правило answer.
+    for t in ["a", "b", "ping", "c", "d"] { r.text(t) }
+    assert r.took() == "pong"
+    r.live = []
+    let part = ws_named("use", r#"{"messages":[{"expect":{"exactly":"c"},"timeoutMs":50},{"expect":{"exactly":"e"},"timeoutMs":50}]}"#)?
+    r.use(part, "[null,null]")
+    assert r.live == [] && !r.s.finished()
+    r.s.receive(r.spec, part, std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "e", .None)), 7 * MS, mut Vec.new())
+    let used = r.s.take_part(r.spec, END_DONE, 7 * MS)
+    assert used.part == .Used && used.session == 2 * MS && used.named.hits == 1 && used.named.evicted == 1 && used.named.opened == 0 && used.received == 6
+    // Провал шага сессию не закрывает.
+    r.use(part, "[null,null]")
+    r.now = 7 * MS
+    r.at(60)
+    assert r.live == ["part:timeout"] && !r.s.finished() && r.s.wake_at(r.spec) == .Some(std.u64.MAX)
+    let _ = r.s.take_part(r.spec, END_TIMEOUT, r.now)
+    // Закрытие ждёт встречного кадра и после своего молчит.
+    r.s.shut(r.spec, SECOND, r.now, mut Vec.new())
+    r.text("ping")
+    assert r.took() == "" && !r.s.finished()
+    r.server(http.WS_OPCODE_CLOSE, ws_close_payload(1000, ""))
+    assert r.s.finished() && r.s.result.end == END_DONE && r.s.result.part == .Ended && r.s.result.closed == "s1000" && r.s.result.named.dropped_idle == 0
+}
+
+test "ws: an idle session that breaks is dropped, and a silent peer does not hold the close" {
+    let spec = ws_named("open", "{}")?
+    let r = ws_dial(spec.clone(), WsEnv {}, "")
+    r.accept()
+    assert r.live == ["part:done"]
+    let _ = r.s.take_part(r.spec, END_DONE, r.now)
+    r.server(http.WS_OPCODE_CLOSE, ws_close_payload(1011, ""))
+    assert r.s.finished() && r.s.result.end == END_CLOSED_EARLY && r.s.result.named.dropped_idle == 1
+    // Сообщение шага и закрытие одним куском: сперва итог шага, потом конец сессии.
+    let both = ws_dial(spec.clone(), WsEnv {}, "")
+    both.accept()
+    let _ = both.s.take_part(both.spec, END_DONE, both.now)
+    let last = ws_named("use", r#"{"messages":[{"expect":{"exactly":"e"},"timeoutMs":50}]}"#)?
+    both.use(last, "[null]")
+    both.live = []
+    let chunk = std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "e", .None))
+    chunk.push_bytes(std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, ws_close_payload(1000, ""), .None)))
+    let acts: Vec<SessionAct> = []
+    both.s.receive(both.spec, last, chunk, both.now, mut acts)
+    assert acts.any({ a => a is .Part { .. } }) && !both.s.finished()
+    let used = both.s.take_part(both.spec, END_DONE, both.now)
+    assert used.part == .Used && used.received == 1
+    both.s.receive(both.spec, last, [], both.now, mut acts)
+    assert both.s.finished() && both.s.result.end == END_CLOSED_EARLY && both.s.result.received == 0
+    let mute = ws_dial(spec, WsEnv {}, "")
+    mute.accept()
+    let _ = mute.s.take_part(mute.spec, END_DONE, 0)
+    mute.s.shut(mute.spec, 50 * MS, 0, mut Vec.new())
+    mute.at(49)
+    assert !mute.s.finished()
+    mute.at(50)
+    assert mute.s.finished() && mute.s.result.end == END_TIMEOUT
+    for bad in [r#"{"messages":[{"expect":{"exactly":"x"},"timeoutMs":1}],"answers":[]}"#, r#"{"messages":[{"barrier":"b","timeoutMs":1}]}"#, "{}"] { assert (try ws_named("use", bad)) is .Err(_) }
+}
+
+test "ws: мягкое ожидание не держит сценарий, двоичные кадры считаются" {
+    let r = ws_open(r#"{"messages":[{"expect":{"contains":"a"},"timeoutMs":1000,"severity":"warn","name":"has_a"},{"expect":{"contains":"b"},"timeoutMs":1000},
+        {"expect":{"contains":"c"},"timeoutMs":100,"severity":"warn","name":"has_c"},{"sendBytes":{"base64":"ChsA"},"reply":{"bytes":{"prefix":"0a","length":3}},"timeoutMs":1000}]}"#, WsEnv {}, "[null,null,null,null]")?
+    // Не то сообщение роняет только счётчик и подходит следующему ожиданию.
+    r.text("b")
+    assert r.took() == ""
+    r.at(150)
+    assert r.sent.len() == 1 && r.sent[0].0 == 2 && std.bytes.eq(r.sent[0].1, [10, 27, 0])
+    r.server(http.WS_OPCODE_BINARY, [10, 1])
+    r.server(http.WS_OPCODE_BINARY, [10, 1, 2])
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.received == 3 && res.binary == 2 && res.replies.len() == 1
+    assert [m.end for m in res.marks] == [CheckEnd.Failed, CheckEnd.Failed]
+}
+
+/// Тексты, которые отправил клиент.
+priv fn WsRig.said(r: WsRig) -> str {
+    let out: Vec<str> = []
+    for f in r.sent { if f.0 == http.WS_OPCODE_TEXT { out.push(std.text.from_utf8_lossy(f.1)) } }
+    std.text.join(out, " ")
+}
+
+test "ws: a repeat keeps its pace, skips the rounds it missed and stops on until" {
+    let script = "{\"messages\":[{\"repeatStart\":{START}},{\"value\":{\"n\":\"$$repeat.index\"},\"reply\":{\"pointer\":\"/n\",\"equals\":\"$$repeat.index\"},\"timeoutMs\":1000,\"name\":\"chat\"},{\"repeatEnd\":true},{\"timeoutMs\":1}]}"
+    let body = "[null,null,null,\"end\"]"
+    let r = ws_open(script.replace("{START}", "{\"count\":3,\"everyMs\":[100,100]}"), WsEnv {}, body)?
+    r.text("{\"n\":0}")
+    r.at(99)
+    std.test.assert_eq("waits for its time", r.said(), "{\"n\":0}")
+    r.at(100)
+    r.text("{\"n\":0}")
+    // Ответ опоздал на два с половиной периода: круг начинается сразу, пропущенные не догоняют.
+    r.at(350)
+    r.text("{\"n\":1}")
+    r.text("{\"n\":2}")
+    std.test.assert_eq("rounds", r.said(), "{\"n\":0} {\"n\":1} {\"n\":2} end")
+    assert r.s.finished() && r.s.result.end == END_DONE
+    assert r.s.result.repeats == Repeats { rounds: 3, late: 1 }
+    let until = script.replace("{START}", "{\"until\":{\"contains\":\"stop\"},\"max\":2}")
+    let hit = ws_open(until, WsEnv {}, body)?
+    hit.text("{\"n\":0}")
+    hit.text("stop")
+    std.test.assert_eq("until breaks the wait", hit.said(), "{\"n\":0} {\"n\":1} end")
+    let miss = ws_open(until, WsEnv {}, body)?
+    miss.text("{\"n\":0}")
+    miss.text("{\"n\":1}")
+    assert miss.s.result.end == END_TIMEOUT && miss.s.result.repeats.unmet == 1
+}
+
+test "ws: pings start at a random moment and a silent peer ends the session" {
+    let text = "{\"messages\":[{\"holdMs\":9000}],\"ping\":{\"everyMs\":1000,\"timeoutMs\":3000,\"close\":true},\"close\":{\"code\":3001,\"reason\":\"bye\"}}"
+    let r = ws_open(text, WsEnv {}, "[null]")?
+    r.at(1001)
+    assert r.sent.len() == 1 && r.sent[0].0 == http.WS_OPCODE_PING && r.sent[0].1.len() == 8
+    r.at(4002)
+    assert r.s.result.end == END_PONG && r.s.result.ping_lost >= 1 && r.s.result.closed == "s3001"
+}
+
+test "ws: the plan of a repeat, a ping and a close" {
+    let bad: [(str, str); 7] = [
+        ("[{\"repeatStart\":{\"count\":1}},{\"timeoutMs\":1}]", "without repeatEnd"),
+        ("[{\"repeatEnd\":true}]", "without repeatStart"),
+        ("[{\"repeatStart\":{\"count\":1}},{\"repeatEnd\":true}]", "1 to 32"),
+        ("[{\"repeatStart\":{}},{\"timeoutMs\":1},{\"repeatEnd\":true}]", "exactly one"),
+        ("[{\"repeatStart\":{\"forMs\":5}},{\"timeoutMs\":1},{\"repeatEnd\":true}]", "needs max"),
+        ("[{\"timeoutMs\":1}],\"ping\":{\"everyMs\":10}", "everyMs"),
+        ("[{\"timeoutMs\":1}],\"close\":{\"code\":1005}", "3000 to 4999"),
+    ]
+    for b in bad { assert (try ws_spec_of("{\"messages\":${b.0}}")) is .Err(BadPlan { detail }) && detail.contains(b.1) }
+}
+
+/// Одно сообщение с согласованным сжатием.
+priv fn unpack_one(wire: [u8]) -> str {
+    let d = WsDecoder { deflate: true }
+    for b in wire { d.feed([b]) }
+    match d.next() {
+        .Message { data, .. } => std.text.from_utf8_lossy(data)
+        .Bad { code, .. } => "bad $code"
+        .Torn => "torn"
+        _ => "?"
+    }
+}
+
+test "ws: compressed messages of RFC 7692, 7.2.3" {
+    // Сжатое, фрагментами, блок без сжатия, последний блок от сервера, два блока.
+    let same: Vec<Vec<u8>> = [
+        [0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00],
+        [0x41, 0x03, 0xf2, 0x48, 0xcd, 0x80, 0x04, 0xc9, 0xc9, 0x07, 0x00],
+        [0xc1, 0x0b, 0x00, 0x05, 0x00, 0xfa, 0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x00],
+        [0xc1, 0x08, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00],
+        [0xc1, 0x0d, 0xf2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xca, 0xc9, 0xc9, 0x07, 0x00],
+        [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f],
+    ]
+    for i in 0..same.len() { std.test.assert_eq("example $i", unpack_one(same[i]), "Hello") }
+    std.test.assert_eq("a broken stream", unpack_one([0xc1, 0x03, 0xff, 0xff, 0xff]), "torn")
+    std.test.assert_eq("RSV1 on a continuation", unpack_one([0x41, 0x03, 0xf2, 0x48, 0xcd, 0xc0, 0x04, 0xc9, 0xc9, 0x07, 0x00]), "bad 1002")
+    std.test.assert_eq("RSV1 on a ping", unpack_one([0xc9, 0x00]), "bad 1002")
+    // Наше сообщение читается как чужое; бомба упирается в предел распакованного.
+    let bomb: Vec<u8> = []
+    for _ in 0..MAX_MESSAGE_BYTES + 1 { bomb.push('a') }
+    let packed = ws_packed(bomb)
+    assert packed.len() < 10_000
+    let wire: Vec<u8> = [0xc1, 126]
+    wire.push_u16_be(packed.len().to_u16())
+    wire.push_bytes(packed)
+    std.test.assert_eq("over the limit", unpack_one(wire), "bad 1009")
+}
+
+test "ws: what a server may answer to the offer of compression" {
+    let cases: [(str, WsDeflate); 9] = [
+        ("", WsDeflate.Refused), ("permessage-deflate; server_no_context_takeover", WsDeflate.Agreed),
+        ("permessage-deflate;server_no_context_takeover; client_no_context_takeover;server_max_window_bits=\"12\"", WsDeflate.Agreed),
+        ("permessage-deflate", WsDeflate.Bad), ("permessage-deflate; server_no_context_takeover; client_max_window_bits=15", WsDeflate.Bad),
+        ("permessage-deflate; server_no_context_takeover; server_max_window_bits=16", WsDeflate.Bad),
+        ("permessage-deflate; server_no_context_takeover; server_no_context_takeover", WsDeflate.Bad),
+        ("permessage-deflate; server_no_context_takeover; x", WsDeflate.Bad), ("x-webkit-deflate-frame", WsDeflate.Bad),
+    ]
+    for c in cases { std.test.assert_eq(c.0, ws_deflate_answer([("sec-websocket-extensions", c.0.clone())]) == c.1, true) }
+}
+
+/// Соединение оборвалось.
+priv fn WsRig.lose(mut r: WsRig) {
+    let out: Vec<SessionAct> = []
+    r.s.closed(r.spec, r.spec, "reset", r.now, mut out)
+    r.pump(out)
+}
+
+/// Ждёт попытки переподключиться и пускает её.
+priv fn WsRig.again(mut r: WsRig, t: u64) -> bool {
+    r.request = ""
+    r.at(t)
+    if r.request.is_empty() { return false }
+    r.accept()
+    true
+}
+
+test "ws: a session comes back where it stood and loses exactly the turn in flight" {
+    let text = "{\"reconnect\":{\"delayMs\":1000,\"jitter\":0,\"on\":[\"broken\",1012]},\"onConnected\":[{\"value\":\"auth\",\"reply\":{\"exactly\":\"ready\"},\"timeoutMs\":1000}],\"messages\":[{\"reply\":{\"exactly\":\"ok\"},\"timeoutMs\":5000},{\"expect\":{\"exactly\":\"news\"},\"timeoutMs\":9000},{\"timeoutMs\":1}]}"
+    let r = ws_open(text, WsEnv {}, "[\"one\",null,\"two\"]")?
+    std.test.assert_eq("greets first", r.took(), "auth")
+    r.text("ready")
+    std.test.assert_eq("then the script", r.took(), "one")
+    r.at(100)
+    r.lose()
+    assert !r.s.finished()
+    assert !r.again(1099) && r.again(1100)
+    std.test.assert_eq("greets again", r.took(), "auth")
+    // Обрыв внутри onConnected — та же серия: пауза вдвое дольше.
+    r.lose()
+    assert !r.again(3099) && r.again(3100)
+    r.text("ready")
+    std.test.assert_eq("nothing is sent twice", r.took(), "auth")
+    r.server(http.WS_OPCODE_CLOSE, ws_close_payload(1012, "restart"))
+    assert r.again(4100)
+    r.text("ready")
+    r.text("news")
+    std.test.assert_eq("goes on", r.took(), "close:1012 auth two close:1000")
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.answer_unanswered == 2 && res.lost == ["r1006", "r1006", "r1012"]
+    assert res.again.drops == 2 && res.again.attempts == 3 && res.again.restored == 2 && res.again.gave_up == 0
+    assert res.again.downtime == [3000 * MS, 1000 * MS]
+}
+
+test "ws: attempts end, a refusal is final and the script keeps its deadline" {
+    let of = "{\"reconnect\":{\"maxAttempts\":2,\"delayMs\":1000,\"jitter\":0},\"messages\":[{\"expect\":{\"contains\":\"x\"},\"timeoutMs\":LIMIT}]}"
+    let r = ws_open(of.replace("LIMIT", "60000"), WsEnv {}, "[null]")?
+    r.lose()
+    r.at(1000)
+    r.lose()
+    r.at(3000)
+    r.lose()
+    assert r.s.result.end == END_RECONNECT && r.s.result.again.attempts == 2 && r.s.result.again.gave_up == 1
+    let refused = ws_open(of.replace("LIMIT", "60000"), WsEnv {}, "[null]")?
+    refused.lose()
+    refused.at(1000)
+    refused.bytes("HTTP/1.1 503 Busy\r\n\r\n")
+    refused.at(3000)
+    refused.bytes("HTTP/1.1 403 No\r\n\r\n")
+    assert refused.s.result.end == END_REFUSED && refused.s.result.status == 403 && refused.s.result.again.attempts == 2
+    let late = ws_open(of.replace("LIMIT", "500"), WsEnv {}, "[null]")?
+    late.lose()
+    late.at(500)
+    assert late.s.result.end == END_TIMEOUT && late.s.result.session == 500 * MS
+    // Код не из списка — обычный конец.
+    let other = ws_open(of.replace("LIMIT", "500"), WsEnv {}, "[null]")?
+    other.server(http.WS_OPCODE_CLOSE, ws_close_payload(1008, ""))
+    assert other.s.result.end == END_CLOSED_EARLY && other.s.result.again.drops == 0
+}
+
+priv const COLLECT: str = r#"{"error":[{"pointer":"/type","equals":"error"}],"messages":[{"collect":[
+    {"match":[{"pointer":"/id","equals":"1"},{"pointer":"/v","present":true}],"count":2,"timeoutMs":1000,"first":"a_first","next":"a_next","checks":{"pointer":"/v","gt":0},"stops":[{"pointer":"/id","equals":"1"},{"pointer":"/type","equals":"complete"}]},
+    {"match":[{"pointer":"/id","equals":"2"},{"pointer":"/v","present":true}],"count":3,"timeoutMs":2000,"first":"b_first","next":"b_next"}]}]}"#
+
+test "collect: mixed rows keep their own counts, clocks and deadlines" {
+    let r = ws_open(COLLECT, WsEnv { observe: true }, "[null]")?
+    for x in [(10u64, "2"), (20, "1"), (30, "3"), (40, "2"), (70, "1"), (75, "1"), (100, "2")] {
+        assert !r.s.finished()
+        r.at(x.0)
+        r.text("{\"id\":\"${x.1}\",\"v\":1}")
+    }
+    assert r.s.finished() && r.s.result.end == END_DONE
+    let m = std.mem.take(mut r.s.result.moves)
+    for x in [("a_first", 20u64), ("a_next", 50), ("b_first", 10)] { std.test.assert_eq(x.0, (m.get_cloned(x.0) ?? Move {}).replies, [x.1 * MS]) }
+    std.test.assert_eq("b_next", (m.get_cloned("b_next") ?? Move {}).replies, [30 * MS, 60 * MS])
+    // Ряд, который опоздал, — неотвеченный ход; собранный не держит.
+    let late = ws_open(COLLECT, WsEnv {}, "[null]")?
+    late.at(5)
+    for _ in 0..2 { late.text(r#"{"id":"1","v":1}"#) }
+    late.at(1999)
+    assert !late.s.finished()
+    late.at(2000)
+    assert late.s.result.end == END_TIMEOUT && late.s.result.answer_unanswered == 1
+}
+
+test "collect: a failed check, an early complete, an error and a wrong subprotocol end the session" {
+    for x in [(r#"{"id":"1","v":0}"#, END_CHECK), (r#"{"id":"1","type":"complete"}"#, END_CLOSED_EARLY), (r#"{"id":"9","type":"error"}"#, END_ERROR)] {
+        let r = ws_open(COLLECT, WsEnv {}, "[null]")?
+        r.text(x.0)
+        std.test.assert_eq(x.0, r.s.result.end, x.1)
+    }
+    let r = ws_dial(ws_spec_of(r#"{"subprotocol":"graphql-transport-ws","strictSubprotocol":true,"messages":[{"timeoutMs":1}]}"#)?, WsEnv {}, "[\"x\"]")
+    r.accept()
+    std.test.assert_eq("both names", r.s.result.err ?? "", "websocket: the step speaks graphql-transport-ws, the server chose no subprotocol")
+    for bad in [r#"{"messages":[{"collect":[]}]}"#, r#"{"messages":[{"collect":[{"match":{"exactly":"a"}}]}]}"#, r#"{"reconnect":{},"messages":[{"collect":[{"match":{"exactly":"a"},"timeoutMs":1}]}]}"#, r#"{"error":[],"messages":[{"timeoutMs":1}]}"#] { assert (try ws_spec_of(bad)) is .Err(_) }
+}
+
+test "collect: a later step takes what came between the steps, in order" {
+    let r = ws_dial(ws_named("open", r#"{"tally":{"all":{"pointer":"/v","present":true}}}"#)?, WsEnv {}, "")
+    r.accept()
+    let _ = r.s.take_part(r.spec, END_DONE, r.now)
+    r.at(10)
+    r.text(r#"{"id":"1","v":1}"#)
+    r.at(30)
+    r.text(r#"{"id":"1","v":2}"#)
+    r.live = []
+    r.use(ws_named("use", r#"{"messages":[{"collect":[{"match":{"pointer":"/id","equals":"1"},"count":2,"timeoutMs":50,"next":"gap"}]}]}"#)?, "[null]")
+    assert r.live == ["part:done"]
+    let used = r.s.take_part(r.spec, END_DONE, r.now)
+    assert used.named.hits == 2 && (used.moves.get_cloned("gap") ?? Move {}).replies == [20 * MS]
+}
+
+priv fn io_open(text: str, body: str) -> WsRig fails { BadPlan } {
+    let r = ws_open(text, WsEnv {}, body)?
+    r.text(r#"0{"sid":"a","upgrades":[],"pingInterval":300,"pingTimeout":200}"#)
+    r
+}
+
+test "socketio: packets are read as the protocol writes them" {
+    for x in [("", false, IoPacket {}), (r#"["a",1]"#, false, IoPacket { body: r#"["a",1]"# }), (r#"/chat,12["a"]"#, false, IoPacket { space: "/chat", id: .Some(12), body: r#"["a"]"# }),
+              ("/chat", false, IoPacket { space: "/chat" }), (r#"2-/a,7[1]"#, true, IoPacket { attachments: 2, space: "/a", id: .Some(7), body: "[1]" })] {
+        std.test.assert_eq(x.0, io_packet(x.0, x.1), .Some(x.2.clone()))
+    }
+    for bad in [("[1]", true), ("x-[1]", true), ("999-[1]", true), ("99999999999999999999999[1]", false)] { assert io_packet(bad.0, bad.1) is .None }
+}
+
+test "socketio: joins a namespace, answers pings, matches acknowledgements by number" {
+    let r = io_open(r#"{"socketio":{"namespace":"/chat","auth":true},"messages":[{"ack":true,"reply":{"pointer":"/1/ok","equals":true},"timeoutMs":100,"name":"join"},{"expect":[{"pointer":"/0","equals":"message"},{"pointer":"/1/text","contains":"ell"}],"timeoutMs":100},{"timeoutMs":1}]}"#, r#"[["join",{"room":7}],null,["bye"],{"token":"t"}]"#)?
+    std.test.assert_eq("enters", r.took(), r#"40/chat,{"token":"t"}"#)
+    r.text("2")
+    r.text(r#"40/chat,{"sid":"s"}"#)
+    std.test.assert_eq("emits", r.took(), r#"3 42/chat,0["join",{"room":7}]"#)
+    r.at(20)
+    r.text("430[{}]")
+    r.text(r#"43/chat,1[{"ok":true}]"#)
+    r.text(r#"42/chat,["message",{"text":"hello"}]"#)
+    assert !r.s.finished()
+    r.text(r#"43/chat,0[{"ok":true}]"#)
+    r.text(r#"42/chat,["message",{"text":"hello"}]"#)
+    std.test.assert_eq("leaves", r.took(), r#"42/chat,["bye"] 41/chat, close:1000"#)
+    let res: view WsResult = r.s.result
+    assert res.end == END_DONE && res.replies == [20 * MS] && res.received == 4
+    std.test.assert_eq("counts", res.io, SocketIoCount { emitted: 2, events: 2, acks: 2 })
+}
+
+test "socketio: acknowledgements in reverse order keep their own moves" {
+    let r = io_open(r#"{"socketio":{"namespace":"/"},"answers":[{"when":{"pointer":"/0","equals":"a"},"value":["x"],"ack":true,"reply":{"match":{"pointer":"/0","equals":null},"timeoutMs":100},"name":"a"},{"when":{"pointer":"/0","equals":"b"},"value":["y"],"ack":true,"reply":{"match":{"pointer":"/0","equals":null},"timeoutMs":100},"name":"b"}],"messages":[{"holdMs":80}]}"#, "[null]")?
+    r.text(r#"40{"sid":"s"}"#)
+    for t in [r#"42["a"]"#, r#"42["b"]"#] { r.text(t) }
+    r.at(10)
+    r.text("431[]")
+    r.at(30)
+    r.text("430[]")
+    r.at(80)
+    assert r.s.result.end == END_DONE
+    for x in [("a", 30u64), ("b", 10)] { std.test.assert_eq(x.0, (r.s.result.moves.get_cloned(x.0) ?? Move {}).replies, [x.1 * MS]) }
+}
+
+test "socketio: a refusal, an old server, silence, a failed acknowledgement and a disconnect end the session" {
+    let plan = r#"{"socketio":{"namespace":"/"},"messages":[{"ack":true,"reply":{"pointer":"/1","equals":1},"timeoutMs":9000}]}"#
+    for x in [(r#"44{"message":"no"}"#, END_CONNECT_ERROR), ("40", END_VERSION), (r#"40{"sid":"s"}|430[2]"#, END_CHECK), (r#"40{"sid":"s"}|41"#, END_CLOSED_EARLY)] {
+        let r = io_open(plan, r#"[["x"]]"#)?
+        for t in x.0.split("|") { r.text(t) }
+        std.test.assert_eq(x.0, r.s.result.end, x.1)
+    }
+    let r = ws_open(plan, WsEnv {}, r#"[["x"]]"#)?
+    r.text("hello")
+    std.test.assert_eq("not Socket.IO", r.s.result.end, END_VERSION)
+    let quiet = io_open(plan, r#"[["x"]]"#)?
+    quiet.at(10)
+    quiet.text(r#"40{"sid":"s"}"#)
+    quiet.at(509)
+    assert !quiet.s.finished()
+    quiet.at(510)
+    assert quiet.s.result.end == END_TIMEOUT && quiet.s.result.io.ack_missing == 1
+}
+
+test "socketio: attachments are gathered before the event counts" {
+    let r = io_open(r#"{"socketio":{"namespace":"/"},"messages":[{"expect":{"pointer":"/1/num","equals":0},"timeoutMs":100}]}"#, "[null]")?
+    r.text(r#"40{"sid":"s"}"#)
+    r.text(r#"452-["blob",{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]"#)
+    r.server(http.WS_OPCODE_BINARY, [1, 2])
+    assert !r.s.finished()
+    r.server(http.WS_OPCODE_BINARY, [3])
+    assert r.s.result.end == END_DONE && r.s.result.io.events == 1 && r.s.result.received == 1
+}
+
+test "socketio: a bad plan is refused" {
+    for bad in [r#"{"socketio":{"namespace":"chat"},"messages":[{"timeoutMs":1}]}"#, r#"{"socketio":{"namespace":"/a,b"},"messages":[{"timeoutMs":1}]}"#, r#"{"socketio":{"namespace":"/","x":1},"messages":[{"timeoutMs":1}]}"#] { assert (try ws_spec_of(bad)) is .Err(_) }
+}
+
+test "socketio: an event with attachments is in the journal before them" {
+    let r = ws_open(r#"{"socketio":{"namespace":"/"},"messages":[{"expect":{"pointer":"/0","equals":"blob"},"timeoutMs":100}]}"#, WsEnv { tape: [Tape.new(.Live, 0)] }, "[null]")?
+    r.text(r#"0{"sid":"a","upgrades":[],"pingInterval":300,"pingTimeout":200}"#)
+    r.text(r#"40{"sid":"s"}"#)
+    let head = r#"451-["blob",{"_placeholder":true,"num":0}]"#
+    r.text(head)
+    r.server(http.WS_OPCODE_BINARY, [1, 2])
+    assert r.s.result.end == END_DONE
+    let got: Vec<(str, u64, str)> = []
+    for l in r.s.state.tape[0].ink[0].lines { if l.dir == "in" && l.kind != "close" { got.push((l.kind.clone(), l.bytes, l.matched.clone())) } }
+    std.test.assert_eq("lines", got[got.len() - 2..got.len()].to_vec(), [("text", head.len(), ""), ("binary", 2u64, "expect")])
+}
+
+test "ws: a heartbeat that was not sent does not hide the next message" {
+    let codec = r##"{"protobuf":{"send":"Up","receive":"Down","messages":{"Up":{"fields":[{"name":"qty","number":1,"type":"uint32"}]},"Down":{"fields":[{"name":"id","number":1,"type":"int32"}]}}}}"##
+    let r = ws_open("{\"codec\":$codec,\"heartbeat\":{\"everyMs\":100,\"value\":{\"qty\":-1}},\"messages\":[{\"holdMs\":150},{\"timeoutMs\":10}]}", WsEnv { tape: [Tape.new(.Live, 0)] }, r#"[null,{"qty":5}]"#)?
+    r.at(170)
+    assert r.took().starts_with("bin") && r.s.state.tape[0].sent == 1
+}

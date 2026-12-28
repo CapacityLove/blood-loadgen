@@ -1,0 +1,163 @@
+/// Поиск ёмкости в прогоне: каждая ступень — полка нужной длины, её закрытие решает следующую частоту.
+/// target_stop без ответа цели — сначала провал открытой ступени, а не конец прогона.
+/// Диспетчеры берут ступени у `run.phase`; полкой и поиском владеет раннер и передаёт их вместе.
+namespace loadgen
+
+pub struct SearchHold {
+    pub run: SearchRun,
+    /// Перцентиль SLO первой ступени, мс: от него видно колено.
+    priv first_slo_q_ms: f64 = 0.0,
+}
+
+/// `h` — полки развёрнутого плана ([[SearchConfig.expand]]).
+pub fn SearchHold.new(c: SearchConfig, mut h: Hold) -> SearchHold fails { BadPlan } {
+    if !h.judges() { fail BadPlan { detail: "engine_feature: search needs an SLO on all requests or operations" } }
+    h.searching = true
+    SearchHold { run: SearchRun.new(c.clone(), h.role != .Alone) }
+}
+
+/// Старт нагрузки: первая ступень.
+pub fn SearchHold.begin(mut s: SearchHold, mut h: Hold, now: u64) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    s.run.begin(now)
+    s.assign(mut h, mut out)
+    out
+}
+
+/// Назначенные ступени: частота полки и ступени сводки, начало, сброс детектора.
+priv fn SearchHold.assign(mut s: SearchHold, mut h: Hold, mut out: Vec<HoldEffect>) {
+    for a in s.run.take_assigned() {
+        if h.slot.get_cloned(a.stage) is .Some(.Some(i)) { h.stages[i].rate = a.rps }
+        out.push(.SetStage { index: a.stage, start: a.at.saturating_sub(h.run_start), rps: a.rps })
+        out.push(.ResetDetector { at: a.at })
+    }
+}
+
+/// Секунда прогона: полки, затем пауза восстановления. `stopped` — нагрузка уже остановлена.
+pub fn SearchHold.judge(mut s: SearchHold, mut h: Hold, now: u64, all: Evidence, stopped: bool) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    for x in move h.judge(now, all, stopped) {
+        match move x {
+            .StageEnded { index, end, verdict, at } => s.decide(mut h, index, search_outcome(end, verdict), at, mut out)
+            other => out.push(move other)
+        }
+    }
+    if all.silent != "" && all.silent == search_stage_id(s.run.current()) { s.silent(mut h, now, mut out) }
+    if stopped {
+        for x in move s.stop_pause(mut h, now) { out.push(move x) }
+        return out
+    }
+    // Сколько в полёте у отставшей машины, неизвестно: пауза её ждёт.
+    let .Some(d) = s.run.tick_pause(now, if h.waits_for_part() { std.num.max(all.busy, 1) } else { all.busy }) else { return out }
+    s.follow(mut h, mut out)
+    let timeout = if d.recovery_timeout ?? false { " (recovery timeout)" } else { "" }
+    if d.next_rps is .Some(next) {
+        out.push(.Log { line: "engine: search stage ${d.stage}: pause ${whole(d.pause_s ?? 0.0)} s$timeout, next ${js_number(next)}/s" })
+    }
+    h.decided(d)
+    out
+}
+
+/// Следующая ступень, если решение её назначило: сразу или в приказ ведущего.
+priv fn SearchHold.follow(mut s: SearchHold, mut h: Hold, mut out: Vec<HoldEffect>) {
+    s.assign(mut h, mut out)
+    if s.run.take_order() is .Some(next) { h.order.next = .Some(next) }
+}
+
+/// Исход полки для поиска.
+priv fn search_outcome(end: str, v: VerdictOutcome) -> SearchOutcome {
+    if end == HOLD_PASS || (end == HOLD_MAX && v == .Pass) { return .Pass }
+    if end == HOLD_NOT_DELIVERED || v == .NotDelivered { return .NotDelivered }
+    if end == HOLD_UNSTABLE || v == .Inconclusive { return .Inconclusive }
+    if end == HOLD_MAX && (v == .TooFew || v == .Unmeasured) { return .TooFew }
+    .Fail
+}
+
+/// Решение поиска по ступени — в её строку снимка, если она закрыта последней.
+priv fn Hold.decided(mut h: Hold, d: SearchDecision) {
+    let n = h.live.len()
+    if n > 0 && h.live[n - 1].id == d.stage { h.live[n - 1].decision = .Some(d.clone()) }
+}
+
+priv fn SearchHold.metrics(mut s: SearchHold, h: Hold, i: u64) -> StepMetrics {
+    let m = StepMetrics { slo_percentile: h.slo_percentile, slo_latency_ms: h.slo_latency_ms, remaining_stages: (s.run.config.stages - i).to_i64() - 1 }
+    if h.slot.get_cloned(i) is .Some(.Some(k)) {
+        let x = h.stages[k].total
+        m.stage_err_rate = ratio(x.failed, x.requests)
+        if h.slo_percentile > 0 { m.stage_slo_q_ms = x.samples.by[Metric.Latency.index()].hist.quantile(h.slo_percentile.to_f64() / 100.0) / 1000.0 }
+    }
+    if i == 0 { s.first_slo_q_ms = m.stage_slo_q_ms }
+    m.first_stage_slo_q_ms = s.first_slo_q_ms
+    m
+}
+
+priv fn SearchHold.decide(mut s: SearchHold, mut h: Hold, i: u64, o: SearchOutcome, at: u64, mut out: Vec<HoldEffect>) {
+    let m = s.metrics(h, i)
+    let d = s.run.decide(i, o, at, m)
+    s.follow(mut h, mut out)
+    let end = s.run.end()
+    if h.role == .Leads {
+        // Ступень кончится у всех разом: до этого момента её потоки ещё в счёте.
+        h.order.cancel_streams = o != .Pass
+        h.order.last = end != ""
+    } else {
+        if o != .Pass { out.push(.CancelStage { index: i, at }) }
+        if end != "" { out.push(.SearchOver) }
+    }
+    // Решение с паузой попадёт в снимок, когда станет известна её длина.
+    if s.run.pausing() { return }
+    h.decided(d)
+    let head = "engine: search stage ${d.stage} at ${js_number(d.rps ?? 0.0)}/s: ${o.text()}"
+    if end != "" {
+        out.push(.Log { line: "$head, search ends: $end" })
+        if end == "target_stop" { out.push(.Halt { reason: "target_stop: no_response" }) }
+    } else if d.next_rps is .Some(next) {
+        out.push(.Log { line: "$head, next ${js_number(next)}/s" })
+    }
+}
+
+/// Нагрузка остановлена во время паузы: поиск кончается сразу.
+pub fn SearchHold.stop_pause(mut s: SearchHold, mut h: Hold, now: u64) -> Vec<HoldEffect> {
+    let .Some(d) = s.run.stop_pause(now) else { return [] }
+    h.decided(d)
+    [.Log { line: "engine: search stage ${d.stage}: pause ${whole(d.pause_s ?? 0.0)} s, search ends: ${s.run.end()}" }]
+}
+
+/// Детектор одиночного прогона сработал без ответа цели: провал открытой ступени. Остальные роли сообщают об этом
+/// замерами секунды (`Evidence.silent`), судит ведущий.
+pub fn SearchHold.target_stop(mut s: SearchHold, mut h: Hold, now: u64) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    if h.role != .Alone { return out }
+    if h.open(s.run.current()) is .Some(i) { h.absorb_rest(i, now) }
+    s.silent(mut h, now, mut out)
+    out
+}
+
+/// Провал открытой ступени: цель перестала отвечать. Закрытую серия из её хвоста не трогает.
+priv fn SearchHold.silent(mut s: SearchHold, mut h: Hold, now: u64, mut out: Vec<HoldEffect>) {
+    if s.run.end() != "" { return }
+    let .Some(i) = h.open(s.run.current()) else { return }
+    h.close(i, HOLD_FAIL, .None, now)
+    h.ask_cut(i)
+    if h.role == .Alone {
+        out.push(.CutStage { index: h.stages[i].index, end: now.saturating_sub(h.run_start) })
+        out.push(.CutPhase { id: h.stages[i].id.clone(), at: now })
+    }
+    s.decide(mut h, s.run.current(), .TargetStop, now, mut out)
+}
+
+/// Команда: ступень `i` с частотой `rate` всего плана (тысячные it/s) с момента `at`.
+pub fn SearchHold.stage(mut s: SearchHold, mut h: Hold, i: u64, rate: u64, at: u64) -> Vec<HoldEffect> {
+    let out: Vec<HoldEffect> = []
+    s.run.stage(i, rate, at)
+    s.assign(mut h, mut out)
+    out
+}
+
+/// Пишет поиск в сводку: неначатые ступени отбрасываются. Решения поиска несёт сводка ведущей части.
+pub fn SearchHold.apply(mut s: SearchHold, h: Hold, mut out: Summary, now: u64) {
+    let used: u64 = 0
+    for x in h.stages { if x.start is .Some(_) { used = x.index + 1 } }
+    out.stages.truncate(used)
+    out.search = if h.role == .Follow { .None } else { .Some(s.run.report(used, now)) }
+}

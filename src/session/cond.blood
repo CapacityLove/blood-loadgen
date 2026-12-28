@@ -1,0 +1,307 @@
+/// Условия на входящее сообщение, переменные сессии и шаблоны её ответов.
+namespace loadgen
+
+pub enum CondTest {
+    Equals { value: Val }
+    In { values: Vec<Val> }
+    Present { yes: bool }
+    /// Число в границах; не число — ложь.
+    Range { gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64> }
+    /// Строка с такой частью.
+    Contains { text: str }
+    /// Длина строки в символах или списка.
+    Length { min: f64, max: f64 }
+}
+
+/// Проверка байтов сообщения; у текста это байты UTF-8. Пустое — не проверяется.
+@derive(Eq)
+pub struct BytesTest { equals: Vec<u8> = [], prefix: Vec<u8> = [], min: u64 = 0, max: u64 = std.u64.MAX, offset: u64 = 0, piece: Vec<u8> = [] }
+
+/// Текст дальше этого выражения не читают.
+const MATCH_TEXT_BYTES: u64 = 65_536
+
+/// Одно условие; правило — список условий, которые все должны выполняться, пустой — нет условия.
+pub enum Condition {
+    Event { name: str }
+    Contains { text: str }
+    Exactly { text: str }
+    Pointer { at: str, want: CondTest }
+    Session { name: str, want: CondTest }
+    Matches { re: regex.Matcher }
+    JsonPath { path: JsonPath }
+    Bytes { want: BytesTest }
+    /// Ровно одно вложенное.
+    Not { of: Vec<Condition> }
+    Any { of: Vec<Condition> }
+}
+
+/// Входящее сообщение: `docs` — его JSON для указателей (записи текста, событие потока или кадр protobuf);
+/// `raw` — байты того, что не текст, а `decoded` говорит, что текста нет.
+pub struct Frame {
+    pub event: str = "",
+    pub text: str = "",
+    pub docs: Vec<Val> = [],
+    pub decoded: bool = false,
+    pub raw: Vec<u8> = [],
+    /// Номер подтверждения Socket.IO.
+    pub ack: Option<u64> = .None,
+}
+
+/// Записи многозаписного текста: SignalR кончает каждую \x1e, Centrifugo разделяет JSON переводом строки.
+priv fn frame_records(text: str) -> Vec<str> { text.replace("\u{1e}", "\n").split("\n") }
+
+pub fn Frame.of_text(move text: str, with_docs: bool) -> Frame {
+    let docs: Vec<Val> = []
+    if with_docs {
+        for r in frame_records(text) {
+            let t = r.trim()
+            if t.is_empty() { continue }
+            if (try parse_val(t)) is .Ok(v) { docs.push(v.clone()) }
+        }
+    }
+    Frame { text: move text, docs: move docs }
+}
+
+pub fn Frame.resolve(f: Frame, pointer: str) -> Option<view Val> {
+    for i in 0..f.docs.len() {
+        if resolve_pointer(f.docs[i], pointer) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+pub const MAX_VARIABLES: u64 = 32
+pub const MAX_VARIABLE_BYTES: u64 = 4096
+
+/// Переменные сессии и значения уровня итерации (`$inputs.*`, `$steps.*`, `$room.*`), вычисленные до её открытия.
+pub struct SessionState {
+    pub vars: Map<str, Val> = Map.new(),
+    pub values: Map<str, Val> = Map.new(),
+    /// Переписка для журнала и образцов: ноль или одна.
+    pub tape: Vec<Tape> = [],
+}
+
+/// Запомнить значения по указателям (или `$data` — сырой текст события); `on_first` не перезаписывает.
+pub struct Capture {
+    pub when: Vec<Condition> = [],
+    pub on_first: bool = false,
+    pub set: Vec<(str, str)> = [],
+}
+
+/// Счётчик входящих сообщений по условию.
+pub struct Tally { pub name: str, pub when: Vec<Condition> }
+
+/// Ссылка уровня итерации: её значение известно до открытия сессии.
+pub fn iteration_ref(s: str) -> bool { s.starts_with("$$inputs.") || s.starts_with("$$steps.") || s.starts_with("$$room.") }
+
+/// Номер круга повтора с нуля; лежит среди значений сессии.
+pub const REPEAT_INDEX: str = "$$repeat.index"
+
+pub fn session_ref(s: str) -> bool { s.starts_with("$$session.") || s == REPEAT_INDEX || iteration_ref(s) }
+
+/// Значение ссылки; `None` — переменной (ещё) нет или значение не вычислилось.
+pub fn SessionState.lookup_ref(st: SessionState, s: str) -> Option<view Val> {
+    if s.starts_with("$$session.") { return st.vars.get_view_str(s[9..s.len()]) }
+    if st.values.get_view_str(s) is .Some(v) && !v.is_undefined() { return .Some(v) }
+    .None
+}
+
+/// Равенство; 64-битное поле (десятичная строка) равно числу с той же записью.
+priv fn loose_equal(found: Val, want: Val) -> bool {
+    if found.equal(want) { return true }
+    if found is .Str { value: f } && want is .Num { value: w } { return f == js_number(w) }
+    if found is .Num { value: f } && want is .Str { value: w } { return js_number(f) == w }
+    false
+}
+
+priv fn SessionState.is(st: SessionState, found: Val, want: Val) -> bool {
+    if want is .Str { value } && session_ref(value) {
+        return if st.lookup_ref(value) is .Some(w) { loose_equal(found, w) } else { false }
+    }
+    loose_equal(found, want)
+}
+
+priv fn SessionState.passes(st: SessionState, found: Val, want: CondTest) -> bool {
+    match want {
+        .Equals { value } => st.is(found, value)
+        .In { values } => {
+            for w in values { if st.is(found, w) { return true } }
+            false
+        }
+        .Present { yes } => yes
+        .Contains { text } => found is .Str { value } && value.contains(text)
+        .Range { gt, gte, lt, lte } => {
+            let .Num { value: n } = found else { return false }
+            if gt is .Some(x) && !(n > x) || gte is .Some(x) && !(n >= x) { return false }
+            !(lt is .Some(x) && !(n < x) || lte is .Some(x) && !(n <= x))
+        }
+        .Length { min, max } => {
+            let n = match found { .Str { value } => char_count(value), .List { items } => items.len(), _ => return false }.to_f64()
+            n >= min && n <= max
+        }
+    }
+}
+
+priv fn BytesTest.fits(t: BytesTest, data: [u8]) -> bool {
+    let n = data.len()
+    if n < t.min || n > t.max || t.equals.len() > 0 && !std.bytes.eq(data, t.equals) { return false }
+    if t.prefix.len() > n || !std.bytes.eq(data[0..t.prefix.len()], t.prefix) { return false }
+    t.offset <= n && t.piece.len() <= n - t.offset && std.bytes.eq(data[t.offset..t.offset + t.piece.len()], t.piece)
+}
+
+/// Условие читает JSON сообщения.
+pub fn Condition.reads_json(c: Condition) -> bool {
+    match c {
+        .Pointer { .. } | .JsonPath { .. } => true
+        .Not { of } | .Any { of } => of.any(|x| x.reads_json())
+        _ => false
+    }
+}
+
+/// Значения, с которыми условие сравнивает: среди них бывают ссылки.
+pub fn Condition.each_value(c: Condition, f: (Val) -> ()) {
+    match c {
+        .Pointer { want, .. } | .Session { want, .. } => {
+            if want is .Equals { value } { f(value) }
+            if want is .In { values } { for x in values { f(x) } }
+        }
+        .Not { of } | .Any { of } => for x in of { x.each_value(f) }
+        _ => {}
+    }
+}
+
+pub fn SessionState.holds(st: SessionState, c: Condition, f: Frame) -> bool {
+    match c {
+        .Event { name } => f.event == name
+        .Contains { text } => !f.decoded && f.text.contains(text)
+        .Exactly { text } => {
+            if f.decoded { return false }
+            if f.text == text { return true }
+            for r in frame_records(f.text) { if !r.is_empty() && r == text { return true } }
+            false
+        }
+        .Pointer { at, want } => {
+            if want is .Present { yes } { return (f.resolve(at) is .Some(_)) == yes }
+            for d in f.docs {
+                if resolve_pointer(d, at) is .Some(v) && st.passes(v, want) { return true }
+            }
+            false
+        }
+        .Matches { re } => !f.decoded && regex.is_match(re, f.text[0..f.text.floor_char_boundary(std.num.min<u64>(f.text.len(), MATCH_TEXT_BYTES))])
+        .JsonPath { path } => {
+            for d in f.docs { if (path.select_views(d) catch { PathOverBudget {} => continue }).len() > 0 { return true } }
+            false
+        }
+        .Bytes { want } => if f.decoded { want.fits(f.raw) } else { want.fits(std.bytes.of_str(f.text)) }
+        .Not { of } => !of.any(|x| st.holds(x, f))
+        .Any { of } => of.any(|x| st.holds(x, f))
+        .Session { name, want } => if st.vars.get_view_str(name) is .Some(v) { st.passes(v, want) } else { false }
+    }
+}
+
+/// Все условия правила; пустое правило не подходит ничему.
+pub fn SessionState.matches(st: SessionState, m: Vec<Condition>, f: Frame) -> bool {
+    for c in m { if !st.holds(c, f) { return false } }
+    !m.is_empty()
+}
+
+pub fn SessionState.capture(mut st: SessionState, c: Capture, f: Frame) {
+    if !c.when.is_empty() && !st.matches(c.when, f) { return }
+    for rule in c.set {
+        let known = st.vars.contains_str(rule.0)
+        if (c.on_first && known) || (!known && st.vars.len() >= MAX_VARIABLES) { continue }
+        let found: Option<Val> = if rule.1 == "$$data" { .Some(Val.str(f.text)) }
+            else if f.resolve(rule.1) is .Some(v) { .Some(v.to_owned()) }
+            else { .None }
+        let .Some(v) = found else { continue }
+        if (v.byte_len() ?? 0) > MAX_VARIABLE_BYTES { continue }
+        st.vars.insert(rule.0.clone(), v.clone())
+    }
+}
+
+/// Шаблон ответа в момент совпадения; узлы `{"$random": …}` остаются до отправки, их `seed` вычисляется сейчас.
+/// `None` — значение не вычислилось, ответ пропускается.
+pub fn SessionState.render(st: SessionState, t: Val, f: Frame) -> Option<Val> {
+    match t {
+        .Str { value } => {
+            let found = if value.starts_with("$$message#") { f.resolve(value[9..value.len()]) }
+                else if session_ref(value) { st.lookup_ref(value) }
+                else { return .Some(t.clone()) }
+            if found is .Some(v) { .Some(v.to_owned()) } else { .None }
+        }
+        .List { items } => {
+            let out: Vec<Val> = []
+            for x in items {
+                let .Some(r) = st.render(x, f) else { return .None }
+                out.push(r.clone())
+            }
+            .Some(Val.List { items: move out })
+        }
+        .Obj { value } => {
+            let out = Obj.new()
+            for i in 0..value.len() {
+                let x: view Val = value.vals[i]
+                if value.keys[i] == "$$random" {
+                    let node = x.to_owned()
+                    if x is .Obj { value: random } && random.get("seed") is .Some(seed) && !seed.is_absent() {
+                        let .Some(r) = st.render(seed, f) else { return .None }
+                        let copy = random.clone()
+                        copy.set("seed", r.clone())
+                        node = Val.object(move copy)
+                    }
+                    out.set("$$random", move node)
+                    continue
+                }
+                let .Some(r) = st.render(x, f) else { return .None }
+                out.set(value.keys[i], r.clone())
+            }
+            .Some(Val.object(move out))
+        }
+        _ => .Some(t.clone())
+    }
+}
+
+/// Число узла `$random`: без seed — случайно, с seed — одно у всех участников комнаты с тем же seed.
+priv fn draw_number(node: Val, mut rng: std.rand.Rng) -> Option<Val> {
+    let .Some(lo) = (node.field("min") ?? return .None).as_num() else { return .None }
+    let .Some(hi) = (node.field("max") ?? return .None).as_num() else { return .None }
+    if !(hi >= lo) || std.f64.trunc(lo) != lo || std.f64.trunc(hi) != hi { return .None }
+    let span = (hi - lo).to_u64() + 1
+    if node.field("seed") is .Some(seed) && !seed.is_absent() {
+        return .Some(Val.num(lo + (std.hash.fnv1a(seed.json()) % span).to_f64()))
+    }
+    .Some(Val.num(lo + rng.below(span).to_f64()))
+}
+
+/// Заменяет узлы `{"$random": {min, max, seed?}}` числом в момент отправки.
+pub fn draw_randoms(t: Val, mut rng: std.rand.Rng) -> Option<Val> {
+    match t {
+        .List { items } => {
+            let out: Vec<Val> = []
+            for x in items {
+                let .Some(r) = draw_randoms(x, mut rng) else { return .None }
+                out.push(r.clone())
+            }
+            .Some(Val.List { items: move out })
+        }
+        .Obj { value } => {
+            if value.len() == 1 && value.keys[0] == "$$random" { return draw_number(value.vals[0], mut rng) }
+            let out = Obj.new()
+            for i in 0..value.len() {
+                let .Some(r) = draw_randoms(value.vals[i], mut rng) else { return .None }
+                out.set(value.keys[i], r.clone())
+            }
+            .Some(Val.object(move out))
+        }
+        _ => .Some(t.clone())
+    }
+}
+
+/// Учёт хода `name` ("" — без имени: ничего).
+pub fn with_move(mut moves: Map<str, Move>, name: str, f: (mut Move) -> ()) {
+    if name.is_empty() { return }
+    moves.with_value_mut(moves.ensure(name.clone(), Move {}), f)
+}
+
+pub fn count_tally(mut tally: Map<str, u64>, name: str) {
+    tally.with_value_mut(tally.ensure(name.clone(), 0)) { mut n => n += 1 }
+}

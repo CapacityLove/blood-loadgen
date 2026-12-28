@@ -1,0 +1,273 @@
+/// Шаги не по HTTP: точки соединения (`endpoints` плана) и постоянная часть шага (`steps[].wire`). Значения, которые
+/// меняются от итерации к итерации, приходят телом операции — уже вычисленным JSON.
+namespace loadgen
+
+/// Одно сообщение или ответ протокола.
+pub const WIRE_MAX_MESSAGE: u64 = 1_048_576
+/// Очередь записи одного соединения.
+pub const WIRE_MAX_QUEUED: u64 = 4_194_304
+/// Именованных соединений у итерации.
+pub const WIRE_MAX_NAMED: u64 = 16
+/// Разных кодов протокола у операции; остальные — `other`.
+pub const WIRE_MAX_CODES: u64 = 16
+const WIRE_CONNECT_NS: u64 = 10_000_000_000
+/// Предел шага, который свой не назвал; у своего протокола сроки — у каждого сообщения.
+const WIRE_STEP_NS: u64 = 60_000_000_000
+const WIRE_POOL_WAIT_NS: u64 = 5_000_000_000
+const WIRE_POOL_IDLE_NS: u64 = 60_000_000_000
+const WIRE_POOL_SIZE: u64 = 100
+const KAFKA_MAX_BROKERS: u64 = 32
+
+@derive(Copy, Eq, std.Show)
+pub enum WireKind { Socket, Redis, Udp, Mqtt, Sql, Kafka }
+
+pub fn WireKind.of(s: str) -> Option<WireKind> {
+    match s {
+        "socket" => .Some(.Socket)
+        "redis" => .Some(.Redis)
+        "udp" => .Some(.Udp)
+        "mqtt" => .Some(.Mqtt)
+        "sql" => .Some(.Sql)
+        "kafka" => .Some(.Kafka)
+        _ => .None
+    }
+}
+
+/// `scheme://host:port` без пути, логина и запроса; порт обязателен.
+pub struct WireAddr { pub scheme: str, pub host: str, pub port: u16 }
+
+pub fn WireAddr.parse(raw: str) -> Option<WireAddr> {
+    let at = find_at(raw, "://", 0) ?? return .None
+    let scheme = raw[0..at].lower()
+    if scheme != "tcp" && scheme != "tls" && scheme != "udp" { return .None }
+    let rest = raw[at + 3..raw.len()].clone()
+    let port = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c <= ' ' || c == 0x7f { return .None }
+        if c == ']' { port = rest.len() } else if c == ':' { port = i }
+    }
+    if port == 0 || port + 1 >= rest.len() { return .None }
+    for i in port + 1..rest.len() { if !std.text.is_ascii_digit(rest.byte(i)) { return .None } }
+    let n = std.num.parse_u64(rest[port + 1..rest.len()]) ?? return .None
+    if n == 0 || n > 65_535 { return .None }
+    .Some(WireAddr { scheme, host: rest[0..port].lower(), port: n.to_u16() })
+}
+
+pub fn WireAddr.secure(a: WireAddr) -> bool { a.scheme == "tls" }
+/// Адрес для [[NetCall]]: сырое соединение берёт из него только хост, порт и TLS.
+pub fn WireAddr.dial_url(a: WireAddr) -> str { "${if a.secure() { "https" } else { "http" }}://${a.host}:${a.port}/" }
+/// PostgreSQL договаривается о TLS уже на открытом соединении.
+pub fn WireEndpoint.dial_url(e: WireEndpoint) -> str { if e.kind == .Sql { "http://${e.addr.host}:${e.addr.port}/" } else { e.addr.dial_url() } }
+
+/// Цель протокола со своими настройками.
+pub struct WireEndpoint {
+    pub id: str,
+    pub kind: WireKind,
+    pub addr: WireAddr,
+    /// Соединение и вход.
+    pub connect: u64,
+    /// Предел соединений на поток нагрузки; 0 — общих соединений нет.
+    pub pool: u64 = 0,
+    pub pool_wait: u64 = WIRE_POOL_WAIT_NS,
+    pub pool_idle: u64 = WIRE_POOL_IDLE_NS,
+    /// Общие соединения открываются до начала нагрузки.
+    pub warm: bool = false,
+    /// Простоявшее дольше сначала проверяют; 0 — никогда.
+    pub check: u64 = 0,
+    /// Соединение закреплено за пользователем, пока тот не ушёл.
+    pub by_user: bool = false,
+    /// Команды сразу после входа.
+    pub init: Vec<str> = [],
+    /// Срок ответа, если шаг не назвал своего; 0 — общий срок шага.
+    pub read: u64 = 0,
+    pub user: str = "",
+    pub password: str = "",
+    pub database: str = "",
+    /// Версия протокола, если их несколько.
+    pub version: u64 = 0,
+    /// Байты идут поверх WebSocket.
+    pub ws: Option<WsPoint> = .None,
+    pub kafka: Option<KafkaPoint> = .None,
+}
+
+/// Значение поля: строка или `{secret: ИМЯ}` из секретов прогона.
+priv fn wire_text(v: Val, key: str, secrets: Map<str, str>) -> str {
+    let x = v.field(key) ?? return ""
+    if x.as_str() is .Some(s) { return s.to_owned() }
+    secrets.lookup_str(field_str(x, "secret")) ?? ""
+}
+
+fn wire_ms(v: Val, key: str, absent: u64) -> u64 { if v.field(key) is .Some(_) { field_ms(v, key) } else { absent } }
+
+fn endpoint_bad(id: str, why: str) -> BadPlan { BadPlan { detail: "plan: endpoint ${quoted(id)}: $why" } }
+
+pub fn WireEndpoint.parse(id: str, target: str, v: Val, secrets: Map<str, str>) -> WireEndpoint fails { BadPlan } {
+    let .Some(kind) = WireKind.of(field_str(v, "protocol")) else { fail endpoint_bad(id, "unknown protocol ${quoted(field_str(v, "protocol"))}") }
+    let (place, path) = ws_target(target)
+    let .Some(addr) = WireAddr.parse(place) else { fail endpoint_bad(id, "the target must be tcp://host:port, tls://host:port or udp://host:port") }
+    let e = WireEndpoint { id: id.clone(), kind, addr, connect: wire_ms(v, "connectMs", WIRE_CONNECT_NS), read: wire_ms(v, "readMs", 0), version: plan_count(v, "version")? }
+    if path != "" {
+        let p = WsPoint { path }
+        if v.field("headers") is .Some(h) && h is .Obj { value } { for k in value.keys { p.headers.push((k.clone(), wire_text(h, k, secrets))) } }
+        e.ws = .Some(p)
+    }
+    e.user = wire_text(v, "username", secrets)
+    e.password = wire_text(v, "password", secrets)
+    e.database = wire_text(v, "database", secrets)
+    let whole = wire_text(v, "connection", secrets)
+    if whole != "" { e.connect_string(whole) ?? fail endpoint_bad(id, "the connection secret must be postgres://user:password@host:5432/database, with sslmode verify-full (the default) or disable") }
+    if kind == .Kafka { e.kafka = .Some(KafkaPoint.parse(v)?) }
+    if v.field("pool") is .Some(p) {
+        e.pool = (plan_count(p, "size")?)
+        if e.pool == 0 { e.pool = WIRE_POOL_SIZE }
+        e.pool_wait = wire_ms(p, "waitMs", WIRE_POOL_WAIT_NS)
+        e.pool_idle = wire_ms(p, "idleMs", WIRE_POOL_IDLE_NS)
+        e.warm = plan_bool(p, "warm", false)?
+        e.check = wire_ms(p, "checkMs", 0)
+        e.by_user = plan_bool(p, "byUser", false)?
+        if (e.check > 0 || e.by_user) && kind != .Sql { fail endpoint_bad(id, "checkMs and byUser belong to sql") }
+        if p.field("init") is .Some(x) && x is .List { items } { e.init = [one.js_string() for one in items] }
+    }
+    e
+}
+
+/// Точки брокеров Kafka: первая — сама цель, остальные того же вида со своими адресами.
+pub fn WireEndpoint.brokers(e: WireEndpoint, v: Val, from: u64) -> Vec<WireEndpoint> fails { BadPlan } {
+    let out: Vec<WireEndpoint> = [e.clone()]
+    if v.field("brokers") is .Some(x) && x is .List { items } {
+        if items.len() > KAFKA_MAX_BROKERS { fail endpoint_bad(e.id, "at most $KAFKA_MAX_BROKERS brokers") }
+        for b in items {
+            let .Some(addr) = WireAddr.parse(b.js_string()) else { fail endpoint_bad(e.id, "a broker must be tcp://host:port or tls://host:port") }
+            if addr.scheme != e.addr.scheme { fail endpoint_bad(e.id, "all brokers speak either tcp:// or tls://") }
+            if out.any(|o| o.addr.host == addr.host && o.addr.port == addr.port) { continue }
+            let one = e.clone()
+            one.id = "${e.id} ${addr.host}:${addr.port}"
+            one.addr = addr
+            out.push(move one)
+        }
+    }
+    let all = [from + i for i in 0..out.len()]
+    let own = e.kafka.clone() ?? KafkaPoint {}
+    for i in 0..out.len() { out[i].kafka = .Some(KafkaPoint { acks: own.acks, linger: own.linger, batch: own.batch, mechanism: own.mechanism.clone(), peers: all.clone() }) }
+    out
+}
+
+/// `ws://host:port/путь` — адрес соединения и путь рукопожатия; у остальных схем путь пустой.
+priv fn ws_target(raw: str) -> (str, str) {
+    let secure = raw.starts_with("wss://")
+    if !secure && !raw.starts_with("ws://") { return (raw.clone(), "") }
+    let from = find_at(raw, "://", 0) ?? 0
+    let rest = raw[from + 3..raw.len()].clone()
+    let slash = find_at(rest, "/", 0) ?? rest.len()
+    ("${if secure { "tls" } else { "tcp" }}://${rest[0..slash]}", if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() })
+}
+
+/// `postgres://user:pass@host:5432/db?sslmode=…`; `None` — не разобралась, а саму строку не показываем.
+priv fn WireEndpoint.connect_string(mut e: WireEndpoint, raw: str) -> Option<bool> {
+    let from = if raw.starts_with("postgres://") { 11 } else if raw.starts_with("postgresql://") { 13 } else { return .None }
+    let rest = raw[from..raw.len()].clone()
+    let mode = "verify-full"
+    if find_at(rest, "?", 0) is .Some(q) {
+        let options = rest[q + 1..rest.len()].clone()
+        for part in options.split("&") { if part.starts_with("sslmode=") { mode = part[8..part.len()].clone() } }
+        rest = rest[0..q].clone()
+    }
+    if mode != "verify-full" && mode != "disable" { return .None }
+    // `@` в пароле бывает и без кодирования: логин кончается последней.
+    let at: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { at = .Some(i) } }
+    let sign = at ?? return .None
+    let who = rest[0..sign].clone()
+    let place = rest[sign + 1..rest.len()].clone()
+    let colon = find_at(who, ":", 0) ?? who.len()
+    e.user = percent_text(who[0..colon].clone())
+    e.password = if colon < who.len() { percent_text(who[colon + 1..who.len()].clone()) } else { "" }
+    if find_at(place, "/", 0) is .Some(s) {
+        e.database = percent_text(place[s + 1..place.len()].clone())
+        place = place[0..s].clone()
+    }
+    let port = if place.ends_with("]") || find_at(place, ":", 0) is .None { "$place:5432" } else { place }
+    e.addr = WireAddr.parse("${if mode == "disable" { "tcp" } else { "tls" }}://$port") ?? return .None
+    .Some(true)
+}
+
+fn percent_text(s: str) -> str {
+    let raw = std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch { _ => return s.clone() }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Доля потока `shard` из `shards` от предела `size`; остаток — первым.
+pub fn wire_share(size: u64, shard: u64, shards: u64) -> u64 { size / shards + if shard < size % shards { 1 } else { 0 } }
+
+pub fn wire_bad(move why: str) -> BadPlan { BadPlan { detail: why } }
+
+/// Постоянная часть шага.
+pub struct WireSpec {
+    pub step: str,
+    pub endpoint: u64,
+    /// Имя соединения, которое живёт до конца итерации; пусто — своё на шаг или из пула.
+    pub connection: str,
+    /// Срок ответа; 0 — общий срок шага.
+    pub read: u64 = 0,
+    pub what: WireWhat,
+}
+
+pub enum WireWhat {
+    Socket { spec: SocketSpec }
+    /// `one` — одна команда: ответ сам, а не список.
+    Redis { one: bool }
+    Udp { spec: UdpSpec }
+    Mqtt { spec: MqttSpec }
+    Sql { spec: SqlSpec }
+    Kafka { spec: KafkaSpec }
+}
+
+pub fn WireSpec.parse(step: str, v: Val, endpoints: Vec<WireEndpoint>, target: str) -> WireSpec fails { BadPlan } {
+    let .Some(kind) = WireKind.of(field_str(v, "kind")) else { fail wire_bad("wire: unknown kind ${quoted(field_str(v, "kind"))}") }
+    let at = endpoints.find_index(|e| e.id == target) ?? fail wire_bad("wire: no endpoint ${quoted(target)}")
+    if endpoints[at].kind != kind { fail wire_bad("wire: endpoint ${quoted(target)} speaks another protocol") }
+    let what: WireWhat = match kind {
+        .Socket => .Socket { spec: SocketSpec.parse(v)? }
+        .Redis => .Redis { one: plan_bool(v, "one", false)? }
+        .Udp => .Udp { spec: UdpSpec.parse(v)? }
+        .Mqtt => .Mqtt { spec: MqttSpec.parse(v)? }
+        .Sql => .Sql { spec: SqlSpec.parse(v)? }
+        .Kafka => .Kafka { spec: KafkaSpec.parse(v)? }
+    }
+    WireSpec { step: step.clone(), endpoint: at, connection: field_str(v, "connection"), read: wire_ms(v, "readMs", endpoints[at].read), what }
+}
+
+pub fn WireSpec.limit(s: WireSpec, timeout: u64) -> u64 {
+    if s.read > 0 && (timeout == 0 || s.read < timeout) { s.read } else { timeout }
+}
+
+/// Байты сообщения: строка как есть, `{hex}`, `{base64}`, остальное — JSON. `None` — не разобралось.
+pub fn wire_bytes(v: Val) -> Option<Vec<u8>> {
+    match v {
+        .Str { value } => .Some(std.bytes.of_str(value))
+        .Undefined => .None
+        .Obj { value } => {
+            if value.len() == 1 && value.keys[0] == "hex" { return try std.text.from_hex(value.vals[0].js_string().replace(" ", "")) }
+            if value.len() == 1 && value.keys[0] == "base64" { return try std.enc.base64_decode_vec(value.vals[0].js_string(), .Standard) }
+            .Some(std.bytes.of_str(v.json()))
+        }
+        _ => .Some(std.bytes.of_str(v.json()))
+    }
+}
+
+/// Принятое сообщение для выражений: текст, если это UTF-8, иначе `{hex}`.
+pub fn wire_value(b: [u8]) -> Val {
+    let s = std.text.from_utf8(b.to_vec()) catch { _ => {
+        let out = Obj.new()
+        out.set("hex", Val.Str { value: std.text.to_hex(b.to_vec()) })
+        return Val.object(move out)
+    } }
+    Val.Str { value: s }
+}
+
+/// Протоколы кроме HTTP работают только на машине пользователя: облачный вход отказывает до первого соединения.
+pub fn wire_cloud_refusal(p: Plan) -> str {
+    if p.endpoints.len() == 0 { return "" }
+    "wire_local_only: endpoints (${std.text.join(sorted_names(p.endpoints), ", ")}) speak a protocol other than HTTP; it runs only on your machine, offline"
+}

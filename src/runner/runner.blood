@@ -1,0 +1,1336 @@
+/// Прогон: один цикл событий ведёт диспетчеры, итерации, сеть, комнаты, полки и поиск. Перенос internal/runner.
+/// `RunInfo` только читается, всё изменяемое — в `Runner`; автоматы получают события из очереди `todo`, поэтому друг друга
+/// не вызывают.
+namespace loadgen
+
+/// Сколько итерации в полёте дорабатывают после остановки; после команды stop — меньше: сводка нужна быстро.
+const STOP_GRACE: u64 = 5_000_000_000
+const STOP_GRACE_COMMAND: u64 = 2_000_000_000
+const TEARDOWN_ON_STOP: u64 = 3_000_000_000
+const ROLE_DEADLINE: u64 = 60_000_000_000
+const STOP_COMMAND: str = "stopped"
+/// За сколько последних секунд снимок считает p99.
+const PROGRESS_RECENT: u64 = 5
+const POLL_MAX: u64 = 100_000_000
+const ROOM_POLL_MAX: u64 = 5_000_000
+const MAIL_GAP: u64 = 1_000_000
+
+pub struct Iter {
+    pub gen: u32 = 0,
+    pub live: bool = false,
+    /// Открытые сессии MCP.
+    pub mcp: Vec<McpHeld> = [],
+    /// `NO_STAGE` — setup или teardown.
+    pub scenario: u64 = NO_STAGE,
+    pub role: str = "",
+    /// Номер в `Runner.roles`.
+    pub role_at: u64 = 0,
+    pub stage: u64 = NO_STAGE,
+    /// Номер человека закрытой модели.
+    pub who: u64 = 0,
+    pub intended: u64 = 0,
+    pub begin: u64 = 0,
+    pub lease: u32 = 0,
+    /// Аренда — у места пользователя, а не у итерации.
+    pub kept: bool = false,
+    /// Чьими билетами TLS открываются соединения; 0 — общими потока.
+    pub wallet: u64 = 0,
+    /// Следующий запрос — по новым соединениям.
+    pub renew: bool = false,
+    pub trace: [u8; 16] = [0; 16],
+    pub sampled: bool = true,
+    /// Корневой span итерации, её спаны до конца и номер последнего своего.
+    pub root: Option<[u8; 8]> = .None,
+    pub spans: Vec<KeptSpan> = [],
+    pub kept_spans: HeldTrace = HeldTrace {},
+    pub span_no: u64 = 0,
+    pub sends: u64 = 0,
+    pub cancelled: bool = false,
+    /// Оборвана сроком после расписания.
+    pub overdue: bool = false,
+    pub user: Option<u64> = .None,
+    /// Ответ просит войти заново.
+    pub renews: bool = false,
+    pub room: Option<u64> = .None,
+    pub seat: u64 = 0,
+    /// Ноль или один: `Vec` правится на месте, а `Option` — нет.
+    pub flow: Vec<Flow> = [],
+    pub calls: Vec<OpenCall> = [],
+    pub pages: Vec<PageRun> = [],
+    pub sent: Vec<SentInfo> = [],
+    pub status: u64 = 0,
+    pub too_large: Option<OutputLimit> = .None,
+    /// Журнал: номер итерации, её неоценённые запросы и провалы запросов идущих шагов.
+    pub traced: u64 = 0,
+    pub traces: Vec<CallTrace> = [],
+    pub failures: Vec<TracedFailure> = [],
+    /// Именованные сессии, которые оборвались: следующий шаг на них проваливается сразу.
+    pub gone: Vec<str> = [],
+    /// Соединения протоколов не по HTTP, которые живут до конца итерации.
+    pub wires: Vec<u64> = [],
+    /// Адреса целей, куда итерация уже ходила.
+    pub spots: Vec<u64> = [],
+    /// Запросы, которые держит потолок.
+    pub held: Vec<u64> = [],
+    /// Ожиданий в точках сбора.
+    pub gathering: u64 = 0,
+    /// Номер итерации прогона с 1.
+    pub number: u64 = 0,
+    /// Отрезки для сводки ([[IterationBar]]), причины провала по их номерам, и не вошли ли лишние.
+    pub timed: bool = false,
+    pub bars: Vec<IterationBar> = [],
+    pub bar_whys: Vec<(u64, str)> = [],
+    pub bars_cut: bool = false,
+    /// Запросов в очередях помощников; время, когда в работе были одни они; последним провалился помощник.
+    helper_waits: u64 = 0,
+    helper_since: Option<u64> = .None,
+    helper_ns: u64 = 0,
+    helper_broke: bool = false,
+}
+
+/// Одна подготовка или уборка: ждёт очереди, идёт, кончилась.
+pub struct RoleRun {
+    pub state: RoleState = RoleState.Waiting,
+    pub began: u64 = 0,
+    pub ended: u64 = 0,
+    pub outcome: Option<IterationOutcome> = .None,
+    pub status: u64 = 0,
+    pub too_large: Option<OutputLimit> = .None,
+    /// Причина, с которой её провалило действие `stop`.
+    pub stop: str = "",
+}
+
+@derive(Copy, std.Eq)
+pub enum RoleState { Waiting, Running, Done }
+
+/// Идущая комната: её участники — итерации.
+pub struct RoomRun {
+    pub live: bool = false,
+    pub gen: u32 = 0,
+    pub scenario: u64 = 0,
+    pub stage: u64 = 0,
+    pub intended: u64 = 0,
+    pub begin: u64 = 0,
+    /// Комната поиска комнат.
+    pub searched: Option<u64> = .None,
+    pub seats: Vec<u64> = [],
+    pub state: Vec<RoomState> = [],
+    pub overdue: bool = false,
+}
+
+pub enum Todo {
+    Flow { iter: u64, ev: FlowEvent }
+    Barrier { iter: u64, call: u64, name: str }
+    Cancel { iter: u64, hard: bool }
+    /// Партия точки сбора идёт дальше.
+    Released { iter: u64, id: u64, point: u64, batch: u64 }
+    RoomSearch { effects: Vec<HoldEffect> }
+    /// Поиск кончился: открытые потоки закрываются, итерации доделывают остальное.
+    EndStreams
+    /// У помощника освободилось место.
+    Helper { at: u64 }
+}
+
+@derive(Copy, std.Eq)
+pub enum Alarm {
+    Flow { iter: u64, id: u64 },
+    Call { iter: u64, call: u64 },
+    Gather { iter: u64, id: u64, point: u64, batch: u64 },
+    Room { room: u64 },
+    RoomSearch,
+    /// Срок отмены ступени.
+    Stage { index: u64 },
+    /// Граница последней ступени: конец поиска или всей нагрузки.
+    SearchOver,
+    LoadOver,
+    /// Звонок в слоте `RtcHub`.
+    Rtc { slot: u64, gen: u32 },
+    /// Соединение [[WireHub]] и очередь к пулу точки.
+    Wire { line: u64, gen: u32 },
+    WirePool { endpoint: u64 },
+    /// Получатель доставки: `gen` 0 — подписаться заново, иначе срок подписки соединения `line`.
+    Listen { delivery: u64, line: u64, gen: u32 },
+    /// Отмена загрузки S3 ждала своей очереди.
+    Upload,
+    /// Пачки и повторы [[KafkaHub]].
+    Kafka { hub: u64 },
+    KafkaLate { iter: u64, call: u64 },
+    /// Запрос `seq` порта [[UdpHub]].
+    UdpAsk { port: u64, gen: u32, seq: u64 },
+}
+
+@derive(Copy)
+pub struct RunTimer { pub at: u64, pub seq: u64, pub what: Alarm }
+
+impl std.Eq for RunTimer {
+    fn eq(a: RunTimer, b: RunTimer) -> bool { a.seq == b.seq }
+}
+/// `BinaryHeap` отдаёт наибольший, а нужен самый ранний.
+impl std.Ord for RunTimer {
+    fn cmp(a: RunTimer, b: RunTimer) -> Ordering { if a.at == b.at { b.seq.cmp(a.seq) } else { b.at.cmp(a.at) } }
+    fn unordered(_a: RunTimer) -> bool { false }
+}
+
+/// Кто ведёт прибытия сценария: номер в `open` или `closed` раннера.
+@derive(Copy)
+pub enum Arrive { None, Waits, Open { at: u64 }, Closed { at: u64 }, Rooms }
+
+@derive(Copy)
+pub enum Waiter { Output { iter: u64, id: u64 }, Store { iter: u64, id: u64 }, Pass { iter: u64, call: u64 } }
+
+pub struct Runner {
+    pub net: Net,
+    /// `--tls-keylog`; пусто — ключи не собираются.
+    pub keylog: str = "",
+    /// Своя у потока: помнит выученное в ответах.
+    pub redactor: Redactor,
+    pub tokens: TokenCache,
+    pub aws_keys: SigV4Keys = SigV4Keys {},
+    pub logins: LoginDesk,
+    pub login_lease: u32 = 0,
+    pub uploads: Vec<Upload> = [],
+    /// `DELETE` сессий MCP в полёте: запрос и когда ушёл.
+    pub mcp_closes: Map<u64, (u64, bool)> = Map.new(),
+    /// Проходы «не чаще»: ключ → место в `blocks`.
+    pub block_at: Map<str, u64> = Map.new(),
+    pub blocks: Vec<BlockMark> = [],
+    pub col: Collector,
+    pub hold: Hold,
+    /// Ноль или один поиск ёмкости и поиск комнат.
+    pub search: Vec<SearchHold>,
+    pub rooms: Vec<RoomSearch>,
+    /// Прогон ищет число комнат; сам автомат `rooms` — только у главного потока.
+    pub roomed: bool = false,
+    pub rooms_over: bool = false,
+    pub news: Vec<(RoomNews, u64)> = [],
+    pub room_orders: Vec<HoldEffect> = [],
+    pub det: Detector,
+    /// То же для прокси перед целью: серия запросов, которым не помог ни один.
+    pub far: Detector = Detector {},
+    pub proxy_stop: Option<GeneratorStop> = .None,
+    /// Что остальной поток узнал об адресах и ещё не отдал главному.
+    pub heard: Vec<StopSeen> = [],
+    /// Когда главному последний раз сказали, что адрес отвечает.
+    pub answered: Map<str, u64> = Map.new(),
+    pub arrive: Vec<Arrive> = [],
+    pub open: Vec<Dispatcher> = [],
+    pub closed: Vec<ClosedModel> = [],
+    /// Сценарий диспетчера и закрытой модели.
+    pub open_of: Vec<u64> = [],
+    /// Их сценарии; у фоновых пусто.
+    pub open_names: Vec<str> = [],
+    pub closed_of: Vec<u64> = [],
+    /// Расписания сценариев после первой команды на ходу и ступени прогона по фазам их диспетчеров и закрытых моделей.
+    pub steering: Vec<Steering> = [],
+    pub open_rows: Vec<Vec<u64>> = [],
+    pub closed_rows: Vec<Vec<u64>> = [],
+    pub controls: Vec<(str, u64)> = [],
+    /// Последняя прочитанная команда, даже отвергнутая.
+    pub control_seen: str = "",
+    /// С какой секунды прогон стоит на паузе.
+    pub paused_s: Option<u64> = .None,
+    /// Начало каждого сценария; 0 — ещё ждёт другого.
+    pub begun: Vec<u64> = [],
+    /// Есть ждущие сценарии; сам автомат `chain` — только у главного потока.
+    pub chained: bool = false,
+    pub chain: Vec<ScenarioChain> = [],
+    pub chain_todo: Vec<ChainAct> = [],
+    pub ended: Vec<bool> = [],
+    /// Потолки запросов: ноль или один автомат и работа, которую он держит, по номеру очереди.
+    pub throttle: Vec<Throttle> = [],
+    pub held: Map<u64, HeldCall> = Map.new(),
+    /// Точки сбора: ноль или один автомат у главного потока, новости для него и сколько живых людей сценария он уже знает.
+    pub gather: Vec<GatherDesk> = [],
+    pub gather_news: Vec<GatherNews> = [],
+    pub gather_alive: Vec<Option<u64>> = [],
+    pub pools: Vec<u32> = [],
+    pub counts: Vec<u64> = [],
+    pub iters: Vec<Iter> = [],
+    pub free_iters: Vec<u32> = [],
+    /// Пул сеансов по номеру диспетчера: ноль или один.
+    pub crowds: Vec<Vec<Crowd>> = [],
+    /// Сколько людей сценария на всей машине ещё не выбыло.
+    pub people: Vec<u64> = [],
+    /// Выбывшие, о которых поток ещё не сказал главному.
+    pub told_lost: Vec<u64> = [],
+    /// Места пользователей закрытой модели по сценарию.
+    pub users: Vec<Vec<UserSlot>> = [],
+    /// Подготовок и прощаний начато: у каждой своя трасса.
+    pub sides: u64 = 0,
+    pub room_runs: Vec<RoomRun> = [],
+    pub free_rooms: Vec<u32> = [],
+    /// По слоту запроса сети: чей он.
+    pub owners: Vec<CallOwner> = [],
+    pub todo: std.VecDeque<Todo>,
+    pub alarms: std.BinaryHeap<RunTimer>,
+    pub alarm_seq: u64 = 0,
+    pub waiters: Map<u64, Waiter> = Map.new(),
+    pub waiter_seq: u64 = 0,
+    pub stage_cancelled: Vec<bool>,
+    pub search_over: bool = false,
+    pub start: u64 = 0,
+    pub sec: u64 = 0,
+    pub halted: Option<str> = .None,
+    /// Нагрузку больше не пускать; момент и крайний срок итераций в полёте.
+    pub stopped_at: Option<u64> = .None,
+    pub grace_at: Option<u64> = .None,
+    pub iterations: u64 = 0,
+    pub in_flight: u64 = 0,
+    pub load_in_flight: u64 = 0,
+    pub requests: u64 = 0,
+    /// Спаны, что ждут конца своих итераций.
+    pub spans_waiting: u64 = 0,
+    pub keep: SpanKeep = SpanKeep {},
+    pub room_members: u64 = 0,
+    pub rooms_live: u64 = 0,
+    pub avg_at: u64 = 0,
+    pub avg_sum: f64 = 0.0,
+    pub avg_from: u64 = 0,
+    /// Идущие setup или teardown, по одной записи на строку плана.
+    pub roles: Vec<RoleRun> = [],
+    pub setup: Option<RoleResult> = .None,
+    pub teardown: Option<RoleResult> = .None,
+    pub no_setup: bool = false,
+    pub defer_teardown: bool = false,
+    pub stop_asked: bool = false,
+    pub quit: StopWatch = StopWatch { grace: STOP_GRACE_COMMAND },
+    pub stop_twice: bool = false,
+    pub signals_at: u64 = 0,
+    pub sampler: Sampler,
+    pub strain: OverloadWatch,
+    pub busy_from: u64 = 0,
+    pub snapshots: bool,
+    /// О первом сообщении, которое не легло в схему protobuf, журнал уже сказал.
+    pub encode_told: bool = false,
+    /// Снимки и приказы идут облачному входу; часть прогона, границы ступеней которой ставит координатор.
+    pub cloud: bool = false,
+    pub coordinated: bool = false,
+    /// Замеры полок от остальных потоков.
+    pub seen: Vec<Evidence> = [],
+    /// Срок прогона вышел: всё обрывается.
+    pub expired: bool = false,
+    /// Действия `stop`, сработавшие в этом прогоне, и то, что решило его судьбу; `asked` — ещё не отданные главному.
+    pub stops: Vec<StopTally> = [],
+    pub stopped_by: Option<ScenarioStop> = .None,
+    pub asked: Vec<StopCall> = [],
+    /// По сценарию: место первой его таблицы в учёте, кончилась ли она у этого потока и у скольких всего; `dried` — ещё не отданные главному.
+    pub tables_at: Vec<u64> = [],
+    pub dry: Vec<bool> = [],
+    pub dry_shards: Vec<u64> = [],
+    pub dried: Vec<u64> = [],
+    pub cut_now: bool = false,
+    /// Доля этой машины в прогоне.
+    pub part_share: f64 = 1.0,
+    pub crowd: RunCrowd = RunCrowd.Off,
+    /// Ноль или один экспорт OTLP; его запросы сети.
+    pub tel: Vec<OtlpExporter> = [],
+    pub tel_calls: Map<u64, (u64, u64)> = Map.new(),
+    /// Соединения приёмников, по одному на приёмник.
+    pub tel_leases: Vec<u32> = [],
+    /// Что проверка сказала о приёмниках; у части прогона её сделал отдельный вызов.
+    pub receivers: Vec<OtlpVerdict> = [],
+    pub herald: Vec<RunHerald> = [],
+    /// Unix-время минус монотонное.
+    pub wall_base: u64 = 0,
+    /// Номер потока нагрузки и сколько их; главный — нулевой, `views` есть только у него.
+    pub shard: u64 = 0,
+    pub shard_count: u64 = 1,
+    pub views: Vec<ShardView> = [],
+    /// Когда снова заглянуть в каналы приказов и ответов DNS.
+    mail_at: u64 = 0,
+    mail_skipped: bool = false,
+    pub shard_stats: Vec<Stage> = [],
+    /// Итоги экспорта OTLP остальных потоков.
+    pub exported: Vec<Vec<Otlp>> = [],
+    /// Начало нагрузки, если его назначил главный поток.
+    pub start_at: u64 = 0,
+    pub names: NameDesk = NameDesk {},
+    /// Соединения прогрева в пути: имя и начало; `warm_lost` — не открылись.
+    pub warming: Map<u64, (str, u64)> = Map.new(),
+    pub ready: ReadyCall = ReadyCall {},
+    pub warm_lost: u64 = 0,
+    /// Шаги читают факты о соединении.
+    pub links: bool = false,
+    /// Больше всего итераций в полёте за текущую секунду.
+    pub peak: u64 = 0,
+    pub rtc: RtcHub = RtcHub {},
+    /// Журнал движка этого потока.
+    pub book: EngineLog = EngineLog {},
+    /// Соединения протоколов не по HTTP.
+    pub wire: WireHub = WireHub {},
+    udp: UdpHub = UdpHub {},
+    kafka: Vec<KafkaHub> = [],
+    /// Шаги этого потока, которые ждут записи Kafka, письма о них читателю и его ответы другим потокам.
+    kafka_waits: Vec<KafkaWait> = [],
+    kafka_asks: Vec<KafkaWant> = [],
+    kafka_out: Vec<(u64, KafkaNews)> = [],
+    /// План с хранилищами; сами они — у главного потока. Дальше — письма ему и его ответы другим потокам.
+    storing: bool = false,
+    stores: Vec<Stores> = [],
+    /// Доставки, чей получатель уже был подписан.
+    deaf: Set<u64> = Set.new(),
+    /// Машина у прогона одна.
+    alone: bool = true,
+    store_asks: Vec<StoreLetter> = [],
+    store_out: Vec<StoreReply> = [],
+    /// Файлы плана — у главного потока; строки остальных потоков ждут отправки ему.
+    saved: Vec<SavedRows> = [],
+    save_out: Vec<(u64, str)> = [],
+    helpers: Vec<HelperDesk> = [],
+    /// Ноль или один журнал отладки.
+    pub journal: Vec<DebugJournal> = [],
+    /// Большие файлы прогона по номерам и что главный поток отдал в файл подробностей.
+    pub bulk: Vec<BulkFile> = [],
+    pub detail: Vec<DetailLog> = [],
+    pub raw: Vec<RawLog> = [],
+    /// Ноль или одно хранилище образцов: есть, если у какого-то шага плана есть `capture`.
+    pub samples: Vec<FailureSamples> = [],
+    /// Сколько сообщений шагов этому потоку ещё печатать.
+    pub messages: MessageQuota = MessageQuota {},
+    /// Ещё не отданы потоку, который говорит с сервисом; копятся только у облачной машины.
+    told_events: Vec<RunEvent> = [],
+    told_lines: Vec<(i64, str)> = [],
+    /// Ступень, о начале которой лента уже знает, и последние секунды машины: по ним видна недостоверная.
+    pub stage_told: str = "",
+    pub strained: Vec<SelfSecond> = [],
+    /// Ступени и пороги в ленту пишет одна машина прогона.
+    pub narrates: bool = true,
+    /// Когда раннер заведён: от этого момента время образцов.
+    pub made_at: u64 = 0,
+}
+
+/// Унаследованное шагами действие workflow считается одним.
+pub struct StopTally { pub workflow: str, pub action: str, pub count: u64 }
+
+/// Итог прогона; `outputs` и `setup_ok` — у части, которая исполняла только setup.
+pub struct RunEnd { pub summary: str, pub outcome: RunOutcome, pub reason: str, pub outputs: Val = .Undefined, pub setup_ok: bool = false, pub journal: str = "", pub samples: str = "", pub files: Vec<CaptureFile> = [], pub receivers: Vec<OtlpVerdict> = [] }
+
+/// Строка в stderr; секретов в ней нет.
+pub fn Runner.log(mut r: Runner, line: str) needs { std.sys.Stdio } { r.say(.Info, .Run, line) }
+
+/// То же с уровнем и частью. Без флагов журнала строка уходит сразу, с ними — в конце прохода.
+pub fn Runner.say(mut r: Runner, level: LogLevel, part: LogPart, line: str) needs { std.sys.Stdio } {
+    let text = r.redactor.text(line)
+    if r.cloud { r.told_lines.push(((r.book.wall / 1_000_000).to_i64(), text.clone())) }
+    if r.book.rules.plain { std.sys.Stdio.eprintln(text) } else { r.book.put(level, part, text, []) }
+}
+
+/// Событие ленты прогона; `at` — монотонное время.
+pub fn Runner.happened(mut r: Runner, kind: str, at: u64, text: str) {
+    if !r.cloud { return }
+    r.told_events.push(RunEvent { kind: kind.clone(), at_ms: (r.wall(at) / 1_000_000).to_i64(), text: r.redactor.text(text) })
+}
+
+/// События и строки — потоку, который говорит с сервисом.
+fn Runner.tell_service(mut r: Runner, desk: RunDesk) {
+    if r.told_events.len() + r.told_lines.len() == 0 { return }
+    let _ = desk.reports.send(.Told { events: std.mem.take(mut r.told_events), lines: std.mem.take(mut r.told_lines) })
+}
+
+/// Отладочная строка; звать только при `r.book.on(part)`.
+fn Runner.debug(mut r: Runner, part: LogPart, text: str, fields: Vec<(str, str)>) {
+    let clean: Vec<(str, str)> = []
+    for (k, v) in fields { clean.push((k.clone(), r.redactor.text(v))) }
+    r.book.put(.Debug, part, r.redactor.text(text), clean)
+}
+
+/// Конец прохода: заметки сети и накопленные строки — задаче журнала.
+fn Runner.log_flush(mut r: Runner, crew: Crew) {
+    if r.book.rules.plain { return }
+    for x in move r.net.take_notes() { r.debug(x.part, x.text, x.fields) }
+    r.book.flush(crew.log)
+}
+
+/// Причина остановки ставится один раз; первая остаётся.
+pub fn Runner.halt(mut r: Runner, reason: str, now: u64) needs { std.sys.Stdio } {
+    if r.halted is .Some(_) { return }
+    r.halted = .Some(reason.clone())
+    r.say(.Warn, .Run, "engine: stop, $reason")
+    if reason == "slo_stop" && r.narrates {
+        let why = if r.col.slo_stop() is .Some(s) { "${s.stage_id}: ${std.text.join(s.breached, ", ")}" } else if r.hold.failing is .Some(s) { "${s.stage_id}: ${std.text.join(s.breached, ", ")}" } else { "an SLO condition" }
+        r.happened("slo_breached", now, "$why; stopping")
+        r.herald_breach(why, now)
+    }
+    r.stop_load(now)
+}
+
+/// Считает срабатывание; прогон кончает первое действие, набравшее своё `after`. Пометка остановке не мешает.
+pub fn Runner.scenario_stop(mut r: Runner, move c: StopCall, now: u64) needs { std.sys.Stdio } {
+    let k = r.stops.len()
+    for i in 0..r.stops.len() { if r.stops[i].workflow == c.workflow && r.stops[i].action == c.action { k = i } }
+    if k == r.stops.len() { r.stops.push(StopTally { workflow: c.workflow.clone(), action: c.action.clone(), count: 0 }) }
+    r.stops[k].count += 1
+    if r.stops[k].count < r.stop_share(c.after) || r.halted is .Some(_) || (c.mode == .Mark && r.stopped_by is .Some(_)) { return }
+    let spoiled = r.stopped_by is .Some(m) && m.verdict == "fail"
+    let place = "${c.workflow}/${c.step}: ${c.reason}"
+    r.stopped_by = .Some(ScenarioStop {
+        workflow: c.workflow.clone(), step: c.step.clone(), action: c.action.clone(), mode: c.mode.name(), reason: c.reason.clone(),
+        verdict: if c.inconclusive && !spoiled { "inconclusive" } else { "fail" }, at_s: r3((now - std.num.min(r.start, now)).to_f64() / 1e9),
+    })
+    if c.mode == .Mark {
+        r.log("engine: marked by the scenario, $place")
+        return
+    }
+    r.halt("scenario_stop: $place", now)
+    if c.mode == .Now {
+        r.cut_now = true
+        r.grace_at = .Some(now)
+    }
+}
+
+/// `after` на долю этой машины: части прогона своих счётов не складывают.
+priv fn Runner.stop_share(r: Runner, after: u64) -> u64 { std.num.max(std.f64.ceil(after.to_f64() * r.part_share).to_u64(), 1) }
+
+/// Останавливает прогон на проваленной полке, если его ещё не остановило другое.
+pub fn Runner.stop_failed(mut r: Runner, now: u64) needs { std.sys.Stdio } {
+    if r.halted is .Some(_) || r.hold.failing is .None { return }
+    r.halt("slo_stop", now)
+    r.hold.failed = r.hold.failing.clone()
+}
+
+pub fn Runner.stop_load(mut r: Runner, now: u64) needs { std.sys.Stdio } {
+    if r.stopped_at is .Some(_) { return }
+    r.stopped_at = .Some(now)
+    r.grace_at = .Some(now + if r.halted == .Some(STOP_COMMAND) { r.quit.grace } else { STOP_GRACE })
+    for i in 0..r.open.len() { r.stop_open(i, now) }
+    for i in 0..r.closed.len() { r.closed[i].stop(now) }
+    for i in 0..r.arrive.len() { if r.arrive[i] is .Waits { r.arrive[i] = .None } }
+    if r.chain.len() > 0 { r.chain[0].stop() }
+    if r.search.len() > 0 {
+        let fx = r.search[0].stop_pause(mut r.hold, now)
+        r.apply(fx, now)
+    }
+    if r.rooms.len() > 0 {
+        let fx = r.rooms[0].stop()
+        r.apply(fx, now)
+    }
+}
+
+pub fn Runner.stop_open(mut r: Runner, i: u64, now: u64) {
+    r.open[i].stop(now)
+    if r.crowds[i].len() > 0 { r.crowds[i][0].stop(now) }
+    r.take_unsent(i)
+}
+
+/// Тики без отправки — вердикту полок.
+pub fn Runner.take_unsent(mut r: Runner, i: u64) {
+    if r.open[i].unsent.len() == 0 { return }
+    for u in std.mem.replace<Vec<Unsent>>(mut r.open[i].unsent, []) {
+        // Ступени полок — фазы диспетчера с тем же id.
+        let id = r.open[i].stages[u.stage].id.clone()
+        let stages = r.col.stages()
+        let stage = NO_STAGE
+        for k in 0..stages.len() { if stages[k].id == id { stage = k } }
+        if stage == NO_STAGE { continue }
+        r.hold.unsent(stage, u.at, u.slot, u.n)
+        if !u.slot || r.open_names[i] == "" { continue }
+        r.col.record_slots(stage, r.open_names[i], 0, 0, u.n, u.at.saturating_sub(r.start))
+        r.hold.slots(stage, r.open_names[i], 0, 0, u.n, u.at)
+    }
+}
+
+/// Просьба полки или поиска — в журнал.
+priv fn Runner.debug_effect(mut r: Runner, x: HoldEffect) {
+    let (text, fields): (str, Vec<(str, str)>) = match x {
+        .SetStage { index, rps, .. } => ("stage starts", [("stage", "$index"), ("rate", "$rps")])
+        .CutStage { index, .. } => ("stage ends", [("stage", "$index")])
+        .CutPhase { id, .. } => ("phase cut", [("stage", id.clone())])
+        .CancelStage { index, .. } => ("stage iterations cancelled", [("stage", "$index")])
+        .ResetDetector { .. } => ("stop detector starts over", [])
+        .StopGraceful => ("load ends early", [])
+        .SearchOver => ("search over", [])
+        .StartRoom { room, stage } => ("room starts", [("room", "$room"), ("stage", "$stage")])
+        .CancelRoom { room, .. } => ("room cancelled", [("room", "$room")])
+        _ => return
+    }
+    r.debug(.Hold, text, fields)
+}
+
+/// Исполняет просьбы полок и поиска по порядку.
+pub fn Runner.apply(mut r: Runner, effects: Vec<HoldEffect>, now: u64) needs { std.sys.Stdio } {
+    for x in effects {
+        if r.book.on(.Hold) { r.debug_effect(x) }
+        if r.rooms.len() > 0 && r.shard_count > 1 {
+            match x {
+                .StartRoom { room, .. } | .CancelRoom { room, .. } => if room % r.shard_count != 0 {
+                    r.room_orders.push(x.clone())
+                    continue
+                }
+                .SetStage { .. } | .CutStage { .. } | .SearchOver => r.room_orders.push(x.clone())
+                _ => ()
+            }
+        }
+        match x {
+            // О решениях пишет один поток.
+            .Log { line } => if r.shard == 0 { r.say(.Info, .Hold, line) }
+            .Halt { reason } => r.halt(reason, now)
+            .StopGraceful => r.stop_load(now)
+            .SetStage { index, start, rps } => r.col.set_stage(index, start, rps)
+            .CutStage { index, end } => r.col.cut_stage(index, end)
+            .SkipSloStage { index } => r.col.skip_slo_stage(index)
+            .CutPhase { id, at } => { for i in 0..r.open.len() { r.open[i].close_phase(id, at) } }
+            .StageEnded { .. } => ()
+            .ResetDetector { at } => r.det.reset(at)
+            .CancelStage { index, at } if at > now => r.alarm(at, .Stage { index })
+            .CancelStage { index, .. } => {
+                r.stage_cancelled[index] = true
+                for i in 0..r.iters.len() {
+                    if r.iters[i].live && r.iters[i].stage == index { r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: false }) }
+                }
+            }
+            .SearchOver => {
+                r.search_over = true
+                r.todo.push_back(.EndStreams)
+            }
+            .StartRoom { .. } | .CancelRoom { .. } => r.todo.push_back(.RoomSearch { effects: [x.clone()] })
+            .WakeAt { at } => r.alarm(at, .RoomSearch)
+        }
+    }
+}
+
+pub fn iter_ref(gen: u32, i: u64) -> u64 { (gen.to_u64() << 32) | i }
+
+pub fn Runner.iter_of(r: Runner, id: u64) -> Option<u64> {
+    let i = id & 0xffff_ffff
+    if i < r.iters.len() && r.iters[i].live && r.iters[i].gen.to_u64() == id >> 32 { .Some(i) } else { .None }
+}
+
+pub fn Runner.alarm(mut r: Runner, at: u64, what: Alarm) {
+    r.alarm_seq += 1
+    r.alarms.push(RunTimer { at, seq: r.alarm_seq, what })
+}
+
+/// Итераций нагрузки в полёте стало другое число: среднее копится по времени.
+priv fn Runner.change_load(mut r: Runner, up: bool, now: u64) {
+    r.avg_sum += r.load_in_flight.to_f64() * (now - r.avg_at).to_f64()
+    r.avg_at = now
+    if up { r.load_in_flight += 1 } else { r.load_in_flight -= 1 }
+}
+
+fn Runner.load_average(mut r: Runner, now: u64) -> f64 {
+    r.avg_sum += r.load_in_flight.to_f64() * (now - r.avg_at).to_f64()
+    r.avg_at = now
+    let avg = if now > r.avg_from { r.avg_sum / (now - r.avg_from).to_f64() } else { 0.0 }
+    r.avg_sum = 0.0
+    r.avg_from = now
+    r2(avg)
+}
+
+/// Тик диспетчера, закрытой модели или поиска комнат: одна итерация или комната.
+pub fn Runner.begin(mut r: Runner, info: RunInfo, sc: u64, stage: u64, phase: str, tick: Tick, key: str, user: Option<ClosedStart>, searched: Option<u64>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if r.tables_at.len() > 0 && r.out_of_rows(info, sc, stage, tick, user, now) { return }
+    let background = info.scenarios[sc].background
+    r.in_flight += 1
+    r.peak = std.num.max(r.peak, r.in_flight)
+    if !background { r.change_load(true, now) }
+    // Хвост залпа опаздывает по замыслу: о нём говорит `spread_ms`, а не недостоверная секунда.
+    let late = if tick.burst > 0 { 0 } else { tick.dispatch_delay }
+    r.col.record_tick(now - r.start, late, tick.slot_wait, r.in_flight)
+    if stage != NO_STAGE {
+        r.hold.tick(stage, tick.intended, late)
+        if !background {
+            r.col.record_slots(stage, info.scenarios[sc].id, 1, tick.slot_wait, 0, now - r.start)
+            r.hold.slots(stage, info.scenarios[sc].id, 1, tick.slot_wait, 0, tick.intended)
+        }
+        for k in 0..r.tel.len() { r.tel[k].tick(r.col.stages()[stage].id, tick.dispatch_delay, tick.slot_wait) }
+    }
+    let num = r.iterations * r.shard_count + r.shard
+    // Свой счёт стартов потока: номер не повторяется ни у соседних потоков, ни у других машин.
+    let iteration = info.ticks.global(r.iterations)
+    r.iterations += 1
+    let index = info.ticks.global(r.counts[sc])
+    r.counts[sc] += 1
+    let base = "${info.salt}:${info.plan.load_plan_digest}:${info.scenarios[sc].id}:$num"
+    // Без пользователя паузы и ветки зависят от номера итерации, как и её случайные значения.
+    let key = if key == "" { "tick:$index" } else { key.clone() }
+    let size = info.scenarios[sc].room_size
+    if size == 0 {
+        let it = Iter { live: true, scenario: sc, stage, intended: tick.intended, begin: now, user: if user is .Some(u) { .Some(u.user) } else { .None } }
+        let who: Option<(u64, u64)> = if user is .Some(u) { .Some((u.who, u.iter)) } else { .None }
+        let memory: Vec<UserState> = []
+        if user is .Some(u) && info.engine.scenario(info.scenarios[sc].id) is .Some(p) && p.user.len() > 0 {
+            let (iter, had) = r.seat_user(info, sc, stage, p.user[0], u, now)
+            memory = move had
+            who = .Some((u.who, iter))
+            if r.users[sc][u.user].lease is .Some(l) { it.lease = l; it.kept = true }
+            it.wallet = r.users[sc][u.user].wallet
+            it.wires = std.mem.take(mut r.users[sc][u.user].wires)
+        }
+        if user is .Some(u) { it.who = u.who }
+        r.launch(info, move it, IterationStart { iteration, spin: .Some(if user is .Some(u) && memory.len() > 0 { u.who } else { index }), user: who, memory: move memory, iteration_in_instance: index, phase: phase.clone(), trace_id: "", trace_seed: base, iteration_key: key.clone() }, now)
+        return
+    }
+    let k = if r.free_rooms.len() > 0 { (r.free_rooms.pop() ?? 0).to_u64() } else {
+        r.room_runs.push(RoomRun {})
+        r.room_runs.len() - 1
+    }
+    let id = room_id(info.salt, info.scenarios[sc].id, num)
+    r.room_runs[k] = RoomRun {
+        live: true, gen: r.room_runs[k].gen + 1, scenario: sc, stage, intended: tick.intended, begin: now, searched,
+        state: [RoomState.new(id, size, info.scenarios[sc].barriers)],
+    }
+    r.room_members += size
+    r.rooms_live += 1
+    let (rooms, members) = r.playing()
+    r.col.record_room_members(members)
+    r.col.record_rooms(now - r.start, rooms, members)
+    for seat in 0..size {
+        let it = Iter { live: true, scenario: sc, stage, intended: tick.intended, begin: now, room: .Some(k), seat }
+        r.launch(info, move it, IterationStart {
+            iteration, spin: .Some(index), iteration_in_instance: index * size + seat, phase: phase.clone(), trace_id: "", trace_seed: "$base:$seat",
+            iteration_key: key.clone(), room_id: id.clone(), seat,
+        }, now)
+    }
+}
+
+/// Заводит итерацию и отдаёт первые действия её сценария.
+pub fn Runner.launch(mut r: Runner, info: RunInfo, move it: Iter, move at: IterationStart, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let sum = std.crypto.sha256(at.trace_seed)
+    for b in 0..16 { it.trace[b] = sum[b] }
+    if r.tel.len() > 0 && it.role == "" { it.sampled = r.tel[0].sampled(it.trace) }
+    at.trace_id = std.enc.hex_32(sum)[0..32].clone()
+    it.root = r.root_span(info, it, sum[24..32])
+    at.spans = it.root is .Some(_) && (r.who_picks(it.trace) > 0 || r.tel.any({ x => x.keeps() }))
+    at.unsampled = !it.sampled
+    it.timed = it.scenario != NO_STAGE && it.role == "" && it.stage != NO_STAGE && !info.scenarios[it.scenario].background
+    at.timed = it.timed
+    at.unique = trace_word(sum[16..24])
+    let whose = seed_part(seed_part(SEED_START, info.seed), "iteration")
+    whose = if it.scenario == NO_STAGE { seed_part(whose, it.role) } else { seed_part(whose, info.scenarios[it.scenario].id) }
+    at.seed = seed_part(whose, "${at.iteration_in_instance}")
+    at.wall_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    it.number = at.iteration + 1
+    at.traced = r.journal.len() > 0
+    at.hushed = r.messages.hushed
+    r.tell_moment(info, it, mut at, now)
+    if at.traced {
+        let flow = if it.scenario == NO_STAGE { if at.role_id.is_empty() { it.role.clone() } else { at.role_id.clone() } } else { info.scenarios[it.scenario].id.clone() }
+        it.traced = r.journal[0].iteration(TracedStart {
+            workflow: flow, role: if it.role == "" { "load" } else { it.role.clone() }, trace_id: at.trace_id.clone(),
+            seat: if it.room is .Some(_) { .Some(it.seat) } else { .None }, user: if at.user is .Some(u) { .Some(u.0) } else { .None },
+        }, now)
+    }
+    let pool = if it.scenario == NO_STAGE { r.pools[r.pools.len() - 1] } else { r.pools[it.scenario] }
+    if !it.kept { it.lease = r.net.acquire(pool, now, if at.user is .Some(u) { .Some(u.0) } else { .None }) }
+    r.net.lend_wallet(it.lease, it.wallet)
+    if r.net.detours.on() { r.net.lend_turn(it.lease, at.iteration) }
+    let i = if r.free_iters.len() > 0 { (r.free_iters.pop() ?? 0).to_u64() } else {
+        r.iters.push(Iter {})
+        r.iters.len() - 1
+    }
+    it.gen = r.iters[i].gen + 1
+    for k in it.wires { r.wire.lines[k].iter = iter_ref(it.gen, i) }
+    let room = it.room
+    let stage = it.stage
+    r.iters[i] = move it
+    let id = iter_ref(r.iters[i].gen, i)
+    if room is .Some(k) { r.room_runs[k].seats.push(id) }
+    let .Some(prog) = r.program(info, i) else {
+        r.finish_iter(info, i, IterationOutcome { outcome: "failed" }, now)
+        return
+    }
+    let out: Vec<FlowAction> = []
+    r.iters[i].flow.push(Flow.start(info.engine, prog, move at, now, mut out))
+    r.act(info, i, move out, now)
+    if stage != NO_STAGE && r.stage_cancelled[stage] { r.todo.push_back(.Cancel { iter: id, hard: false }) }
+}
+
+pub fn Runner.program(r: Runner, info: RunInfo, i: u64) -> Option<view Program> from { info } {
+    let sc = r.iters[i].scenario
+    if sc != NO_STAGE { return if r.iters[i].role == "" { info.engine.scenario(info.scenarios[sc].id) } else { info.engine.side(r.iters[i].role, info.scenarios[sc].id) } }
+    .Some(if r.iters[i].role == "setup" { info.engine.setup_at(r.iters[i].role_at) } else { info.engine.teardown_at(r.iters[i].role_at) })
+}
+
+pub fn hex_text(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// Исполняет действия сценария.
+priv fn Runner.act(mut r: Runner, info: RunInfo, i: u64, move out: Vec<FlowAction>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let me = iter_ref(r.iters[i].gen, i)
+    for a in move out {
+        match move a {
+            .Send { id, call } => r.send(info, i, id, call.take(), now)
+            .Voice { id, call } => r.start_voice(info, i, id, call.take(), now)
+            .Cache { what, n } => if r.iters[i].stage != NO_STAGE { r.col.record_cache(what, n) }
+            .PreflightKept => if r.iters[i].stage != NO_STAGE { r.col.preflights.cached += 1 }
+            .PreflightRefused { id, operation, why } => r.preflight_refused(info, i, id, operation, why)
+            .Page { id, load } => r.start_page(info, i, id, load.take(), now)
+            .Sleep { id, until } => {
+                r.alarm(until, .Flow { iter: me, id })
+                // Проснётся после срока: досыпать незачем, место и машина нужны другим.
+                let sc = r.iters[i].scenario
+                if sc != NO_STAGE && r.iters[i].role == "" && r.iters[i].room is .None && r.cut_time(info, sc) is .Some(t) && until > t && r.iters[i].calls.all({ c => c.lives }) && r.iters[i].pages.len() == 0 && r.iters[i].held.len() == 0 && r.iters[i].flow[0].asleep() { r.cut_overdue(i) }
+            }
+            .Gather { id, point } => {
+                r.iters[i].gathering += 1
+                r.gather_news.push(.Came { point: info.scenarios[r.iters[i].scenario].gather_base + point, seat: GatherSeat { shard: r.shard, iter: me, id, at: now } })
+            }
+            .Record { record } => {
+                let was = r.net.prof.enter(PART_RECORD)
+                r.record(info, i, record.take(), now)
+                let _ = r.net.prof.enter(was)
+            }
+            .ShiftIntended { by } => r.iters[i].intended += by
+            .RenewConnections => { r.iters[i].renew = true }
+            .NodeCount { workflow, step, what, n } => {
+                let sc = r.iters[i].scenario
+                if sc != NO_STAGE && r.iters[i].role == "" && !info.scenarios[sc].background { r.col.count_node(workflow, step, what, n) }
+            }
+            .Group { path, end, took, response } => {
+                let sc = r.iters[i].scenario
+                if sc != NO_STAGE && r.iters[i].role == "" && !info.scenarios[sc].background {
+                    r.col.record_group(info.scenarios[sc].id, path, r.iters[i].stage, end, took, response)
+                    if end != .Cut {
+                        let pass = ScopePass { workflow: info.scenarios[sc].id.clone(), group: path.clone(), full: took, active: response ?? 0, ok: end == .Completed, refused: end == .Refused, asked: response is .Some(_), at: now - r.start }
+                        r.col.record_pass(r.iters[i].stage, pass)
+                        r.hold.pass(r.iters[i].stage, r.iters[i].intended, pass)
+                    }
+                    for k in 0..r.tel.len() { r.tel[k].group(info.scenarios[sc].id, path, end, took, response) }
+                }
+            }
+            .StopRun { call } => {
+                if r.iters[i].scenario == NO_STAGE { let k = r.iters[i].role_at; r.roles[k].stop = "${call.step}: ${call.reason}" }
+                else if r.shard > 0 { r.asked.push(move call) } else { r.scenario_stop(move call, now) }
+            }
+            .FindToken { id, key } => {
+                let text = r.tokens.find(key, (r.wall(now) / 1_000_000).to_i64())
+                r.todo.push_back(.Flow { iter: me, ev: .Token { id, text: move text, why: "" } })
+            }
+            .FindLogin { id, ident, values, bad } => r.login_ask(info, me, id, ident, values, bad, now)
+            .ClaimBlock { id, key, user } => {
+                let (go, values) = r.claim_block(me, i, key, user, now)
+                r.todo.push_back(.Flow { iter: me, ev: .Claimed { id, go, values: move values } })
+            }
+            .LeaveTransaction { name } => r.wire_abandon(info, i, name, now)
+            .BlockDone { key, user, ok, until, values } => r.block_done(me, i, key, user, ok, until, move values)
+            .KeepToken { token } => r.tokens.keep(move token)
+            .RoomOutput { id, step, name } => {
+                let .Some(k) = r.iters[i].room else { continue }
+                let w = r.waiter(.Output { iter: me, id })
+                let fx = r.room_runs[k].state[0].output(w, step, name, now)
+                r.room_effects(k, move fx, now)
+            }
+            .Save { file, row } => r.save_row(file, row)
+            .Store { id, store, ask } => r.ask_store(me, id, store, move ask, now)
+            .RoomPublish { step, outputs } => {
+                let .Some(k) = r.iters[i].room else { continue }
+                let fx = r.room_runs[k].state[0].publish(step, move outputs)
+                r.room_effects(k, move fx, now)
+            }
+            .Say { no, text } => r.step_said(info, i, no, move text, now)
+            .Trace { fact } => r.trace_fact(i, move fact, now)
+            .Stood { node, branch, kind, since } => r.stood(i, node, branch, kind, since, now)
+            .Done { outcome } => {
+                r.finish_iter(info, i, move outcome, now)
+                return
+            }
+        }
+    }
+}
+
+/// Комнат и участников в игре на всей машине.
+pub fn Runner.playing(r: Runner) -> (u64, u64) {
+    let rooms = r.rooms_live
+    let members = r.room_members
+    for v in r.views {
+        rooms += v.rooms
+        members += v.members
+    };
+    (rooms, members)
+}
+
+fn Runner.waiter(mut r: Runner, w: Waiter) -> u64 {
+    r.waiter_seq += 1
+    r.waiters.insert(r.waiter_seq, w)
+    r.waiter_seq
+}
+
+fn Runner.room_effects(mut r: Runner, k: u64, move fx: Vec<RoomEffect>, now: u64) needs { std.sys.Stdio } {
+    for x in move fx {
+        match move x {
+            .Output { waiter, value } => {
+                if r.waiters.remove(waiter) is .Some(.Output { iter, id }) { r.todo.push_back(.Flow { iter, ev: .RoomOutput { id, value } }) }
+            }
+            .Pass { waiter } => {
+                if r.waiters.remove(waiter) is .Some(.Pass { iter, call }) { r.todo.push_back(.Barrier { iter, call, name: "" }) }
+            }
+            .BarrierOpen => {
+                if r.room_runs[k].searched is .Some(room) { r.room_news(.Barrier { room }, now) }
+            }
+            .WakeRoom { at } => r.alarm(at, .Room { room: iter_ref(r.room_runs[k].gen, k) })
+            // Запрос в полёте у отменённых мест обрывается; у поиска ступеней — дорабатывает, как в Go.
+            .CancelSeats => { for id in r.room_runs[k].seats { r.todo.push_back(.Cancel { iter: id, hard: r.search.len() == 0 }) } }
+        }
+    }
+}
+
+/// Сообщение не закодировалось — ошибка сценария; говорится один раз.
+fn Runner.tell_encode(mut r: Runner, info: RunInfo, why: str) needs { std.sys.Stdio } {
+    if r.encode_told { return }
+    r.encode_told = true
+    r.say(.Warn, .Workflow, "engine: ${redact(why, info.engine.options.secrets)}")
+}
+
+/// Итерация кончилась: учёт, соединения, место в пределе.
+priv fn Runner.finish_iter(mut r: Runner, info: RunInfo, i: u64, move o: IterationOutcome, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    r.drop_calls(info, i, now)
+    if r.uploads.len() > 0 { r.uploads_leave(iter_ref(r.iters[i].gen, i), now) }
+    if r.iters[i].mcp.len() > 0 { r.mcp_leave(i, now) }
+    r.leave_gather(i)
+    if r.iters[i].wires.len() > 0 {
+        if r.iters[i].user is .Some(u) && !o.user_leaves { r.wire_keep(i, r.iters[i].scenario, u) }
+        r.wire_leave(info, i, now)
+    }
+    if r.iters[i].renew { r.net.renew(r.iters[i].lease) }
+    if !r.iters[i].kept { r.net.release(r.iters[i].lease, now) }
+    let memory: Vec<UserState> = []
+    if r.iters[i].user is .Some(_) && r.iters[i].flow.len() > 0 && r.program(info, i) is .Some(p) { memory = r.iters[i].flow[0].take_user(p) }
+    let cut = (r.iters[i].cancelled && o.ended is .None) || o.interrupted
+    let ended = o.ended ?? now
+    if r.traces() { r.trace_finish(i, o, cut, now) }
+    if !cut { r.keep_bars(info, i, o, ended) }
+    r.iteration_span(info, i, o, cut, ended)
+    if r.book.on(.Workflow) {
+        let flow = if r.iters[i].scenario == NO_STAGE { r.iters[i].role.clone() } else { info.scenarios[r.iters[i].scenario].id.clone() }
+        let fields: Vec<(str, str)> = [("workflow", flow), ("iter", "${r.iters[i].number}"), ("outcome", if cut { "interrupted" } else { o.outcome.clone() }), ("ms", "${(now - r.iters[i].begin) / 1_000_000}")]
+        if o.breaking_step != "" { fields.push(("step", o.breaking_step.clone())) }
+        let why = if o.code != "" { o.code.clone() } else { o.error.clone() }
+        if why != "" { fields.push(("why", why)) }
+        r.debug(.Workflow, "iteration over", fields)
+    }
+    if info.engine.logins.len() > 0 { r.logins.leave(iter_ref(r.iters[i].gen, i)) }
+    r.col.record_expressions(o.fn_failures)
+    if !o.encode_fail.is_empty() { r.tell_encode(info, o.encode_fail) }
+    let completed = !cut && o.outcome == "completed"
+    let end: IterationEnd = if cut { .Interrupted } else if completed { .Completed } else if o.outcome == "refused" { .Refused } else if o.outcome == "skipped" { .Skipped } else if r.iters[i].helper_broke { .HelperFailed } else { .Failed }
+    let apart = end is .Skipped | .HelperFailed
+    let aside = r.iters[i].helper_ns
+    let sc = r.iters[i].scenario
+    let stage = r.iters[i].stage
+    let intended = r.iters[i].intended
+    let begin = r.iters[i].begin
+    let user = r.iters[i].user
+    let overdue = cut && r.iters[i].overdue
+    let room = r.iters[i].room
+    let leaves = o.user_leaves
+    let active = o.active
+    let renews = r.iters[i].renews
+    let role = r.iters[i].role.clone()
+    let breaking = if o.code.is_empty() { o.breaking_step.clone() } else { "${o.breaking_step} ${o.code}" }
+    if sc == NO_STAGE {
+        let k = r.iters[i].role_at
+        r.roles[k].status = r.iters[i].status
+        r.roles[k].too_large = std.mem.replace<Option<OutputLimit>>(mut r.iters[i].too_large, .None)
+        r.roles[k].ended = now
+        o.interrupted = cut
+        r.roles[k].outcome = .Some(o)
+    }
+    let gen = r.iters[i].gen
+    r.iters[i] = Iter { gen }
+    r.free_iters.push(i.to_u32())
+    if sc == NO_STAGE { return }
+    if role != "" {
+        r.user_side_done(info, sc, role, user ?? 0, move memory, completed, cut, now - begin, breaking, now)
+        return
+    }
+    let spent = (ended - begin).saturating_sub(aside)
+    if !info.scenarios[sc].background {
+        r.col.record_outcome(info.scenarios[sc].id, stage, end, breaking, spent)
+        if !cut && !apart {
+            let pass = ScopePass { workflow: info.scenarios[sc].id.clone(), full: spent, active: active.saturating_sub(aside), ok: completed, at: ended - r.start }
+            r.col.record_pass(stage, pass)
+            r.hold.pass(stage, intended, pass)
+        }
+    }
+    if overdue && (room is .None || !r.room_runs[room ?? 0].overdue) {
+        r.col.record_overdue(stage)
+        if room is .Some(k) { r.room_runs[k].overdue = true }
+    }
+    if room is .Some(k) {
+        let fx = r.room_runs[k].state[0].seat_done(completed)
+        r.room_effects(k, move fx, now)
+        if r.room_runs[k].state[0].seats_left == 0 { r.finish_room(info, k, now) }
+        return
+    }
+    r.count_done(info, sc, stage, intended, spent, cut, ended, now, apart)
+    if user is .Some(u) && memory.len() > 0 { r.unseat_user(info, sc, stage, u, move memory, leaves && !info.scenarios[sc].care.teardown, now) }
+    let how = UserEnd { ok: completed, renew: renews && !cut, fresh: if user is .Some(u) { r.next_is_new(info, sc, u) } else { false } }
+    if how.renew { r.col.record_user_renewal(info.scenarios[sc].id) }
+    r.free_slot(info, sc, user, now, how)
+    if leaves && user is .Some(u) {
+        match r.arrive[sc] {
+            .Closed { at } => r.closed[at].retire(u, now)
+            .Open { at } if r.crowds[at].len() > 0 => r.crowds[at][0].retire(u, now)
+            _ => ()
+        }
+        r.col.record_user_lost(info.scenarios[sc].id, stage)
+    }
+}
+
+priv fn Runner.count_done(mut r: Runner, info: RunInfo, sc: u64, stage: u64, intended: u64, spent: u64, cut: bool, ended: u64, now: u64, apart: bool = false) {
+    r.in_flight -= 1
+    if r.stopped_at is .Some(_) { if cut { r.quit.ends.cut += 1 } else { r.quit.ends.finished += 1 } }
+    let background = info.scenarios[sc].background
+    if !background { r.change_load(false, now) }
+    if cut {
+        if stage != NO_STAGE { r.hold.lost(stage, intended) }
+    } else if apart {
+        // Пропущенная или сорванная помощником: до цели она не дошла, сделанной не считается.
+    } else if background { r.col.record_background_iteration(info.scenarios[sc].id) } else {
+        r.col.record_iteration(stage)
+        r.col.record_workflow(info.scenarios[sc].id, stage, ended - r.start, spent)
+    }
+}
+
+fn Runner.free_slot(mut r: Runner, info: RunInfo, sc: u64, user: Option<u64>, now: u64, how: UserEnd = UserEnd {}) needs { std.sys.Stdio } {
+    match r.arrive[sc] {
+        .Open { at } => {
+            r.open[at].finish()
+            if user is .Some(u) && r.crowds[at].len() > 0 && r.crowds[at][0].finish(u, now, how) { r.lose_user(info, sc, now) }
+        }
+        .Closed { at } => if r.closed[at].finish(user ?? 0, now, how) { r.lose_user(info, sc, now) }
+        .None | .Waits | .Rooms => ()
+    }
+}
+
+priv fn Runner.finish_room(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Stdio } {
+    let sc = r.room_runs[k].scenario
+    let stage = r.room_runs[k].stage
+    let state = std.mem.replace<Vec<RoomState>>(mut r.room_runs[k].state, [])
+    let searched = r.room_runs[k].searched
+    for _ in 0..state[0].waited_out {
+        // Истёкшее ожидание выхода соседа — причина провала участника, а не провал запроса.
+        r.col.record_aborted(stage, NO_STAGE, SessionResult { websocket: .Some(WsResult { end: END_ROOM_WAIT }) })
+        if searched is .Some(_) { r.room_news(.Record { failed: true }, now) }
+    }
+    r.rooms_live -= 1
+    r.room_members -= info.scenarios[sc].room_size
+    r.count_done(info, sc, stage, r.room_runs[k].intended, now - r.room_runs[k].begin, state[0].interrupted, now, now)
+    r.room_runs[k].live = false
+    r.room_runs[k].seats = []
+    r.free_rooms.push(k.to_u32())
+    if searched is .Some(room) {
+        r.room_news(.Ended { room, failed: state[0].failed }, now)
+        return
+    }
+    r.free_slot(info, sc, .None, now)
+}
+
+/// Разбирает очередь событий до конца.
+pub fn Runner.drain(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while r.todo.pop_front() is .Some(t) {
+        match move t {
+            .Flow { iter, ev } => {
+                let .Some(i) = r.iter_of(iter) else { r.store_orphan(ev, now); continue }
+                let .Some(prog) = r.program(info, i) else { continue }
+                let out: Vec<FlowAction> = []
+                let was = r.net.prof.enter(if ev is .Answer { .. } { PART_PARSE } else { PART_FLOW })
+                r.iters[i].flow[0].resume(info.engine, prog, move ev, now, mut out)
+                let _ = r.net.prof.enter(was)
+                r.act(info, i, move out, now)
+            }
+            .Barrier { iter, call, name } => {
+                let .Some(i) = r.iter_of(iter) else { continue }
+                if name == "" { r.barrier_open(info, i, call, now) } else { r.barrier_reached(i, call, name, now) }
+            }
+            .Released { iter, id, point, batch } => {
+                let .Some(i) = r.iter_of(iter) else { continue }
+                let .Some(prog) = r.program(info, i) else { continue }
+                r.iters[i].gathering = r.iters[i].gathering.saturating_sub(1)
+                let out: Vec<FlowAction> = []
+                r.iters[i].flow[0].resume(info.engine, prog, .Woke { id }, now, mut out)
+                r.act(info, i, move out, now)
+                r.gather_went(point, batch, std.sys.Clock.now())
+            }
+            .Cancel { iter, hard } => {
+                let .Some(i) = r.iter_of(iter) else { continue }
+                r.cancel_iter(info, i, hard, now)
+            }
+            .Helper { at } => r.helper_next(info, at, now)
+            .EndStreams => { for i in 0..r.iters.len() { if r.iters[i].live && r.iters[i].stage != NO_STAGE { r.end_streams(info, i, now) } } }
+            .RoomSearch { effects } => {
+                for x in effects {
+                    match x {
+                        .StartRoom { room, stage } => {
+                            let sc: u64 = 0
+                            while info.scenarios[sc].background { sc += 1 }
+                            let tick = Tick { stage, index: room, intended: now, sent: now, dispatch_delay: 0, slot_wait: 0 }
+                            r.begin(info, sc, stage, search_stage_id(stage), tick, "", .None, .Some(room), now)
+                        }
+                        .CancelRoom { room, why } => {
+                            for k in 0..r.room_runs.len() {
+                                if r.room_runs[k].live && r.room_runs[k].searched == .Some(room) {
+                                    let fx = r.room_runs[k].state[0].cancel(why)
+                                    r.room_effects(k, move fx, now)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Останавливает итерацию. `hard` — обрывает и запрос в полёте; иначе он дорабатывает, а новых не будет.
+priv fn Runner.cancel_iter(mut r: Runner, info: RunInfo, i: u64, hard: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let first = !r.iters[i].cancelled
+    r.iters[i].cancelled = true
+    let me = iter_ref(r.iters[i].gen, i)
+    // Сначала отмена, затем исходы оборванных запросов: сценарий не примет обрыв за ответ цели.
+    if first { r.todo.push_back(.Flow { iter: me, ev: .Cancel }) }
+    r.leave_gather(i)
+    r.abort_calls(info, i, hard, now)
+}
+
+/// Миг, после которого итерации сценария не ждут; полка, закрытая досрочно, его приближает.
+priv fn Runner.cut_time(r: Runner, info: RunInfo, sc: u64) -> Option<u64> {
+    let .Some(after) = info.scenarios[sc].cut_at else { return .None }
+    let ahead = if r.arrive[sc] is .Open { at } { r.open[at].ahead } else { 0 }
+    if r.begun[sc] == 0 { return .None }
+    .Some(r.begun[sc] + after - std.num.min(ahead, after))
+}
+
+priv fn Runner.cut_overdue(mut r: Runner, i: u64) {
+    if r.iters[i].cancelled { return }
+    r.iters[i].overdue = true
+    r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: true })
+}
+
+/// Срок после расписания вышел: оставшиеся итерации сценария обрываются.
+priv fn Runner.cut_late(mut r: Runner, info: RunInfo, now: u64) {
+    if r.start == 0 || r.in_flight == 0 { return }
+    for sc in 0..info.scenarios.len() {
+        if r.cut_time(info, sc) is .Some(t) && now >= t {
+            for i in 0..r.iters.len() { if r.iters[i].live && r.iters[i].scenario == sc && r.iters[i].role != USER_TEARDOWN { r.cut_overdue(i) } }
+        }
+    }
+}
+
+/// Готовые старты всех сценариев.
+pub fn Runner.arrivals(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    r.cut_late(info, now)
+    for d in 0..r.open.len() {
+        let sc = r.open_of[d]
+        if r.crowds[d].len() > 0 { r.crowd_turn(info, d, sc, now) }
+        while true {
+            match r.open[d].step(now) {
+                .Send { tick } => {
+                    let from_pool: Option<ClosedStart> = if r.crowds[d].len() > 0 { r.crowds[d][0].take(now) } else { .None }
+                    let phase = r.open[d].stages[tick.stage].id.clone()
+                    r.begin(info, sc, r.open_rows[d][tick.stage], phase, tick, "", from_pool, .None, now)
+                    if tick.burst > 0 { r.open[d].fired(tick, std.sys.Clock.now()) }
+                }
+                .AwaitPhase { index } => {
+                    if r.search.len() == 0 { break }
+                    match r.search[0].run.phase(index, info.scenarios[sc].id) {
+                        .Ready { phase, at } => r.open[d].give_phase(phase, at)
+                        .Over => r.open[d].no_more_phases()
+                        .Wait => break
+                    }
+                }
+                _ => break
+            }
+        }
+        r.take_unsent(d)
+    }
+    for c in 0..r.closed.len() {
+        let sc = r.closed_of[c]
+        while r.closed[c].step(now) is .Some(s) {
+            r.clear_seats(info, sc, std.mem.take(mut r.closed[c].left), now)
+            if s.part != .Iteration {
+                r.begin_side(info, sc, s, now)
+                continue
+            }
+            let phase = r.closed[c].stages[s.tick.stage].id.clone()
+            r.begin(info, sc, r.closed_rows[c][s.tick.stage], phase, s.tick, "user:${s.who}/iter:${s.iter}", .Some(s), .None, now)
+        }
+        r.clear_seats(info, sc, std.mem.take(mut r.closed[c].left), now)
+        while r.closed[c].cut(now) is .Some(u) {
+            for i in 0..r.iters.len() {
+                if r.iters[i].live && r.iters[i].scenario == sc && r.iters[i].user == .Some(u) && !r.iters[i].cancelled { r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: true }) }
+            }
+        }
+        if r.closed[c].running > 0 && now >= r.closed[c].deadline() {
+            for i in 0..r.iters.len() {
+                if r.iters[i].live && r.iters[i].scenario == sc && !r.iters[i].cancelled && r.iters[i].role != USER_TEARDOWN { r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: true }) }
+            }
+        }
+    }
+}
+
+/// Самый ранний момент, когда раннеру есть что делать без сети.
+priv fn Runner.next_due(mut r: Runner, info: RunInfo, now: u64) -> u64 {
+    // Соседи присылают новости комнат и концы сценариев без звонка: спать долго — держать меньше комнат, чем просит ступень.
+    let at = now + if (r.roomed || r.chained || info.gathers.len() > 0) && r.shard_count > 1 || r.kafka_awake() { ROOM_POLL_MAX } else { POLL_MAX }
+    if r.storing && r.shard_count > 1 && r.start > 0 { at = std.num.min(at, now + STORE_POLL_MAX) }
+    if r.stores.len() > 0 && r.stores[0].next_due() is .Some(t) { at = std.num.min(at, t) }
+    for d in 0..r.open.len() {
+        if r.open[d].wait is .Some(t) { at = std.num.min(at, t) }
+    }
+    // Пока итерации идут, срок после расписания будит цикл сам.
+    if r.start > 0 && r.in_flight > 0 { for sc in 0..info.scenarios.len() { if r.cut_time(info, sc) is .Some(t) && t > now { at = std.num.min(at, t) } } }
+    for c in r.closed { if c.next_due() is .Some(t) { at = std.num.min(at, t) } }
+    for p in r.crowds { for c in p { if c.next_due() is .Some(t) { at = std.num.min(at, t) } } }
+    if r.alarms.peek_view() is .Some(t) { at = std.num.min(at, t.at) }
+    if r.gather.len() > 0 && r.gather[0].next_due() is .Some(t) { at = std.num.min(at, t) }
+    if r.throttle.len() > 0 && r.throttle[0].next_due() is .Some(t) { at = std.num.min(at, t) }
+    if r.net.next_deadline() is .Some(t) { at = std.num.min(at, t) }
+    for x in r.tel { if x.wake() is .Some(t) { at = std.num.min(at, t) } }
+    if r.start > 0 { at = std.num.min(at, r.start + (r.sec + 1) * SECOND_NS) } else if r.start_at > 0 { at = std.num.min(at, r.start_at) }
+    // В каналы на прошлом проходе не глядели: заснуть надолго, не заглянув, нельзя.
+    if r.mail_skipped { at = std.num.min(at, r.mail_at) }
+    // Срок прошёл, а письма других потоков ещё в пути: они цикл не будят.
+    if at <= now && r.views.len() > 0 && r.start > 0 && now >= r.start + (r.sec + 1) * SECOND_NS { now + 1_000_000 } else { at }
+}
+
+priv fn Runner.fire_alarms(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while r.alarms.peek_view() is .Some(t) && t.at <= now {
+        let .Some(x) = r.alarms.pop() else { break }
+        match x.what {
+            .Flow { iter, id } => if r.iter_of(iter) is .Some(_) { r.todo.push_back(.Flow { iter, ev: .Woke { id } }) }
+            .Call { iter, call } => if r.iter_of(iter) is .Some(i) { r.wake_call(info, i, call, now) }
+            .Gather { iter, id, point, batch } => r.todo.push_back(.Released { iter, id, point, batch })
+            .Room { room } => {
+                let k = room & 0xffff_ffff
+                if r.room_runs[k].live && r.room_runs[k].gen.to_u64() == room >> 32 {
+                    let fx = r.room_runs[k].state[0].wake(now)
+                    r.room_effects(k, move fx, now)
+                }
+            }
+            .Stage { index } => r.apply([.CancelStage { index, at: x.at }], now)
+            .SearchOver => r.apply([.SearchOver], now)
+            .Rtc { slot, gen } => r.wake_rtc(info, slot, gen, x.at, now)
+            .Wire { line, gen } => r.wake_wire(info, line, gen, now)
+            .WirePool { endpoint } => r.wire_waited(info, endpoint, now)
+            .Kafka { hub } => r.kafka_wake(info, hub, now)
+            .KafkaLate { iter, call } => r.kafka_overdue(iter, call, now)
+            .Listen { delivery, line, gen } => r.listen_due(info, delivery, line, gen, now)
+            .Upload => r.uploads_due(now)
+            .UdpAsk { port, gen, seq } => r.udp_wake(port, gen, seq, now)
+            .LoadOver => {
+                r.stop_failed(now)
+                r.stop_load(now)
+            }
+            .RoomSearch => if r.rooms.len() > 0 {
+                let fx = r.rooms[0].wake(now)
+                r.apply(fx, now)
+            }
+        }
+    }
+}
+
+/// Дописывает строку `--profile-self`: файл открывают все потоки, строка уходит одной записью.
+fn Runner.save_profile(mut r: Runner, last: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(line) = r.net.prof.line(std.sys.Clock.now(), r.start, r.net.open_conns(), r.todo.len(), last) else { return }
+    try {
+        let fd = std.sys.Fs.open(r.net.prof.path, .Append)?
+        let wrote = (try std.sys.Fs.write_all(fd, std.bytes.of_str(line)))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { e => { r.log("engine: profile-self: ${file_error("write", e)}"); r.net.prof = LoopProfile {} } }
+}
+
+fn Runner.save_keys(mut r: Runner) needs { std.sys.Fs, std.sys.Stdio } {
+    if r.net.keys.len() == 0 { return }
+    try {
+        let fd = std.sys.Fs.open(r.keylog, .Append)?
+        let wrote = (try std.sys.Fs.write_all(fd, r.net.keys.view_of()))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { e => r.log("engine: tls-keylog: ${file_error("write", e)}") }
+    r.net.keys.clear()
+}
+
+pub fn Runner.turn(mut r: Runner, info: RunInfo, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+{
+    let _ = r.net.prof.enter(PART_EXPORT)
+    r.save_keys()
+    if r.net.prof.path != "" { r.save_profile(false) }
+    let _ = r.net.prof.enter(PART_NET)
+    for host in r.net.take_questions() { let _ = desk.asks.send(host.clone()) }
+    let before = std.sys.Clock.now()
+    r.net.tend(before)
+    if r.busy_from > 0 { r.sampler.passes.record_ns(before - r.busy_from) }
+    let _ = r.net.prof.enter(PART_FLOW)
+    let due = r.next_due(info, before)
+    let _ = r.net.prof.enter(PART_NET)
+    r.net.poll(if r.net.has_events() || r.todo.len() > 0 { 0 } else { due - std.num.min(due, before) })?
+    let now = std.sys.Clock.now()
+    let _ = r.net.prof.enter(PART_FLOW)
+    r.busy_from = now
+    r.book.tick(r.wall_base + now)
+    // Канал — замок на каждый взгляд; письма ждут не дольше миллисекунды.
+    let mail = now >= r.mail_at
+    if mail { r.mail_at = now + MAIL_GAP }
+    r.mail_skipped = !mail
+    while mail && desk.answers.try_recv() is .Ok(a) {
+        r.net.resolved(a, now)
+        r.names.answered(a)
+        r.call_names(info, a, now)
+    }
+    if now >= r.signals_at {
+        r.signals_at = now + 50_000_000
+        if std.sys.Signals.try_recv(signals)? is .Some(_) {
+            if r.stop_asked {
+                r.log("engine: second signal, exiting without a summary")
+                r.stop_twice = true
+            } else { r.log("engine: signal, stopping (a second signal exits at once)") }
+            r.ask_stop(StopAsk { by: STOP_BY_SIGNAL }, now)
+        }
+    }
+    r.fire_alarms(info, now)
+    if r.throttle.len() > 0 { r.throttle_step(info, now) }
+    if mail { r.take_orders(info, desk, crew, now) }
+    if r.views.len() > 0 { r.take_notes(crew, now) }
+    if r.shard > 0 {
+        let stop = crew.stop.load(.Acquire)
+        if stop == CREW_COMMAND { r.ask_stop(StopAsk { by: STOP_BY_COMMAND, grace: .Some(crew.grace.load(.Acquire)) }, now) } else if stop == CREW_EXPIRED { r.expired = true } else if stop == CREW_STOP { r.stop_load(now) } else if stop == CREW_NOW && !r.cut_now {
+            r.cut_now = true
+            r.stop_load(now)
+            r.grace_at = .Some(now)
+        }
+    }
+    for e in move r.net.take_events() {
+        if r.telemetry_event(e, now) || r.herald_event(e) || r.login_event(info, e, now) || r.upload_event(info, e, now) || r.mcp_event(e) || r.warm_event(e) || r.ready_event(e) { continue }
+        if r.wire.on && r.wire_event(info, e, now) { continue }
+        if r.call_event(info, move e, now) is .Some(rest) { r.net_event(info, move rest, now) }
+    }
+    let _ = r.net.prof.enter(PART_EXPORT)
+    r.telemetry_step(now)
+    r.herald_step(now)
+    let _ = r.net.prof.enter(PART_FLOW)
+    r.drain(info, now)
+    if r.wire.on { r.share_kafka(info, crew, now) }
+    r.share_stores(crew, now)
+    if r.storing { r.drain(info, now) }
+    // Запросы этого прохода уходят сейчас, а не после ожидания; последние сбросы — до закрытия сети.
+    let _ = r.net.prof.enter(PART_NET)
+    r.net.tend(now)
+    let _ = r.net.prof.enter(PART_EXPORT)
+    r.journal_flush(desk, now, false)
+    r.log_flush(crew)
+    r.tell_service(desk)
+    let _ = r.net.prof.enter(PART_FLOW)
+}
+
+pub fn trace_word(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { n = (n << 8) | x.to_u64() }
+    n
+}

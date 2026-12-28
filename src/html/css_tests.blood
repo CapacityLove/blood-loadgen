@@ -1,0 +1,87 @@
+/// CSS-селекторы и дерево HTML: 60 селекторов на 10 страницах против goquery (oracle/html) и отказы разбора.
+namespace loadgen
+
+test "css: selectors give what goquery gives" {
+    provide { std.sys.Host } {
+        let corpus = parse_val(std.sys.Fs.read_text("testdata/golden/css.json")?)?
+        let pages = corpus.field("pages") ?? Val.Undefined
+        let wrong: Vec<str> = []
+        for c in items_of(corpus, "cases") {
+            let name = field_str(c, "page")
+            let page = HtmlPage.parse(field_str(pages, name)) ?? { continue }
+            let pick = CssPick.of(c, "x")?
+            let got = Val.List { items: pick.values(page, std.u64.MAX) }
+            let want = c.field("want") ?? Val.Undefined
+            if got.json() != want.json() { wrong.push("$name ${field_str(c, "selector")} ${field_str(c, "take")}\n  ${got.json()}\n  ${want.json()}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "css: relations give what cheerio gives" {
+    provide { std.sys.Host } {
+        let pages = parse_val(std.sys.Fs.read_text("testdata/golden/css.json")?)?.field("pages") ?? Val.Undefined
+        let corpus = parse_val(std.sys.Fs.read_text("testdata/golden/css-relations.json")?)?
+        let wrong: Vec<str> = []
+        let found: u64 = 0
+        for c in items_of(corpus, "cases") {
+            let page = HtmlPage.parse(field_str(pages, field_str(c, "page"))) ?? { continue }
+            let nodes = CssQuery.parse(field_str(c, "selector"))?.find(page)
+            // Номер элемента страницы, а не узла: у cheerio текст между ними считается иначе.
+            let got: Vec<u64> = []
+            let k: u64 = 0
+            for i in 0..page.elements.len() { if k < nodes.len() && page.elements[i].node == nodes[k] { got.push(i); k += 1 } }
+            let want: Vec<u64> = [(x.as_num() ?? -1.0).to_u64() for x in items_of(c, "want")]
+            found += want.len()
+            if got != want { wrong.push("${field_str(c, "page")} ${field_str(c, "selector")}: ${got.len()}, not ${want.len()}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert found > 1000
+    }
+}
+
+test "css: a page of 1 MiB holds the loop for less than 50 ms" {
+    let page = HtmlPage.parse("<div class=card><p><a href=/item>text</a></p><p>price</p>".repeat(18400)) ?? { assert false; return }
+    provide { std.sys.Host } {
+        for s in ["div:has(a)", "div:has(> p + p):not(:has(> a))", "p:has(~ p > a)"] {
+            let q = CssQuery.parse(s)?
+            let from = std.sys.Clock.now()
+            let n = q.find(page).len()
+            let took = (std.sys.Clock.now() - from) / 1_000_000
+            std.sys.Stdio.eprintln("css $s: $n of ${page.elements.len()}, $took ms")
+            assert took < 50
+        }
+    }
+}
+
+test "css: refused selectors name the character" {
+    let cases: Vec<(str, u64)> = [
+        ("", 1), ("a >", 4), ("a > > b", 5), ("a:contains(x)", 2), ("p::before", 3), ("p:hover", 2), ("a,", 3), ("[a", 3), ("[a=]", 4), ("[a='x]", 7), ("a b)", 4),
+        (":nth-child(x)", 12), (":nth-child(2n+)", 12), (":not(> b)", 6), (":has(> > b)", 8), (":has(a >)", 9), (":not()", 6), ("svg|a", 4), ("#1a", 2), ("..a", 2), ("я > ::x", 6), (":nth-last-child(1)", 1), ("a[b!=c]", 4), (":not(:not(:not(:not(:not(a)))))", 26),
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let at: u64 = 0
+        let _ = CssQuery.parse(c.0) catch { BadSelector { at: where_, .. } => { at = where_; CssQuery { paths: [] } } }
+        if at != c.1 { wrong.push("${c.0}: $at, not ${c.1}") }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "css: values of fields" {
+    let page = HtmlPage.parse("<input name=a><textarea>\n x </textarea><select><option> one <option value=2 selected>two</select><select></select><b a=1 b=''>") ?? { assert false; return }
+    assert taken_text(page, "input", "value") == "[]"
+    assert taken_text(page, "textarea", "value") == "[\" x \"]"
+    assert taken_text(page, "select", "value") == "[\"2\"]"
+    assert taken_text(page, "option", "value") == "[\"one\",\"2\"]"
+    assert taken_text(page, "b", "attribute:B") == "[\"\"]"
+    assert taken_text(page, "b", "attribute:c") == "[]"
+    assert taken_text(page, "b", "attribute:") == "x: take is text, html, value or attribute:<name>"
+    assert taken_text(page, "b", "xml") == "x: take is text, html, value or attribute:<name>"
+}
+
+priv fn taken_text(page: HtmlPage, selector: str, take: str) -> str {
+    let v = parse_val("{\"selector\":${Val.str(selector).json()},\"take\":\"$take\"}") catch { _ => return "json" }
+    let pick = CssPick.of(v, "x") catch { BadPlan { detail } => return detail }
+    Val.List { items: pick.values(page, 100) }.json()
+}

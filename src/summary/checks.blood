@@ -1,0 +1,141 @@
+/// Учёт именованных проверок: счёт в клетке «ступень × шаг», ряд провалов по секундам, строки сводки.
+namespace loadgen
+
+/// Строк проверок в сводке на прогон и на ступени, рядов по времени.
+const CHECK_ROWS_MAX: u64 = 500
+const CHECK_STAGE_ROWS_MAX: u64 = 200
+const CHECK_SERIES_MAX: u64 = 10
+
+@derive(Copy, std.Default)
+struct CheckCount { passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0, not_run: u64 = 0, blamed: u64 = 0 }
+
+fn CheckCount.add(mut c: CheckCount, o: CheckCount) {
+    c.passed += o.passed
+    c.failed += o.failed
+    c.skipped += o.skipped
+    c.not_run += o.not_run
+    c.blamed += o.blamed
+}
+
+fn check_count_at(mut v: Vec<CheckCount>, i: u64) { while v.len() <= i { v.push(CheckCount {}) } }
+
+fn Cell.count_checks(mut c: Cell, marks: Vec<CheckMark>, blamed: Option<u64>) {
+    for m in marks {
+        check_count_at(mut c.checks, m.slot)
+        match m.end {
+            .Passed => c.checks[m.slot].passed += 1
+            .Failed => c.checks[m.slot].failed += 1
+            .Skipped => c.checks[m.slot].skipped += 1
+            .NotRun => c.checks[m.slot].not_run += 1
+        }
+    }
+    if blamed is .Some(k) {
+        check_count_at(mut c.checks, k)
+        c.checks[k].blamed += 1
+    }
+}
+
+fn Cell.merge_checks(mut c: Cell, o: Vec<CheckCount>) {
+    if o.len() > 0 { check_count_at(mut c.checks, o.len() - 1) }
+    for i in 0..o.len() { c.checks[i].add(o[i]) }
+}
+
+/// Провалы проверок по секундам: только те, что были, поэтому тысячи проверок без провалов ничего не стоят.
+@derive(std.Default)
+struct CheckSeries { seconds: Span<Vec<(u64, u64)>> = Span<Vec<(u64, u64)>> {} }
+
+/// Номер проверки в плане: шаг и строка в нём.
+fn check_key(step: u64, slot: u64) -> u64 { step * 65536 + slot }
+
+fn add_failures(mut row: Vec<(u64, u64)>, key: u64, n: u64) {
+    for i in 0..row.len() { if row[i].0 == key { row[i].1 += n; return } }
+    row.push((key, n))
+}
+
+fn CheckSeries.record(mut s: CheckSeries, sec: u64, step: u64, marks: Vec<CheckMark>) {
+    for m in marks {
+        if m.end != .Failed { continue }
+        let i = s.seconds.reach(sec)
+        add_failures(mut s.seconds.items[i], check_key(step, m.slot), 1)
+    }
+}
+
+fn CheckSeries.merge(mut s: CheckSeries, o: CheckSeries) {
+    for i in 0..o.seconds.items.len() {
+        if o.seconds.items[i].is_empty() { continue }
+        let k = s.seconds.reach(o.seconds.from + i)
+        for x in o.seconds.items[i] { add_failures(mut s.seconds.items[k], x.0, x.1) }
+    }
+}
+
+/// Ряд `check_failed` в точках и список его проверок: десять с наибольшим числом провалов.
+fn CheckSeries.timeline(s: CheckSeries, mut points: Vec<TimelinePoint>, steps: Vec<SummaryStep>) -> Vec<CheckRef> {
+    let total: Vec<(u64, u64)> = []
+    for sec in s.seconds.items { for x in sec { add_failures(mut total, x.0, x.1) } }
+    total.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    total.truncate(CHECK_SERIES_MAX)
+    if total.is_empty() { return [] }
+    for i in 0..points.len() {
+        let (from, to) = point_range(points, i, s.seconds.items.len())
+        let row = Vec.filled<u64>(total.len(), 0)
+        for t in from..std.num.max(from, std.num.min(to, s.seconds.items.len())) {
+            for x in s.seconds.items[t] { for k in 0..total.len() { if total[k].0 == x.0 { row[k] += x.1 } } }
+        }
+        points[i].check_failed = move row
+    }
+    [CheckRef { operation: steps[x.0 / 65536].name.clone(), name: steps[x.0 / 65536].checks[x.0 % 65536].name.clone() } for x in total]
+}
+
+fn check_row(n: CheckName, c: CheckCount) -> CheckRow {
+    CheckRow {
+        name: n.name.clone(), severity: if n.warn { "warn" } else { "" }, passed: c.passed, failed: c.failed,
+        skipped: nonzero(c.skipped), not_run: nonzero(c.not_run), blamed: nonzero(c.blamed),
+    }
+}
+
+/// Строки по шагам. Сверх предела у каждой операции остаются строки с наибольшим числом провалов и `other`.
+/// `failed_only` — без строк, где провалов нет.
+fn check_rows(steps: Vec<SummaryStep>, cells: Vec<Cell>, limit: u64, failed_only: bool) -> Vec<Vec<CheckRow>> {
+    let found: Vec<(u64, u64, u64)> = []
+    let owners: u64 = 0
+    for i in 0..cells.len() {
+        let before = found.len()
+        for k in 0..std.num.min(cells[i].checks.len(), steps[i].checks.len()) { if !failed_only || cells[i].checks[k].failed > 0 { found.push((i, k, cells[i].checks[k].failed)) } }
+        if found.len() > before { owners += 1 }
+    }
+    let out: Vec<Vec<CheckRow>> = [[] for _ in cells]
+    let over = found.len() > limit
+    if over { found.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => if a.2 != b.2 { b.2.cmp(a.2) } else if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } } }
+    let keep = if over { limit.saturating_sub(owners) } else { found.len() }
+    let rest: Vec<CheckCount> = Vec.filled(cells.len(), CheckCount {})
+    let shown = found[0..keep].to_vec()
+    shown.sort()
+    for x in shown { out[x.0].push(check_row(steps[x.0].checks[x.1], cells[x.0].checks[x.1])) }
+    let owed = Vec.filled(cells.len(), false)
+    for x in found[keep..] { rest[x.0].add(cells[x.0].checks[x.1]); owed[x.0] = true }
+    for i in 0..cells.len() { if owed[i] { out[i].push(check_row(CheckName { name: "other" }, rest[i])) } }
+    out
+}
+
+/// Строки ступеней: только с провалами, до [[CHECK_STAGE_ROWS_MAX]] на прогон.
+fn Collector.stage_check_rows(c: Collector) -> Vec<Vec<CheckRow>> {
+    let found: Vec<(u64, u64, u64, u64)> = []
+    for i in 0..c.cells.len() {
+        for k in 0..c.cells[i].checks.len() { if c.cells[i].checks[k].failed > 0 { found.push((c.cells[i].stage, c.cells[i].step, k, i)) } }
+    }
+    if found.len() > CHECK_STAGE_ROWS_MAX {
+        found.sort_by { (a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> Ordering => c.cells[b.3].checks[b.2].failed.cmp(c.cells[a.3].checks[a.2].failed) }
+        found.truncate(CHECK_STAGE_ROWS_MAX)
+    }
+    found.sort()
+    let out: Vec<Vec<CheckRow>> = [[] for _ in c.cfg.stages]
+    for x in found {
+        let row = check_row(c.cfg.steps[x.1].checks[x.2], c.cells[x.3].checks[x.2])
+        row.operation = c.cfg.steps[x.1].name.clone()
+        out[x.0].push(move row)
+    }
+    out
+}
+
+fn check_rows_of(s: Summary) -> u64 { s.operations.fold(0) { n, x => n + x.checks.len() } }
+fn stage_check_rows_of(s: Summary) -> u64 { s.stages.fold(0) { n, x => n + x.checks.len() } }

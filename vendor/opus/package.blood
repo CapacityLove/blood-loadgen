@@ -1,0 +1,4 @@
+Package {
+    name: "opus"
+    src: "src"
+}

@@ -1,0 +1,175 @@
+/// Общий стенд долгих сессий: запись обмена с сервером прогоняется с любым разрезом, обрывом, отменой и лишним `Wake`.
+namespace loadgen
+
+/// Судья договора: одно закрытие, тишина после него, у живой сессии всегда есть срок.
+priv struct ContractJudge { closed: bool = false, last_wake: u64 = 0 }
+
+priv fn ContractJudge.fault(mut j: ContractJudge, finished: bool, wake_at: Option<u64>, acts: Vec<SessionAct>) -> Option<str> {
+    for a in acts {
+        if j.closed { return .Some("действие после конца") }
+        if a is .Close { j.closed = true }
+    }
+    if finished { return if j.closed { .None } else { .Some("конец без закрытия") } }
+    if j.closed { return .Some("закрылась, но не кончилась") }
+    if wake_at is .None { return .Some("живая сессия без срока") }
+    .None
+}
+
+/// Запись: шаг плана, байты сервера и конец, к которому приходит сессия, прочитав их все.
+priv struct ContractCase {
+    name: str,
+    step: str,
+    body: str = "",
+    /// Статус ответа HTTP; 0 — сервер отвечает рукопожатием WebSocket, `data` идёт после него.
+    status: u64 = 200,
+    data: Vec<u8>,
+    /// Сервер закрывает соединение после `data`.
+    eof: bool = true,
+    end: str,
+    /// Поля плана рядом с шагом.
+    plan: str = "",
+    trailers: Vec<(str, str)> = [],
+}
+
+@derive(Copy, Eq)
+priv enum ContractCut { None, Break, Cancel }
+
+priv struct ContractRun { run: SessionRun, judge: ContractJudge = ContractJudge {}, handshake: str = "", now: u64 = 0, faults: Vec<str> = [] }
+
+priv fn ContractRun.feed(mut r: ContractRun, p: Program, move ev: SessionInput) {
+    let out: Vec<SessionAct> = []
+    r.run.input(p, move ev, r.now, mut out)
+    r.judged(p, move out)
+}
+
+priv fn ContractRun.judged(mut r: ContractRun, p: Program, move out: Vec<SessionAct>) {
+    for a in out { if a is .Open { call } && call.raw { r.handshake = std.text.from_utf8_lossy(call.body.flat([])) } }
+    if r.judge.fault(r.run.finished(), r.run.wake_at(p), out) is .Some(why) { r.faults.push(why) }
+}
+
+priv fn ContractCase.plan_text(c: ContractCase) -> str {
+    plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[${c.step}]}", c.plan, "")
+}
+
+priv fn contract_start(c: ContractCase, p: Program) -> ContractRun {
+    let spec = if p.ws_specs.len() > 0 { SessionSpec.Socket { at: 0 } } else if p.grpc_specs.len() > 0 { SessionSpec.Grpc { at: 0 } } else if p.mcp_specs.len() > 0 { SessionSpec.Mcp { at: 0 } } else { SessionSpec.Stream { at: 0 } }
+    let out: Vec<SessionAct> = []
+    let env = SessionEnv { call: NetCall { method: "GET", url: "http://t.example/x", body: NetBody.text(c.body) }, authority: "t.example", target: "/x", expected: [200], seed: 7, timeout: if p.grpc_specs.len() > 0 { 5 * SECOND } else { 0 } }
+    let run = SessionRun.start(p, spec, env, 0, mut out)
+    let r = ContractRun { run }
+    r.judged(p, move out)
+    if c.status > 0 { r.feed(p, .Opened { status: c.status, h2: false, headers: if p.mcp_specs.len() > 0 { [("content-type", "text/event-stream")] } else { [] } }) }
+    r
+}
+
+/// Байты ответа: у WebSocket впереди рукопожатие.
+priv fn ContractRun.wire(r: ContractRun, c: ContractCase) -> Vec<u8> {
+    if c.status > 0 { return c.data.clone() }
+    let from = (r.handshake.find("Sec-WebSocket-Key: ") ?? 0) + 19
+    let key = r.handshake[from..r.handshake.find_from("\r\n", from) ?? 0].clone()
+    let out = bytes_of("HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    out.push_bytes(c.data)
+    out
+}
+
+/// Прогоняет запись: байты кусками, границы которых — `cuts`, после `upto` байт — `cut`. Возвращает конец сессии или нарушение.
+priv fn contract_play(c: ContractCase, step: u64, upto: u64, cut: ContractCut) -> str fails { BadPlan } {
+    let e = load_test(Plan.decode(c.plan_text())?)?
+    let p = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let r = contract_start(c, p)
+    let wire = r.wire(c)
+    let last = std.num.min<u64>(upto, wire.len())
+    let at: u64 = 0
+    while at < last {
+        let to = std.num.min<u64>(at + step, last)
+        r.now += 1
+        r.feed(p, .Data { bytes: std.bytes.Bytes.from_vec(wire[at..to].to_vec()) })
+        r.feed(p, .Wake)
+        at = to
+    }
+    match cut {
+        .Break => r.feed(p, .Closed { error: .Some("reset"), trailers: [] })
+        .Cancel => r.feed(p, .Cancel)
+        .None => if c.eof { r.feed(p, .Closed { error: .None, trailers: c.trailers.clone() }) }
+    }
+    // Дальше — только время: сессия обязана кончиться сама.
+    let wakes: u64 = 0
+    while !r.run.finished() {
+        let t = r.run.wake_at(p) ?? { r.faults.push("нет срока"); break }
+        if t > r.now { r.now = t }
+        r.feed(p, .Wake)
+        wakes += 1
+        if wakes > 1000 { r.faults.push("не кончается"); break }
+    }
+    // Опоздавшие события кончившуюся сессию не трогают.
+    r.feed(p, .Data { bytes: std.bytes.Bytes.from_vec(bytes_of("data: late\n\n")) })
+    r.feed(p, .Wake)
+    r.feed(p, .Cancel)
+    r.feed(p, .Closed { error: .Some("late"), trailers: [] })
+    if r.faults.len() > 0 { return "нарушение: ${r.faults[0]}" }
+    let ContractRun { run, .. } = move r
+    run.into_result().end
+}
+
+priv fn contract_holds(c: ContractCase) -> str fails { BadPlan } {
+    let e = load_test(Plan.decode(c.plan_text())?)?
+    let size = contract_start(c, e.scenario("main") ?? fail BadPlan { detail: "no main" }).wire(c).len()
+    let whole = contract_play(c, size, size, .None)?
+    if whole != c.end { return "${c.name}: целиком $whole" }
+    let bytewise = contract_play(c, 1, size, .None)?
+    if bytewise != c.end { return "${c.name}: по байту $bytewise" }
+    for k in 0..size + 1 {
+        let split = contract_play(c, std.num.max<u64>(k, 1), size, .None)?
+        if split != c.end { return "${c.name}: разрез $k — $split" }
+        for how in [ContractCut.Break, ContractCut.Cancel] {
+            let end = contract_play(c, size, k, how)?
+            if end == "" || end.starts_with("нарушение") { return "${c.name}: ${if how == .Break { "обрыв" } else { "отмена" }} $k — $end" }
+        }
+    }
+    ""
+}
+
+priv fn ws_text(s: str) -> Vec<u8> { std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(s), .None)) }
+
+test "protocol: every session keeps the contract at any split, break and cancel" {
+    let socket = "{\"stepId\":\"s\",\"operationId\":\"ws\",\"websocket\":{\"messages\":[{\"reply\":{\"contains\":\"ack\"},\"timeoutMs\":500},{\"expect\":{\"contains\":\"bye\"},\"timeoutMs\":500}]},\"successCriteria\":[]}"
+    let talk = ws_text("ack")
+    talk.push_bytes(ws_text("bye"))
+    let half = ws_text("ack")
+    half.push_bytes([0x88, 0x02, 0x03, 0xe8])
+    let feed = "{\"stepId\":\"s\",\"operationId\":\"g\",\"stream\":\"sse\",\"successCriteria\":[]}"
+    let again = "{\"stepId\":\"s\",\"operationId\":\"g\",\"stream\":\"sse\",\"streamConfig\":{\"reconnect\":{\"maxAttempts\":2,\"delayMs\":10,\"respectRetry\":false,\"on\":[\"broken\"]}},\"successCriteria\":[]}"
+    let cases: Vec<ContractCase> = [
+        ContractCase { name: "websocket", step: socket.clone(), body: "[\"hi\",null]", status: 0, data: talk, eof: false, end: END_DONE },
+        ContractCase { name: "websocket closed", step: socket, body: "[\"hi\",null]", status: 0, data: half, end: END_CLOSED_EARLY },
+        ContractCase { name: "sse", step: feed, data: bytes_of("id: 1\ndata: {\"a\":1}\n\ndata: two\n\n"), end: END_DONE },
+        ContractCase { name: "mcp", step: "{\"stepId\":\"s\",\"operationId\":\"a\",\"mcp\":{\"version\":\"2026-07-28\"},\"successCriteria\":[]}", body: "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\"}}", data: bytes_of("data: {\"method\":\"notifications/x\"}\n\ndata: {\"id\":1,\"result\":{}}\n\n"), end: END_DONE },
+        ContractCase { name: "sse reconnect", step: again, data: bytes_of("id: 1\ndata: one\n\n"), end: END_DONE },
+    ]
+    let schema = "\"protobuf\":{\"s\":{\"messages\":{\"T\":{\"fields\":[{\"name\":\"n\",\"number\":1,\"type\":\"uint32\"}]}}}}"
+    let call = "{\"stepId\":\"s\",\"operationId\":\"g\",\"grpc\":{\"schema\":\"s\",\"request\":\"T\",\"response\":\"T\",\"deadlineMs\":5000,"
+    let wire = grpc_frame([8, 1])
+    wire.push_bytes(grpc_frame([8, 2]))
+    let streams: Vec<(str, str, str)> = [("server", "\"expect\":[{\"pointer\":\"/n\",\"equals\":2}]", "[{}]"),
+        ("bidi", "\"messages\":[{\"name\":\"one\",\"reply\":{\"pointer\":\"/n\",\"equals\":1},\"timeoutMs\":500},{\"expect\":{\"pointer\":\"/n\",\"equals\":2},\"timeoutMs\":500}]", "[{},null]")]
+    for (kind, rules, body) in streams {
+        for (code, end) in [("0", END_DONE), ("13", "status")] {
+            let trailers: Vec<(str, str)> = [("grpc-status", code.clone())]
+            cases.push(ContractCase { name: "$kind $code", step: "$call\"kind\":\"$kind\",$rules},\"successCriteria\":[]}", body: body.clone(), data: wire.clone(), end: end.clone(), plan: schema.clone(), trailers: move trailers })
+        }
+    }
+    cases.push(ContractCase { name: "until", step: "$call\"kind\":\"server\",\"until\":{\"pointer\":\"/n\",\"equals\":1}},\"successCriteria\":[]}", body: "[{}]", data: wire.clone(), end: END_HELD, plan: schema.clone() })
+    for c in cases {
+        let why = contract_holds(c)?
+        std.test.assert_eq(why, why.len(), 0)
+    }
+}
+
+test "protocol: the stand catches a broken session" {
+    let judge = ContractJudge {}
+    assert judge.fault(false, .None, []) is .Some(why) && why == "живая сессия без срока"
+    assert judge.fault(false, .Some(5), []) is .None
+    assert judge.fault(true, .None, []) is .Some(_)
+    assert judge.fault(true, .None, [SessionAct.Close]) is .None
+    assert judge.fault(true, .None, [SessionAct.Close]) is .Some(_)
+}

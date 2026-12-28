@@ -1,0 +1,58 @@
+/// Преобразования ответа: верный и испорченный вход каждого.
+namespace loadgen
+
+priv fn decoded(as_: str, value: str, limit: u64 = 1000) -> str fails { BadPlan } {
+    let e = load_test(Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[]}]}", "", ""))?)?
+    let rules = decode_rules(parse_val("[{\"at\":\"/v\",\"as\":[$as_]}]") catch { _ => fail BadPlan { detail: "bad JSON" } }, Map.new())?
+    let body = Obj.new()
+    body.set("v", Val.str(value))
+    let a = StepAnswer { present: true, status: 200, body: std.bytes.of_str(Val.object(body).json()) }
+    let hidden: Vec<str> = []
+    if a.decode(e, rules, limit, false, [], mut hidden) is .Some(x) { return "${x.rule} ${x.step} ${x.why}" }
+    (resolve_pointer(a.doc, "/v") ?? return "?").json()
+}
+
+test "decode: every transform reads a good value and refuses a broken one" {
+    for x in [
+        ("\"base64\"", "eyJhIjoxfQ==", "{\"a\":1}"), ("\"base64\"", "eyJh\r\nIjoxfQ==", "{\"a\":1}"), ("\"base64\"", "eyJhIjoxfQ", "1 base64 decode_malformed"), ("\"base64\"", "/w==", "1 base64 decode_not_text"),
+        ("\"base64url\"", "0L_RgNC40LLQtdGC", "\"привет\""), ("\"base64url\"", "aGk=", "\"hi\""), ("\"base64url\"", "+/", "1 base64url decode_malformed"),
+        ("\"hex\"", "6869", "\"hi\""), ("\"hex\"", "686", "1 hex decode_malformed"),
+        ("\"gunzip\"", "text", "1 gunzip decode_malformed"), ("\"inflate\"", "", "1 inflate decode_malformed"),
+        ("\"urlencoded\"", "a=1&b=x+y&a=%D1%8F&c", "{\"a\":[\"1\",\"я\"],\"b\":\"x y\",\"c\":\"\"}"), ("\"urlencoded\"", "a=%zz", "1 urlencoded decode_malformed"),
+        ("\"json_string\"", "{\"a\":[1]}", "{\"a\":[1]}"), ("\"json_string\"", "{a", "1 json_string decode_malformed"), ("\"json_string\",\"base64\"", "\"aGk=\"", "\"hi\""), ("\"json_string\",\"hex\"", "[1]", "1 hex decode_not_string"),
+        ("\"jwt_payload\"", "e30.eyJzdWIiOiJ1NyJ9.sig", "{\"sub\":\"u7\"}"), ("\"jwt_payload\"", "abc", "1 jwt_payload decode_malformed"),
+    ] {
+        std.test.assert_eq("${x.0} ${x.1}", decoded(x.0, x.1)?, x.2)
+    }
+    std.test.assert_eq("limit", decoded("\"base64\"", "aGVsbG8=", 4)?, "1 base64 decode_limit")
+}
+
+/// Сколько раз правило `rule` велело скрыть тело.
+priv fn veils(rule: str, body: str, limit: u64 = 1000) -> u64 fails { BadPlan } {
+    let e = load_test(Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[]}]}", "", ""))?)?
+    let rules = decode_rules(parse_val("[$rule]") catch { _ => fail BadPlan { detail: "bad JSON" } }, Map.new())?
+    let a = StepAnswer { present: true, status: 200, body: std.bytes.of_str(body) }
+    let hidden: Vec<str> = []
+    let _ = a.decode(e, rules, limit, true, ["kept-token-1"], mut hidden)
+    hidden.len()
+}
+
+test "decode: a secret inside hides the body, also when a later transform fails" {
+    let secret = std.enc.base64_str(std.bytes.of_str("{\"password\":\"hunter2-hunter2\"}"), .Standard)
+    let token = std.enc.base64_str(std.bytes.of_str("{\"x\":\"kept-token-1\"}"), .Standard)
+    let plain = std.enc.base64_str(std.bytes.of_str("{\"x\":1}"), .Standard)
+    let cases: Vec<(str, str, str, u64)> = [
+        ("whole body", "{\"as\":[\"base64\"]}", secret.clone(), 1), ("value", "{\"at\":\"/v\",\"as\":[\"base64\"]}", "{\"v\":\"$secret\"}", 1), ("known to the iteration", "{\"as\":[\"base64\"]}", token, 1),
+        ("fails later", "{\"as\":[\"base64\",\"hex\"]}", secret.clone(), 1), ("nothing to hide", "{\"as\":[\"base64\"]}", plain.clone(), 0), ("nothing to hide, fails", "{\"as\":[\"base64\",\"hex\"]}", plain.clone(), 0),
+    ]
+    for x in cases {
+        std.test.assert_eq(x.0, veils(x.1, x.2)?, x.3)
+    }
+}
+
+test "decode: a key repeated four thousand times is one list" {
+    let parts: Vec<str> = []
+    for i in 0..4096 { parts.push("a=$i") }
+    let got = decoded("\"urlencoded\"", std.text.join(parts, "&"), 100000)?
+    std.test.assert_eq("list", (got.starts_with("{\"a\":[\"0\",\"1\","), got.ends_with("\"4095\"]}")), (true, true))
+}

@@ -1,0 +1,105 @@
+/// Тело запроса: список кусков. В соединение оно уходит порциями, поэтому очередь не растёт с размером тела.
+namespace loadgen
+
+/// Порция: столько же лежит в очереди соединения, пока сокет или окно HTTP/2 не примут прошлую.
+const BODY_PART: u64 = 65_536
+/// Столько тела соединение отдаёт за один заход: дальше очередь за остальными соединениями потока.
+const BODY_TURN: u64 = 1_048_576
+
+/// Кусок: свои байты или файл прогона — его номер и размер. Байты файлов одни на все запросы и потоки.
+pub enum BodyPiece { Own { bytes: Vec<u8> }, File { at: u64, size: u64 } }
+
+@derive(std.Default)
+pub struct NetBody {
+    pieces: Vec<BodyPiece> = [],
+    pub len: u64 = 0,
+}
+
+pub fn NetBody.of(move bytes: Vec<u8>) -> NetBody {
+    let b = NetBody {}
+    b.push(move bytes)
+    b
+}
+
+pub fn NetBody.text(s: str) -> NetBody { NetBody.of(std.bytes.of_str(s)) }
+
+pub fn NetBody.push(mut b: NetBody, move bytes: Vec<u8>) {
+    if bytes.len() == 0 { return }
+    b.len += bytes.len()
+    b.pieces.push(.Own { bytes: move bytes })
+}
+
+pub fn NetBody.push_file(mut b: NetBody, at: u64, size: u64) {
+    if size == 0 { return }
+    b.len += size
+    b.pieces.push(.File { at, size })
+}
+
+/// Тело одним куском.
+pub fn NetBody.flat(b: NetBody, files: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < b.len { out.push_bytes(b.part(files, out.len(), b.len)) }
+    out
+}
+
+/// Одинаковы ли тела: файл прогона — это его номер.
+pub fn NetBody.hash(b: NetBody, seed: u64) -> u64 {
+    let h = seed
+    for p in b.pieces {
+        match p {
+            .Own { bytes } => { for x in bytes { h = fnv_step(h, x) } }
+            .File { at, .. } => { for x in std.bytes.of_str("file $at") { h = fnv_step(h, x) } }
+        }
+    }
+    h
+}
+
+/// Забывает куски, целиком лежащие в первых `sent` байтах; ответ — сколько из них осталось впереди.
+fn NetBody.forget(mut b: NetBody, sent: u64) -> u64 {
+    let whole: u64 = 0
+    let gone: u64 = 0
+    while whole < b.pieces.len() && gone + b.pieces[whole].size() <= sent {
+        gone += b.pieces[whole].size()
+        whole += 1
+    }
+    b.pieces.drop_front(whole)
+    b.len -= gone
+    sent - gone
+}
+
+/// Байты с места `at`, которое внутри тела: не больше `limit` и не дальше конца куска.
+fn NetBody.part(b: NetBody, files: [Vec<u8>], at: u64, limit: u64) -> [u8] from { b, files } {
+    let from = at
+    let k: u64 = 0
+    while from >= b.pieces[k].size() {
+        from -= b.pieces[k].size()
+        k += 1
+    }
+    let to = std.num.min(from + limit, b.pieces[k].size())
+    match b.pieces[k] {
+        .Own { bytes } => bytes[from..to]
+        .File { at: file, .. } => files[file][from..to]
+    }
+}
+
+fn BodyPiece.size(p: BodyPiece) -> u64 { match p { .Own { bytes } => bytes.len(), .File { size, .. } => size } }
+
+pub fn BodyPack.name(k: BodyPack) -> str { match k { .Plain => "", .Gzip => "gzip", .Deflate => "deflate", .Zstd => "zstd" } }
+
+/// Сжатие тел запросов; рабочая память одна на все тела потока.
+pub struct BodyPacker { priv flate: Vec<std.compress.deflate.CompressScratch>, priv zstd: Vec<std.compress.zstd.CompressScratch> }
+
+pub fn BodyPacker.new() -> BodyPacker { BodyPacker { flate: [], zstd: [] } }
+
+/// `level` — только у gzip и deflate.
+pub fn BodyPacker.pack(mut p: BodyPacker, bytes: [u8], kind: BodyPack, level: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if kind == .Zstd {
+        if p.zstd.len() == 0 { p.zstd.push(std.compress.zstd.CompressScratch.new()) }
+        let _ = std.compress.zstd.compress_with_scratch_into(bytes, mut p.zstd[0], mut out)
+        return out
+    }
+    if p.flate.len() == 0 { p.flate.push(std.compress.deflate.CompressScratch.new()) }
+    let _ = if kind == .Gzip { std.compress.gzip.compress_level_with_scratch_into(bytes, level, mut p.flate[0], mut out) } else { std.compress.deflate.deflate_zlib_level_with_scratch_into(bytes, level, mut p.flate[0], mut out) }
+    out
+}

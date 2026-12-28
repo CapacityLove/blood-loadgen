@@ -1,0 +1,20 @@
+/// Хеши тела кусками.
+namespace loadgen
+
+test "body sums: any cut gives the hash of the whole" {
+    let body: Vec<u8> = []
+    for i in 0..200 { body.push((i * 7 % 251).to_u8()) }
+    for n in [0u64, 1, 55, 56, 63, 64, 65, 119, 120, 128, 200] {
+        for step in [1u64, 7, 64, 200] {
+            let s = BodySums.new(SUM_ALL)
+            let at: u64 = 0
+            while at < n { let to = std.num.min(at + step, n); s.feed(body[at..to]); at = to }
+            let got: Vec<(u8, str)> = []
+            s.finish(0, mut got)
+            assert found_sum(got, SUM_MD5) == .Some(std.text.to_hex(std.crypto.md5(body[..n])[..].to_vec()))
+            assert found_sum(got, SUM_SHA1) == .Some(std.text.to_hex(std.crypto.sha1(body[..n])[..].to_vec()))
+            assert found_sum(got, SUM_SHA256) == .Some(std.enc.hex_32(std.crypto.sha256(body[..n])))
+        }
+    }
+    assert sums_of(SUM_MD5, std.bytes.of_str("abc"))[0].1 == "900150983cd24fb0d6963f7d28e17f72"
+}

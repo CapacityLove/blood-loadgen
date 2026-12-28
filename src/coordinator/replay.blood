@@ -1,0 +1,147 @@
+/// Сверка с координатором edge: по случаю на строку — состояние, событие и что из них вышло там. Случаи пишет
+/// `oracle/dist/coordinator-cases.sh`.
+namespace loadgen
+
+priv const REPLAY_SHOWN: u64 = 10
+/// Барьер облака короче.
+priv const CLOUD_GRACE_MS: i64 = 120_000
+
+pub fn replay_coordinator(text: str) -> (u64, Vec<str>) {
+    let bad: Vec<str> = []
+    let done: u64 = 0
+    for line in text.lines() {
+        if line == "" { continue }
+        done += 1
+        let v = parse_val(line) catch { _ => { bad.push("case $done: not JSON"); continue } }
+        let (got, want) = if v.field("take") is .Some(_) { replay_take(v) } else { replay_step(v) }
+        if got != want && bad.len() < REPLAY_SHOWN { bad.push("case $done ${own_field(v, "event").json()}\n  got  $got\n  want $want") }
+    }
+    (done, bad)
+}
+
+priv fn own_field(v: Val, key: str) -> Val { if v.field(key) is .Some(x) { x.to_owned() } else { .Undefined } }
+priv fn ms_at(v: Val, key: str) -> Option<i64> { num_at(v, key).map { move x => x.to_i64() } }
+
+priv fn replay_take(v: Val) -> (str, str) {
+    let c = coordinator_of(own_field(v, "state"))
+    (c.take_commands(num_or0(v, "take").to_u64()), own_field(v, "commands").json())
+}
+
+priv fn replay_step(v: Val) -> (str, str) {
+    let c = coordinator_of(own_field(v, "state"))
+    let effects = c.step(event_of(own_field(v, "event")), num_or0(v, "now").to_i64())
+    let said = effects.map { e => effect_text(e) }
+    let want_effects: Vec<str> = []
+    if v.field("effects") is .Some(.List { items }) { for e in items { want_effects.push(want_effect(e)) } }
+    let want = coordinator_of(own_field(v, "after"))
+    let due = ms_at(v, "due")
+    ("[${std.text.join(said, "; ")}] due ${c.due()} ${c.essence()}", "[${std.text.join(want_effects, "; ")}] due $due ${want.essence()}")
+}
+
+priv fn effect_text(e: CoordinatorEffect) -> str {
+    match e {
+        .AskStart { t0 } => "ask_start $t0"
+        .EndPart { part, lost } => "end_part $part ${if lost { "lost" } else { "done" }}"
+        .Vacate { part } => "vacate $part"
+        .Close { how } => closing_text(how)
+    }
+}
+priv fn closing_text(how: Closing) -> str {
+    match how { .Unstarted { missing } => "close_unstarted ${std.text.join(missing, ",")}", .FailedSetup { summary, .. } => "close_failed_setup ${summary.json()}", .Finalize => "finalize" }
+}
+priv fn want_effect(e: Val) -> str {
+    match row_text(e, "type") {
+        "ask_start" => "ask_start ${num_or0(e, "t0").to_i64()}"
+        "end_part" => "end_part ${num_or0(e, "part").to_u64()} ${row_text(e, "outcome")}"
+        _ => closing_text(closing_of(e))
+    }
+}
+priv fn closing_of(e: Val) -> Closing {
+    match row_text(e, "type") {
+        "close_unstarted" => .Unstarted { missing: if e.field("missing") is .Some(.List { items }) { items.map { x => x.js_string() } } else { [] } }
+        "close_failed_setup" => .FailedSetup { summary: own_field(e, "summary"), reason: "setup_failed" }
+        _ => .Finalize
+    }
+}
+
+/// Всё, от чего зависят следующие переходы, одной строкой.
+priv fn Coordinator.essence(c: Coordinator) -> str {
+    let out = "${c.status} t0 ${c.t0} leader ${c.leader} reason ${c.drain_reason} at ${c.starting_at} ${c.plan_end} ${c.setup_at} ${c.setup_done} ${c.stopped_at} ${c.stop_grace} ${c.drain_by} ${c.teardown_done} ${c.teardown_by} ${c.submit_by} sealed ${c.sealed} outputs ${c.setup_outputs.json()}"
+    if c.pending is .Some(p) { out.push(" pending ${p.0} ${p.1}") }
+    if c.closing is .Some(x) { out.push(" closing ${closing_text(x.how)} ${x.at} ${x.tries}") }
+    for p in c.parts {
+        out.push(" | ${p.label} ${p.weight} ${p.status} ${p.last_seen} ${p.watermark} ${p.ack_seq} ${p.sync_count}")
+        for x in p.commands { out.push(" ${x.json}") }
+    }
+    for x in c.controls { out.push(" control ${x.0} ${x.1}") }
+    for x in c.steps { out.push(" step ${x.json}") }
+    for s in c.open { out.push(" open ${s.k} ${s.parts} ${if s.evidence is .Some(e) { e.to_val().json() } else { "" }}") }
+    for s in c.evidence { out.push(" evidence ${s.k} ${Val.List { items: s.parts.clone() }.json()}") }
+    out
+}
+
+priv fn commands_at(v: Val, key: str) -> Vec<MemberCommand> {
+    let out: Vec<MemberCommand> = []
+    if v.field(key) is .Some(.List { items }) { for x in items { out.push(MemberCommand { kind: row_text(x, "type"), json: x.json() }) } }
+    out
+}
+
+priv fn coordinator_of(s: Val) -> Coordinator {
+    let m = own_field(s, "meta")
+    let c = Coordinator { created_at: num_or0(m, "createdAt").to_i64(), join_limit_ms: .Some(CLOUD_GRACE_MS), keep_going: m.field("keepGoing") is .Some(k) && k.truthy() }
+    c.status = match row_text(m, "status") { "running" => .Running, "draining" => .Draining, "submitting" => .Submitting, _ => .Starting }
+    c.t0 = ms_at(m, "t0Ms")
+    c.starting_at = ms_at(m, "startingAt")
+    c.plan_end = ms_at(m, "planEndMs")
+    c.drain_reason = row_text(m, "drainReason")
+    c.drain_by = ms_at(m, "drainDeadline")
+    c.submit_by = ms_at(m, "submitDeadline")
+    c.sealed = num_or0(m, "sealedK").to_i64()
+    c.stopped_at = ms_at(m, "stoppedAt")
+    c.stop_grace = ms_at(m, "stopGraceMs")
+    c.setup_at = ms_at(m, "setupStartedAt")
+    c.setup_outputs = own_field(m, "setupOutputs")
+    c.setup_done = flag_at(m, "setupDone")
+    c.leader = num_at(m, "leaderPart").map { move x => x.to_u64() }
+    c.teardown_done = flag_at(m, "teardownDone")
+    c.teardown_by = ms_at(m, "teardownDeadline")
+    if m.field("pendingDrain") is .Some(p) { c.pending = .Some((num_or0(p, "at").to_i64(), row_text(p, "reason"))) }
+    if m.field("closing") is .Some(x) { c.closing = .Some(ClosingRetry { how: closing_of(own_field(x, "effect")), at: num_or0(x, "at").to_i64(), tries: num_or0(x, "tries").to_u64() }) }
+    c.steps = commands_at(m, "steps")
+    if m.field("controls") is .Some(.List { items }) { for x in items { c.controls.push((row_text(x, "id"), num_or0(x, "at").to_i64())) } }
+    if s.field("parts") is .Some(.List { items }) {
+        for p in items {
+            c.parts.push(Member {
+                label: row_text(p, "label"), weight: num_or0(p, "weight").to_u64(), last_seen: num_or0(p, "lastSeen").to_i64(), watermark: num_or0(p, "watermark").to_i64(),
+                ack_seq: num_or0(p, "ackSeq").to_u64(), sync_count: num_or0(p, "syncCount").to_u64(), commands: commands_at(p, "commands"),
+                status: match row_text(p, "status") { "connected" => .Connected, "running" => .Running, "drained" => .Drained, "submitted" => .Submitted, "lost" => .Lost, _ => .Starting },
+            })
+        }
+    }
+    if s.field("open") is .Some(.List { items }) { for b in items { c.open.push(OpenSecond { k: num_or0(b, "k").to_i64(), parts: if b.field("parts") is .Some(.List { items: who }) { who.map { x => (x.as_num() ?? 0.0).to_u64() } } else { [] }, evidence: if b.field("evidence") is .Some(e) && !e.is_absent() { .Some(Evidence.of_val(e, SUM_STEPS_MAX)) } else { .None } }) } }
+    if s.field("evidence") is .Some(.List { items }) { for e in items { c.evidence.push(SealedSecond { k: num_or0(e, "k").to_i64(), parts: if e.field("parts") is .Some(.List { items: rows }) { rows.clone() } else { [] } }) } }
+    c
+}
+
+priv fn event_of(e: Val) -> CoordinatorEvent {
+    let part = num_or0(e, "part").to_u64()
+    match row_text(e, "type") {
+        "submitted" => .Submitted { part }
+        "started" => { let s = own_field(e, "spec"); .Started { t0: num_or0(e, "t0").to_i64(), load_ms: ((num_or0(s, "duration_s") + num_or0(s, "drain_s")) * 1000.0).to_i64() } }
+        "not_started" => .NotStarted { t0: num_or0(e, "t0").to_i64(), refused: flag_at(e, "refused") }
+        "stop" => .Stop { grace_ms: ms_at(e, "grace_ms") }
+        "control" => .Control { command: ControlCommand.of_val(own_field(e, "command")) ?? ControlCommand { what: .Pause } }
+        "alarm" => .Alarm
+        _ => {
+            let m = own_field(e, "message")
+            // Случай хранит уже разобранное сообщение: имена полей там другие.
+            let said: MemberMessage = match row_text(m, "type") {
+                "frame" => member_message(own_field(m, "frame"))
+                "sync" => .Sync { client_send_ms: num_or0(m, "clientSendMs") }
+                "drained" => .Drained { self_stop: flag_at(m, "selfStop") }
+                _ => member_message(m)
+            }
+            .Part { part, message: said }
+        }
+    }
+}

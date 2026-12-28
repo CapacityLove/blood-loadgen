@@ -1,0 +1,67 @@
+/// Поток байт поверх WebSocket: границы его сообщений и пакетов протокола не совпадают ни в одну сторону.
+namespace loadgen
+
+/// Где у точки WebSocket: путь с запросом и заголовки рукопожатия.
+pub struct WsPoint { pub path: str, pub headers: Vec<(str, str)> = [] }
+
+pub enum WrapRead { More, Broken, Closed, Refused { status: u64 } }
+
+pub struct WsWrap {
+    key: str,
+    rng: std.rand.Rng,
+    head: Vec<u8> = [],
+    decoder: WsDecoder = WsDecoder {},
+    got: Vec<u8> = [],
+    pongs: Vec<Vec<u8>> = [],
+    pub open: bool = false,
+}
+
+pub fn WsWrap.new(nonce: str) -> WsWrap {
+    let rng = std.rand.seeded(std.hash.fnv1a(nonce))
+    let key: Vec<u8> = []
+    key.push_u64_be(rng.next())
+    key.push_u64_be(rng.next())
+    WsWrap { key: std.enc.base64_str(key, .Standard), rng }
+}
+
+pub fn WsWrap.request(w: WsWrap, p: WsPoint, addr: WireAddr) -> Option<Vec<u8>> {
+    let usual = if addr.secure() { 443 } else { 80 }
+    ws_handshake(if addr.port.to_u64() == usual { addr.host.clone() } else { "${addr.host}:${addr.port}" }, p.path, w.key, "mqtt", p.headers)
+}
+
+pub fn WsWrap.wrap(mut w: WsWrap, bytes: Vec<u8>) -> Vec<u8> { ws_client_frame(http.WS_OPCODE_BINARY, bytes, mut w.rng) }
+pub fn WsWrap.take(mut w: WsWrap) -> Vec<u8> { std.mem.take(mut w.got) }
+pub fn WsWrap.take_pongs(mut w: WsWrap) -> Vec<Vec<u8>> { std.mem.take(mut w.pongs) }
+
+pub fn WsWrap.feed(mut w: WsWrap, bytes: [u8]) -> WrapRead {
+    if w.open { w.decoder.feed(bytes) } else {
+        w.head.push_bytes(bytes)
+        match ws_read_head(w.head) {
+            .Incomplete => return .More
+            .Bad => return .Broken
+            .Ready { head } => {
+                if head.status != 101 { return .Refused { status: head.status } }
+                let agreed = false
+                for h in head.header { if h.0.eq_ignore_ascii_case("Sec-WebSocket-Protocol") && h.1 == "mqtt" { agreed = true } }
+                if !agreed || !ws_upgraded(head, w.key) { return .Broken }
+                w.open = true
+                w.decoder.feed(w.head[head.len..])
+                w.head = []
+            }
+        }
+    }
+    while true {
+        match w.decoder.next() {
+            .More => return .More
+            .Pong => ()
+            .Ping { data } => { let f = ws_client_frame(http.WS_OPCODE_PONG, data, mut w.rng); w.pongs.push(f) }
+            .Close { .. } => return .Closed
+            .Bad { .. } | .Torn => return .Broken
+            .Message { text, data } => {
+                if text { return .Broken }
+                w.got.push_bytes(data)
+            }
+        }
+    }
+    .More
+}

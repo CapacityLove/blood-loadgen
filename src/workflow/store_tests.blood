@@ -1,0 +1,32 @@
+namespace loadgen
+
+/// Первый шаг кладёт, второй берёт входом `id`; `more` — ещё поля входа, `put` — действие первого шага.
+priv fn store_plan(input: str, put: str) -> Plan fails { BadPlan } {
+    let steps: Vec<str> = [node("login", "a", "null", "\"effects\":[{\"do\":\"put\",$put}]", ""), node("cart", "b", "null", header_from("X-Id", "~inputs.id"), "")]
+    let wf = wf_text(steps, "").replace("{\"inputs\":{}", "{\"inputs\":{\"id\":{$input}}")
+    let leaves: Vec<str> = [leaf_id("main", l) for l in ["login", "cart"]]
+    Plan.decode(plan_text(structured_text(in_order("{\"main\":$wf}"), leaves, ""), "\"stores\":{\"q\":{\"kind\":\"queue\",\"capacity\":10},\"m\":{\"kind\":\"map\",\"capacity\":10}}", ""))?
+}
+
+priv fn store_run(input: str, put: str) -> str {
+    let p = store_plan(input, put) catch { BadPlan { detail } => return detail.clone() }
+    let r = run_main(p) { _c, _n => json_answer(200, "{\"id\":7}") }
+    let sent = if r.calls.len() > 1 { sent_id(r.calls[1].header) } else { "-" }
+    "${r.outcome.outcome} ${r.calls.len()} $sent"
+}
+priv fn sent_id(v: Vec<(str, str)>) -> str { for x in v { if x.0.eq_ignore_ascii_case("X-Id") { return x.1.clone() } }; "" }
+
+test "store flow: a value goes through the queue, an empty one skips or fails" {
+    assert store_run("\"kind\":\"take\",\"store\":\"q\"", "\"store\":\"q\",\"value\":\"~response.body#/id\"") == "completed 2 7"
+    assert store_run("\"kind\":\"take\",\"store\":\"q\",\"onEmpty\":\"skip\"", "\"on\":\"failure\",\"store\":\"q\",\"value\":1") == "skipped 1 -"
+    assert store_run("\"kind\":\"take\",\"store\":\"q\"", "\"on\":\"failure\",\"store\":\"q\",\"value\":1") == "failed 1 -"
+    assert store_run("\"kind\":\"take\",\"store\":\"q\",\"default\":5", "\"on\":\"failure\",\"store\":\"q\",\"value\":1") == "completed 2 5"
+    assert store_run("\"kind\":\"size\",\"store\":\"q\"", "\"store\":\"q\",\"value\":{\"a\":1}") == "completed 2 1"
+}
+
+test "store flow: a map keeps the last value of a key" {
+    assert store_run("\"kind\":\"get\",\"store\":\"m\",\"key\":\"k\"", "\"store\":\"m\",\"key\":\"k\",\"value\":\"~response.body#/id\"") == "completed 2 7"
+    assert store_run("\"kind\":\"get\",\"store\":\"m\",\"key\":\"k\"", "\"store\":\"m\",\"key\":\"other\",\"value\":1") == "failed 1 -"
+    assert store_run("\"kind\":\"get\",\"store\":\"m\",\"key\":\"n\"", "\"store\":\"m\",\"key\":\"n\",\"add\":2") == "completed 2 2"
+    assert store_run("\"kind\":\"get\",\"store\":\"q\",\"key\":\"n\"", "\"store\":\"q\",\"value\":2").contains("does not go with store")
+}

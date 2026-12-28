@@ -1,0 +1,916 @@
+diff --git a/vendor/vtls/handshake.blood b/vendor/vtls/handshake.blood
+index 7be5a95..07f33cc 100644
+--- a/vendor/vtls/handshake.blood
++++ b/vendor/vtls/handshake.blood
+@@ -70,6 +70,11 @@ priv struct Flight {
+     priv peer_cert: Option<Vec<u8>> = .None
+     /// QUIC transport parameters returned in EncryptedExtensions.
+     priv peer_transport_params: Option<Vec<u8>> = .None
++    /// fork: ClientHello.random and the secrets so far, for a key log; empty without one.
++    priv random: [u8; 32] = [0; 32]
++    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
++    /// fork: the server took the ticket.
++    priv resumed: bool = false
+     /// Test/embedded QUIC mode may authenticate the key exchange without Web PKI path checks.
+     priv skip_verify: bool = false
+     priv quic: bool = false
+@@ -128,6 +133,12 @@ priv struct TrafficState {
+     /// key reached `KEY_UPDATE_AFTER` (§5.5). Cleared only when the peer's `KeyUpdate` ratchets
+     /// `read` to the next key epoch, so the request is sent at most once per read key.
+     priv read_key_update_requested: bool = false
++    /// fork: what tickets are made of, only for a client that asked for them, and those that came.
++    priv resume: bool = false
++    priv resume_secret: [u8; 48] = [0; 48]
++    priv born: std.time.Timestamp = std.time.Timestamp { ns: 0 }
++    priv tickets: Vec<Ticket> = []
++    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
+     priv idle: u8
+ }
+ 
+@@ -567,8 +578,9 @@ priv fn client_hello_with_transport(plan: HelloPlan, group: Group, cookie: [u8],
+     if !include_transport { out.push_bytes(seed_bytes(plan.seed, "session id")) }
+     hs_close_len(mut out, id, 1)
+     let suites: u64 = hs_open_len(mut out, 2)
+-    for s in SUITES { push_be16(mut out, s.code()) }
+-    if !include_transport { for s in OLD_SUITES { push_be16(mut out, s.code) } }
++    let offer: Offer = plan.cfg.offer
++    if offer.tls13 { for s in SUITES { if hs_offers(offer, s.code()) { push_be16(mut out, s.code()) } } }
++    if !include_transport && offer.tls12 { for s in OLD_SUITES { if hs_offers(offer, s.code) { push_be16(mut out, s.code) } } }
+     hs_close_len(mut out, suites, 2)
+     // legacy_compression_methods: the one method, null.
+     out.push_byte(1)
+@@ -577,6 +589,7 @@ priv fn client_hello_with_transport(plan: HelloPlan, group: Group, cookie: [u8],
+     hs_push_extensions_with_transport(plan, group, cookie, transport_params, include_transport, mut out)
+     hs_close_len(mut out, exts, 2)
+     hs_close_len(mut out, body, 3)
++    hs_bind(plan, mut out)
+ }
+ 
+ /// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
+@@ -601,13 +614,18 @@ priv fn hs_push_extensions_with_transport(plan: HelloPlan, group: Group, cookie:
+         ServerName.Ip4 { .. } => { () }
+         ServerName.Ip6 { .. } => { () }
+     }
+-    let versions: u64 = hs_open_ext(mut out, HsExt.SupportedVersions)
+-    let offered: u64 = hs_open_len(mut out, 1)
+-    push_be16(mut out, HS_TLS13)
+-    if !include_transport { push_be16(mut out, HS_LEGACY_VERSION) }
+-    hs_close_len(mut out, offered, 1)
+-    hs_close_len(mut out, versions, 2)
+-    if !include_transport { out.push_bytes(OLD_EXTENSIONS) }
++    let tls13: bool = plan.cfg.offer.tls13
++    let tls12: bool = plan.cfg.offer.tls12 && !include_transport
++    // fork: a client of TLS 1.2 alone writes the hello of its time: no versions, no key share.
++    if tls13 {
++        let versions: u64 = hs_open_ext(mut out, HsExt.SupportedVersions)
++        let offered: u64 = hs_open_len(mut out, 1)
++        push_be16(mut out, HS_TLS13)
++        if tls12 { push_be16(mut out, HS_LEGACY_VERSION) }
++        hs_close_len(mut out, offered, 1)
++        hs_close_len(mut out, versions, 2)
++    }
++    if tls12 { out.push_bytes(OLD_EXTENSIONS) }
+     let groups: u64 = hs_open_ext(mut out, HsExt.SupportedGroups)
+     let named: u64 = hs_open_len(mut out, 2)
+     if plan.cfg.groups.is_empty() {
+@@ -627,22 +645,24 @@ priv fn hs_push_extensions_with_transport(plan: HelloPlan, group: Group, cookie:
+     for code in SIG_CERT_ONLY { push_be16(mut out, code) }
+     hs_close_len(mut out, schemes, 2)
+     hs_close_len(mut out, sigs, 2)
+-    let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
+-    let shares: u64 = hs_open_len(mut out, 2)
+-    push_be16(mut out, group.code())
+-    let share: u64 = hs_open_len(mut out, 2)
+-    let scalar: [u8; 96] = [0; 96]
+-    hs_private_into(plan.seed, group, .Client, mut scalar)
+-    hs_push_share(scalar, group, mut out)
+-    hs_close_len(mut out, share, 2)
+-    if hs_twin_share(plan.cfg, group) {
+-        push_be16(mut out, Group.X25519.code())
+-        push_be16(mut out, 32)
+-        hs_push_share(scalar, .X25519, mut out)
++    if tls13 {
++        let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
++        let shares: u64 = hs_open_len(mut out, 2)
++        push_be16(mut out, group.code())
++        let share: u64 = hs_open_len(mut out, 2)
++        let scalar: [u8; 96] = [0; 96]
++        hs_private_into(plan.seed, group, .Client, mut scalar)
++        hs_push_share(scalar, group, mut out)
++        hs_close_len(mut out, share, 2)
++        if hs_twin_share(plan.cfg, group) {
++            push_be16(mut out, Group.X25519.code())
++            push_be16(mut out, 32)
++            hs_push_share(scalar, .X25519, mut out)
++        }
++        zeroize_bytes(mut scalar)
++        hs_close_len(mut out, shares, 2)
++        hs_close_len(mut out, key_share, 2)
+     }
+-    zeroize_bytes(mut scalar)
+-    hs_close_len(mut out, shares, 2)
+-    hs_close_len(mut out, key_share, 2)
+     if plan.cfg.alpn.len() > 0 {
+         let alpn: u64 = hs_open_ext(mut out, HsExt.Alpn)
+         let names: u64 = hs_open_len(mut out, 2)
+@@ -665,6 +685,8 @@ priv fn hs_push_extensions_with_transport(plan: HelloPlan, group: Group, cookie:
+         let ext: u64 = hs_open_ext(mut out, .TransportParameters)
+         out.push_bytes(transport_params)
+         hs_close_len(mut out, ext, 2)
++    } else {
++        hs_push_tickets(plan, mut out)
+     }
+ }
+ 
+@@ -706,7 +728,9 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group, transport_len: u6
+     if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
+     let fixed: u64 = 9 + OLD_EXTENSIONS.len + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len()) + (if hs_twin_share(cfg, group) { 36u64 } else { 0u64 })
+     let transport_ext: u64 = if include_transport { 4 + transport_len } else { 0 }
+-    sni_ext + fixed + alpn_ext + transport_ext <= 0xffff
++    // fork: session_ticket, the PSK modes and the PSK with its binder.
++    let ticket_ext: u64 = if cfg.offer.ticket is .Some(t) { 80 + t.id.len() } else { 10 }
++    sni_ext + fixed + alpn_ext + transport_ext + ticket_ext <= 0xffff
+ }
+ 
+ /// Precomputed RFC 8446 §7.1 non-PSK `KeySchedule` constants (Early Secret,
+@@ -973,6 +997,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
+         groups: cfg.groups.clone(),
+         client_identity: match cfg.client_identity { .Some(id) => .Some(id.duplicate()), .None => .None },
+         accept_any_certificate: cfg.accept_any_certificate,
++        offer: cfg.offer.clone(),
+     }
+ }
+ 
+@@ -998,8 +1023,9 @@ pub fn Client.from_shared(
+     move groups: Vec<Group> = [],
+     move client_identity: Option<ClientIdentity> = .None,
+     accept_any_certificate: bool = false,
++    move offer: Offer = Offer {},
+ ) -> Client {
+-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate } }
++    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate, offer } }
+ }
+ 
+ /// Takes ownership of a reusable client configuration without cloning its trust store.
+diff --git a/vendor/vtls/handshake/client.blood b/vendor/vtls/handshake/client.blood
+index 87f78ea..15347af 100644
+--- a/vendor/vtls/handshake/client.blood
++++ b/vendor/vtls/handshake/client.blood
+@@ -157,13 +157,28 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
+     let msg: [u8; 52] = [0; 52]
+     let len = hs_finished(flight.transcript, flight.client_secret, mut msg)
+     flight.write.seal(.Handshake, msg[0..len], mut tx)
++    let resume_secret: [u8; 48] = [0; 48]
++    if flight.cfg.offer.resume {
++        // §7.1: over everything, this client's Finished included.
++        flight.transcript.update(msg[0..len])
++        let digest: [u8; 64] = [0; 64]
++        flight.transcript.finish_into(mut digest[0..n])
++        flight.schedule.derive("res master", digest[0..n], mut resume_secret[0..n])
++    }
+     zeroize_bytes(mut msg)
++    let keylog = std.mem.replace<std.bytes.Bytes>(mut flight.keylog, std.bytes.Bytes.new())
++    if flight.cfg.offer.keylog {
++        hs_log_secret(mut keylog, "CLIENT_TRAFFIC_SECRET_0", flight.random, write_secret[0..n])
++        hs_log_secret(mut keylog, "SERVER_TRAFFIC_SECRET_0", flight.random, read_secret[0..n])
++    }
+     let read = HalfConn.from_secret(flight.suite, read_secret[0..n])
+     let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
+     let state = TrafficState {
+         suite: flight.suite, role: .Client, read, write, read_secret, write_secret,
+         inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert: std.mem.replace<Option<Vec<u8>>>(mut flight.peer_cert, .None), idle: 0,
++        resume: flight.cfg.offer.resume, resume_secret, born: flight.now, keylog,
+     }
++    zeroize_bytes(mut resume_secret)
+     zeroize_bytes(mut read_secret)
+     zeroize_bytes(mut write_secret)
+     hs_wipe_flight(mut flight)
+@@ -474,6 +489,7 @@ priv fn hs_wipe_flight(mut f: Flight) {
+     f.read.retire()
+     f.write.retire()
+     zeroize_buffer(mut f.inbox)
++    zeroize_buffer(mut f.keylog)
+ }
+ 
+ /// Ends both directions of a session that failed (§6.2). Each key and IV is overwritten and
+@@ -486,6 +502,7 @@ priv fn hs_kill(mut t: TrafficState) {
+     t.write.retire()
+     zeroize_bytes(mut t.read_secret)
+     zeroize_bytes(mut t.write_secret)
++    zeroize_bytes(mut t.resume_secret)
+     zeroize_buffer(mut t.inbox)
+     t.key_update_tail = .None
+ }
+diff --git a/vendor/vtls/handshake/wire.blood b/vendor/vtls/handshake/wire.blood
+index 1721eec..30728cb 100644
+--- a/vendor/vtls/handshake/wire.blood
++++ b/vendor/vtls/handshake/wire.blood
+@@ -58,7 +58,7 @@ priv fn hs_verified(move wait: HsWait, scheme: SigScheme) -> HsWait {
+ 
+ /// What the ServerHello that was accepted fixed: the suite, and the key schedule at the
+ /// Handshake Secret.
+-priv struct HsKeyed { priv suite: CipherSuite, priv schedule: KeySchedule }
++priv struct HsKeyed { priv suite: CipherSuite, priv schedule: KeySchedule, priv random: [u8; 32], priv resumed: bool }
+ 
+ /// What the record at the front of `rx` did while ServerHello was awaited.
+ priv enum HsHelloTook {
+@@ -114,7 +114,7 @@ priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fai
+ /// Only a HelloRetryRequest may carry a `cookie` extension.
+ @derive(Copy)
+ priv enum HsHello {
+-    ServerHello { suite: CipherSuite, key_share: Option<HsReader> }
++    ServerHello { suite: CipherSuite, key_share: Option<HsReader>, psk: Option<HsReader> }
+     RetryRequest { suite: CipherSuite, key_share: Option<HsReader>, cookie: Option<HsReader> }
+ }
+ 
+@@ -153,6 +153,7 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32], quic: bool = false) -> Hs
+     let versions: Option<HsReader> = .None
+     let key_share: Option<HsReader> = .None
+     let cookie: Option<HsReader> = .None
++    let psk: Option<HsReader> = .None
+     // What the first extension that may not be here breaks, in the order sent.
+     let fault: Option<Rule> = .None
+     while exts.at < exts.end {
+@@ -164,7 +165,8 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32], quic: bool = false) -> Hs
+             .Some(HsExt.Cookie) => {
+                 if retry { hs_keep(mut cookie, body) } else { Option.Some(Rule.UnsupportedExtension) }
+             }
+-            .Some(HsExt.PreSharedKey) => Option.Some(Rule.UnsupportedPsk)
++            // fork: judged where the offer is known (`hs_schedule`).
++            .Some(HsExt.PreSharedKey) => if retry { Option.Some(Rule.UnsupportedPsk) } else { hs_keep(mut psk, body) }
+             .Some(HsExt.EarlyData) => Option.Some(Rule.UnsupportedPsk)
+             .Some(_) => Option.Some(Rule.UnsupportedExtension)
+             .None => Option.Some(Rule.UnsupportedExtension)
+@@ -188,7 +190,7 @@ priv fn hs_read_hello(msg: [u8], session_id: [u8; 32], quic: bool = false) -> Hs
+     if retry {
+         HsHello.RetryRequest { suite, key_share, cookie }
+     } else {
+-        HsHello.ServerHello { suite, key_share }
++        HsHello.ServerHello { suite, key_share, psk }
+     }
+ }
+ 
+@@ -246,6 +248,8 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
+     let cookie_ext_len: u64 = if hs_left(cookie) > 0 { 6 + hs_left(cookie) } else { 0 }
+     let room: u64 = st.group.share_len() + hs_hello_room(st.transcript.view_of())?
+     if group.share_len() + cookie_ext_len > room { fail RuleBroken { rule: Rule.IllegalParameter } }
++    // fork: a ticket of another hash has no place in the second hello (§4.1.4).
++    if hs_psk(st.plan.cfg.offer) is .Some(t) && hs_ticket_hash(t) != suite.hash() { st.plan.cfg.offer.ticket = .None }
+     hs_retry_prefix(suite.hash(), mut st.transcript, msg)
+     let ch2_mark: u64 = st.transcript.len()
+     client_hello(st.plan, group, msg[cookie.at..cookie.end], mut st.transcript)
+@@ -260,7 +264,8 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
+ 
+ /// Accepts a ServerHello that is not a retry (§4.1.3): its share gives the (EC)DHE secret, and
+ /// the key schedule enters the Handshake Secret.
+-priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, msg: [u8], trailing: bool) -> HsKeyed fails { RuleBroken } {
++priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, psk: Option<HsReader>, msg: [u8], trailing: bool) -> HsKeyed fails { RuleBroken } {
++    let chosen: Option<u16> = if psk is .Some(body) { if hs_left(body) != 2 { fail RuleBroken { rule: .Decode } }; .Some(be16(msg, body.at)) } else { .None }
+     let body: HsReader = key_share ?? fail RuleBroken { rule: Rule.MissingExtension }
+     // KeyShareEntry: the group, then its key_exchange led by a 16-bit length (§4.2.8).
+     let entry: HsReader = body
+@@ -283,13 +288,17 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
+             fail err
+         }
+     }
++    let schedule = try { hs_schedule(st.plan.cfg.offer, suite, chosen)? } catch { err => {
++        hs_secret_wipe(move shared)
++        fail err
++    } }
++    let random: [u8; 32] = if st.plan.cfg.offer.keylog { seed_bytes(st.plan.seed, "client random") } else { [0; 32] }
+     // The seed's last use: every private key and random byte of this handshake came from it.
+     zeroize_bytes(mut st.plan.seed)
+     st.transcript.push_bytes(msg)
+-    let schedule = KeySchedule.early(suite.hash())
+     hs_enter_handshake_bytes(mut schedule, shared.bytes[0..shared.len])
+     hs_secret_wipe(move shared)
+-    HsKeyed { suite, schedule }
++    HsKeyed { suite, schedule, random, resumed: chosen is .Some(_) }
+ }
+ 
+ /// Reads the 32-byte legacy_session_id already written into `st.transcript` on the initial
+@@ -308,11 +317,13 @@ priv fn hs_expected_session_id(st: HelloSent) -> [u8; 32] {
+ priv fn hs_hello_dispatch(mut st: HelloSent, msg: [u8], trailing: bool, mut tx: std.bytes.Bytes) -> Option<HsKeyed> fails { RuleBroken } {
+     match hs_read_hello(msg, hs_expected_session_id(st), st.plan.quic is .Some(_))? {
+         HsHello.RetryRequest { suite, key_share, cookie } => {
++            if !hs_offers(st.plan.cfg.offer, suite.code()) { fail RuleBroken { rule: .IllegalParameter } }
+             hs_retry(mut st, suite, key_share, cookie, msg, trailing, mut tx)?
+             Option<HsKeyed>.None
+         }
+-        HsHello.ServerHello { suite, key_share } => {
+-            Option.Some { value: hs_accept(mut st, suite, key_share, msg, trailing)? }
++        HsHello.ServerHello { suite, key_share, psk } => {
++            if !hs_offers(st.plan.cfg.offer, suite.code()) { fail RuleBroken { rule: .IllegalParameter } }
++            Option.Some { value: hs_accept(mut st, suite, key_share, psk, msg, trailing)? }
+         }
+     }
+ }
+@@ -329,7 +340,7 @@ priv fn hs_hello_message(mut st: HelloSent, mut tx: std.bytes.Bytes) -> Option<H
+         .None => return Option<HsKeyed>.None
+     }
+     st.idle = 0
+-    if st.retry is .None && st.plan.quic is .None && hs_is_old(st.inbox.view_of()[0..total])? {
++    if st.retry is .None && st.plan.quic is .None && hs_goes_old(st.plan.cfg.offer, st.inbox.view_of()[0..total])? {
+         st.old = true
+         return Option<HsKeyed>.None
+     }
+@@ -373,7 +384,7 @@ priv fn hs_hello_record(mut st: HelloSent, rx: [u8], mut tx: std.bytes.Bytes) ->
+                             match handshake_ready(content)? {
+                                 .Some(msg_len) => {
+                                     st.idle = 0
+-                                    if st.retry is .None && st.plan.quic is .None && hs_is_old(content[0..msg_len])? {
++                                    if st.retry is .None && st.plan.quic is .None && hs_goes_old(st.plan.cfg.offer, content[0..msg_len])? {
+                                         st.old = true
+                                         st.inbox.push_bytes(content)
+                                         Option<HsKeyed>.None
+@@ -411,7 +422,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
+     defer sent.zeroize()
+     let HelloPlan { cfg, now, quic: params, .. } = plan
+     let quic = params is .Some(_)
+-    let HsKeyed { suite, schedule } = keyed
++    let HsKeyed { suite, schedule, random, resumed } = keyed
+     let hash: HashAlg = suite.hash()
+     let transcript = Sha2.new(hash)
+     transcript.update(sent.view_of())
+@@ -424,7 +435,11 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
+     write.bare(quic)
+     let fl = Flight {
+         cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
+-        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, ccs_sent: ccs_sent || quic, idle: 0, quic,
++        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, ccs_sent: ccs_sent || quic, idle: 0, quic, random, resumed,
++    }
++    if fl.cfg.offer.keylog {
++        hs_log_secret(mut fl.keylog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", random, client_secret[0..hash.len()])
++        hs_log_secret(mut fl.keylog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", random, server_secret[0..hash.len()])
+     }
+     zeroize_bytes(mut client_secret)
+     zeroize_bytes(mut server_secret)
+@@ -691,7 +706,7 @@ priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bo
+         .None => Option.None
+     }
+     fl.alpn = Option.None
+-    PeerInfo { suite: fl.suite, group: fl.group, scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after }
++    PeerInfo { suite: fl.suite, group: fl.group, scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after, cipher: fl.suite.code(), resumed: fl.resumed }
+ }
+ 
+ /// Takes one whole message of the server's flight and moves `wait` on: the one place the
+@@ -701,7 +716,7 @@ priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing:
+     match wait {
+         HsWait.EncryptedExtensions => {
+             let _ = hs_on_encrypted_extensions_inner(mut fl, msg, transport_required)?
+-            wait = HsWait.Certificate
++            wait = if fl.resumed { HsWait.Finished { leaf: hs_no_leaf() } } else { HsWait.Certificate }
+             Option<PeerInfo>.None
+         }
+         HsWait.Certificate => {
+@@ -860,6 +875,7 @@ priv fn hs_post_handshake_slice(mut t: TrafficState, bytes: [u8], mut tx: std.by
+         at += total
+         if ty == HS_NEW_SESSION_TICKET {
+             hs_read_ticket(bytes[start..at])?
++            hs_keep_ticket(mut t, bytes[start..at])?
+         } else {
+             if at != end { fail RuleBroken { rule: .KeyBoundary } }
+             let request = bytes[start + 4]
+diff --git a/vendor/vtls/io/stream.blood b/vendor/vtls/io/stream.blood
+index be2d37b..ce3dc72 100644
+--- a/vendor/vtls/io/stream.blood
++++ b/vendor/vtls/io/stream.blood
+@@ -14,7 +14,7 @@ priv enum Role {
+ /// established session.
+ priv enum RoleStep {
+     NeedMore { role: Role }
+-    Established { session: vtls.Session, alpn: Option<str> }
++    Established { session: vtls.Session, alpn: Option<str>, peer: Option<vtls.PeerInfo> }
+ }
+ 
+ pub struct Handshake {
+@@ -29,6 +29,7 @@ pub struct Stream {
+     priv peer_closed: bool,
+     /// Negotiated protocol for the lifetime of this stream; absent if ALPN was omitted.
+     priv alpn: Option<str> = .None,
++    priv peer: Option<vtls.PeerInfo> = .None,
+ }
+ 
+ @derive(Eq, Show, Copy)
+@@ -52,11 +53,11 @@ priv fn step_role(move role: Role, mut rx: std.bytes.Bytes, mut tx: std.bytes.By
+     match role {
+         Role.Server { hs } => match hs.step(mut rx, mut tx)? {
+             vtls.ServerProgress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Server { hs: next } }
+-            vtls.ServerProgress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
++            vtls.ServerProgress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn, peer: .None }
+         }
+         Role.Client { hs } => match hs.step(mut rx, mut tx)? {
+             vtls.Progress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Client { hs: next } }
+-            vtls.Progress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
++            vtls.Progress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn.clone(), peer: .Some(peer) }
+         }
+     }
+ }
+@@ -127,6 +128,14 @@ pub fn Stream.negotiated(s: Stream) -> (str, str) { s.session.negotiated() }
+ /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
+ pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
+ 
++/// fork: what a client's handshake agreed on.
++pub fn Stream.peer(s: Stream) -> Option<vtls.PeerInfo> { s.peer.clone() }
++
++/// fork: see `Session.take_tickets` and `Session.take_keylog`.
++pub fn Stream.has_tickets(s: Stream) -> bool { s.session.has_tickets() }
++pub fn Stream.take_tickets(mut s: Stream) -> Vec<vtls.Ticket> { s.session.take_tickets() }
++pub fn Stream.take_keylog(mut s: Stream) -> std.bytes.Bytes { s.session.take_keylog() }
++
+ /// The peer's leaf certificate in DER, when the handshake carried one.
+ pub fn Stream.peer_cert_der(s: Stream) -> Option<[u8]> from { s } { s.session.peer_cert_der() }
+ 
+@@ -223,8 +232,9 @@ pub fn Handshake.advance(move state: Handshake) -> Drive needs { std.sys.Net } f
+                 }
+                 break Drive.Waiting { hs: next }
+             }
+-            RoleStep.Established { session, alpn } => {
++            RoleStep.Established { session, alpn, peer } => {
+                 let stream: Stream = Stream.from_session(move wire, move session, alpn)
++                stream.peer = peer
+                 if stream.flush() is Flush.Failed { error } {
+                     stream.close()
+                     fail error
+diff --git a/vendor/vtls/offer.blood b/vendor/vtls/offer.blood
+new file mode 100644
+index 0000000..ba4abe7
+--- /dev/null
++++ b/vendor/vtls/offer.blood
+@@ -0,0 +1,302 @@
++/// fork: what a client asks for beyond the defaults (versions, suites, session resumption, a key log) and the
++/// tickets that resume a session: RFC 8446 §4.6.1 and §4.2.11 for TLS 1.3, RFC 5077 for TLS 1.2. No early data:
++/// a replayed request is dangerous. Tests: resumption_tests.blood (RFC 8448 §4).
++namespace vtls
++
++/// The choices of one client. The defaults are what this package always did.
++pub struct Offer {
++    pub tls12: bool = true
++    pub tls13: bool = true
++    /// IANA codes of the suites of both versions; empty offers every one of `cipher_names`.
++    pub suites: Vec<u16> = []
++    /// Asks for tickets: `Session.take_tickets`.
++    pub resume: bool = false
++    /// The ticket of an earlier session with the same name, roots, identity and checks: the caller keeps them apart.
++    pub ticket: Option<Ticket> = .None
++    /// Keeps the lines of an NSS key log for `Session.take_keylog`; without it no secret outlives its use.
++    pub keylog: bool = false
++}
++
++/// What resumes a session: the server's ticket and the secret behind it.
++pub struct Ticket {
++    priv old: bool
++    priv id: Vec<u8>
++    /// The PSK of TLS 1.3, or the master secret of TLS 1.2.
++    priv secret: [u8; 48]
++    priv suite: u16
++    priv age_add: u32
++    priv extended: bool
++    pub got_at: std.time.Timestamp
++    pub lifetime_s: u64
++}
++
++impl std.Show for Ticket {
++    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
++}
++
++/// RFC 8446 §4.6.1: no ticket is used for longer, whatever the server says.
++pub const TICKET_LIFE_MAX_S: u64 = 604_800
++/// A larger ticket is not kept: it would not fit the ClientHello beside everything else.
++priv const TICKET_MAX: u64 = 8192
++/// Tickets one session keeps at a time: OpenSSL sends two.
++priv const TICKETS_KEPT: u64 = 4
++
++/// A TLS 1.3 ticket is for one connection (RFC 8446 §C.4); a TLS 1.2 one may serve several.
++pub fn Ticket.once(t: Ticket) -> bool { !t.old }
++
++pub fn Ticket.fresh(t: Ticket, now: std.time.Timestamp) -> bool {
++    let age: i64 = (now.ns - t.got_at.ns) / 1_000_000_000
++    age >= 0 && age.to_u64() < t.lifetime_s
++}
++
++pub fn Ticket.wipe(mut t: Ticket) { zeroize_bytes(mut t.secret) }
++
++/// The suites this client speaks, with their IANA names: TLS 1.3 first.
++pub fn cipher_names() -> Vec<(u16, str)> {
++    let out: Vec<(u16, str)> = [(0x1301, "TLS_AES_128_GCM_SHA256"), (0x1302, "TLS_AES_256_GCM_SHA384"), (0x1303, "TLS_CHACHA20_POLY1305_SHA256")]
++    for s in OLD_SUITES {
++        let sort = if s.ecdsa { "ECDSA" } else { "RSA" }
++        out.push((s.code, "TLS_ECDHE_${sort}_WITH_${match s.style {
++            .Chacha => "CHACHA20_POLY1305_SHA256"
++            .Cbc => if s.alg is .Aes128Gcm { "AES_128_CBC_SHA" } else { "AES_256_CBC_SHA" }
++            _ => if s.alg is .Aes128Gcm { "AES_128_GCM_SHA256" } else { "AES_256_GCM_SHA384" }
++        }}"))
++    }
++    out
++}
++
++/// Whether `code` belongs to TLS 1.3.
++pub fn cipher_is_new(code: u16) -> bool { code >> 8 == 0x13 }
++
++priv fn hs_offers(o: Offer, code: u16) -> bool { o.suites.is_empty() || o.suites.contains(code) }
++
++priv fn hs_offers_group(cfg: ClientHandshakeConfig, group: Group) -> bool {
++    if cfg.groups.is_empty() { return true }
++    for g in cfg.groups { if g == group { return true } }
++    false
++}
++
++/// Whether a ServerHello goes on in TLS 1.2; a version that was not offered ends the handshake.
++priv fn hs_goes_old(offer: Offer, msg: [u8]) -> bool fails { RuleBroken } {
++    // The downgrade mark only matters to a client that offered TLS 1.3 (RFC 8446 §4.1.3).
++    let old = hs_is_old(msg, offer.tls13)?
++    if old && !offer.tls12 || !old && !offer.tls13 { fail RuleBroken { rule: .VersionDowngrade } }
++    old
++}
++
++// --- Tickets: TLS 1.3 ---
++
++priv fn hs_psk(offer: Offer) -> Option<Ticket> {
++    if offer.tls13 && offer.ticket is .Some(t) && !t.old { .Some(t.clone()) } else { .None }
++}
++
++priv fn hs_ticket_hash(t: Ticket) -> HashAlg { if t.suite == 0x1302 { .Sha384 } else { .Sha256 } }
++
++/// The extensions a ticket needs; `pre_shared_key` must be the last of the hello (§4.2.11), its binder still empty.
++priv fn hs_push_tickets(plan: HelloPlan, mut out: std.bytes.Bytes) {
++    if !plan.cfg.offer.resume { return }
++    if plan.cfg.offer.tls12 {
++        push_be16(mut out, 35)
++        let ext = hs_open_len(mut out, 2)
++        if plan.cfg.offer.ticket is .Some(t) && t.old { out.push_bytes(t.id.view_of()) }
++        hs_close_len(mut out, ext, 2)
++    }
++    if !plan.cfg.offer.tls13 { return }
++    let modes = hs_open_ext(mut out, .PskModes)
++    // One mode, psk_dhe_ke.
++    out.push_bytes([1, 1])
++    hs_close_len(mut out, modes, 2)
++    let .Some(t) = hs_psk(plan.cfg.offer) else { return }
++    let ext = hs_open_ext(mut out, .PreSharedKey)
++    let ids = hs_open_len(mut out, 2)
++    let id = hs_open_len(mut out, 2)
++    out.push_bytes(t.id.view_of())
++    hs_close_len(mut out, id, 2)
++    let age_ms: u64 = std.num.max<i64>(plan.now.ns - t.got_at.ns, 0).to_u64() / 1_000_000
++    let shown: u64 = (age_ms + t.age_add.to_u64()) & 0xffff_ffff
++    push_be16(mut out, (shown >> 16).to_u16())
++    push_be16(mut out, (shown & 0xffff).to_u16())
++    hs_close_len(mut out, ids, 2)
++    let binders = hs_open_len(mut out, 2)
++    let one = hs_open_len(mut out, 1)
++    for _ in 0..hs_ticket_hash(t).len() { out.push_byte(0) }
++    hs_close_len(mut out, one, 1)
++    hs_close_len(mut out, binders, 2)
++    hs_close_len(mut out, ext, 2)
++}
++
++/// Fills the binder at the end of `out`, which holds the transcript up to and with this hello (§4.2.11.2).
++priv fn hs_bind(plan: HelloPlan, mut out: std.bytes.Bytes) {
++    if !plan.cfg.offer.resume { return }
++    let .Some(t) = hs_psk(plan.cfg.offer) else { return }
++    let hash = hs_ticket_hash(t)
++    let n = hash.len()
++    let ks = KeySchedule.with_psk(hash, t.secret[0..n])
++    let empty: [u8; 64] = [0; 64]
++    hash_into(hash, "", mut empty[0..n])
++    let key: [u8; 64] = [0; 64]
++    ks.derive("res binder", empty[0..n], mut key[0..n])
++    ks.wipe()
++    let digest: [u8; 64] = [0; 64]
++    hash_into(hash, out.view_range(0, out.len() - n - 3), mut digest[0..n])
++    let binder: [u8; 64] = [0; 64]
++    finished_mac(hash, key[0..n], digest[0..n], mut binder[0..n])
++    zeroize_bytes(mut key)
++    let from = out.len() - n
++    for i in 0..n { out.set(from + i, binder[i]) }
++}
++
++/// The Early Secret over a PSK (§7.1).
++pub fn KeySchedule.with_psk(hash: HashAlg, psk: [u8]) -> KeySchedule requires hash.len() <= 48 && psk.len == hash.len() {
++    let zeros: [u8; 48] = [0; 48]
++    let secret: [u8; 48] = [0; 48]
++    hs_extract(hash, zeros[0..hash.len()], psk, mut secret)
++    // Not "early": the precomputed next salt is only true without a PSK.
++    KeySchedule { guard: WipeGuard.new(), hash, secret, is_early: false }
++}
++
++/// The schedule after a ServerHello: from the ticket when the server chose it, from nothing otherwise.
++priv fn hs_schedule(offer: Offer, suite: CipherSuite, chosen: Option<u16>) -> KeySchedule fails { RuleBroken } {
++    let .Some(index) = chosen else { return KeySchedule.early(suite.hash()) }
++    let .Some(t) = hs_psk(offer) else { fail RuleBroken { rule: .UnsupportedPsk } }
++    // §4.2.11: one identity was offered, and the suite's hash must be the ticket's.
++    if index != 0 || hs_ticket_hash(t) != suite.hash() { fail RuleBroken { rule: .IllegalParameter } }
++    KeySchedule.with_psk(suite.hash(), t.secret[0..suite.hash().len()])
++}
++
++/// A resumed handshake has no certificate: its Finished is checked with nothing to prove before it.
++priv fn hs_no_leaf() -> Leaf {
++    Leaf { key_buf: [], key: PublicKey.Ed25519 { key: std.bytes.Span { off: 0, len: 0 } }, not_after: 0, chain_len: 0, scheme: .Some(SigScheme.RsaPssRsaeSha256) }
++}
++
++/// Keeps a NewSessionTicket (§4.6.1) that already parsed.
++priv fn hs_keep_ticket(mut t: TrafficState, msg: [u8]) fails { RuleBroken } {
++    if !t.resume { return }
++    let r = hs_body(msg)
++    let at = hs_take(mut r, 4)?
++    let life = std.num.min<u64>(be16(msg, at).to_u64() * 65536 + be16(msg, at + 2).to_u64(), TICKET_LIFE_MAX_S)
++    let add = hs_take(mut r, 4)?
++    let nonce = hs_vec(mut r, msg, 1)?
++    let id = hs_vec(mut r, msg, 2)?
++    if life == 0 || hs_left(id) > TICKET_MAX || t.tickets.len() >= TICKETS_KEPT { return }
++    let n = t.suite.hash().len()
++    let out = Ticket {
++        old: false, id: std.slice.to_vec(msg[id.at..id.end]), secret: [0; 48], suite: t.suite.code(),
++        age_add: be16(msg, add).to_u32() * 65536 + be16(msg, add + 2).to_u32(), extended: true, got_at: t.born, lifetime_s: life,
++    }
++    hkdf_expand_label(t.suite.hash(), t.resume_secret[0..n], "resumption", msg[nonce.at..nonce.end], mut out.secret[0..n])
++    t.tickets.push(out)
++}
++
++/// Whether `take_tickets` has something to give.
++pub fn Session.has_tickets(s: Session) -> bool { s.state.tickets.len() > 0 }
++
++/// The tickets that arrived since the last call, each good for its `lifetime_s`.
++pub fn Session.take_tickets(mut s: Session) -> Vec<Ticket> { std.mem.replace<Vec<Ticket>>(mut s.state.tickets, []) }
++
++// --- Tickets: TLS 1.2 (RFC 5077) ---
++
++priv fn old_offered(offer: Offer) -> Option<Ticket> {
++    if offer.resume && offer.tls12 && offer.ticket is .Some(t) && t.old { .Some(t.clone()) } else { .None }
++}
++
++/// A server that resumes repeats the session id sent beside the ticket (RFC 5077 §3.4). Then its Finished comes
++/// first, right behind this ServerHello, and no certificate is shown.
++priv fn old_resumed(st: HelloSent) -> Option<OldFinish> fails { RuleBroken } {
++    let .Some(t) = old_offered(st.plan.cfg.offer) else { return .None }
++    let inbox: [u8] = st.inbox.view_of()
++    let total: u64 = handshake_ready(inbox)? ?? return .None
++    let hello: [u8] = inbox[0..total]
++    let r = hs_body(hello)
++    let _version = hs_take(mut r, 2)?
++    let random: u64 = hs_take(mut r, 32)?
++    let echo = hs_vec(mut r, hello, 1)?
++    if !std.bytes.eq(hello[echo.at..echo.end], seed_bytes(st.plan.seed, "session id")) { return .None }
++    let code = hs_u16(mut r, hello)?
++    if hs_u8(mut r, hello)? != 0 || code != t.suite { fail RuleBroken { rule: .IllegalParameter } }
++    let found: Option<OldSuite> = for s in OLD_SUITES { if s.code == code { break .Some(s) } } else { .None }
++    let suite: OldSuite = found ?? fail RuleBroken { rule: .IllegalParameter }
++    let extended = false
++    let alpn: Option<str> = .None
++    if r.at < r.end {
++        let exts = hs_vec(mut r, hello, 2)?
++        while exts.at < exts.end {
++            let ty = hs_u16(mut exts, hello)?
++            let body = hs_vec(mut exts, hello, 2)?
++            if ty == 23 { extended = true }
++            if ty == hs_ext_code(.Alpn) { alpn = .Some(st.plan.cfg.alpn[hs_read_alpn(st.plan.cfg, hello, body)?].clone()) }
++        }
++    }
++    hs_done(r)?
++    // RFC 7627 §5.3: the extension must be as it was.
++    if extended != t.extended { fail RuleBroken { rule: .IllegalParameter } }
++    let log = std.bytes.Bytes.from_vec(std.slice.to_vec(st.transcript.view_of()))
++    log.push_bytes(hello)
++    let peer = PeerInfo {
++        suite: old_like(suite), group: st.group, scheme: SigScheme.RsaPssRsaeSha256, alpn, chain_len: 0, not_after: 0,
++        version: HS_LEGACY_VERSION, cipher: code, resumed: true,
++    }
++    let f = old_keyed(suite, t.secret, seed_bytes(st.plan.seed, "client random"), hello[random..random + 32], move log, move peer)
++    f.server_first = true
++    f.extended = extended
++    f.resume = true
++    f.now = st.plan.now
++    // The server need not renew the ticket: the one it took stays good.
++    if st.plan.cfg.offer.keylog { f.keylog = old_keylog(seed_bytes(st.plan.seed, "client random"), t.secret) }
++    f.ticket = .Some(t)
++    f.inbox.push_bytes(inbox[total..inbox.len])
++    let read: Result<(), RuleBroken> = try { .Ok(old_take_tickets(mut f)?) } catch { e => .Err(e) }
++    if read is .Err(e) {
++        old_end(move f)
++        fail e.clone()
++    }
++    .Some(f)
++}
++
++/// Takes the NewSessionTicket messages (RFC 5077 §3.3) that wait before the server's change of ciphers.
++priv fn old_take_tickets(mut f: OldFinish) fails { RuleBroken } {
++    while f.inbox.len() > 0 {
++        let n: u64 = handshake_ready(f.inbox.view_of())? ?? return
++        if f.inbox.byte(0) != HS_NEW_SESSION_TICKET { fail RuleBroken { rule: .UnexpectedMessage } }
++        let msg = std.slice.to_vec(f.inbox.view_range(0, n))
++        f.transcript.push_bytes(msg.view_of())
++        f.inbox.consume(n)
++        if !f.resume { continue }
++        let r = hs_body(msg.view_of())
++        let at = hs_take(mut r, 4)?
++        let id = hs_vec(mut r, msg.view_of(), 2)?
++        hs_done(r)?
++        if hs_left(id) == 0 || hs_left(id) > TICKET_MAX { continue }
++        let said = be16(msg.view_of(), at).to_u64() * 65536 + be16(msg.view_of(), at + 2).to_u64()
++        f.ticket = .Some(Ticket {
++            old: true, id: std.slice.to_vec(msg.view_of()[id.at..id.end]), secret: f.master, suite: f.peer.cipher, age_add: 0, extended: f.extended,
++            // RFC 5077 §3.3: zero means the server does not say.
++            got_at: f.now, lifetime_s: if said == 0 { TICKET_LIFE_MAX_S } else { std.num.min<u64>(said, TICKET_LIFE_MAX_S) },
++        })
++    }
++}
++
++// --- NSS key log ---
++
++priv fn hs_hex(n: u8) -> u8 { if n < 10 { 0x30 + n } else { 0x57 + n } }
++
++priv fn hs_log_secret(mut out: std.bytes.Bytes, label: str, random: [u8], secret: [u8]) {
++    out.push_str(label)
++    for part in [random, secret] {
++        out.push_byte(0x20)
++        for b in part {
++            out.push_byte(hs_hex(b >> 4))
++            out.push_byte(hs_hex(b & 15))
++        }
++    }
++    out.push_byte(0x0a)
++}
++
++priv fn old_keylog(random: [u8; 32], master: [u8; 48]) -> std.bytes.Bytes {
++    let out = std.bytes.Bytes.new()
++    hs_log_secret(mut out, "CLIENT_RANDOM", random, master)
++    out
++}
++
++/// The key log of this session, once: empty unless `Offer.keylog` asked for it.
++pub fn Session.take_keylog(mut s: Session) -> std.bytes.Bytes { std.mem.replace<std.bytes.Bytes>(mut s.state.keylog, std.bytes.Bytes.new()) }
+diff --git a/vendor/vtls/tls12.blood b/vendor/vtls/tls12.blood
+index e8b7f69..820499b 100644
+--- a/vendor/vtls/tls12.blood
++++ b/vendor/vtls/tls12.blood
+@@ -47,6 +47,14 @@ priv struct OldFinish {
+     /// The server has already changed ciphers.
+     priv sealed: bool
+     priv peer: PeerInfo
++    /// A resumed session: the server's Finished comes first and the client's answers it.
++    priv server_first: bool = false
++    priv resume: bool = false
++    priv extended: bool = false
++    priv now: std.time.Timestamp = std.time.Timestamp { ns: 0 }
++    priv ticket: Option<Ticket> = .None
++    priv peer_cert: Option<Vec<u8>> = .None
++    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
+ }
+ 
+ // --- PRF and keys (RFC 5246, 5, 6.3, 8.1) ---
+@@ -250,11 +258,11 @@ priv fn array16(src: [u8]) -> [u8; 16] requires src.len == 16 {
+ // --- Handshake (RFC 5246, 7.4) ---
+ 
+ /// ServerHello picked TLS 1.2: version 0x0303, not a HelloRetryRequest, and no supported_versions.
+-priv fn hs_is_old(msg: [u8]) -> bool fails { RuleBroken } {
++priv fn hs_is_old(msg: [u8], marked: bool) -> bool fails { RuleBroken } {
+     let r = hs_body(msg)
+     if hs_u16(mut r, msg)? != HS_LEGACY_VERSION { return false }
+     let random = hs_take(mut r, 32)?
+-    if hs_is_random(msg, random, HS_RETRY_RANDOM) || hs_downgraded(msg, random) { return false }
++    if hs_is_random(msg, random, HS_RETRY_RANDOM) || marked && hs_downgraded(msg, random) { return false }
+     let _ = hs_vec(mut r, msg, 1)?
+     let _ = hs_take(mut r, 3)?
+     if r.at == r.end { return true }
+@@ -295,6 +303,7 @@ priv fn old_await_flight(move st: HelloSent, mut rx: std.bytes.Bytes, start: u64
+ }
+ 
+ priv fn old_flight(mut st: HelloSent, rx: std.bytes.Bytes, mut at: u64, mut tx: std.bytes.Bytes) -> Option<OldFinish> fails { RuleBroken, CertRejected, OldAlert } {
++    if old_resumed(st)? is .Some(f) { return .Some(f) }
+     while !old_flight_whole(st.inbox.view_of())? {
+         match record_frame(rx.view_range(at, rx.len()))? {
+             Frame.Partial => return .None
+@@ -350,6 +359,7 @@ priv fn old_answer(mut st: HelloSent, flight: [u8], mut tx: std.bytes.Bytes) ->
+     let code = hs_u16(mut r, hello)?
+     let found: Option<OldSuite> = for s in OLD_SUITES { if s.code == code { break .Some(s) } } else { .None }
+     let suite: OldSuite = found ?? fail RuleBroken { rule: Rule.IllegalParameter }
++    if !hs_offers(st.plan.cfg.offer, code) { fail RuleBroken { rule: Rule.IllegalParameter } }
+     if hs_u8(mut r, hello)? != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+     let extended = false
+     let alpn: Option<str> = .None
+@@ -371,6 +381,7 @@ priv fn old_answer(mut st: HelloSent, flight: [u8], mut tx: std.bytes.Bytes) ->
+     let exchange: [u8] = old_next(flight, mut at, 12)? ?? fail unexpected
+     let client_random: [u8; 32] = seed_bytes(st.plan.seed, "client random")
+     let (group, point) = old_key_exchange(suite, client_random, server_random, exchange, key, leaf)?
++    if !hs_offers_group(st.plan.cfg, group) { fail RuleBroken { rule: Rule.IllegalParameter } }
+     let asked: Option<[u8]> = old_next(flight, mut at, HS_CERTIFICATE_REQUEST)?
+     if old_next(flight, mut at, 14)? is .None { fail unexpected }
+ 
+@@ -407,6 +418,34 @@ priv fn old_answer(mut st: HelloSent, flight: [u8], mut tx: std.bytes.Bytes) ->
+         log.push_bytes(mine.view_range(before, mine.len()))
+     }
+ 
++    let peer = PeerInfo { suite: old_like(suite), group, scheme: SigScheme.RsaPssRsaeSha256, alpn, chain_len, not_after, version: HS_LEGACY_VERSION, cipher: code }
++    let f = old_keyed(suite, master, client_random, server_random, move log, move peer)
++    f.resume = st.plan.cfg.offer.resume
++    f.extended = extended
++    f.now = st.plan.now
++    f.peer_cert = .Some(std.slice.to_vec(leaf))
++    if st.plan.cfg.offer.keylog { f.keylog = old_keylog(client_random, master) }
++    zeroize_bytes(mut master)
++    push_plain_record(.Handshake, HS_LEGACY_VERSION, mine.view_of(), mut tx)
++    old_send_finished(mut f, mut tx)
++    f
++}
++
++/// The TLS 1.3 suite of the same cipher, for `PeerInfo.suite`.
++priv fn old_like(suite: OldSuite) -> CipherSuite {
++    match suite.alg { .Aes128Gcm => .Aes128GcmSha256, .Aes256Gcm => .Aes256GcmSha384, .ChaCha20Poly1305 => .ChaCha20Poly1305Sha256 }
++}
++
++/// Changes ciphers and says Finished; the server's own Finished covers this one.
++priv fn old_send_finished(mut f: OldFinish, mut tx: std.bytes.Bytes) {
++    push_dummy_ccs(mut tx)
++    let finished = old_finished(f, "client finished")
++    f.write.seal(.Handshake, finished, mut tx)
++    f.transcript.push_bytes(finished)
++}
++
++/// Both directions' keys from the master secret (RFC 5246, 6.3), waiting for the server's Finished.
++priv fn old_keyed(suite: OldSuite, master: [u8; 48], client_random: [u8], server_random: [u8], move log: std.bytes.Bytes, move peer: PeerInfo) -> OldFinish {
+     let mac: u64 = if suite.style is .Cbc { OLD_MAC_LEN } else { 0 }
+     let enc: u64 = suite.alg.key_len()
+     let iv: u64 = match suite.style { .Gcm => 4, .Chacha => 12, _ => 0 }
+@@ -418,19 +457,9 @@ priv fn old_answer(mut st: HelloSent, flight: [u8], mut tx: std.bytes.Bytes) ->
+     let f = OldFinish {
+         write: old_half(suite, block[keys..keys + enc], block[0..mac], block[ivs..ivs + iv]),
+         read: old_half(suite, block[keys + enc..ivs], block[mac..keys], block[ivs + iv..need]),
+-        master, hash: suite.hash, transcript: log, inbox: std.bytes.Bytes.new(), sealed: false,
+-        peer: PeerInfo {
+-            suite: match suite.alg { .Aes128Gcm => .Aes128GcmSha256, .Aes256Gcm => .Aes256GcmSha384, .ChaCha20Poly1305 => .ChaCha20Poly1305Sha256 },
+-            group, scheme: SigScheme.RsaPssRsaeSha256, alpn, chain_len, not_after,
+-        },
++        master, hash: suite.hash, transcript: log, inbox: std.bytes.Bytes.new(), sealed: false, peer,
+     }
+     zeroize_bytes(mut block)
+-    zeroize_bytes(mut master)
+-    push_plain_record(.Handshake, HS_LEGACY_VERSION, mine.view_of(), mut tx)
+-    push_dummy_ccs(mut tx)
+-    let finished = old_finished(f, "client finished")
+-    f.write.seal(.Handshake, finished, mut tx)
+-    f.transcript.push_bytes(finished)
+     f
+ }
+ 
+@@ -574,12 +603,18 @@ priv fn old_await_finished(move f: OldFinish, mut rx: std.bytes.Bytes, start: u6
+     match move done {
+         .Ok(false) => .NeedMore { hs: TlsHandshake { state: HandshakeState.OldFinish { finish: f } } }
+         .Ok(true) => {
+-            let OldFinish { read, write, master, peer, .. } = move f
++            if f.server_first {
++                f.transcript.push_bytes(old_finished(f, "server finished"))
++                old_send_finished(mut f, mut tx)
++            }
++            let OldFinish { read, write, master, peer, resume, ticket, peer_cert, keylog, .. } = move f
+             zeroize_bytes(mut master)
++            let tickets: Vec<Ticket> = []
++            if resume && ticket is .Some(t) { tickets.push(t) }
+             .Established {
+                 session: hs_established(TrafficState {
+                     suite: peer.suite, role: .Client, read, write, read_secret: [0; 48], write_secret: [0; 48],
+-                    inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert: .None, idle: 0,
++                    inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert, idle: 0, tickets, keylog,
+                 }),
+                 peer,
+             }
+@@ -622,12 +657,10 @@ priv fn old_finish(mut f: OldFinish, rx: std.bytes.Bytes, mut at: u64) -> bool f
+                 if kind is .Alert { fail OldAlert { code: hs_alert_code(plain.view_of())? } }
+                 if !(kind is .Handshake) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                 f.inbox.push_bytes(plain.view_of())
+-                let n: u64 = handshake_ready(f.inbox.view_of())? ?? continue
++                let _ = handshake_ready(f.inbox.view_of())? ?? continue
+                 if !f.sealed {
+-                    // Only NewSessionTicket may come before the cipher change. Sessions are not resumed; only the hash needs the ticket.
+-                    if f.inbox.byte(0) != HS_NEW_SESSION_TICKET || n != f.inbox.len() { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+-                    f.transcript.push_bytes(f.inbox.view_of())
+-                    f.inbox.clear()
++                    // Only NewSessionTicket may come before the cipher change.
++                    old_take_tickets(mut f)?
+                     continue
+                 }
+                 let want = old_finished(f, "server finished")
+diff --git a/vendor/vtls/types.blood b/vendor/vtls/types.blood
+index 0e40226..1276127 100644
+--- a/vendor/vtls/types.blood
++++ b/vendor/vtls/types.blood
+@@ -1118,6 +1118,7 @@ priv struct ClientHandshakeConfig {
+     priv groups: Vec<Group> = []
+     priv client_identity: Option<ClientIdentity> = .None
+     priv accept_any_certificate: bool = false
++    priv offer: Offer = Offer {}
+ }
+ 
+ /// A reusable client configuration. Each handshake shares its trust store instead of copying
+@@ -1151,6 +1152,11 @@ pub struct PeerInfo {
+     pub chain_len: u8
+     /// The leaf's notAfter, in Unix seconds.
+     pub not_after: i64
++    /// fork: the version as it is on the wire, 0x0303 or 0x0304, and the IANA code of the suite: `suite` names only TLS 1.3 ones.
++    pub version: u16 = 0x0304
++    pub cipher: u16 = 0
++    /// fork: a ticket was taken: no certificate was shown, `chain_len` and `not_after` are zero.
++    pub resumed: bool = false
+ }
+ 
+ /// 32 secret bytes: an (EC)DHE shared secret on its way into the key schedule. Linear, so it is

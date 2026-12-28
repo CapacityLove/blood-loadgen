@@ -1,0 +1,11 @@
+<?xml version='1.0'?>
+<!-- settings -->
+<?style none?>
+<config>
+  <db host = "h1"
+ port="5432"  note="a	b
+c"/>
+  <db host='h2' port='5433'>  </db>
+  <limits><max>10</max><min>1</min><max>20</max></limits>
+</config>
+<!-- end -->

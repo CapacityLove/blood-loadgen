@@ -1,0 +1,181 @@
+/// Предупреждения о прогоне, который ничего не доказал: вердикт и код выхода они не меняют.
+namespace loadgen
+
+const MAX_WARNINGS: u64 = 32
+/// С какого числа завершённых итераций шаг без единого запроса — предупреждение.
+const NEVER_RAN_ITERATIONS: u64 = 10
+/// Сертификату цели осталось меньше стольких дней.
+const CERTIFICATE_DAYS: i64 = 14
+const NEVER_PASSED_ANSWERS: u64 = 10
+const IDENTICAL_REQUESTS: u64 = 100
+/// Прервано больше одной итерации из стольких.
+const ABANDONED_ONE_IN: u64 = 100
+/// Коды расходятся с целью больше чем на столько секунд — серверы их отвергают.
+const CLOCK_SKEW_S: u64 = 5
+
+/// Шаг нагрузочного workflow, за которым смотрят предупреждения.
+@derive(std.Eq, std.Show)
+pub struct WatchedStep {
+    pub workflow: str,
+    pub step: str,
+    /// До шага доходят и без провалов: он не только для `onFailure`.
+    pub expected: bool,
+    /// В запросе есть выражения: одинаковые запросы не намеренны.
+    pub varies: bool,
+    /// Автор задал заголовок, который движок пишет сам.
+    pub header_ignored: bool,
+    pub operation: str = "",
+    pub measure: StepMeasure = StepMeasure.Plain,
+    pub server_timing: bool = false,
+    /// В запросе одноразовый код: часы машины сверяются с `Date` цели.
+    pub coded: bool = false,
+    /// Шаг подписан AWS: на 403 виноваты могут быть часы.
+    pub aws: bool = false,
+    /// Шаг спрашивает помощника: он в `helpers`, а не в `unmeasured_steps`.
+    pub helper: bool = false,
+}
+
+/// `measure` шага; `Off` — запроса нет в итогах, только в `unmeasured_steps`.
+@derive(std.Eq, std.Show, Copy)
+pub enum StepMeasure { Plain, Full, Basic, Off }
+
+pub fn StepMeasure.of(text: str) -> StepMeasure { match text { "full" => .Full, "basic" => .Basic, "off" => .Off, _ => .Plain } }
+
+struct WatchStat {
+    sent: u64 = 0,
+    /// Хеш первого запроса; `differs` — встретился другой.
+    first: Option<u64> = .None,
+    differs: bool = false,
+    answers: u64 = 0,
+    /// Ответы, на которых проверка или критерий шага ложны.
+    unmet: u64 = 0,
+    /// Ответы в кодировке, которой движок не знает.
+    unknown_charset: u64 = 0,
+    /// Ответы шага с `measure: off`.
+    aside: u64 = 0,
+    aside_failed: u64 = 0,
+    aside_reasons: Map<str, u64> = Map.new(),
+    /// Наименьшее расхождение часов с целью, с: задержка ответа его только увеличивает.
+    skew: Option<u64> = .None,
+}
+
+fn WatchStat.merge(mut w: WatchStat, o: WatchStat) {
+    w.sent += o.sent
+    w.answers += o.answers
+    w.unmet += o.unmet
+    w.unknown_charset += o.unknown_charset
+    w.aside += o.aside
+    w.aside_failed += o.aside_failed
+    bump_all(mut w.aside_reasons, o.aside_reasons)
+    w.differs = w.differs || o.differs || (w.first is .Some(a) && o.first is .Some(b) && a != b)
+    if w.first is .None { w.first = o.first }
+    if o.skew is .Some(s) { w.skew = .Some(std.num.min(w.skew ?? s, s)) }
+}
+
+/// Нужен ли хеш очередного запроса шага: другой ещё не встречался.
+pub fn Collector.compares(c: Collector, watch: u64) -> bool { c.cfg.watched[watch].varies && !c.watch[watch].differs }
+
+/// Запрос шага ушёл; `hash` — от метода, адреса и тела.
+pub fn Collector.record_request(mut c: Collector, watch: u64, hash: Option<u64>) {
+    c.watch[watch].sent += 1
+    let .Some(h) = hash else { return }
+    if c.watch[watch].first is .Some(first) { if first != h { c.watch[watch].differs = true } } else { c.watch[watch].first = .Some(h) }
+}
+
+pub fn Collector.record_check(mut c: Collector, watch: u64, unmet: bool, unknown_charset: bool) {
+    c.watch[watch].answers += 1
+    if unknown_charset { c.watch[watch].unknown_charset += 1 }
+    if unmet { c.watch[watch].unmet += 1 }
+}
+
+/// `date` — заголовок `Date` ответа на запрос с одноразовым кодом.
+pub fn Collector.record_clock(mut c: Collector, watch: u64, date: str, wall_ms: i64) {
+    let .Some(t) = http.parse_date(date) else { return }
+    let off = (std.i64.abs(wall_ms - t.ns / 1_000_000) / 1000).to_u64()
+    c.watch[watch].skew = .Some(std.num.min(c.watch[watch].skew ?? off, off))
+}
+
+const MAX_UNMEASURED: u64 = 64
+const MAX_UNMEASURED_REASONS: u64 = 4
+
+/// Ответ шага с `measure: off`: в итоги он не идёт, но ошибки его видны.
+pub fn Collector.record_aside(mut c: Collector, watch: u64, failed: bool, reason: str, status: u64) {
+    c.watch[watch].aside += 1
+    if !failed { return }
+    c.watch[watch].aside_failed += 1
+    bump(mut c.watch[watch].aside_reasons, if reason == "" { std.text.show(status) } else { reason }, 1)
+}
+
+fn Collector.unmeasured_rows(c: Collector) -> Vec<UnmeasuredStep> {
+    let out: Vec<UnmeasuredStep> = []
+    for i in 0..c.watch.len() {
+        let w = c.watch[i]
+        if c.cfg.watched[i].measure != .Off || c.cfg.watched[i].helper || out.len() == MAX_UNMEASURED { continue }
+        out.push(UnmeasuredStep {
+            step: c.cfg.watched[i].step.clone(), workflow: c.cfg.watched[i].workflow.clone(),
+            requests: w.aside, failed: w.aside_failed, reasons: cap_counts(w.aside_reasons, MAX_UNMEASURED_REASONS),
+        })
+    }
+    out
+}
+
+fn Collector.warnings(c: Collector) -> Vec<RunWarning> {
+    let out: Vec<RunWarning> = [RunWarning { code: "certificate_expires", workflow: x.host.clone(), count: .Some(std.num.max(x.days_left, 0).to_u64()) } for x in c.tls.certificates if x.days_left < CERTIFICATE_DAYS]
+    let far = c.proxies.fold(0) { n, x => n + x.requests }
+    if far > 0 { out.push(RunWarning { code: "through_proxy", count: .Some(far) }) }
+    for x in c.helper_warnings() { out.push(x.clone()) }
+    if c.watch.len() == 0 && c.slices.len() == 0 { return out }
+    let steps = c.cfg.watched
+    for i in 0..c.workflows.len() {
+        if c.durations[i].count == 0 { out.push(RunWarning { code: "no_iterations", workflow: c.workflows[i].clone(), count: .Some(c.ends[i].ends.total()) }) }
+    }
+    for i in 0..steps.len() {
+        let done = if c.workflow_at.lookup(steps[i].workflow) is .Some(w) { c.durations[w].count } else { 0 }
+        if steps[i].expected && c.watch[i].sent == 0 && done >= NEVER_RAN_ITERATIONS { out.push(steps[i].warn("step_never_ran", .Some(done))) }
+    }
+    for i in 0..steps.len() {
+        if steps[i].varies && !c.watch[i].differs && c.watch[i].sent >= IDENTICAL_REQUESTS { out.push(steps[i].warn("requests_identical", .Some(c.watch[i].sent))) }
+    }
+    for i in 0..steps.len() {
+        if c.watch[i].answers >= NEVER_PASSED_ANSWERS && c.watch[i].unmet == c.watch[i].answers { out.push(steps[i].warn("check_never_passed", .Some(c.watch[i].answers))) }
+    }
+    for i in 0..steps.len() { if c.watch[i].skew is .Some(s) && s > CLOCK_SKEW_S { out.push(steps[i].warn("clock_skew", .Some(s))) } }
+    for s in steps { if s.header_ignored { out.push(s.warn("header_ignored", .None)) } }
+    for i in 0..steps.len() {
+        if c.watch[i].unknown_charset > 0 { out.push(steps[i].warn("charset_unknown", .Some(c.watch[i].unknown_charset))) }
+    }
+    for i in 0..c.workflows.len() {
+        let cut = c.ends[i].ends.interrupted
+        if cut * ABANDONED_ONE_IN > c.ends[i].ends.total() { out.push(RunWarning { code: "answers_abandoned", workflow: c.workflows[i].clone(), count: .Some(cut) }) }
+    }
+    for s in c.slices { if s.other.requests > 0 { out.push(RunWarning { code: "labels_folded", step: s.spec.of.clone(), count: .Some(s.label_folded(s.rows.len(), false).values) }) } }
+    out.truncate(MAX_WARNINGS)
+    out
+}
+
+fn WatchedStep.warn(s: WatchedStep, code: str, count: Option<u64>) -> RunWarning {
+    RunWarning { code: code.clone(), workflow: s.workflow.clone(), step: s.step.clone(), count }
+}
+
+/// Строка для терминала.
+pub fn RunWarning.text(w: RunWarning) -> str {
+    let at = if w.step == "" { w.workflow.clone() } else { "${w.workflow}.${w.step}" }
+    let n = w.count ?? 0
+    let what = match w.code {
+        "no_iterations" => "$n iterations started, none finished"
+        "step_never_ran" => "0 of $n iterations reached it"
+        "requests_identical" => "$n equal requests, a cache may be answering"
+        "check_never_passed" => "a check failed on every one of $n answers"
+        "labels_folded" => "about $n label combinations are counted together as _other, list the values in labelValues"
+        "charset_unknown" => "$n answers name a charset the engine does not know, read as UTF-8, set charset on the step"
+        "certificate_expires" => "the certificate of the target expires in $n days"
+        "through_proxy" => "$n requests went through a proxy: its time is in the latency, and its own 502 on http:// counts as the answer of the target"
+        "clock_skew" => "the clock of this machine is $n s away from the target's: one-time codes and AWS signatures may be refused"
+        "helper_busy" => "its places were busy $n % of the time: the run was held up by the helper, not by the target"
+        "helper_failed" => "the helper failed in $n iterations, so not all of the load reached the target"
+        "header_ignored" => "the engine writes traceparent, tracestate, baggage and the run id header itself"
+        _ => "$n iterations were cut off by the end of the run"
+    }
+    if at == "" { return "warning: ${w.code}: $what" }
+    "warning: ${w.code} $at: $what"
+}

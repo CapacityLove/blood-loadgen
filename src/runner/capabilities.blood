@@ -1,0 +1,90 @@
+/// Возможности плана для `capabilities_used` сводки: какие части движка он затронул.
+namespace loadgen
+
+/// Предел длины списка в схеме сводки.
+const MAX_CAPABILITIES: u64 = 64
+
+struct CapSet { names: Vec<str> = [] }
+
+fn CapSet.add(mut c: CapSet, on: bool, name: str) { if on && !c.names.contains(name) { c.names.push(name.clone()) } }
+
+pub fn capabilities_of(p: Plan) -> Vec<str> {
+    let c = CapSet {}
+    c.add(p.setup is .Some(_) || p.setups.len() > 0, "setup")
+    c.add(p.teardown is .Some(_) || p.teardowns.len() > 0, "teardown")
+    c.add(!p.data.is_empty(), "data")
+    c.add(p.secrets.len() > 0, "secrets")
+    c.add(!p.input_secret_environment.is_empty(), "inputSecretEnvironment")
+    c.add(p.insecure_skip_tls_verify, "insecureSkipTLSVerify")
+    c.add(p.execution_segment != "", "executionSegment")
+    c.add(!p.stop_conditions.is_absent(), "stopConditions")
+    c.add(p.correlation.trace_context != "", "correlation.traceContext")
+    c.add(p.adaptive_hold is .Some(_), "adaptiveHold")
+    c.add(p.search is .Some(_), "search")
+    for o in p.operations {
+        if o.body is .Some(b) && b.kind != "" {
+            let kind = match b.kind { "json" | "text" | "urlencoded" | "multipart" | "binary" => b.kind.clone(), _ => "other" }
+            c.add(true, "operations.body.$kind")
+        }
+        c.add(o.response_checks.len() > 0, "operations.responseChecks")
+        c.add(o.business_refusals.len() > 0, "operations.businessRefusals")
+    }
+    for w in p.workflows {
+        let background = w.role == "background"
+        c.add(w.arrivals.kind != "", "arrivals.${w.arrivals.kind}")
+        c.add(w.arrivals.intervals == "poisson", "arrivals.poisson")
+        c.add(background, "workflows.background")
+        // Поиск разворачивает полку в ступени: это search, а не phases.
+        c.add(w.phases.len() > 1 && (p.search is .None || background), "workflows.phases")
+        c.add(!background && w.connections == "per-iteration", "connections.per-iteration")
+        c.add(w.connections == "per-request", "connections.per-request")
+        c.add(w.sockets.reset, "connections.close")
+        c.add(w.sockets.proxy is .Some(_), "connections.proxyProtocol")
+        c.program(w.program)
+        if w.user_setup is .Some(p) { c.program(p) }
+        if w.user_teardown is .Some(p) { c.program(p) }
+    }
+    if p.setup is .Some(r) { c.program(r.program) }
+    if p.teardown is .Some(r) { c.program(r.program) }
+    for x in p.setups { c.program(x.program) }
+    for x in p.teardowns { c.program(x.program) }
+    c.names.sort()
+    c.names.truncate(MAX_CAPABILITIES)
+    c.names
+}
+
+fn CapSet.program(mut c: CapSet, pr: PlanProgram) {
+    for s in pr.steps { c.step(s) }
+    let .Some(st) = pr.program else { return }
+    c.add(true, "program.structured")
+    for w in st.workflows.values_view() {
+        c.nodes(w.steps)
+    }
+}
+
+fn CapSet.nodes(mut c: CapSet, steps: Vec<Node>) {
+    for n in steps {
+        c.add(n.kind == "call", "program.call")
+        c.add(n.kind == "wait", "program.wait")
+        c.add(n.kind == "gather", "program.gather")
+        c.add(n.kind == "block" || n.kind == "choose", "program.block")
+        c.add(n.controls.repetition.kind != "", "program.repetition")
+        c.add(n.controls.on_success.len() + n.controls.on_failure.len() > 0, "program.actions")
+        if n.request is .Some(r) { c.step(r) }
+        c.nodes(n.steps)
+    }
+}
+
+fn CapSet.step(mut c: CapSet, s: PlanStep) {
+    c.add(s.stream != "", "steps.stream")
+    c.add(!s.websocket.is_absent(), "steps.websocket")
+    c.add(!s.voice.is_absent(), "steps.voice")
+    if !s.wire.is_absent() { c.add(true, "steps.${field_str(s.wire, "kind")}") }
+    c.add(s.websocket.field("media") is .Some(_), "steps.websocket.media")
+    c.add(s.timeout_milliseconds is .Some(_), "steps.timeoutMilliseconds")
+    c.add(s.success_criteria.len() > 0, "steps.successCriteria")
+    if s.client is .Some(k) {
+        c.add(k.pause is .Some(_), "client.pause")
+        c.add(k.retry is .Some(_), "client.retry")
+    }
+}

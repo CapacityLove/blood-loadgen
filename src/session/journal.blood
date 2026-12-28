@@ -1,0 +1,310 @@
+/// Переписка сессии (`debug.stream-journal`): что ушло и пришло, чему подошло и чего не хватило. Ввода-вывода и маскировки
+/// здесь нет: строки забирает раннер и пишет через `Redactor`.
+namespace loadgen
+
+/// Предел сессии в журнале; дальше сообщения только считаются.
+pub const TAPE_MESSAGES: u64 = 1_000
+pub const TAPE_BYTES: u64 = 1_048_576
+/// Столько текста и двоичных байт видно в записи.
+pub const TAPE_TEXT: u64 = 4_096
+pub const TAPE_HEX: u64 = 256
+/// Предел кольца образцов.
+pub const RING_MESSAGES: u64 = 20
+pub const RING_BYTES: u64 = 16_384
+
+/// `Live` — журнал: пишется всё; `Ring` — образцы: последние сообщения; `Count` — образцы без кольца: только счёт.
+@derive(Copy, Eq)
+pub enum TapeMode { Live, Ring, Count }
+
+/// Почему сообщение не подошло: чего ждали, первое ложное условие, где смотрели и что там было.
+pub struct Miss { pub waits: str = "", pub rule: str, pub at: str = "", pub found: Val = Val.Undefined }
+
+/// Строка переписки. `text` и `raw` уже обрезаны с запасом для маскировки, `bytes` — настоящий размер.
+pub struct TapeLine {
+    pub at: u64,
+    pub dir: str = "",
+    pub kind: str,
+    pub bytes: u64 = 0,
+    pub name: str = "",
+    pub text: str = "",
+    pub raw: Vec<u8> = [],
+    pub value: Val = Val.Undefined,
+    pub count: u64 = 0,
+    pub matched: str = "",
+    pub missed: Option<Miss> = .None,
+    pub headers: Vec<(str, str)> = [],
+    /// Значения, которые дальше скрываются везде: вход соединения.
+    pub hide: Val = Val.Undefined,
+}
+
+/// Лента сессии. Запись есть только у журнала и кольца: сессий под нагрузкой тысячи, и счёт каждой должен стоить байты.
+pub struct Tape {
+    pub mode: TapeMode,
+    pub now: u64 = 0,
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    /// Следующее исходящее — keepalive.
+    priv hush: bool = false,
+    pub ink: Vec<TapeInk> = [],
+}
+
+pub struct TapeInk {
+    pub lines: Vec<TapeLine> = [],
+    priv written: u64 = 0,
+    priv bytes: u64 = 0,
+    priv omitted: u64 = 0,
+    /// Ping, pong и keepalive подряд — одной строкой.
+    priv beats: u64 = 0,
+    priv beat_at: u64 = 0,
+    /// Сообщений с последнего подошедшего и почему не подошло последнее.
+    priv waited: u64 = 0,
+    priv near: Option<Miss> = .None,
+    /// Значение следующего исходящего, если оно закодировано; тайна в нём.
+    priv shown: Val = Val.Undefined,
+    priv cover: Val = Val.Undefined,
+}
+
+pub fn Tape.new(mode: TapeMode, now: u64) -> Tape { Tape { mode, now, ink: if mode == .Count { [] } else { [TapeInk {}] } } }
+
+priv fn head_of(text: str, most: u64) -> str { text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), most))].clone() }
+
+/// Раскодированное сообщение: длинное хранится началом текста, как и пришедшее текстом.
+priv fn TapeLine.show(mut l: TapeLine, v: Val) {
+    l.kind = "message"
+    l.raw = []
+    let most = TAPE_TEXT + REDACT_AHEAD_BYTES
+    let out = ""
+    write_json_head(v, mut out, most)
+    if out.len() > TAPE_TEXT { l.text = head_of(out, most) } else { l.text = ""; l.value = v.clone() }
+}
+
+/// JSON значения, пока он короче `most`: сообщение в десятки мегабайт целиком в текст не разворачивают.
+priv fn write_json_head(v: Val, mut out: str, most: u64) {
+    match v {
+        .Str { value } => write_json_str(mut out, head_of(value, most))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if out.len() >= most { return }
+                if i > 0 { out.push(",") }
+                write_json_head(items[i], mut out, most)
+            }
+            out.push("]")
+        }
+        .Obj { value } => {
+            out.push("{")
+            let first = true
+            for i in 0..value.len() {
+                if out.len() >= most { return }
+                if value.vals[i].is_undefined() { continue }
+                if !first { out.push(",") }
+                first = false
+                write_json_str(mut out, value.keys[i])
+                out.push(":")
+                write_json_head(value.vals[i], mut out, most)
+            }
+            out.push("}")
+        }
+        _ => v.write_json(mut out)
+    }
+}
+
+priv fn TapeLine.weight(l: TapeLine) -> u64 { l.text.len() + l.raw.len() + (l.value.byte_len() ?? 0) + l.name.len() }
+
+priv fn Tape.push(mut t: Tape, move l: TapeLine) {
+    t.settle()
+    let own = l.weight()
+    if t.mode == .Ring {
+        t.ink[0].bytes += own
+        t.ink[0].lines.push(move l)
+        while t.ink[0].lines.len() > RING_MESSAGES || t.ink[0].bytes > RING_BYTES && t.ink[0].lines.len() > 1 { t.ink[0].bytes -= t.ink[0].lines[0].weight(); let _ = try t.ink[0].lines.remove(0) }
+        return
+    }
+    if t.ink[0].written >= TAPE_MESSAGES || t.ink[0].bytes + own > TAPE_BYTES { t.ink[0].omitted += 1; return }
+    t.ink[0].written += 1
+    t.ink[0].bytes += own
+    t.ink[0].lines.push(move l)
+}
+
+/// Накопленные ping и keepalive — в строку.
+priv fn Tape.settle(mut t: Tape) {
+    if t.ink[0].beats == 0 { return }
+    let l = TapeLine { at: t.ink[0].beat_at, kind: "beats", count: std.mem.replace<u64>(mut t.ink[0].beats, 0) }
+    if t.mode == .Ring || t.ink[0].written < TAPE_MESSAGES { t.ink[0].written += 1; t.ink[0].lines.push(move l) } else { t.ink[0].omitted += 1 }
+}
+
+priv fn Tape.beat(mut t: Tape) {
+    if t.mode == .Count { return }
+    if t.ink[0].beats == 0 { t.ink[0].beat_at = t.now }
+    t.ink[0].beats += 1
+}
+
+/// Последняя строка: сколько сообщений не записано.
+pub fn Tape.close(mut t: Tape) {
+    t.settle()
+    if t.ink[0].omitted > 0 { t.ink[0].lines.push(TapeLine { at: t.now, kind: "omitted", count: std.mem.replace<u64>(mut t.ink[0].omitted, 0) }) }
+}
+
+pub fn SessionState.taped(st: SessionState) -> bool { st.tape.len() > 0 && st.tape[0].mode != .Count }
+
+pub fn SessionState.tick(mut st: SessionState, now: u64) { if st.tape.len() > 0 { st.tape[0].now = now } }
+
+pub fn SessionState.tape_beat(mut st: SessionState) { if st.tape.len() > 0 { st.tape[0].beat() } }
+
+/// Следующее исходящее сообщение — keepalive; `false` — отправка кончилась, даже если ничего не ушло.
+pub fn SessionState.tape_hush(mut st: SessionState, on: bool = true) { if st.tape.len() > 0 { st.tape[0].hush = on } }
+
+/// Что закодировано в следующем исходящем.
+pub fn SessionState.tape_shown(mut st: SessionState, v: Val) { if st.taped() { st.tape[0].ink[0].shown = v.clone() } }
+
+/// Следующее исходящее несёт вход соединения: его не видно ни здесь, ни дальше.
+pub fn SessionState.tape_cover(mut st: SessionState, v: Val) { if st.taped() { st.tape[0].ink[0].cover = v.clone() } }
+
+/// Ушло сообщение: текст, двоичное или закодированное значение.
+pub fn SessionState.tape_out(mut st: SessionState, text: bool, data: [u8], name: str = "", kind: str = "") {
+    if st.tape.len() == 0 { return }
+    if std.mem.replace<bool>(mut st.tape[0].hush, false) { st.tape[0].beat(); return }
+    st.tape[0].sent += 1
+    if st.tape[0].mode == .Count { return }
+    let cover = std.mem.replace<Val>(mut st.tape[0].ink[0].cover, Val.Undefined)
+    let l = tape_line(st.tape[0].now, "out", text, data)
+    l.name = name.clone()
+    if kind != "" { l.kind = kind.clone() }
+    let shown = std.mem.replace<Val>(mut st.tape[0].ink[0].shown, Val.Undefined)
+    if !shown.is_absent() { l.show(shown) }
+    // Свой `connection_init` подписок и вход Socket.IO: токен там лежит под любым именем. Вход ищут во всём сообщении, а не в
+    // его начале; что не разобралось или обрезано вместе со входом, того не видно вовсе — только размер.
+    let cut = text && data.len() > TAPE_TEXT + REDACT_AHEAD_BYTES
+    if cover.is_absent() && text {
+        let whole = if cut { std.text.from_utf8_lossy(data) } else { l.text.clone() }
+        if whole.contains("\"connection_init\"") {
+            if (try parse_val(whole)) is .Ok(v) { if v.field("payload") is .Some(p) { cover = p.to_owned() } } else { l.text = "" }
+        }
+    }
+    if !cover.is_absent() {
+        let own = cover.json()
+        if own.len() > 2 { l.text = if cut && !l.text.contains(own) { "" } else { l.text.replace(own, "\"${redacted_label(own.len())}\"") } }
+        l.hide = move cover
+    }
+    st.tape[0].push(move l)
+}
+
+priv fn tape_line(at: u64, dir: str, text: bool, data: [u8]) -> TapeLine {
+    if text { TapeLine { at, dir: dir.clone(), kind: "text", bytes: data.len(), text: std.text.from_utf8_lossy(data[0..std.num.min<u64>(data.len(), TAPE_TEXT + REDACT_AHEAD_BYTES)]) } }
+    else { TapeLine { at, dir: dir.clone(), kind: "binary", bytes: data.len(), raw: data[0..std.num.min<u64>(data.len(), TAPE_HEX + REDACT_AHEAD_BYTES)].to_vec() } }
+}
+
+/// Пришло сообщение; `value` — раскодированное.
+pub fn SessionState.tape_in(mut st: SessionState, text: bool, data: [u8], value: Val = Val.Undefined, name: str = "", kind: str = "") {
+    if st.tape.len() == 0 { return }
+    st.tape[0].received += 1
+    if st.tape[0].mode == .Count { return }
+    st.tape[0].ink[0].waited += 1
+    let l = tape_line(st.tape[0].now, "in", text, data)
+    l.name = name.clone()
+    if !value.is_absent() { l.show(value) }
+    if kind != "" { l.kind = kind.clone() }
+    st.tape[0].push(move l)
+}
+
+/// Чем кончилось для последнего пришедшего: подошло (`matched`) или нет.
+pub fn SessionState.tape_mark(mut st: SessionState, matched: str, move missed: Option<Miss>) {
+    if !st.taped() || matched.is_empty() && missed is .None { return }
+    let n = st.tape[0].ink[0].lines.len()
+    if matched != "" { st.tape[0].ink[0].waited = 0; st.tape[0].ink[0].near = .None }
+    if n > 0 && st.tape[0].ink[0].lines[n - 1].dir == "in" && st.tape[0].ink[0].omitted == 0 {
+        st.tape[0].ink[0].lines[n - 1].matched = matched.clone()
+        if missed is .Some(m) { st.tape[0].ink[0].lines[n - 1].missed = .Some(m.clone()) }
+    }
+    if move missed is .Some(m) { st.tape[0].ink[0].near = .Some(m) }
+}
+
+/// Срок ожидания вышел; `want` — чего ждали, если не пришло ничего.
+pub fn SessionState.tape_late(mut st: SessionState, move want: Option<Miss>) {
+    if !st.taped() { return }
+    let near = std.mem.replace<Option<Miss>>(mut st.tape[0].ink[0].near, .None)
+    let missed: Option<Miss> = if near is .Some(_) { move near } else { move want }
+    st.tape[0].push(TapeLine { at: st.tape[0].now, kind: "timeout", count: st.tape[0].ink[0].waited, missed })
+}
+
+/// Конец соединения или вызова: код, текст и трейлеры.
+pub fn SessionState.tape_end(mut st: SessionState, dir: str, kind: str, name: str, text: str, headers: Vec<(str, str)>) {
+    if st.taped() { st.tape[0].push(TapeLine { at: st.tape[0].now, dir: dir.clone(), kind: kind.clone(), name: name.clone(), text: head_of(text, TAPE_TEXT), headers: headers.clone() }) }
+}
+
+/// Чему подошло пришедшее по сценарию и правилам `answer`.
+pub fn SessionState.judge(mut st: SessionState, c: Script, items: [WsScriptItem], answers: [WsAnswer], f: Frame) {
+    if !st.taped() { return }
+    let waits = c.waits(items)
+    let miss = c.miss(items, st, f)
+    if waits != "" && miss is .None { st.tape_mark(waits, .None); return }
+    if answers.any(|a| st.matches(a.when, f)) { st.tape_mark("answer", .None); return }
+    if st.tape_explains() { st.tape_mark("", move miss) }
+}
+
+/// Нужен ли разбор «почему не подошло»: он только в журнале, под нагрузкой это лишняя работа.
+pub fn SessionState.tape_explains(st: SessionState) -> bool { st.tape.len() > 0 && st.tape[0].mode == .Live }
+
+/// Чего ждёт сценарий: имя ожидания, пусто — ничего.
+pub fn Script.waits(c: Script, items: [WsScriptItem]) -> str {
+    if c.over(items) { return "" }
+    match c.wait { .Expect => "expect", .Reply { .. } => if c.awaited is .Some(_) { "ack" } else { "reply" }, .Collect => "collect", _ => "" }
+}
+
+/// Почему сообщение не подошло текущему ожиданию; `None` — подошло или ничего не ждут.
+pub fn Script.miss(c: Script, items: [WsScriptItem], st: SessionState, f: Frame) -> Option<Miss> {
+    let waits = c.waits(items)
+    if waits.is_empty() { return .None }
+    let m: view WsScriptItem = items[c.item]
+    let why: Option<Miss> = .None
+    if waits == "ack" && f.ack != c.awaited { return .Some(Miss { waits, rule: "acknowledgement ${c.awaited ?? 0}", found: if f.ack is .Some(n) { Val.num(n.to_f64()) } else { Val.Undefined } }) }
+    if waits == "expect" { why = st.why(m.expect, f) }
+    else if waits == "collect" {
+        for i in 0..c.rows.len() {
+            if c.rows[i].left == 0 { continue }
+            let one = st.why(m.collect[i].want, f)
+            if one is .None { return .None }
+            if why is .None { why = move one }
+        }
+    } else { why = st.why(m.reply, f) }
+    if move why is .Some(w) { w.waits = waits; .Some(w) } else { .None }
+}
+
+/// Первое ложное условие и настоящее значение; пустое правило не объясняют.
+pub fn SessionState.why(st: SessionState, m: Vec<Condition>, f: Frame) -> Option<Miss> {
+    for c in m { if !st.holds(c, f) { return .Some(st.explain(c, f)) } }
+    .None
+}
+
+priv fn SessionState.explain(st: SessionState, c: Condition, f: Frame) -> Miss {
+    match c {
+        .Pointer { at, want } => Miss { rule: "$at ${want.words()}", at: at.clone(), found: if f.resolve(at) is .Some(v) { v.to_owned() } else { Val.Undefined } }
+        .Session { name, want } => Miss { rule: "$$session.$name ${want.words()}", at: "/$name", found: if st.vars.get_view_str(name) is .Some(v) { v.to_owned() } else { Val.Undefined } }
+        .Event { name } => Miss { rule: "event equals ${Val.str(name).json()}", found: Val.str(f.event) }
+        .Contains { text } => Miss { rule: "contains ${Val.str(text).json()}" }
+        .Exactly { text } => Miss { rule: "equals ${Val.str(text).json()}" }
+        .Matches { .. } => Miss { rule: "matches the expression" }
+        .JsonPath { .. } => Miss { rule: "the JSONPath finds something" }
+        .Bytes { .. } => Miss { rule: "the bytes", found: Val.num(if f.decoded { f.raw.len() } else { f.text.len() }.to_f64()) }
+        .Not { of } => {
+            for x in of { if st.holds(x, f) { let one = st.explain(x, f); return Miss { rule: "not: ${one.rule}", at: one.at.clone(), found: one.found.clone() } } }
+            Miss { rule: "not" }
+        }
+        .Any { of } => Miss { rule: "any of ${of.len()} conditions" }
+    }
+}
+
+priv fn CondTest.words(t: CondTest) -> str {
+    match t {
+        .Equals { value } => "equals ${value.json()}"
+        .In { values } => "in [${std.text.join([x.json() for x in values], ", ")}]"
+        .Present { yes } => if yes { "is present" } else { "is absent" }
+        .Contains { text } => "contains ${Val.str(text).json()}"
+        .Length { min, max } => "has length $min–$max"
+        .Range { gt, gte, lt, lte } => {
+            let parts: Vec<str> = []
+            for (sign, n) in [(">", gt), (">=", gte), ("<", lt), ("<=", lte)] { if n is .Some(x) { parts.push("$sign ${js_number(x)}") } }
+            std.text.join(parts, " and ")
+        }
+    }
+}

@@ -1,0 +1,50 @@
+/// Шаги нагрузочного workflow для предупреждений сводки: какие ожидаются и у каких запрос меняется.
+namespace loadgen
+
+pub fn Engine.watched(e: Engine, plan: Plan, workflow: str) -> Vec<WatchedStep> {
+    let .Some(p) = e.scenario(workflow) else { return [] }
+    let expected: std.Set<(u64, u64)> = std.Set.new()
+    let todo: Vec<(u64, u64)> = [(p.entry, 0)]
+    while (try todo.pop()) is .Ok(at) {
+        let (wf, i) = at
+        if i >= p.wfs[wf].nodes.len() || expected.contains(at) { continue }
+        expected.insert(at)
+        let n = p.wfs[wf].nodes[i]
+        if n.kind == .Call { todo.push((n.callee, 0)) }
+        let leaves = false
+        for a in n.on_success {
+            match a.target {
+                .Step { node } => todo.push((wf, node))
+                .Workflow { wf: called } => todo.push((called, 0))
+                _ => ()
+            }
+            if a.criteria.len() == 0 && (a.kind == .End || a.kind == .Goto) { leaves = true; break }
+        }
+        if !leaves || !p.wfs[wf].controlled { todo.push((wf, i + 1)) }
+    }
+    let out: Vec<WatchedStep> = []
+    for wf in 0..p.wfs.len() {
+        for i in 0..p.wfs[wf].nodes.len() {
+            let .Some(r) = p.wfs[wf].nodes[i].request else { continue }
+            let ignored = r.params.any { x => x.reserved && !x.name.eq_ignore_ascii_case("host") }
+            for op in plan.operations {
+                if op.id != r.operation { continue }
+                if op.headers.as_obj() is .Some(h) { for k in h.keys { ignored = ignored || (e.reserved_header(k) && !k.eq_ignore_ascii_case("host")) } }
+            }
+            out.push(WatchedStep {
+                workflow: workflow.clone(), step: r.name.clone(), operation: r.operation.clone(), measure: StepMeasure.of(r.measure), server_timing: r.server_timing, coded: r.codes.len() > 0, aws: r.auth is .Aws { .. }, expected: expected.contains((wf, i)),
+                varies: r.websocket is .None && r.voice is .None && (r.params.any({ x => !x.reserved && !x.value.fixed() }) || r.replacements.any({ x => !x.value.fixed() })),
+                header_ignored: ignored,
+            })
+        }
+    }
+    out
+}
+
+priv fn Expr.fixed(x: Expr) -> bool {
+    match x {
+        .Literal { .. } => true
+        .List { items } | .Object { items, .. } => items.all { v => v.fixed() }
+        _ => false
+    }
+}

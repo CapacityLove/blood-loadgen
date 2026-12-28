@@ -1,0 +1,76 @@
+/// Заголовки трассы: в каком виде цель их понимает, что едет в `baggage` и кому они не уходят.
+namespace loadgen
+
+const TRACE_FORMS: [str; 4] = ["w3c", "b3", "b3multi", "jaeger"]
+const TRACE_HEADERS: [str; 7] = ["traceparent", "baggage", "b3", "x-b3-traceid", "x-b3-spanid", "x-b3-sampled", "uber-trace-id"]
+/// Своё в `baggage` вместе; поле, которое не влезло, не уходит: из-за трассы запрос не проваливается.
+const BAGGAGE_OWN_BYTES: u64 = 1024
+const BAGGAGE_FIELDS: u64 = 8
+
+/// `trace` шага.
+pub struct RequestTrace { off: bool = false, forms: Vec<str> = [], baggage: Vec<(str, Expr)> = [], hosts: Vec<AllowedHost> = [] }
+
+pub fn RequestTrace.of(mut l: Layout, site: ExprSite, v: Val) -> Option<RequestTrace> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    if v.as_str() == .Some("off") { return .Some(RequestTrace { off: true }) }
+    plan_struct(v, "trace", ["propagation", "baggage", "hosts"])?
+    let forms = plan_strs(v, "propagation")?
+    for x in forms { if !TRACE_FORMS.any(|y| y == x) { fail site.bad("trace.propagation takes w3c, b3, b3multi and jaeger") } }
+    if forms.len() == 0 { forms.push("w3c") }
+    let given = v.field("baggage") ?? Val.Undefined
+    let baggage: Vec<(str, Expr)> = []
+    for name in obj_keys(given) {
+        for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && !one_of(name.byte(i), "!#$$%&'*+-.^_`|~") { fail site.bad("trace.baggage: ${quoted(name)} is not a header token") } }
+        baggage.push((name.clone(), Expr.compile(mut l, site, given.field(name) ?? Val.Undefined)?))
+    }
+    if baggage.len() > BAGGAGE_FIELDS { fail site.bad("trace.baggage has at most $BAGGAGE_FIELDS fields") }
+    .Some(RequestTrace { forms, baggage, hosts: [AllowedHost.of(x)? for x in plan_strs(v, "hosts")?] })
+}
+
+/// Свои поля `baggage`, каждое с запятой впереди. Поле без значения или с секретом не уходит.
+fn Flow.trace_baggage(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> str {
+    let .Some(t) = r.trace else { return "" }
+    let out = ""
+    for x in t.baggage {
+        let v = f.request_value(e, p, frame, x.1) catch { _ => continue }
+        if v is .Undefined | .Null { continue }
+        let text = parameter_text(v) catch { _ => continue }
+        if e.secret_values.any(|s| text.contains(s)) { continue }
+        let one = ",${x.0}=${baggage_text(text)}"
+        if out.len() + one.len() <= BAGGAGE_OWN_BYTES { out.push(one) }
+    }
+    out
+}
+
+/// Значение `baggage` (W3C): всё вне разрешённых знаков и сам `%` — процентами.
+fn baggage_text(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c > ' ' && c < 0x7f && !one_of(c, "\",;\\%") { out.push_byte(c & 127) } else { push_percent(mut out, c) }
+    }
+    out
+}
+
+/// Дописывает заголовки трассы вместо тех, что задал сам запрос.
+fn RequestTrace.write(t: RequestTrace, trace: str, span: str, on: bool, baggage: str, mut headers: Vec<(str, str)>) {
+    headers.retain(|h| !trace_header(h.0))
+    for form in t.forms {
+        match form {
+            "w3c" => headers.push(("traceparent", "00-$trace-$span-${if on { "01" } else { "00" }}"))
+            "b3" => headers.push(("b3", "$trace-$span-${if on { "1" } else { "0" }}"))
+            "b3multi" => {
+                headers.push(("X-B3-TraceId", trace.clone()))
+                headers.push(("X-B3-SpanId", span.clone()))
+                headers.push(("X-B3-Sampled", if on { "1" } else { "0" }))
+            }
+            _ => headers.push(("uber-trace-id", "$trace:$span:0:${if on { "1" } else { "0" }}"))
+        }
+    }
+    headers.push(("baggage", baggage.clone()))
+}
+
+fn trace_header(name: str) -> bool { TRACE_HEADERS.any(|x| x.len() == name.len() && std.text.eq_ignore_ascii_case(x, name)) }
+
+/// Уходит ли трасса этому источнику: целям всегда, остальным — если названы.
+fn Engine.traces_to(e: Engine, hosts: Vec<AllowedHost>, o: Origin) -> bool { e.allowed(o) == .Target || hosts.any(|h| h.covers(o)) }

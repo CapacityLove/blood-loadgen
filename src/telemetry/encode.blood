@@ -1,0 +1,199 @@
+/// Protobuf сообщений OTLP: ресурс, метрики и span. Номера полей — из opentelemetry-proto v1.
+namespace loadgen
+
+const OTLP_SCOPE: str = "capacitylab.dev/engine"
+const OTLP_DELTA: i32 = 1
+const OTLP_CUMULATIVE: i32 = 2
+
+pub enum OtlpValue {
+    Str { v: str }
+    Int { v: i64 }
+    Float { v: f64 }
+    Bool { v: bool }
+}
+
+pub struct OtlpAttr { pub key: str, pub value: OtlpValue }
+
+/// Значение словом: ключ ряда.
+fn OtlpValue.text(v: OtlpValue) -> str { match v { .Str { v: x } => x.clone(), .Int { v: x } => "$x", .Float { v: x } => "$x", .Bool { v: x } => "$x" } }
+
+pub fn OtlpAttr.str(key: str, v: str) -> OtlpAttr { OtlpAttr { key: key.clone(), value: .Str { v: v.clone() } } }
+pub fn OtlpAttr.int(key: str, v: i64) -> OtlpAttr { OtlpAttr { key: key.clone(), value: .Int { v } } }
+pub fn OtlpAttr.float(key: str, v: f64) -> OtlpAttr { OtlpAttr { key: key.clone(), value: .Float { v } } }
+pub fn OtlpAttr.boolean(key: str, v: bool) -> OtlpAttr { OtlpAttr { key: key.clone(), value: .Bool { v } } }
+
+/// Повторяемое поле `KeyValue`.
+priv fn put_attrs(mut w: proto.Writer, field: proto.FieldNumber, attrs: [OtlpAttr]) {
+    for a in attrs {
+        let v = proto.Writer.new()
+        match a.value {
+            .Str { v: x } => v.present_string(1, x)
+            .Bool { v: x } => v.present_bool(2, x)
+            .Int { v: x } => v.present_int64(3, x)
+            .Float { v: x } => v.present_double(4, x)
+        }
+        let kv = proto.Writer.new()
+        kv.string(1, a.key)
+        kv.message(2, v.view_of())
+        w.message(field, kv.view_of())
+    }
+}
+
+/// Запрос экспорта с одним ресурсом и одной областью; `items` — уже записанные поля 2 (метрики или span).
+priv fn otlp_request(resource: [OtlpAttr], items: [u8]) -> Vec<u8> {
+    let res = proto.Writer.new()
+    put_attrs(mut res, 1, resource)
+    let name = proto.Writer.new()
+    name.string(1, OTLP_SCOPE)
+    let scope = proto.Writer.new()
+    scope.message(1, name.view_of())
+    scope.raw(items)
+    let all = proto.Writer.new()
+    all.message(1, res.view_of())
+    all.message(2, scope.view_of())
+    let out = proto.Writer.with_capacity(all.len() + 8)
+    out.message(1, all.view_of())
+    out.finish()
+}
+
+/// Самый медленный запрос ряда, чей span ушёл.
+@derive(Copy)
+pub struct OtlpExemplar { pub at: u64, pub value_s: f64, pub trace: [u8; 16], pub span: [u8; 8] }
+
+/// Вид метрики: у `Now` в точке нет начала окна.
+@derive(Copy, std.Eq, std.Show)
+pub enum OtlpKind { Hist, Count, Sum, Gauge, Now }
+
+pub struct OtlpMetric {
+    pub name: str,
+    pub unit: str,
+    pub desc: str,
+    pub kind: OtlpKind,
+    /// Число её рядов план не ограничивает.
+    pub open: bool = false,
+    pub points: Vec<OtlpPoint> = [],
+}
+
+/// Точка ряда; занято поле своего вида.
+pub struct OtlpPoint {
+    pub attrs: Vec<OtlpAttr> = [],
+    pub hist: Histogram = Histogram {},
+    pub scale: i32 = 7,
+    pub exemplar: Option<OtlpExemplar> = .None,
+    pub whole: i64 = 0,
+    pub value: f64 = 0.0,
+    /// Значений больше не будет (`NoRecordedValue`): без этого приёмник тянет линию ещё пять минут.
+    pub gone: bool = false,
+}
+
+/// Запрос экспорта метрик за `start..now` и число точек.
+pub fn otlp_metrics(list: Vec<OtlpMetric>, resource: [OtlpAttr], start: u64, now: u64, temporality: i32) -> (Vec<u8>, u64) {
+    let out = proto.Writer.new()
+    let points: u64 = 0
+    for m in list {
+        let data = proto.Writer.new()
+        for p in m.points {
+            points += 1
+            if m.kind == .Hist { put_point(mut data, p, start, now) } else { put_number(mut data, m.kind, p, start, now) }
+        }
+        let field: proto.FieldNumber = match m.kind {
+            .Hist => { data.enum_i32(2, temporality); 10 }
+            .Count | .Sum => { data.enum_i32(2, temporality); data.bool(3, true); 7 }
+            .Gauge | .Now => 5
+        }
+        let w = proto.Writer.new()
+        w.string(1, m.name)
+        w.string(2, m.desc)
+        w.string(3, m.unit)
+        w.message(field, data.view_of())
+        out.message(2, w.view_of())
+    }
+    (otlp_request(resource, out.view_of()), points)
+}
+
+/// Точка экспоненциальной гистограммы: поле 1 у `ExponentialHistogram`.
+priv fn put_point(mut data: proto.Writer, x: OtlpPoint, start: u64, now: u64) {
+    let p = proto.Writer.new()
+    let h = x.hist
+    put_attrs(mut p, 1, x.attrs.view_of())
+    p.fixed64(2, start)
+    p.fixed64(3, now)
+    if x.gone {
+        p.uint32(10, 1)
+        data.message(1, p.view_of())
+        return
+    }
+    p.fixed64(4, h.count)
+    p.present_double(5, h.sum)
+    p.sint32(6, x.scale)
+    p.fixed64(7, h.zero_count)
+    let b = proto.Writer.new()
+    b.sint32(1, h.offset.to_i32())
+    b.packed_uint64(2, h.buckets.view_of())
+    p.message(8, b.view_of())
+    if x.exemplar is .Some(e) {
+        let one = proto.Writer.new()
+        one.fixed64(2, e.at)
+        one.present_double(3, e.value_s)
+        one.bytes(4, e.span)
+        one.bytes(5, e.trace)
+        p.message(11, one.view_of())
+    }
+    p.present_double(12, h.min)
+    p.present_double(13, h.max)
+    data.message(1, p.view_of())
+}
+
+priv fn put_number(mut data: proto.Writer, kind: OtlpKind, x: OtlpPoint, start: u64, now: u64) {
+    let p = proto.Writer.new()
+    put_attrs(mut p, 7, x.attrs.view_of())
+    if kind != .Now { p.fixed64(2, start) }
+    p.fixed64(3, now)
+    if x.gone { p.uint32(8, 1) } else if kind == .Count { p.present_sfixed64(6, x.whole) } else { p.present_double(4, x.value) }
+    data.message(1, p.view_of())
+}
+
+/// Span: поле 2 у `ScopeSpans`.
+pub struct OtlpSpan {
+    pub trace: [u8; 16],
+    pub span: [u8; 8],
+    pub parent: Option<[u8; 8]> = .None,
+    pub name: str,
+    /// Запрос к цели (CLIENT), иначе INTERNAL.
+    pub client: bool = false,
+    pub start: u64,
+    pub end: u64,
+    pub attrs: Vec<OtlpAttr> = [],
+    pub events: Vec<(str, u64)> = [],
+    /// Не пусто — статус Error.
+    pub error: Option<str> = .None,
+}
+
+pub fn OtlpSpan.encode(s: OtlpSpan) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1, s.trace)
+    w.bytes(2, s.span)
+    if s.parent is .Some(p) { w.bytes(4, p) }
+    w.string(5, s.name)
+    w.enum_i32(6, if s.client { 3 } else { 1 })
+    w.fixed64(7, s.start)
+    w.fixed64(8, s.end)
+    put_attrs(mut w, 9, s.attrs.view_of())
+    for e in s.events {
+        let x = proto.Writer.new()
+        x.fixed64(1, e.1)
+        x.string(2, e.0)
+        w.message(11, x.view_of())
+    }
+    let status = proto.Writer.new()
+    if s.error is .Some(text) {
+        status.string(2, text)
+        status.enum_i32(3, 2)
+    }
+    w.message(15, status.view_of())
+    // sampled и «известно, что родитель не удалённый».
+    w.fixed32(16, 0x101)
+    let out = proto.Writer.with_capacity(w.len() + 4)
+    out.message(2, w.view_of())
+    out.finish()
+}

@@ -1,0 +1,79 @@
+namespace loadgen
+
+priv const PLAN_HEAD: str = "\"schema\":\"capacitylab.load-plan/1\""
+
+priv fn plan_refusal(body: str) -> str {
+    let p = try Plan.decode("{$PLAN_HEAD,$body}")
+    if p is .Err(e) { e.detail.clone() } else { "" }
+}
+
+test "plan: an unknown field at any level refuses the plan" {
+    let bad: Vec<str> = [
+        "\"x\":null",
+        "\"requestUpperBound\":1",
+        "\"operations\":[{\"x\":1}]",
+        "\"operations\":[{\"body\":{\"x\":1}}]",
+        "\"correlation\":{\"x\":1}",
+        "\"telemetry\":{\"otlp\":{\"headers\":[{\"x\":1}]}}",
+        "\"workflows\":[{\"iterationUpperBound\":1}]",
+        "\"workflows\":[{\"phases\":[{\"requestUpperBound\":1}]}]",
+        "\"workflows\":[{\"arrivals\":{\"x\":1}}]",
+        "\"setup\":{\"program\":{\"steps\":[{\"successCriteria\":[{\"tokens\":[{\"x\":1}]}]}]}}",
+        "\"setup\":{\"program\":{\"program\":{\"workflows\":{\"w\":{\"steps\":[{\"controls\":{\"onFailure\":[{\"target\":{\"x\":1}}]}}]}}}}}",
+    ]
+    for b in bad { std.test.assert_msg(plan_refusal(b).starts_with("plan: json: unknown field "), "$b: ${plan_refusal(b)}") }
+    std.test.assert_eq("text", plan_refusal("\"x\":1"), "plan: json: unknown field \"x\"")
+}
+
+test "plan: a criterion of an unknown form is refused" {
+    for (c, why) in [
+        ("{\"condition\":\"$$statusCode == 200\"}", "json: unknown field \"condition\""), 
+        ("{\"left\":\"$$statusCode\"}", "criteria: no field \"op\""), ("{\"left\":\"$$statusCode\",\"op\":\"==\"}", "criteria: no field \"right\""), ("{}", "criteria: no field \"left\""),
+    ] { std.test.assert_eq(c, plan_refusal("\"setup\":{\"program\":{\"steps\":[{\"successCriteria\":[$c]}]}}"), "plan: $why") }
+    assert plan_refusal("\"setup\":{\"program\":{\"steps\":[{\"successCriteria\":[{\"kind\":\"expression\",\"tokens\":[]}]}]}}").contains("one of simple")
+    for c in ["{\"kind\":\"regex\",\"context\":\"$$statusCode\",\"condition\":\"2..\"}", "{\"kind\":\"jsonpath\",\"condition\":\"$$.a\"}", "{\"left\":\"$$statusCode\",\"op\":\"=\",\"right\":200}"] {
+        assert plan_refusal("\"setup\":{\"program\":{\"program\":{\"workflows\":{\"w\":{\"steps\":[{\"successCriteria\":[$c]}]}}}}}").starts_with("plan: ")
+    }
+}
+
+test "plan: names and free-form values pass" {
+    let p = Plan.decode("{$PLAN_HEAD,\"title\":\"Checkout\",\"stopConditions\":{\"x\":1},\"data\":{\"rows\":[{\"x\":1}]},\"operations\":[{\"id\":\"a\",\"name\":\"Buy\",\"websocket\":true,\"headers\":{\"x\":1},\"body\":{\"value\":{\"x\":1}}}],\"setup\":{\"program\":{\"inputs\":{\"x\":1},\"steps\":[{\"outputs\":{\"x\":1},\"websocket\":{\"x\":1}}]}}}")?
+    assert p.title == "Checkout" && p.operations[0].name == "Buy" && p.operations[0].websocket && p.data == ["rows"]
+}
+
+priv fn loss(t: str) -> Plan fails { BadPlan } { Plan.decode("{$PLAN_HEAD,\"telemetry\":{\"otlp\":{\"endpoint\":\"https://o\"},\"traces\":{\"exportRatio\":0,\"propagateSampled\":0}$t}}")? }
+
+test "plan: a required export has a limit of loss" {
+    assert loss("")?.telemetry is .Some(t) && t.max_loss == 0
+    assert loss(",\"required\":true")?.telemetry is .Some(t) && t.max_loss == 30
+    assert loss(",\"required\":true,\"maxLossSeconds\":5")?.telemetry is .Some(t) && t.max_loss == 5
+    for bad in [",\"maxLossSeconds\":30", ",\"required\":true,\"maxLossSeconds\":4", ",\"required\":true,\"maxLossSeconds\":601"] {
+        std.test.assert_msg((try loss(bad)) is .Err(_), bad)
+    }
+}
+
+test "plan: the certificate of a receiver goes with its key" {
+    let otlp = "{$PLAN_HEAD,\"telemetry\":{\"otlp\":{\"endpoint\":\"https://o\",\"tls\":{\"ca\":\"A\",\"cert\":\"B\"#}},\"traces\":{\"exportRatio\":0,\"propagateSampled\":0}}}"
+    assert (try Plan.decode(otlp.replace("#", ""))) is .Err(_)
+    assert Plan.decode(otlp.replace("#", ",\"key\":\"C\"").replace("\"tls\"", "\"allowPrivateAddress\":false,\"tls\""))?.telemetry is .Some(t) && t.otlp.key == "C" && t.otlp.private == .Some(false)
+}
+
+test "net: cloud metadata addresses" {
+    for (ip, want) in [("169.254.169.254", true), ("10.0.0.1", false), ("fd00:ec2::254", true), ("::ffff:169.254.169.254", true), ("fe80::1", false)] {
+        std.test.assert_msg(host_ip(ip) is .Some(x) && cloud_metadata(x) == want, ip)
+    }
+}
+
+priv fn receivers_plan(more: Vec<(str, str, f64)>) -> str {
+    let one = "{\"name\":\"#\",\"otlp\":{\"endpoint\":\"https://@\"},\"traces\":{\"exportRatio\":0,\"propagateSampled\":%}}"
+    let items = [one.replace("#", x.0).replace("@", x.1).replace("%", "${x.2}") for x in more]
+    "{$PLAN_HEAD,\"telemetry\":${one.replace("#", "a").replace("@", "a").replace("%", "1")},\"telemetryMore\":[${std.text.join(items, ",")}]}"
+}
+
+test "plan: receivers beside the first are named, distinct and few" {
+    assert Plan.decode(receivers_plan([("b", "b", 1.0), ("c", "c", 1.0)]))?.receivers().map({ t => t.name.clone() }) == ["a", "b", "c"]
+    let bad: Vec<(str, Vec<(str, str, f64)>)> = [("четыре", [("b", "b", 1.0), ("c", "c", 1.0), ("d", "d", 1.0)]), ("одно имя", [("a", "b", 1.0)]), ("без имени", [("", "b", 1.0)]), ("разная доля", [("b", "b", 0.5)]), ("один адрес", [("b", "a", 1.0)])]
+    for (name, more) in bad {
+        std.test.assert_msg((try Plan.decode(receivers_plan(more))) is .Err(_), name)
+    }
+}

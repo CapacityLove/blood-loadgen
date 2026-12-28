@@ -1,0 +1,17 @@
+/// Ряд с нуля или, у части учёта, с первого тронутого места: часть живёт секунду и не хранит пустоту до неё.
+namespace loadgen
+
+struct Span<T> { floating: bool = false, from: u64 = 0, items: Vec<T> = [] }
+
+/// Номер места `i` в `items`; недостающие места появляются пустыми.
+fn Span.reach<T: std.Default + std.Storable>(mut s: Span<T>, i: u64) -> u64 {
+    if s.floating && s.items.len() == 0 { s.from = i }
+    if i < s.from {
+        let old = std.mem.replace(mut s.items, Vec.with_capacity<T>(s.from - i + s.items.len()))
+        while s.items.len() < s.from - i { s.items.push(std.Default.default()) }
+        s.items.append_move(move old)
+        s.from = i
+    }
+    while s.items.len() <= i - s.from { s.items.push(std.Default.default()) }
+    i - s.from
+}

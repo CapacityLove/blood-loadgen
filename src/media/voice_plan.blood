@@ -1,0 +1,132 @@
+/// Описание голосового шага (`voice` плана): транспорт, адреса и реплики. Перенос ParseVoiceSpec из internal/media/voice.go.
+namespace loadgen
+
+pub const FAIL_TOKEN: str = "token"
+pub const FAIL_CONNECT: str = "connect"
+pub const FAIL_ICE: str = "ice"
+pub const FAIL_DISCONNECTED: str = "disconnected"
+pub const FAIL_NO_MEDIA: str = "no_media"
+pub const VOICE_NO_AUDIO: str = "no_audio"
+pub const VOICE_TIMEOUT: str = "timeout"
+pub const VOICE_CLOSED_EARLY: str = "closed_early"
+
+@derive(Copy, Eq, std.Show)
+pub enum VoiceTurnKind { Say, Listen, Hold, Unknown }
+
+pub struct VoiceTurn {
+    pub kind: VoiceTurnKind,
+    pub clip: str = "",
+    /// 0 — у `say` длина клипа.
+    pub duration: u64 = 0,
+    pub timeout: u64 = 0,
+    pub silence: u64 = 0,
+    pub threshold_db: f64 = 0.0,
+}
+
+pub struct VoiceIceServer {
+    pub urls: Vec<str> = [],
+    pub username: str = "",
+    pub credential: str = "",
+}
+
+/// Откуда взять серверы ICE перед звонком: путь на хосте шага и указатели в его ответе.
+pub struct VoiceIce {
+    pub get: str = "",
+    pub optional: bool = false,
+    pub urls: str = "",
+    pub username: str = "",
+    pub credential: str = "",
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum VoiceTransport { LiveKit, SmallWebRtc }
+
+pub struct VoiceSpec {
+    pub transport: VoiceTransport,
+    pub host: str,
+    pub turns: Vec<VoiceTurn> = [],
+    /// LiveKit: литералы или ссылки на ответ шага.
+    pub token: str = "",
+    pub url: str = "",
+    /// SmallWebRTC: адрес сигналинга со вставками `{$…}`.
+    pub signaling: str = "",
+    pub ice: Option<VoiceIce> = .None,
+    pub ice_servers: Vec<VoiceIceServer> = [],
+    pub relay_only: bool = false,
+}
+
+fn voice_urls(v: Val) -> Vec<str> {
+    if v.as_str() is .Some(one) { return [one.to_owned()] }
+    let out: Vec<str> = []
+    if v.as_list() is .Some(items) { for x in items { if x.as_str() is .Some(s) { out.push(s.to_owned()) } } }
+    out
+}
+
+/// `voice` шага; `None` — шаг не голосовой.
+pub fn VoiceSpec.parse(v: Val) -> Option<VoiceSpec> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    if !(v is .Obj { .. }) { fail BadPlan { detail: "voice: not an object" } }
+    let name = field_str(v, "transport")
+    let transport: VoiceTransport = match name {
+        "livekit" => .LiveKit
+        "smallwebrtc" => .SmallWebRtc
+        _ => fail BadPlan { detail: "voice: unknown transport ${quoted(name)}" }
+    }
+    let s = VoiceSpec { transport, host: field_str(v, "host").lower() }
+    if v.field("turns") is .Some(list) && list.as_list() is .Some(items) {
+        for x in items { if x is .Obj { .. } { s.turns.push(voice_turn(x)) } }
+    }
+    if s.host.is_empty() || s.turns.is_empty() { fail BadPlan { detail: "voice: transport, host and turns are required" } }
+    if v.field("livekit") is .Some(lk) {
+        s.token = field_str(lk, "token")
+        s.url = field_str(lk, "url")
+    }
+    if v.field("smallwebrtc") is .Some(sw) {
+        s.signaling = field_str(sw, "signaling")
+        s.relay_only = field_str(sw, "iceTransportPolicy") == "relay"
+        if sw.field("ice") is .Some(ice) && ice is .Obj { .. } {
+            let optional = ice.field("optional") is .Some(b) && (b.as_bool() ?? false)
+            s.ice = .Some(VoiceIce { get: field_str(ice, "get"), optional, urls: field_str(ice, "urls"),
+                username: field_str(ice, "username"), credential: field_str(ice, "credential") })
+        }
+        if sw.field("iceServers") is .Some(list) && list.as_list() is .Some(items) {
+            for x in items {
+                if !(x is .Obj { .. }) { continue }
+                let urls: Vec<str> = if x.field("urls") is .Some(u) { voice_urls(u) } else { [] }
+                s.ice_servers.push(VoiceIceServer { urls, username: field_str(x, "username"), credential: field_str(x, "credential") })
+            }
+        }
+    }
+    .Some(move s)
+}
+
+priv fn voice_turn(x: Val) -> VoiceTurn {
+    let kind: VoiceTurnKind = match field_str(x, "kind") { "say" => .Say, "listen" => .Listen, "hold" => .Hold, _ => .Unknown }
+    let own = field_ms(x, "durationMs")
+    let threshold = if x.field("thresholdDb") is .Some(n) { n.as_num() ?? 0.0 } else { 0.0 }
+    VoiceTurn { kind, clip: field_str(x, "clip"), duration: if own > 0 { own } else { field_ms(x, "ms") },
+        timeout: field_ms(x, "timeoutMs"), silence: field_ms(x, "silenceMs"), threshold_db: threshold }
+}
+
+/// Адрес сервера годится: только `wss` на допущенном хосте; хост сравнивается по имени и порту (443 по умолчанию).
+pub fn media_url_allowed(raw: str, allowed: str) -> bool {
+    if !raw.starts_with("wss://") { return false }
+    let rest = raw[6..]
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let authority = rest[..end]
+    if authority.is_empty() || authority.contains("@") { return false }
+    media_host_port(authority) == media_host_port(allowed)
+}
+
+/// `хост:порт` строчными, без точки в конце имени.
+priv fn media_host_port(raw: str) -> str {
+    let colon = raw.len()
+    let i = raw.len()
+    while i > 0 && raw.byte(i - 1) >= '0' && raw.byte(i - 1) <= '9' { i -= 1 }
+    if i > 0 && raw.byte(i - 1) == ':' && !raw[..i - 1].ends_with(":") { colon = i - 1 }
+    let host = raw[..colon]
+    let port = if colon + 1 < raw.len() { raw[colon + 1..].clone() } else { "443" }
+    let name = if host.ends_with(".") { host[..host.len() - 1] } else { host }
+    "${name.lower()}:$port"
+}

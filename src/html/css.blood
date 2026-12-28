@@ -1,0 +1,528 @@
+/// CSS-селекторы над [[HtmlPage]]. Отбор идёт проходами по всем элементам, без возвратов: время — размер страницы на
+/// длину селектора.
+namespace loadgen
+
+const CSS_MAX_CHARS: u64 = 1024
+const CSS_MAX_NESTING: u64 = 4
+
+/// Условие одного элемента.
+enum CssTest {
+    Tag { tag: HtmlTag, name: str }
+    Id { value: str }
+    Class { value: str }
+    /// `op` — 0 у `[a]`, иначе `=`, `~`, `|`, `^`, `$`, `*`.
+    Attr { name: str, op: u8, value: str, fold: bool }
+    LastChild
+    OnlyChild
+    /// `:nth-child(an+b)`; `typed` — среди одноимённых, `end` — с конца.
+    Nth { step: i64, at: i64, typed: bool, end: bool }
+    Empty
+    Checked
+    Disabled
+    Not { any: Vec<Vec<CssCompound>> }
+    Is { any: Vec<Vec<CssCompound>> }
+    /// У первого звена `link` — связь с самим элементом: `:has(> a)`.
+    Has { any: Vec<Vec<CssCompound>> }
+}
+
+/// Условия элемента и связь с предыдущим: пробел, `>`, `+`, `~`.
+struct CssCompound { link: u8, tests: Vec<CssTest> }
+
+pub struct CssQuery { paths: Vec<Vec<CssCompound>> }
+
+/// Что берётся от найденного элемента.
+pub enum HtmlTake { Text, Html, Value, Attribute { name: str } }
+
+/// Селектор `{type: css, selector, take?}`.
+pub struct CssPick { query: CssQuery, take: HtmlTake }
+
+pub fn CssPick.of(v: Val, at_where: str) -> CssPick fails { BadPlan } {
+    let text = field_str(v, "selector")
+    let query = CssQuery.parse(text) catch { BadSelector { at, why } => fail BadPlan { detail: "$at_where: CSS selector ${quoted(text)}, character $at: $why" } }
+    CssPick { query, take: HtmlTake.of(v, "html") ?? fail BadPlan { detail: "$at_where: take is text, html, value or attribute:<name>" } }
+}
+
+/// `markup` — как называется содержимое разметкой: `html` или `xml`.
+pub fn HtmlTake.of(v: Val, markup: str) -> Option<HtmlTake> {
+    let take = field_str(v, "take")
+    if take == markup { return .Some(.Html) }
+    match take {
+        "" => if v.field("take") is .None { .Some(.Text) } else { .None }
+        "text" => .Some(.Text)
+        "value" => .Some(.Value)
+        _ => if take.starts_with("attribute:") && take.len() > 10 { .Some(.Attribute { name: take[10..].clone() }) } else { .None }
+    }
+}
+
+/// Значения найденных элементов, не больше `most`; без атрибута элемент пропускается.
+pub fn CssPick.values(c: CssPick, page: HtmlPage, most: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for id in c.query.find(page) {
+        if out.len() >= most { break }
+        if page.taken(id, c.take) is .Some(v) { out.push(Val.str(v)) }
+    }
+    out
+}
+
+pub fn HtmlPage.taken(p: HtmlPage, id: u32, take: HtmlTake) -> Option<str> {
+    match take {
+        .Text => .Some(single_spaced(p.text_of(id)))
+        .Html => .Some(p.inner(id))
+        .Attribute { name } => p.attribute(id, name)
+        .Value => match p.nodes[id.to_u64()].tag {
+            .Textarea => .Some(p.text_of(id))
+            .Option => .Some(p.option_value(id))
+            .Select => {
+                let options = p.options_of(id)
+                for o in options { if p.attribute(o, "selected") is .Some(_) { return .Some(p.option_value(o)) } }
+                if options.len() > 0 { .Some(p.option_value(options[0])) } else { .None }
+            }
+            _ => p.attribute(id, "value")
+        }
+    }
+}
+
+pub fn HtmlPage.option_value(p: HtmlPage, id: u32) -> str { p.attribute(id, "value") ?? single_spaced(p.text_of(id)) }
+
+/// Строки списка по порядку.
+pub fn HtmlPage.options_of(p: HtmlPage, id: u32) -> Vec<u32> {
+    let i: u64 = 0
+    while i < p.elements.len() && p.elements[i].node != id { i += 1 }
+    if i == p.elements.len() { return [] }
+    [p.elements[k].node for k in i + 1..p.elements[i].end.to_u64() if p.nodes[p.elements[k].node.to_u64()].tag == .Option]
+}
+
+priv struct CssReader { s: str, at: u64 }
+
+/// Символ, на котором разбор остановился, с 1, и причина.
+@derive(std.Show, Eq)
+pub struct BadSelector { pub at: u64, pub why: str }
+
+pub fn CssQuery.parse(s: str) -> CssQuery fails { BadSelector } {
+    if char_count(s) > CSS_MAX_CHARS { fail BadSelector { at: CSS_MAX_CHARS, why: "a CSS selector takes at most $CSS_MAX_CHARS characters" } }
+    let r = CssReader { s: s.clone(), at: 0 }
+    let paths: Vec<Vec<CssCompound>> = []
+    while true {
+        paths.push(r.path(' ', 0)?)
+        if r.peek() == 0 { break }
+        r.at += 1
+    }
+    CssQuery { paths: move paths }
+}
+
+/// Звенья до запятой, конца или закрывающей скобки.
+priv fn CssReader.path(mut r: CssReader, first: u8, depth: u64) -> Vec<CssCompound> fails { BadSelector } {
+    r.space()
+    let out: Vec<CssCompound> = [r.compound(first, depth)?]
+    while true {
+        let gap = r.space()
+        let c = r.peek()
+        if c == 0 || c == ',' || (c == ')' && depth > 0) { break }
+        if c == '>' || c == '+' || c == '~' {
+            r.at += 1
+            r.space()
+            out.push(r.compound(c, depth)?)
+        } else if gap { out.push(r.compound(' ', depth)?) } else { fail r.bad("unexpected character") }
+    }
+    out
+}
+
+priv fn CssReader.bad(r: CssReader, why: str) -> BadSelector { BadSelector { at: char_count(r.s[0..r.at]) + 1, why: why.clone() } }
+
+/// Ноль — конец.
+priv fn CssReader.peek(r: CssReader) -> u8 { if r.at < r.s.len() { r.s.byte(r.at) } else { 0 } }
+
+priv fn CssReader.space(mut r: CssReader) -> bool {
+    let from = r.at
+    while r.at < r.s.len() && html_space(r.s.byte(r.at)) { r.at += 1 }
+    r.at > from
+}
+
+priv fn CssReader.name(mut r: CssReader) -> str fails { BadSelector } {
+    let from = r.at
+    let out = ""
+    while r.at < r.s.len() {
+        let c = r.s.byte(r.at)
+        if c == '\\' { out.push_scalar(r.escape()?); continue }
+        if !(is_name_byte(c) || c >= 0x80) || (r.at == from && std.text.is_ascii_digit(c)) { break }
+        let start = r.at
+        r.at += 1
+        while r.at < r.s.len() && !r.s.is_char_boundary(r.at) { r.at += 1 }
+        out.push(r.s[start..r.at])
+    }
+    if out.is_empty() || out == "-" { fail r.bad("a name is expected") }
+    out
+}
+
+/// `\.`, `\31 `: символ сам по себе или шестнадцатеричный номер.
+priv fn CssReader.escape(mut r: CssReader) -> u32 fails { BadSelector } {
+    r.at += 1
+    if r.at >= r.s.len() || r.s.byte(r.at) == '\n' { fail r.bad("an escape is not finished") }
+    let code: u32 = 0
+    let n: u64 = 0
+    while n < 6 && r.at < r.s.len() && std.enc.hex_nibble(r.s.byte(r.at)) is .Some(d) { code = code * 16 + d.to_u32(); r.at += 1; n += 1 }
+    if n > 0 {
+        if r.at < r.s.len() && html_space(r.s.byte(r.at)) { r.at += 1 }
+        return if code == 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { 0xfffd } else { code }
+    }
+    let from = r.at
+    r.at += 1
+    while r.at < r.s.len() && !r.s.is_char_boundary(r.at) { r.at += 1 }
+    for c in r.s[from..r.at].chars() { let scalar: u32 = c; code = scalar }
+    code
+}
+
+priv fn CssReader.compound(mut r: CssReader, link: u8, depth: u64) -> CssCompound fails { BadSelector } {
+    let from = r.at
+    let tests: Vec<CssTest> = []
+    let c = r.peek()
+    if c == '*' { r.at += 1 } else if is_name_byte(c) && !std.text.is_ascii_digit(c) || c >= 0x80 || c == '\\' {
+        let raw = r.name()?
+        let name = raw.ascii_lower_str()
+        tests.push(.Tag { tag: if name.len() > 10 { .Other } else { html_tag(name) }, name })
+    }
+    if r.peek() == '|' { fail r.bad("namespaces are not supported") }
+    while true {
+        match r.peek() {
+            '#' => {
+                r.at += 1
+                tests.push(.Id { value: r.name()? })
+            }
+            '.' => {
+                r.at += 1
+                tests.push(.Class { value: r.name()? })
+            }
+            '[' => tests.push(r.attribute()?)
+            ':' => tests.push(r.pseudo(depth)?)
+            _ => break
+        }
+    }
+    if r.at == from { fail r.bad(if r.at < r.s.len() { "a tag, #id, .class, [attribute] or :pseudo-class is expected" } else { "the selector is not finished" }) }
+    CssCompound { link, tests: move tests }
+}
+
+priv fn CssReader.attribute(mut r: CssReader) -> CssTest fails { BadSelector } {
+    r.at += 1
+    r.space()
+    let raw = r.name()?
+    let name = raw.ascii_lower_str()
+    r.space()
+    let c = r.peek()
+    if c == ']' { r.at += 1; return .Attr { name, op: 0, value: "", fold: false } }
+    if c == '~' || c == '|' || c == '^' || c == '$' || c == '*' { r.at += 1 }
+    if r.peek() != '=' { fail r.bad("=, ~=, |=, ^=, $$=, *= or ] is expected") }
+    r.at += 1
+    r.space()
+    let quote = r.peek()
+    let value = if quote == '"' || quote == '\'' { r.quoted_text(quote)? } else { r.name()? }
+    r.space()
+    let flag = r.peek()
+    let fold = flag == 'i' || flag == 'I'
+    if fold || flag == 's' || flag == 'S' { r.at += 1; r.space() }
+    if r.peek() != ']' { fail r.bad("] is expected") }
+    r.at += 1
+    .Attr { name, op: c, value, fold }
+}
+
+priv fn CssReader.quoted_text(mut r: CssReader, quote: u8) -> str fails { BadSelector } {
+    r.at += 1
+    let out = ""
+    while r.at < r.s.len() {
+        let c = r.s.byte(r.at)
+        if c == quote { r.at += 1; return out }
+        if c == '\n' { break }
+        if c == '\\' {
+            if r.s.matches_at(r.at + 1, "\n") { r.at += 2; continue }
+            out.push_scalar(r.escape()?)
+            continue
+        }
+        let start = r.at
+        r.at += 1
+        while r.at < r.s.len() && !r.s.is_char_boundary(r.at) { r.at += 1 }
+        out.push(r.s[start..r.at])
+    }
+    fail r.bad("the quote is not closed")
+}
+
+priv fn CssReader.pseudo(mut r: CssReader, depth: u64) -> CssTest fails { BadSelector } {
+    let from = r.at
+    r.at += 1
+    if r.peek() == ':' { fail r.bad("pseudo-elements are not supported") }
+    let raw = r.name()?
+    let name = raw.ascii_lower_str()
+    if r.peek() == '(' {
+        r.at += 1
+        r.space()
+        if name == "nth-child" || name == "nth-of-type" || name == "nth-last-of-type" {
+            let n = r.nth()?
+            if r.peek() != ')' { fail r.bad(") is expected") }
+            r.at += 1
+            return .Nth { step: n.0, at: n.1, typed: name != "nth-child", end: name == "nth-last-of-type" }
+        }
+        if name == "not" || name == "is" || name == "has" {
+            if depth >= CSS_MAX_NESTING { fail r.bad("pseudo-classes are nested too deep") }
+            let any: Vec<Vec<CssCompound>> = []
+            while true {
+                r.space()
+                let c = r.peek()
+                let relative = name == "has" && (c == '>' || c == '+' || c == '~')
+                if relative { r.at += 1 }
+                any.push(r.path(if relative { c } else { ' ' }, depth + 1)?)
+                if r.peek() == ')' { break }
+                if r.peek() != ',' { fail r.bad(") is expected") }
+                r.at += 1
+            }
+            r.at += 1
+            return match name { "not" => .Not { any: move any }, "is" => .Is { any: move any }, _ => .Has { any: move any } }
+        }
+    } else {
+        match name {
+            "first-child" => return .Nth { step: 0, at: 1, typed: false, end: false }
+            "last-child" => return .LastChild
+            "only-child" => return .OnlyChild
+            "first-of-type" => return .Nth { step: 0, at: 1, typed: true, end: false }
+            "last-of-type" => return .Nth { step: 0, at: 1, typed: true, end: true }
+            "empty" => return .Empty
+            "checked" => return .Checked
+            "disabled" => return .Disabled
+            _ => {}
+        }
+    }
+    r.at = from
+    fail r.bad(":$name is not supported")
+}
+
+/// `an+b`, `odd`, `even` или число.
+priv fn CssReader.nth(mut r: CssReader) -> (i64, i64) fails { BadSelector } {
+    let from = r.at
+    while r.at < r.s.len() && r.s.byte(r.at) != ')' { r.at += 1 }
+    let raw = r.s[from..r.at].trim().ascii_lower_str()
+    if raw == "odd" { return (2, 1) }
+    if raw == "even" { return (2, 0) }
+    let end = r.at
+    r.at = from
+    let cut = find_at(raw, "n", 0) ?? {
+        let only = whole_i64(raw) ?? fail r.bad("a number, odd, even or an+b is expected")
+        r.at = end
+        return (0, only)
+    }
+    let head = raw[0..cut].clone()
+    let tail = raw[cut + 1..].clone().replace(" ", "")
+    let step = if head.is_empty() || head == "+" { 1 } else if head == "-" { -1 } else { whole_i64(head) ?? fail r.bad("a number, odd, even or an+b is expected") }
+    let at = if tail.is_empty() { 0 } else if tail.starts_with("+") || tail.starts_with("-") { whole_i64(tail) ?? fail r.bad("a number, odd, even or an+b is expected") } else { fail r.bad("a number, odd, even or an+b is expected") }
+    r.at = end
+    (step, at)
+}
+
+priv fn whole_i64(s: str) -> Option<i64> {
+    let minus = s.starts_with("-")
+    let digits = if minus || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if digits.is_empty() || digits.len() > 9 { return .None }
+    let n: i64 = 0
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+        n = n * 10 + (digits.byte(i) - '0').to_i64()
+    }
+    .Some(if minus { 0 - n } else { n })
+}
+
+/// Узлы подходящих элементов по порядку документа.
+pub fn CssQuery.find(q: CssQuery, page: HtmlPage) -> Vec<u32> {
+    let n = page.elements.len()
+    let found: Vec<bool> = [false for _i in 0..n]
+    for path in q.paths {
+        let last = path_marks(path, page)
+        for i in 0..n { if last[i] { found[i] = true } }
+    }
+    [page.elements[i].node for i in 0..n if found[i]]
+}
+
+/// Элементы, на которых путь кончается.
+priv fn path_marks(path: Vec<CssCompound>, page: HtmlPage) -> Vec<bool> {
+    let left: Vec<bool> = []
+    for i in 0..path.len() {
+        let here = path[i].marks(page)
+        if i > 0 { linked(page, path[i].link, left, mut here) }
+        left = move here
+    }
+    left
+}
+
+/// Элементы, от которых путь начинается: справа налево, у каждого звена спрашивается, есть ли за ним следующее.
+priv fn has_marks(path: Vec<CssCompound>, page: HtmlPage) -> Vec<bool> {
+    let n = page.elements.len()
+    let right: Vec<bool> = []
+    for k in 0..path.len() {
+        let i = path.len() - 1 - k
+        let here = path[i].marks(page)
+        if k > 0 { for x in 0..n { if !right[x] { here[x] = false } } }
+        right = before_marks(page, path[i].link, here)
+    }
+    right
+}
+
+/// Элементы, у которых по связи `link` справа есть отмеченный.
+priv fn before_marks(page: HtmlPage, link: u8, marked: Vec<bool>) -> Vec<bool> {
+    let n = marked.len()
+    let out: Vec<bool> = [false for _i in 0..n]
+    if link == ' ' {
+        // Сколько отмеченных до каждого места: потомки элемента идут за ним подряд.
+        let before: Vec<u32> = [0u32 for _i in 0..n + 1]
+        for i in 0..n { before[i + 1] = before[i] + (if marked[i] { 1 } else { 0 }) }
+        for i in 0..n { out[i] = before[page.elements[i].end.to_u64()] != before[i + 1] }
+        return out
+    }
+    for k in 0..n {
+        let i = n - 1 - k
+        let e = page.elements[i]
+        let to = if link == '>' { e.parent } else { e.prev }
+        if to != NO_NODE && (marked[i] || (link == '~' && out[i])) { out[to.to_u64()] = true }
+    }
+    out
+}
+
+/// Оставляет тех, у кого слева есть отмеченный: предок, родитель, сосед.
+priv fn linked(page: HtmlPage, link: u8, left: Vec<bool>, mut here: Vec<bool>) {
+    let n = here.len()
+    // У потомка и у `~` ответ складывается из ответа родителя или соседа: они раньше по порядку.
+    let carry: Vec<bool> = if link == ' ' || link == '~' { [false for _i in 0..n] } else { [] }
+    for i in 0..n {
+        let e = page.elements[i]
+        let from = if link == ' ' || link == '>' { e.parent } else { e.prev }
+        let ok = false
+        if from != NO_NODE {
+            let at = from.to_u64()
+            ok = left[at]
+            if carry.len() > 0 {
+                ok = ok || carry[at]
+                carry[i] = ok
+            }
+        }
+        if !ok { here[i] = false }
+    }
+}
+
+priv fn CssCompound.marks(c: CssCompound, page: HtmlPage) -> Vec<bool> {
+    let n = page.elements.len()
+    let out: Vec<bool> = [true for _i in 0..n]
+    for t in c.tests {
+        match t {
+            .Not { any } => { let inner = any_marks(any, page); for i in 0..n { if inner[i] { out[i] = false } } }
+            .Is { any } => { let inner = any_marks(any, page); for i in 0..n { if !inner[i] { out[i] = false } } }
+            .Has { any } => {
+                let inner: Vec<bool> = [false for _i in 0..n]
+                for path in any { let more = has_marks(path, page); for i in 0..n { if more[i] { inner[i] = true } } }
+                for i in 0..n { if !inner[i] { out[i] = false } }
+            }
+            .Nth { step, at, typed, end } => {
+                let places = if typed { type_places(page, end) } else { [e.no for e in page.elements] }
+                for i in 0..n {
+                    let d = places[i].to_i64() - at
+                    if !(if step == 0 { d == 0 } else { d % step == 0 && d / step >= 0 }) { out[i] = false }
+                }
+            }
+            _ => { for i in 0..n { if out[i] && !page.element_fits(i, t) { out[i] = false } } }
+        }
+    }
+    out
+}
+
+priv fn any_marks(any: Vec<Vec<CssCompound>>, page: HtmlPage) -> Vec<bool> {
+    let out = path_marks(any[0], page)
+    for k in 1..any.len() {
+        let more = path_marks(any[k], page)
+        for i in 0..out.len() { if more[i] { out[i] = true } }
+    }
+    out
+}
+
+/// Номер среди одноимённых соседей, с 1.
+priv fn type_places(page: HtmlPage, end: bool) -> Vec<u32> {
+    let n = page.elements.len()
+    let out: Vec<u32> = [0u32 for _i in 0..n]
+    let seen: Map<str, u32> = Map.new()
+    for k in 0..n {
+        let i = if end { n - 1 - k } else { k }
+        let e = page.elements[i]
+        let key = "${e.parent} ${page.name(page.nodes[e.node.to_u64()])}"
+        let no = (seen.get(key) ?? 0) + 1
+        seen.insert(key, no)
+        out[i] = no
+    }
+    out
+}
+
+priv fn HtmlPage.element_fits(p: HtmlPage, i: u64, t: CssTest) -> bool {
+    let e = p.elements[i]
+    let node = p.nodes[e.node.to_u64()]
+    match t {
+        .Tag { tag, name } => (node.tag == tag || node.tag == .Scope || node.tag == .Other) && (if node.to == 0 { p.name(node) == name } else { p.text[node.from.to_u64()..node.to.to_u64()].eq_ignore_ascii_case(name) })
+        .Id { value } => (p.attribute_of(node, "id") ?? return false) == value
+        .Class { value } => if p.attribute_of(node, "class") is .Some(list) { has_word(list, value) } else { false }
+        .Attr { name, op, value, fold } => {
+            let found = p.attribute_of(node, name) ?? return false
+            if op == 0 { return true }
+            let a = if fold { found.ascii_lower_str() } else { found }
+            let b = if fold { value.ascii_lower_str() } else { value.clone() }
+            match op {
+                '=' => a == b
+                '~' => !b.is_empty() && has_word(a, b)
+                '|' => a == b || a.starts_with("$b-")
+                '^' => !b.is_empty() && a.starts_with(b)
+                '$' => !b.is_empty() && a.ends_with(b)
+                _ => !b.is_empty() && a.contains(b)
+            }
+        }
+        .LastChild => e.last_child
+        .OnlyChild => e.last_child && e.no == 1
+        .Empty => node.first == NO_NODE
+        .Checked => {
+            if node.tag == .Option { return p.attribute_of(node, "selected") is .Some(_) }
+            if node.tag != .Input || p.attribute_of(node, "checked") is .None { return false }
+            let kind = (p.attribute_of(node, "type") ?? "").ascii_lower_str()
+            kind == "checkbox" || kind == "radio"
+        }
+        .Disabled => p.disabled(i)
+        _ => true
+    }
+}
+
+priv fn has_word(list: str, word: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        while i < list.len() && html_space(list.byte(i)) { i += 1 }
+        let from = i
+        while i < list.len() && !html_space(list.byte(i)) { i += 1 }
+        if i > from && list[from..i] == word { return true }
+    }
+    false
+}
+
+/// Поле с `disabled` или внутри выключенного `fieldset`, кроме его первой `legend`; строка — ещё и в выключенной группе.
+pub fn HtmlPage.disabled(p: HtmlPage, i: u64) -> bool {
+    let e = p.elements[i]
+    let node = p.nodes[e.node.to_u64()]
+    match node.tag { .Input | .Button | .Select | .Textarea | .Option | .Optgroup | .Fieldset => {}, _ => return false }
+    if p.attribute_of(node, "disabled") is .Some(_) { return true }
+    if node.tag == .Option { return e.parent != NO_NODE && p.nodes[p.elements[e.parent.to_u64()].node.to_u64()].tag == .Optgroup && p.disabled(e.parent.to_u64()) }
+    if node.tag == .Optgroup { return false }
+    let from = i.to_u32()
+    let up = e.parent
+    while up != NO_NODE {
+        let at = p.nodes[p.elements[up.to_u64()].node.to_u64()]
+        if at.tag == .Fieldset && p.attribute_of(at, "disabled") is .Some(_) && !p.first_legend(from) { return true }
+        from = up
+        up = p.elements[up.to_u64()].parent
+    }
+    false
+}
+
+priv fn HtmlPage.first_legend(p: HtmlPage, i: u32) -> bool {
+    if p.nodes[p.elements[i.to_u64()].node.to_u64()].tag != .Legend { return false }
+    let at = p.elements[i.to_u64()].prev
+    while at != NO_NODE {
+        if p.nodes[p.elements[at.to_u64()].node.to_u64()].tag == .Legend { return false }
+        at = p.elements[at.to_u64()].prev
+    }
+    true
+}

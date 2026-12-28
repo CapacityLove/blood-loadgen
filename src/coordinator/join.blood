@@ -1,0 +1,141 @@
+/// `join`: машина нагрузки приходит к координатору сама, входящих портов ей не нужно. Дальше — дорога облачной части.
+namespace loadgen
+
+const FETCH_NOT_FINISHED: u8 = 3
+const JOIN_USAGE: str = "usage: capacitylab-engine join ADDR:PORT --code-file FILE|- [--name NAME] [--targets FILE] [--allow-target HOST[:PORT]]… [--secrets FILE] [--secrets-dir DIR] [--data-dir DIR] [--allow-parallel] [--no-proxy] [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--summary FILE] [--join-timeout D] [--plaintext]"
+const TARGETS_REQUIRED: str = "targets_required: this machine has secrets, so name where it may send them: --allow-target HOST[:PORT] or --targets FILE"
+const JOIN_CALL_NS: u64 = 10_000_000_000
+const JOIN_AGAIN_NS: i64 = 1_000_000_000
+
+pub fn join_run(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, SockSys } {
+    if args.contains("--help") { std.sys.Stdio.eprintln(if args.contains("trust") { TRUST_HELP } else { JOIN_USAGE }); return OFFLINE_OK }
+    try {
+        let lock = take_run_lock(args.contains("--allow-parallel"))?
+        let done = (try joined_run(args, lock.crowd))
+        RunLock.release(move lock)
+        done?
+    } catch { e => {
+        std.sys.Stdio.eprintln("join: ${e.detail}")
+        OFFLINE_USAGE
+    } }
+}
+
+priv fn joined_run(args: Vec<str>, crowd: RunCrowd) -> u8 needs { std.sys.Host, std.tasks.Tasks, SockSys } fails { UsageError } {
+    let f = Flags.read(args, ["code-file", "name", "allow-target", "secrets", "secrets-dir", "data-dir", "targets", "ca-cert", "client-cert", "client-key", "summary", "join-timeout"], ["plaintext", "allow-parallel", "no-proxy"]) catch { e => fail UsageError { detail: "${e.detail}\n$JOIN_USAGE" } }
+    if f.rest.len() != 1 { fail UsageError { detail: "name one coordinator, ADDR:PORT\n$JOIN_USAGE" } }
+    let place = f.rest[0].clone()
+    let path = f.need("code-file")?
+    let text = if path == "-" { read_stdin() } else { std.sys.Fs.read_text(path) catch { _ => fail UsageError { detail: "code-file: cannot read $path" } } }
+    let code = RunCode.parse(text)?
+    if code.pin.len() == 0 && !f.has("plaintext") { fail UsageError { detail: "the code is for a channel without encryption: repeat --plaintext here if you agree" } }
+    let guard = machine_guard(f.one("targets"), f.all("allow-target"))?
+    let (secrets, notes) = machine_secrets(f.one("secrets"), f.one("secrets-dir"))?
+    for w in notes { std.sys.Stdio.eprintln("join: warning: $w") }
+    if secrets.len() > 0 && !guard.on() { fail UsageError { detail: TARGETS_REQUIRED } }
+    if !guard.on() { std.sys.Stdio.eprintln("join: warning: the coordinator may direct the load anywhere: limit this machine with --allow-target") }
+    let wait = f.duration_ms("join-timeout", JOIN_WAIT_MS, JOIN_WAIT_MAX_MS)? * 1_000_000
+    let tls = tls_inputs(f.one("ca-cert"), f.one("client-cert"), f.one("client-key"))?
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "machine" }
+    let name = machine_name(if f.one("name") == "" { host.trim().clone() } else { f.one("name") })
+    if name == "" { fail UsageError { detail: "--name must have 1 to $PART_NAME_MAX characters" } }
+    if f.one("summary") != "" && summary_refusal(f.one("summary")) is .Some(why) { fail UsageError { detail: why } }
+    let base = "${if code.pin.len() > 0 { "https" } else { "http" }}://$place"
+    let nonce = b64url(std.sys.Random.bytes(16) catch { _ => fail UsageError { detail: "the system gives no random bytes" } })
+    let able: Vec<str> = engine_capabilities().map({ x => go_json(x) })
+    let body = "{\"secret\":${go_json(code.secret)},\"nonce\":\"$nonce\",\"name\":${go_json(name)},\"engine\":${go_json(engine_name())},\"address\":${go_json(host.trim())},\"boot\":\"${boot_id()}\",\"capabilities\":[${std.text.join(able, ",")}]"
+    let v = knock("$base/join", body, code, mut secrets, wait)?
+    if secrets.len() > 0 && !guard.on() { fail UsageError { detail: TARGETS_REQUIRED } }
+    let part = num_or0(v, "part").to_u64()
+    let keep = if f.one("summary") == "" { "part-$part.json" } else { f.one("summary") }
+    let (parts, here) = (num_or0(v, "parts").to_u64(), num_or0(v, "joined").to_u64())
+    let rest = if here < parts { ", waiting for ${parts - here} more" } else { "" }
+    std.sys.Stdio.eprintln("join: part ${part + 1} of $parts, ${js_number(num_or0(v, "rate"))} of ${js_number(num_or0(v, "total_rate"))} it/s$rest")
+    let config = CloudConfig {
+        job_url: "$base/part/$part/job", result_url: "$base/part/$part/result", progress_url: "", run_token: row_text(v, "token"),
+        max_seconds: num_or0(v, "max_seconds").to_u64(), own_wait_ns: std.num.max(num_or0(v, "wait_s"), 1.0).to_u64() * SECOND_NS,
+    }
+    let opts = CloudOptions { policy: .Any, roots: .Some(tls.roots), identity: tls.identity, system: tls.system, guard, secrets, pin: code.pin.clone(), keep: keep.clone(), data_dir: f.one("data-dir"), crowd, proxy_env: if f.has("no-proxy") { [] } else { proxy_env() } }
+    let done = run_cloud(config, opts)
+    if done != 0 && (try std.sys.Fs.stat(keep)) is .Ok(_) {
+        std.sys.Stdio.eprintln("join: the summary of this part is in $keep; without the coordinator, collect the files of all parts and run `merge --out summary.json …`")
+    }
+    done
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } { std.text.from_utf8_lossy((std.sys.Stdio.read_all_bytes(4096) ?? std.bytes.Bytes.new()).view_of()) }
+
+/// Просится в прогон; координатора ещё нет — стучится снова. Ответ потерялся — тот же `nonce` вернёт те же номер и токен.
+priv fn knock(url: str, card: str, code: RunCode, mut secrets: Map<str, str>, wait_ns: u64) -> Val needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } fails { UsageError } {
+    let from = std.sys.Clock.now()
+    let told = false
+    let searched = false
+    while true {
+        let names = std.text.join(sorted_names(secrets).map({ x => go_json(x) }), ",")
+        let body = "$card,\"secrets\":[$names],\"final\":$searched}"
+        let r = one_call("POST", url, [("Content-Type", "application/json")], body, code) catch { _ => fail UsageError { detail: "cannot open sockets" } }
+        if r.error is .None && r.status > 0 && r.status < 500 {
+            let v = parse_val(std.text.from_utf8_lossy(r.body.view_of())) ?? Val.Undefined
+            if r.status == 200 { return v }
+            // Чего нет в файлах, ищется в окружении: имена называет план.
+            if !searched && v.field("error") is .Some(e) && row_text(e, "code") == "secrets_missing" {
+                searched = true
+                for k in plan_names(e, "names") { let x = std.sys.Env.var(k) ?? ""; if x != "" { secrets.insert(k.clone(), x) } }
+                continue
+            }
+            let why = if v.field("error") is .Some(e) { "${row_text(e, "code")}: ${row_text(e, "message")}" } else { "HTTP ${r.status}" }
+            fail UsageError { detail: "the coordinator refused this machine: $why" }
+        }
+        let why = if r.error is .Some(e) { e.detail.clone() } else { "HTTP ${r.status}" }
+        if why == PIN_MISMATCH { fail UsageError { detail: "$PIN_MISMATCH: this is not the coordinator the code is from; the secret was not sent" } }
+        if std.sys.Clock.now() - from > wait_ns { fail UsageError { detail: "no answer from the coordinator: $why" } }
+        if !told { std.sys.Stdio.eprintln("join: the coordinator does not answer yet ($why), trying again") }
+        told = true
+        std.sys.Clock.sleep(std.time.Duration { ns: JOIN_AGAIN_NS })
+    }
+    Val.Undefined
+}
+
+priv fn one_call(method: str, url: str, headers: Vec<(str, str)>, body: str, code: RunCode) -> NetReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let net = Net.open(.Any, vtls.TrustStore.new())?
+    net.pin = code.pin.clone()
+    let pool = net.add_pool(false, if code.pin.len() > 0 { .Pinned } else { .Service })
+    let lease = net.acquire(pool, std.sys.Clock.now())
+    let _ = net.send(lease, NetCall { method: method.clone(), url: url.clone(), headers: headers.clone(), body: NetBody.text(body), sink: .Keep, body_limit: if method == "GET" { SUMMARY_MAX_BYTES } else { JOIN_BODY_MAX }, timeout_ns: JOIN_CALL_NS }, std.sys.Clock.now())
+    let out: Option<NetReply> = .None
+    let broken = false
+    while out is .None && !broken {
+        for host in net.take_questions() { net.resolved(look_up(host), std.sys.Clock.now()) }
+        let now = std.sys.Clock.now()
+        let due = net.next_deadline() ?? now + JOIN_CALL_NS
+        if (try net.poll(if net.has_events() { 0 } else { due - std.num.min(due, now) })) is .Err(_) { broken = true }
+        for e in move net.take_events() { if move e is .Done { reply, .. } { out = .Some(move reply) } }
+    }
+    Net.close(move net)
+    out ?? NetReply {}
+}
+
+/// `fetch-result`: забрать сводку у координатора, который ждёт с `--hold-result`. Код 3 — прогон ещё идёт.
+pub fn fetch_result(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    try {
+        let f = Flags.read(args, ["code-file", "summary"], [])?
+        if f.rest.len() != 1 { fail UsageError { detail: "name one coordinator, ADDR:PORT" } }
+        let path = f.need("code-file")?
+        let code = RunCode.parse(if path == "-" { read_stdin() } else { std.sys.Fs.read_text(path) catch { _ => fail UsageError { detail: "code-file: cannot read $path" } } })?
+        let to = f.need("summary")?
+        if summary_refusal(to) is .Some(why) { fail UsageError { detail: why } }
+        let url = "${if code.pin.len() > 0 { "https" } else { "http" }}://${f.rest[0]}/result"
+        let r = one_call("GET", url, [("Authorization", "Bearer ${result_token(code.secret)}")], "", code) catch { _ => fail UsageError { detail: "cannot open sockets" } }
+        let text = std.text.from_utf8_lossy(r.body.view_of())
+        if r.status != 200 || r.truncated {
+            let v = parse_val(text) ?? Val.Undefined
+            let why = if r.error is .Some(e) { e.detail.clone() } else if v.field("error") is .Some(e) { "${row_text(e, "code")}: ${row_text(e, "message")}" } else { "HTTP ${r.status}" }
+            std.sys.Stdio.eprintln("fetch-result: $why")
+            return if r.status == 409 { FETCH_NOT_FINISHED } else { OFFLINE_ABORTED }
+        }
+        std.sys.Fs.write_atomic(to, text) catch { e => fail UsageError { detail: "summary: cannot write $to (${e.kind})" } }
+        OFFLINE_OK
+    } catch { e => {
+        std.sys.Stdio.eprintln("fetch-result: ${e.detail}\nusage: capacitylab-engine fetch-result ADDR:PORT --code-file FILE|- --summary FILE")
+        OFFLINE_USAGE
+    } }
+}

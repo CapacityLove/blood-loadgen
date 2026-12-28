@@ -1,0 +1,380 @@
+/// SDP for WebRTC (RFC 8866, 8829): parses and prints the fields a call needs. Unknown lines are skipped.
+namespace rtp
+
+/// The description cannot be parsed: the number of the line where this was found (from one).
+@derive(Copy)
+pub struct SdpMalformed { pub line: u64 }
+
+@derive(Copy, Eq)
+pub enum SdpDir { SendRecv, SendOnly, RecvOnly, Inactive }
+
+/// Who starts DTLS: `Active` is the client, `Passive` the server, `ActPass` leaves it to the answerer.
+@derive(Copy, Eq)
+pub enum SdpSetup { ActPass, Active, Passive }
+
+pub struct SdpCodec {
+    pub payload_type: u8
+    /// Name as in the description: `opus`, `VP8`.
+    pub name: str
+    pub clock: u32
+    pub channels: u32
+    pub fmtp: str
+    /// The `rtcp-fb` values of this codec: `nack`, `nack pli`.
+    pub feedback: Vec<str>
+}
+
+pub struct SdpExt { pub id: u8, pub uri: str }
+
+/// Certificate fingerprint: the hash name in lower case and the bytes themselves.
+pub struct SdpFingerprint { pub hash: str, pub value: Vec<u8> }
+
+/// What to connect with: ICE and DTLS.
+pub struct SdpTransport {
+    pub ufrag: str
+    pub pwd: str
+    pub fingerprints: Vec<SdpFingerprint>
+    pub setup: Option<SdpSetup>
+}
+
+pub struct SdpMedia {
+    /// `audio`, `video`, `application`.
+    pub kind: str
+    /// 0 for a rejected or removed track.
+    pub port: u64
+    pub proto: str
+    pub formats: Vec<str>
+    pub mid: str
+    pub dir: SdpDir
+    pub codecs: Vec<SdpCodec>
+    pub exts: Vec<SdpExt>
+    /// Stream and track names from `a=msid`.
+    pub stream: str
+    pub track: str
+    pub cname: str
+    /// Data channels: the SCTP port and the longest message; 0 is no limit, and 65536 is meant when nothing is said (RFC 8841).
+    pub sctp_port: u16 = 5000
+    pub longest: u64 = 65536
+    /// Primary SSRCs of the track, without retransmission (RTX) and FEC ones.
+    pub ssrcs: Vec<u32>
+    pub rtcp_mux: bool
+    /// Port 0 here means "carried in another line's BUNDLE", not a rejection.
+    pub bundle_only: bool
+    pub transport: SdpTransport
+    /// Candidate lines without `a=`, as ICE parsing expects them.
+    pub candidates: Vec<str>
+    pub end_of_candidates: bool
+}
+
+pub struct Sdp {
+    pub session: u64
+    pub version: u64
+    pub bundle: Vec<str>
+    pub ice_lite: bool
+    /// Shared by all tracks, if written before the first `m=`.
+    pub transport: SdpTransport
+    pub media: Vec<SdpMedia>
+}
+
+pub fn SdpTransport.empty() -> SdpTransport { SdpTransport { ufrag: "", pwd: "", fingerprints: [], setup: .None } }
+
+/// A track of `kind` without attributes, accepted (port 9).
+pub fn SdpMedia.blank(kind: str, mid: str) -> SdpMedia {
+    SdpMedia { kind: kind.clone(), port: 9, proto: "UDP/TLS/RTP/SAVPF", formats: [], mid: mid.clone(), dir: .SendRecv, codecs: [], exts: [],
+        stream: "", track: "", cname: "", ssrcs: [], rtcp_mux: true, bundle_only: false, transport: SdpTransport.empty(), candidates: [],
+        end_of_candidates: false }
+}
+
+/// A rejected or removed track.
+pub fn SdpMedia.rejected(m: SdpMedia) -> bool { m.port == 0 && !m.bundle_only }
+
+/// Codec by name, case-insensitive.
+pub fn SdpMedia.codec(m: SdpMedia, name: str) -> Option<view SdpCodec> {
+    for i in 0..m.codecs.len() { if std.text.eq_ignore_ascii_case(m.codecs[i].name, name) { return .Some(m.codecs[i]) } }
+    .None
+}
+
+/// Header extension id by its URI.
+pub fn SdpMedia.ext(m: SdpMedia, uri: str) -> Option<u8> {
+    for e in m.exts { if e.uri == uri { return .Some(e.id) } }
+    .None
+}
+
+/// Largest description size: signaling does not let through anything bigger.
+priv const SDP_MOST: u64 = 1048576
+/// Media lines, and how many attributes of a kind one of them may have. More are an error: every list here is searched from the
+/// beginning again and again.
+pub const SDP_LINES: u64 = 1024
+priv const SDP_LIST: u64 = 256
+priv const SDP_SSRCS: u64 = 16
+
+/// Parses a description. Needs `v=0` first and intact `m=` lines; a malformed known attribute is an error, an unknown one is not.
+/// So are more than `lines` media lines.
+pub fn sdp_parse(text: str, lines: u64 = SDP_LINES) -> Sdp fails { SdpMalformed } {
+    let s = Sdp { session: 0, version: 0, bundle: [], ice_lite: false, transport: SdpTransport.empty(), media: [] }
+    if text.len() > SDP_MOST || !text.starts_with("v=0") { fail SdpMalformed { line: 1 } }
+    let at: u64 = 0
+    let line: u64 = 0
+    // Secondary SSRCs of the current track's FID and FEC groups.
+    let spare: Vec<u32> = []
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let row = text[at..end].trim()
+        at = end + 1
+        line += 1
+        try {
+            if row.starts_with("m=") {
+                if s.media.len() == lines { fail SdpMalformed { line } }
+                s.media.push(sdp_media(row[2..])?)
+                spare.clear()
+            } else if row.starts_with("o=") {
+                let f = row.split(" ")
+                if f.len() < 3 { fail SdpMalformed { line } }
+                // Browsers put numbers up to 2^63 here, but the specification does not limit the length.
+                s.session = sdp_u64(f[1]) ?? 0
+                s.version = sdp_u64(f[2]) ?? 0
+            } else if row.starts_with("a=") {
+                let colon = row.find(":") ?? row.len()
+                let value: str = if colon < row.len() { row[colon + 1..].trim() } else { "" }
+                sdp_attribute(mut s, row[2..colon], value, mut spare)?
+            }
+        } catch { _ => fail SdpMalformed { line } }
+    }
+    s
+}
+
+@derive(Copy)
+priv struct SdpBad {}
+
+priv fn sdp_u64(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// A number in the text, at most `most`.
+priv fn sdp_number(s: str, most: u64) -> u64 fails { SdpBad } {
+    let n = sdp_u64(s) ?? fail SdpBad {}
+    if n > most { fail SdpBad {} }
+    n
+}
+
+/// Room for one more after `n`.
+priv fn sdp_room(n: u64, most: u64) fails { SdpBad } { if n >= most { fail SdpBad {} } }
+
+priv fn sdp_media(value: str) -> SdpMedia fails { SdpBad } {
+    let f = value.split_whitespace()
+    if f.len() < 4 { fail SdpBad {} }
+    let m = SdpMedia.blank(f[0], "")
+    m.port = sdp_number(f[1].split("/")[0], 65535)?
+    m.proto = f[2].clone()
+    m.formats = f.slice(3, f.len())
+    m.rtcp_mux = false
+    m
+}
+
+priv fn sdp_attribute(mut s: Sdp, key: str, value: str, mut spare: Vec<u32>) fails { SdpBad } {
+    if key == "group" && value.starts_with("BUNDLE") && s.media.is_empty() {
+        let mids = value.split_whitespace()
+        sdp_room(mids.len(), SDP_LINES + 1)?
+        s.bundle = mids.slice(1, mids.len())
+        return
+    }
+    if key == "ice-lite" {
+        s.ice_lite = true
+        return
+    }
+    if s.media.is_empty() {
+        sdp_transport_attribute(mut s.transport, key, value)?
+        return
+    }
+    let last = s.media.len() - 1
+    sdp_transport_attribute(mut s.media[last].transport, key, value)?
+    sdp_media_attribute(mut s.media[last], key, value, mut spare)?
+}
+
+priv fn sdp_transport_attribute(mut t: SdpTransport, key: str, value: str) fails { SdpBad } {
+    match key {
+        "ice-ufrag" => { t.ufrag = value.clone() }
+        "ice-pwd" => { t.pwd = value.clone() }
+        "setup" => {
+            t.setup = match value {
+                "actpass" => .Some(.ActPass)
+                "active" => .Some(.Active)
+                "passive" => .Some(.Passive)
+                _ => .None
+            }
+        }
+        "fingerprint" => {
+            let f = value.split_whitespace()
+            if f.len() != 2 { fail SdpBad {} }
+            let bytes: Vec<u8> = []
+            for part in f[1].split(":") {
+                if part.len() != 2 { fail SdpBad {} }
+                let high = std.enc.hex_nibble(part.byte(0)) ?? fail SdpBad {}
+                let low = std.enc.hex_nibble(part.byte(1)) ?? fail SdpBad {}
+                bytes.push(high << 4 | low)
+            }
+            sdp_room(t.fingerprints.len(), SDP_SSRCS)?
+            t.fingerprints.push(SdpFingerprint { hash: std.text.ascii_lower_str(f[0]), value: move bytes })
+        }
+        _ => ()
+    }
+}
+
+priv fn sdp_media_attribute(mut m: SdpMedia, key: str, value: str, mut spare: Vec<u32>) fails { SdpBad } {
+    match key {
+        "mid" => { m.mid = value.clone() }
+        "sctp-port" => { m.sctp_port = sdp_number(value, 65535)?.to_u16() }
+        "max-message-size" => { m.longest = sdp_u64(value) ?? fail SdpBad {} }
+        "sendrecv" => { m.dir = .SendRecv }
+        "sendonly" => { m.dir = .SendOnly }
+        "recvonly" => { m.dir = .RecvOnly }
+        "inactive" => { m.dir = .Inactive }
+        "rtcp-mux" => { m.rtcp_mux = true }
+        "bundle-only" => { m.bundle_only = true }
+        "candidate" => {
+            sdp_room(m.candidates.len(), SDP_LIST)?
+            m.candidates.push("candidate:$value")
+        }
+        "end-of-candidates" => { m.end_of_candidates = true }
+        "msid" => {
+            let f = value.split_whitespace()
+            m.stream = if f.len() > 0 { f[0].clone() } else { "" }
+            m.track = if f.len() > 1 { f[1].clone() } else { "" }
+        }
+        "extmap" => {
+            let f = value.split_whitespace()
+            if f.len() < 2 { fail SdpBad {} }
+            sdp_room(m.exts.len(), SDP_LIST)?
+            m.exts.push(SdpExt { id: sdp_number(f[0].split("/")[0], 255)?.to_u8(), uri: f[1].clone() })
+        }
+        "ssrc-group" => {
+            let f = value.split_whitespace()
+            if f.len() > 2 && f[0] != "SIM" {
+                sdp_room(spare.len() + f.len(), SDP_LIST)?
+                for i in 2..f.len() { spare.push(sdp_number(f[i], 0xffffffff)?.to_u32()) }
+            }
+        }
+        "ssrc" => {
+            let f = value.split_whitespace()
+            if f.len() == 0 { fail SdpBad {} }
+            let ssrc = sdp_number(f[0], 0xffffffff)?.to_u32()
+            if !spare.contains(ssrc) && !m.ssrcs.contains(ssrc) {
+                sdp_room(m.ssrcs.len(), SDP_SSRCS)?
+                m.ssrcs.push(ssrc)
+            }
+            if f.len() > 1 && f[1].starts_with("cname:") { m.cname = f[1][6..].clone() }
+        }
+        "rtpmap" => {
+            let f = value.split_whitespace()
+            if f.len() < 2 { fail SdpBad {} }
+            let p = f[1].split("/")
+            if p.len() < 2 { fail SdpBad {} }
+            let pt = sdp_number(f[0], 127)?.to_u8()
+            let i = sdp_codec_slot(mut m, pt)
+            m.codecs[i].name = p[0].clone()
+            m.codecs[i].clock = sdp_number(p[1], 0xffffffff)?.to_u32()
+            m.codecs[i].channels = if p.len() > 2 { sdp_number(p[2], 255)?.to_u32() } else { 1 }
+        }
+        "fmtp" => {
+            let space = value.find(" ") ?? value.len()
+            let i = sdp_codec_slot(mut m, sdp_number(value[0..space], 127)?.to_u8())
+            m.codecs[i].fmtp = value[space..].trim()
+        }
+        "rtcp-fb" => {
+            let space = value.find(" ") ?? value.len()
+            // "*" applies to all codecs; we only remember exact ones.
+            if value[0..space] != "*" {
+                let i = sdp_codec_slot(mut m, sdp_number(value[0..space], 127)?.to_u8())
+                sdp_room(m.codecs[i].feedback.len(), SDP_SSRCS)?
+                m.codecs[i].feedback.push(value[space..].trim())
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Slot of the codec with this payload type; a new one starts empty, since attributes come in any order.
+priv fn sdp_codec_slot(mut m: SdpMedia, pt: u8) -> u64 {
+    for i in 0..m.codecs.len() { if m.codecs[i].payload_type == pt { return i } }
+    m.codecs.push(SdpCodec { payload_type: pt, name: "", clock: 0, channels: 1, fmtp: "", feedback: [] })
+    m.codecs.len() - 1
+}
+
+/// How to connect to the peer: the first accepted track of the BUNDLE group, with gaps filled from the session level.
+pub fn Sdp.peer(s: Sdp) -> SdpTransport {
+    let out = SdpTransport.empty()
+    for m in s.media {
+        if m.rejected() || (s.bundle.len() > 0 && !s.bundle.contains(m.mid)) { continue }
+        out = SdpTransport { ufrag: m.transport.ufrag.clone(), pwd: m.transport.pwd.clone(),
+            fingerprints: sdp_fingerprints(m.transport.fingerprints), setup: m.transport.setup }
+        break
+    }
+    if out.ufrag.is_empty() { out.ufrag = s.transport.ufrag.clone() }
+    if out.pwd.is_empty() { out.pwd = s.transport.pwd.clone() }
+    if out.fingerprints.is_empty() { out.fingerprints = sdp_fingerprints(s.transport.fingerprints) }
+    if out.setup is .None { out.setup = s.transport.setup }
+    out
+}
+
+priv fn sdp_fingerprints(xs: Vec<SdpFingerprint>) -> Vec<SdpFingerprint> {
+    [SdpFingerprint { hash: x.hash.clone(), value: x.value.clone() } for x in xs]
+}
+
+/// Prints the description as CRLF lines; attribute order as in pion.
+pub fn Sdp.text(s: Sdp) -> str {
+    let o = "v=0\r\no=- ${s.session} ${s.version} IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=msid-semantic:WMS *\r\n"
+    sdp_print_transport(mut o, s.transport)
+    if s.ice_lite { o.push("a=ice-lite\r\n") }
+    o.push("a=ice-options:trickle\r\n")
+    if s.bundle.len() > 0 {
+        o.push("a=group:BUNDLE")
+        for mid in s.bundle { o.push(" $mid") }
+        o.push("\r\n")
+    }
+    for m in s.media { sdp_print_media(mut o, m) }
+    o
+}
+
+priv fn sdp_print_transport(mut o: str, t: SdpTransport) {
+    for f in t.fingerprints {
+        o.push("a=fingerprint:${f.hash} ")
+        for i in 0..f.value.len() {
+            if i > 0 { o.push(":") }
+            o.push_byte(std.enc.hex_digit_upper((f.value[i] >> 4).to_u64()) & 127)
+            o.push_byte(std.enc.hex_digit_upper((f.value[i] & 15).to_u64()) & 127)
+        }
+        o.push("\r\n")
+    }
+    if t.setup is .Some(v) { o.push(match v { .ActPass => "a=setup:actpass\r\n", .Active => "a=setup:active\r\n", .Passive => "a=setup:passive\r\n" }) }
+    if t.ufrag.len() > 0 { o.push("a=ice-ufrag:${t.ufrag}\r\na=ice-pwd:${t.pwd}\r\n") }
+}
+
+priv fn sdp_print_media(mut o: str, m: SdpMedia) {
+    o.push("m=${m.kind} ${m.port} ${m.proto}")
+    for f in m.formats { o.push(" $f") }
+    o.push("\r\nc=IN IP4 0.0.0.0\r\n")
+    if m.mid.len() > 0 { o.push("a=mid:${m.mid}\r\n") }
+    if m.rejected() {
+        o.push("a=inactive\r\n")
+        return
+    }
+    sdp_print_transport(mut o, m.transport)
+    if m.kind == "application" {
+        o.push("a=sendrecv\r\na=sctp-port:${m.sctp_port}\r\na=max-message-size:${m.longest}\r\n")
+        return
+    }
+    if m.rtcp_mux { o.push("a=rtcp-mux\r\na=rtcp-rsize\r\n") }
+    for c in m.codecs {
+        o.push("a=rtpmap:${c.payload_type} ${c.name}/${c.clock}")
+        if c.channels > 1 { o.push("/${c.channels}") }
+        o.push("\r\n")
+        if c.fmtp.len() > 0 { o.push("a=fmtp:${c.payload_type} ${c.fmtp}\r\n") }
+        for f in c.feedback { o.push("a=rtcp-fb:${c.payload_type} $f\r\n") }
+    }
+    for e in m.exts { o.push("a=extmap:${e.id} ${e.uri}\r\n") }
+    for ssrc in m.ssrcs {
+        o.push("a=ssrc:$ssrc cname:${m.cname}\r\n")
+        o.push("a=ssrc:$ssrc msid:${m.stream} ${m.track}\r\n")
+    }
+    if m.track.len() > 0 { o.push("a=msid:${m.stream} ${m.track}\r\n") }
+    o.push(match m.dir { .SendRecv => "a=sendrecv\r\n", .SendOnly => "a=sendonly\r\n", .RecvOnly => "a=recvonly\r\n", .Inactive => "a=inactive\r\n" })
+    for c in m.candidates { o.push("a=$c\r\n") }
+    if m.end_of_candidates { o.push("a=end-of-candidates\r\n") }
+}

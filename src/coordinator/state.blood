@@ -1,0 +1,204 @@
+/// Состояние координатора прогона на своих машинах. Меняет его только [[Coordinator.step]]; ни сети, ни часов здесь нет.
+/// Переходы те же, что у облачного (`src/coordinator/step.ts` capacitylab-edge): их сверяет `oracle/dist/check.py`.
+namespace loadgen
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MemberStatus { Starting, Connected, Running, Drained, Submitted, Lost }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CoordinatorStatus { Starting, Running, Draining, Submitting }
+
+/// Команда части: вид и готовый JSON.
+@derive(std.Eq, std.Show)
+pub struct MemberCommand { pub kind: str, pub json: str }
+
+/// Чем закрыть прогон; повторяется, пока не удастся.
+pub enum Closing {
+    /// Нагрузки не было и не будет; `missing` — кто не вошёл в барьер.
+    Unstarted { missing: Vec<str> }
+    FailedSetup { summary: Val, reason: str }
+    Finalize
+}
+
+pub enum CoordinatorEffect {
+    /// Все готовы: спросить разрешение на старт и ответить `Started`.
+    AskStart { t0: i64 }
+    EndPart { part: u64, lost: bool }
+    /// Ушла до старта: её место снова свободно.
+    Vacate { part: u64 }
+    Close { how: Closing }
+}
+
+/// Часть глазами координатора.
+pub struct Member {
+    pub label: str,
+    pub weight: u64,
+    pub status: MemberStatus = .Starting,
+    pub last_seen: i64,
+    /// Номер последней секунды, полученной целиком; -1 — ни одной.
+    pub watermark: i64 = -1,
+    pub ack_seq: u64 = 0,
+    pub sync_count: u64 = 0,
+    pub commands: Vec<MemberCommand> = [],
+}
+
+/// Секунда, которой ждут ещё не от всех: чьи кадры вошли и сумма их замеров полок.
+priv struct OpenSecond { k: i64, parts: Vec<u64> = [], evidence: Option<Evidence> = .None }
+/// Закрытая секунда: замеры всех частей одной суммой.
+priv struct SealedSecond { k: i64, parts: Vec<Val> }
+
+/// `closing` повторяется с растущей паузой: закрытие ходит в сеть и файлы.
+priv struct ClosingRetry { how: Closing, at: i64, tries: u64 = 0 }
+
+pub struct Coordinator {
+    pub parts: Vec<Member> = [],
+    pub status: CoordinatorStatus = .Starting,
+    /// От него срок барьера.
+    pub created_at: i64,
+    /// Предел setup: срок вышел — прогон закрыт. `None` — срока нет, такой прогон закрывает сверка сервиса.
+    pub setup_limit_ms: Option<i64> = .None,
+    /// Сколько ждать всех; `None` — [[START_GRACE_MS]].
+    pub join_limit_ms: Option<i64> = .None,
+    /// `onPartLost: continue`: без потерянной части прогон идёт дальше, если жива ведущая и не меньше половины нагрузки.
+    pub keep_going: bool = false,
+    pub t0: Option<i64> = .None,
+    pub leader: Option<u64> = .None,
+    pub drain_reason: str = "",
+    /// Кадров, пришедших после закрытия своей секунды: их замеры ведущая уже не увидит.
+    pub late_frames: u64 = 0,
+    /// Секунд, закрытых без кадра живой части.
+    pub short_seconds: u64 = 0,
+    priv starting_at: Option<i64> = .None,
+    priv plan_end: Option<i64> = .None,
+    priv setup_at: Option<i64> = .None,
+    priv setup_done: bool = false,
+    priv setup_outputs: Val = .Undefined,
+    priv stopped_at: Option<i64> = .None,
+    /// Срок доработки из команды stop.
+    priv stop_grace: Option<i64> = .None,
+    priv pending: Option<(i64, str)> = .None,
+    priv drain_by: Option<i64> = .None,
+    priv teardown_done: bool = false,
+    priv teardown_by: Option<i64> = .None,
+    priv submit_by: Option<i64> = .None,
+    priv sealed: i64 = -1,
+    priv open: Vec<OpenSecond> = [],
+    priv evidence: Vec<SealedSecond> = [],
+    /// Последние команды ступеней: часть, чья связь оборвалась, получит их ещё раз.
+    priv steps: Vec<MemberCommand> = [],
+    /// Принятые команды на ходу и их миг.
+    pub controls: Vec<(str, i64)> = [],
+    priv closing: Option<ClosingRetry> = .None,
+}
+
+fn Member.synced(p: Member) -> bool { p.sync_count >= 2 }
+/// От неё ещё ждут работы.
+fn Member.working(p: Member) -> bool { p.status != .Lost && p.status != .Submitted }
+
+fn Coordinator.queue(mut c: Coordinator, part: u64, move x: MemberCommand) { if part < c.parts.len() { c.parts[part].commands.push(move x) } }
+fn Coordinator.everyone_working(c: Coordinator, is: (Member) -> bool) -> bool {
+    for p in c.parts { if p.working() && !is(p) { return false } }
+    true
+}
+fn Coordinator.any_working(c: Coordinator) -> bool { c.parts.any { p => p.working() } }
+
+// --- Команды частям; порядок полей — как у облачного координатора.
+
+/// Больше частей — опрашивают реже; запас приказа (2 с) остаётся вчетверо больше паузы.
+const QUICK_POLL_PARTS: u64 = 8
+const SLOW_POLL_MS: u64 = 500
+
+fn cmd_plain(kind: str) -> MemberCommand { MemberCommand { kind: kind.clone(), json: "{\"type\":\"$kind\"}" } }
+fn cmd_refused(reason: str) -> MemberCommand { MemberCommand { kind: "refused", json: "{\"type\":\"refused\",\"reason\":${go_json(reason)}}" } }
+fn cmd_sync_ack(client_send_ms: f64, now: i64) -> MemberCommand {
+    MemberCommand { kind: "sync_ack", json: "{\"type\":\"sync_ack\",\"client_send_ms\":${js_number(client_send_ms)},\"server_ms\":$now}" }
+}
+fn cmd_drain(reason: str, deadline_ms: i64, grace_ms: Option<i64> = .None) -> MemberCommand {
+    let grace = if grace_ms is .Some(g) { ",\"grace_ms\":$g" } else { "" }
+    MemberCommand { kind: "drain", json: "{\"type\":\"drain\",\"reason\":${go_json(reason)},\"deadline_ms\":$deadline_ms$grace}" }
+}
+fn cmd_submit(deadline_ms: i64) -> MemberCommand { MemberCommand { kind: "submit_result", json: "{\"type\":\"submit_result\",\"deadline_ms\":$deadline_ms}" } }
+
+fn Coordinator.outputs_json(c: Coordinator) -> str { if c.setup_outputs.is_undefined() { "" } else { ",\"setup_outputs\":${c.setup_outputs.json()}" } }
+fn Coordinator.cmd_start(c: Coordinator, part: u64, t0: i64) -> MemberCommand {
+    let pause = if c.parts.len() > QUICK_POLL_PARTS { ",\"poll_ms\":$SLOW_POLL_MS" } else { "" }
+    MemberCommand { kind: "start", json: "{\"type\":\"start\",\"t0_ms\":$t0,\"leads\":${c.leader == .Some(part)}${c.outputs_json()}$pause}" }
+}
+fn Coordinator.cmd_teardown(c: Coordinator, budget_ms: i64) -> MemberCommand {
+    MemberCommand { kind: "run_teardown", json: "{\"type\":\"run_teardown\"${c.outputs_json()},\"budget_ms\":$budget_ms}" }
+}
+
+// --- Сообщения частей.
+
+/// Кадр глазами координатора; счётчики секунд ему не нужны.
+pub struct FrameIn {
+    pub seq: u64,
+    pub watermark: i64,
+    pub seconds: Vec<(i64, Val)> = [],
+    pub judged: Option<i64> = .None,
+    pub order: Option<StageOrder> = .None,
+}
+
+pub enum MemberMessage {
+    Sync { client_send_ms: f64 }
+    Poll { again: bool }
+    Frame { frame: FrameIn }
+    SetupDone { ok: bool, outputs: Val, summary: Val }
+    Drained { self_stop: bool }
+    TeardownDone
+    /// Битый кадр или незнакомое сообщение: часть на связи, больше ничего.
+    Heard
+}
+
+pub enum CoordinatorEvent {
+    Part { part: u64, message: MemberMessage }
+    /// Сводка части уже записана.
+    Submitted { part: u64 }
+    /// Старт в `t0` разрешён; `load_ms` — нагрузка вместе с доработкой итераций.
+    Started { t0: i64, load_ms: i64 }
+    NotStarted { t0: i64, refused: bool }
+    /// `grace_ms` — сколько дорабатывать итерациям; `None` — обычный срок.
+    Stop { grace_ms: Option<i64> }
+    /// Команда на ходу; планом уже проверена.
+    Control { command: ControlCommand }
+    Alarm
+}
+
+pub fn member_message(v: Val) -> MemberMessage {
+    if row_text(v, "schema") == "capacitylab.bucket/1" { return match member_frame(v) { .Some(f) => .Frame { frame: f }, .None => .Heard } }
+    match row_text(v, "type") {
+        "sync" => .Sync { client_send_ms: num_or0(v, "client_send_ms") }
+        "poll" => .Poll { again: flag_at(v, "again") }
+        "setup_done" => .SetupDone {
+            ok: flag_at(v, "ok"),
+            outputs: if v.field("outputs") is .Some(x) && !x.is_absent() { x.to_owned() } else { Val.object(Obj.new()) },
+            summary: if v.field("summary") is .Some(x) { x.to_owned() } else { .Undefined },
+        }
+        "drained" => .Drained { self_stop: flag_at(v, "self_stop") }
+        "teardown_done" => .TeardownDone
+        _ => .Heard
+    }
+}
+
+fn flag_at(v: Val, key: str) -> bool { if v.field(key) is .Some(x) { x.as_bool() == .Some(true) } else { false } }
+
+/// Кадр — недоверенный ввод: `None` — битый.
+priv fn member_frame(v: Val) -> Option<FrameIn> {
+    let (.Some(seq), .Some(mark), .Some(.List { items })) = (num_at(v, "seq"), num_at(v, "watermark"), v.field("buckets")) else { return .None }
+    if !is_whole(seq) || seq < 0.0 || !is_whole(mark) { return .None }
+    let f = FrameIn { seq: seq.to_u64(), watermark: mark.to_i64() }
+    for b in items {
+        let .Some(k) = num_at(b, "k") else { return .None }
+        if !is_whole(k) { return .None }
+        f.seconds.push((k.to_i64(), if b.field("evidence") is .Some(e) { e.to_owned() } else { .Undefined }))
+    }
+    f.judged = num_at(v, "judged").map { move x => x.to_i64() }
+    if v.field("order") is .Some(o) {
+        let next: Option<StageStart> = .None
+        if o.field("next") is .Some(n) { next = .Some(StageStart { index: num_or0(n, "index").to_u64(), rate_milli: num_or0(n, "rate_milli").to_u64() }) }
+        f.order = .Some(StageOrder { cut: row_text(o, "cut"), end: row_text(o, "end"), cancel_streams: flag_at(o, "cancel_streams"), last: flag_at(o, "last"), next })
+    }
+    .Some(f)
+}
+
+priv fn is_whole(x: f64) -> bool { std.f64.floor(x) == x && x < 9e15 && x > -9e15 }

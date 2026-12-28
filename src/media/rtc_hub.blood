@@ -1,0 +1,498 @@
+/// Все звонки потока: голосовые шаги и участники комнат LiveKit. Драйвер приносит события сети и время, забирает исходы из
+/// `done`. Перенос RunVoice (voice.go) и Run (session.go).
+namespace loadgen
+
+/// За сколько до конца токена берётся свежий и как часто это можно делать.
+const TOKEN_BEFORE: u64 = 60 * SECOND
+const TOKEN_EVERY: u64 = 5 * SECOND
+/// Срок запроса токена и ICE-серверов звонка: от сроков шага он не зависит.
+const RTC_TOKEN_NS: u64 = 60 * SECOND
+
+/// Чем кончился звонок; `iter` и `id` — как при открытии.
+pub enum RtcDone {
+    Voice { iter: u64, id: u64, result: VoiceResult, media: MediaResult }
+    /// Участник комнаты сорвался: сессию пора закрыть.
+    Member { iter: u64, id: u64, media: MediaResult }
+}
+
+/// Голосовой звонок шага.
+struct RtcTalk {
+    spec: u64,
+    media: MediaResult,
+    ear: VoiceEar = VoiceEar {},
+    /// Пусто, пока не подключились.
+    script: Vec<VoiceScript> = [],
+}
+
+@derive(Copy, Eq)
+enum TokenUse { First, Refresh, Again }
+
+/// Что нужно участнику от его сессии WebSocket.
+pub struct RtcSeat {
+    pub step: str,
+    /// `https://хост:порт` сессии.
+    pub origin: str,
+    /// Путь токена; `""` — не вычислился.
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+}
+
+struct RtcMember {
+    seat: RtcSeat,
+    token_pointer: str,
+    url: str,
+    url_pointer: str,
+    host: str,
+    publish: str,
+    camera: bool,
+    subscribe: bool,
+    server: bool,
+    token: str = "",
+    asking: Option<u64> = .None,
+    use: TokenUse = .First,
+    refresh_at: u64 = std.u64.MAX,
+    check_at: u64 = std.u64.MAX,
+    tracks: MediaTracks,
+    media: MediaResult,
+    frame: u64 = 0,
+    camera_at: u64 = std.u64.MAX,
+    camera_frame: u64 = 0,
+}
+
+struct RtcCall {
+    gen: u32 = 0,
+    live: bool = false,
+    iter: u64 = 0,
+    id: u64 = 0,
+    lease: u32 = 0,
+    started: u64 = 0,
+    connected: u64 = 0,
+    /// Следующий кадр микрофона.
+    frame_at: u64 = std.u64.MAX,
+    armed: u64 = 0,
+    /// По нулю или одному.
+    client: Vec<RtcClient> = [],
+    talk: Vec<RtcTalk> = [],
+    member: Vec<RtcMember> = [],
+}
+
+pub struct RtcHub {
+    pub io: RtcIo = RtcIo {},
+    pub done: Vec<RtcDone> = [],
+    calls: Vec<RtcCall> = [],
+    free: Vec<u32> = [],
+    /// Встроенные клипы, которые уже понадобились.
+    clips: Vec<VoiceClip> = [],
+    desk: EarDesk = EarDesk.new(),
+}
+
+fn RtcHub.claim(mut h: RtcHub, iter: u64, id: u64, lease: u32, now: u64) -> u64 {
+    let i = if take_free(mut h.free) is .Some(free) { free.to_u64() } else {
+        h.calls.push(RtcCall {})
+        h.calls.len() - 1
+    }
+    h.calls[i] = RtcCall { gen: h.calls[i].gen + 1, live: true, iter, id, lease, started: now }
+    i
+}
+
+/// Начинает звонок шага и отдаёт его слот.
+pub fn RtcHub.talk(mut h: RtcHub, mut net: Net, spec: VoiceSpec, call: VoiceCall, iter: u64, id: u64, lease: u32, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let i = h.claim(iter, id, lease, now)
+    let client = if spec.transport == .LiveKit {
+        RtcClient.livekit(i, lease, RtcPlan { microphone: true, auto: true }, mut net, mut h.io, call.url, call.token, now)
+    } else { RtcClient.small(i, lease, mut net, mut h.io, spec, call, now) }
+    h.calls[i].client = [move client]
+    h.calls[i].talk = [RtcTalk { spec: call.spec, media: MediaResult { step: call.step.clone(), tracks_expected: 1 } }]
+    i
+}
+
+/// Начинает участие в комнате LiveKit и отдаёт слот.
+pub fn RtcHub.join(mut h: RtcHub, mut net: Net, spec: MediaSpec, move seat: RtcSeat, iter: u64, id: u64, lease: u32, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let i = h.claim(iter, id, lease, now)
+    let subscribe = spec.subscribe || spec.server
+    let media = MediaResult { step: seat.step.clone() }
+    h.calls[i].member = [RtcMember {
+        seat, token_pointer: spec.token_pointer.clone(), url: spec.url.clone(), url_pointer: spec.url_pointer.clone(), host: spec.host.clone(),
+        publish: spec.publish.clone(), camera: spec.camera, subscribe, server: spec.server, tracks: MediaTracks.new(subscribe, spec.server), media,
+    }]
+    h.ask_token(mut net, i, .First, now)
+    i
+}
+
+/// Просит токен: GET пути с заголовками сессии.
+priv fn RtcHub.ask_token(mut h: RtcHub, mut net: Net, i: u64, use: TokenUse, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    h.calls[i].member[0].use = use
+    if h.calls[i].member[0].seat.path == "" { h.token_failed(mut net, i, .None, now); return }
+    let headers: Vec<(str, str)> = []
+    for x in h.calls[i].member[0].seat.headers {
+        match x.0.lower() {
+            "upgrade" | "connection" | "content-type" | "accept" | "host" | "content-length" => {}
+            name => if !name.starts_with("sec-websocket-") { headers.push(x.clone()) }
+        }
+    }
+    headers.push(("Accept", "application/json"))
+    let url = "${h.calls[i].member[0].seat.origin}${h.calls[i].member[0].seat.path}"
+    let id = net.send(h.calls[i].lease, NetCall { method: "GET", url, headers, sink: .Keep, body_limit: RTC_HTTP_LIMIT, timeout_ns: RTC_TOKEN_NS }, now)
+    h.io.nets.insert(id, i)
+    h.calls[i].member[0].asking = .Some(id)
+}
+
+priv fn RtcHub.token_failed(mut h: RtcHub, mut net: Net, i: u64, error: Option<NetError>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match h.calls[i].member[0].use {
+        .First => h.member_over(mut net, i, call_fault(error, FAIL_TOKEN), now)
+        // Переподключение без свежего токена провалится само.
+        .Refresh => h.calls[i].member[0].refresh_at = std.u64.MAX
+        .Again => h.member_over(mut net, i, call_fault(error, FAIL_DISCONNECTED), now)
+    }
+}
+
+/// Ответ с токеном.
+fn RtcHub.token_came(mut h: RtcHub, mut net: Net, i: u64, reply: NetReply, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let doc: Option<Val> = if reply.status == 200 && reply.error is .None { try { .Some(parse_val_bytes(reply.body.view_of())?) } catch { _ => .None } } else { .None }
+    let token = if doc is .Some(d) { text_at(d, h.calls[i].member[0].token_pointer) } else { "" }
+    if token == "" { h.token_failed(mut net, i, reply.error, now); return }
+    if h.calls[i].member[0].url_pointer != "" { h.calls[i].member[0].url = if doc is .Some(d) { text_at(d, h.calls[i].member[0].url_pointer) } else { "" } }
+    let old = token_left(h.calls[i].member[0].token) ?? 0
+    let left = token_left(token) ?? 0
+    h.calls[i].member[0].token = move token
+    match h.calls[i].member[0].use {
+        // Сервер не продлевает срок — больше не просим.
+        .Refresh => if left > old { h.plan_refresh(i, now) } else { h.calls[i].member[0].refresh_at = std.u64.MAX }
+        .First | .Again => h.member_connect(mut net, i, now)
+    }
+}
+
+priv fn RtcHub.plan_refresh(mut h: RtcHub, i: u64, now: u64) needs { std.sys.Clock } {
+    let .Some(left) = token_left(h.calls[i].member[0].token) else { h.calls[i].member[0].refresh_at = std.u64.MAX; return }
+    h.calls[i].member[0].refresh_at = now + std.num.max(std.num.max(left - std.num.min(left, TOKEN_BEFORE), left / 2), TOKEN_EVERY)
+}
+
+/// Сколько токену осталось жить; `None` — срока нет или он не прочитался. Подпись не проверяется.
+fn token_left(token: str) -> Option<u64> needs { std.sys.Clock } {
+    let exp = token_exp(token) ?? return .None
+    let now = std.sys.Clock.wall().ns.to_u64()
+    .Some(exp - std.num.min(exp, now))
+}
+
+/// `exp` из JWT, нс Unix.
+fn token_exp(token: str) -> Option<u64> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let body = std.enc.base64_decode_vec(parts[1], .Url) catch { _ => return .None }
+    let doc = parse_val_bytes(body) catch { _ => return .None }
+    let exp = if doc.field("exp") is .Some(v) { v.as_num() ?? 0.0 } else { 0.0 }
+    if exp <= 0.0 || exp > 1e10 { return .None }
+    .Some(exp.to_u64() * SECOND)
+}
+
+priv fn RtcHub.member_connect(mut h: RtcHub, mut net: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let again = h.calls[i].member[0].media.reconnects > 0
+    if !media_url_allowed(h.calls[i].member[0].url, h.calls[i].member[0].host) {
+        h.member_over(mut net, i, if again { FAIL_DISCONNECTED } else { FAIL_CONNECT }, now)
+        return
+    }
+    h.calls[i].started = now
+    let m = h.calls[i].member[0]
+    let plan = RtcPlan { microphone: m.publish != "none", camera: m.camera, auto: m.subscribe && !m.server }
+    let url = m.url.clone()
+    let token = m.token.clone()
+    h.calls[i].client = [RtcClient.livekit(i, h.calls[i].lease, plan, mut net, mut h.io, url, token, now)]
+}
+
+/// Событие запроса звонка.
+pub fn RtcHub.net_event(mut h: RtcHub, mut net: Net, prog: Program, id: u64, move e: NetEvent, now: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let i = h.io.nets.lookup(id) ?? return .None
+    if e is .Done { .. } | .End { .. } { let _ = h.io.nets.remove(id) }
+    if h.calls[i].member.len() > 0 && h.calls[i].member[0].asking == .Some(id) {
+        if move e is .Done { reply, .. } {
+            h.calls[i].member[0].asking = .None
+            h.token_came(mut net, i, reply, now)
+        }
+    } else if h.calls[i].client.len() > 0 { h.calls[i].client[0].net_event(mut net, mut h.io, id, move e, now) }
+    while h.calls[i].live && h.calls[i].client.len() > 0 {
+        if h.calls[i].client[0].next_packet(now) is .Some(p) { h.packet(prog, i, p.0, p.1, now) } else { break }
+    }
+    // Разбор потока сам рождает ответы ICE и DTLS.
+    if h.calls[i].live && h.calls[i].client.len() > 0 { h.calls[i].client[0].settle(mut net, mut h.io, now) }
+    h.settle(mut net, prog, i, now)
+    .Some(i)
+}
+
+pub fn RtcHub.datagram(mut h: RtcHub, mut net: Net, prog: Program, sock: u64, from: std.sys.SocketAddr, bytes: [u8], at: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let i = h.io.socks.lookup(sock) ?? return .None
+    if h.calls[i].client.len() == 0 { return .None }
+    if h.calls[i].client[0].datagram(mut net, mut h.io, sock, from, bytes, at) is .Some(p) { h.packet(prog, i, p.0, p.1, at) }
+    h.settle(mut net, prog, i, at)
+    .Some(i)
+}
+
+/// Имя сервера ICE разрешилось; отдаёт слоты, которые его ждали.
+pub fn RtcHub.resolved(mut h: RtcHub, mut net: Net, answer: DnsAnswer, now: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let slots: Vec<u64> = []
+    for n in h.io.names { if n.0 == answer.host { slots.push(n.1) } }
+    if slots.len() == 0 { return slots }
+    h.io.names.retain({ n => n.0 != answer.host })
+    for i in slots { if h.calls[i].client.len() > 0 { h.calls[i].client[0].resolved(mut net, mut h.io, answer, now) } }
+    slots
+}
+
+pub fn RtcHub.wake(mut h: RtcHub, mut net: Net, prog: Program, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if h.calls[i].client.len() > 0 && now >= h.calls[i].client[0].wake_at() { h.calls[i].client[0].wake(mut net, mut h.io, now) }
+    if now >= h.calls[i].frame_at {
+        h.calls[i].frame_at = next_beat(h.calls[i].frame_at, VOICE_FRAME, now)
+        h.speak(mut net, prog, i, now)
+    }
+    if h.calls[i].talk.len() > 0 && h.calls[i].talk[0].script.len() > 0 {
+        h.calls[i].talk[0].script[0].wake(prog.voice_spec(h.calls[i].talk[0].spec), prog.clips, now)
+    }
+    if h.calls[i].member.len() > 0 { h.member_wake(mut net, i, now) }
+    h.settle(mut net, prog, i, now)
+}
+
+/// Следующий удар часов с шагом `every`; пропущенные не догоняются.
+fn next_beat(at: u64, every: u64, now: u64) -> u64 { at + ((now - at) / every + 1) * every }
+
+/// Кадр микрофона.
+priv fn RtcHub.speak(mut h: RtcHub, mut net: Net, prog: Program, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if h.calls[i].client.len() == 0 { return }
+    if h.calls[i].talk.len() > 0 {
+        if h.calls[i].talk[0].script.len() == 0 { return }
+        if h.calls[i].talk[0].script[0].next_frame(prog.clips) is .Some(f) { h.calls[i].client[0].send_audio(mut net, f, now) } else { h.calls[i].client[0].send_audio(mut net, SILENCE_FRAME, now) }
+        return
+    }
+    let c = h.clip(h.calls[i].member[0].publish)
+    let k = h.calls[i].member[0].frame
+    h.calls[i].member[0].frame = k + 1
+    if h.clips[c].len() > 0 { h.calls[i].client[0].send_audio(mut net, h.clips[c].frame(k % h.clips[c].len()), now) }
+}
+
+priv fn RtcHub.clip(mut h: RtcHub, name: str) -> u64 {
+    for i in 0..h.clips.len() { if h.clips[i].name == name { return i } }
+    h.clips.push(builtin_clip(name))
+    h.clips.len() - 1
+}
+
+priv fn RtcHub.member_wake(mut h: RtcHub, mut net: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if now >= h.calls[i].member[0].camera_at && h.calls[i].client.len() > 0 {
+        let c = h.clip("camera")
+        let every = h.clips[c].every
+        let k = h.calls[i].member[0].camera_frame
+        h.calls[i].member[0].camera_frame = k + 1
+        h.calls[i].member[0].camera_at = next_beat(h.calls[i].member[0].camera_at, every, now)
+        h.calls[i].client[0].send_video(mut net, h.clips[c].frame(k % h.clips[c].len()), (every * 9 / 100_000).to_u32(), now)
+    }
+    if now >= h.calls[i].member[0].refresh_at {
+        h.calls[i].member[0].refresh_at = std.u64.MAX
+        if h.calls[i].member[0].asking is .None { h.ask_token(mut net, i, .Refresh, now) }
+    }
+    if h.calls[i].live && now >= h.calls[i].member[0].check_at {
+        h.calls[i].member[0].check_at = next_beat(h.calls[i].member[0].check_at, SECOND, now)
+        if h.calls[i].client.len() > 0 && h.calls[i].client[0].is_live() && h.calls[i].member[0].tracks.silent(now) { h.member_over(mut net, i, FAIL_NO_MEDIA, now) }
+    }
+}
+
+/// Пакет RTP собеседника.
+priv fn RtcHub.packet(mut h: RtcHub, prog: Program, i: u64, peer: u64, p: PeerPacket, at: u64) {
+    if h.calls[i].member.len() > 0 {
+        let id = h.calls[i].client[0].peers[peer].peer.name_of(p.line)
+        h.calls[i].member[0].tracks.packet(id, p.seq, p.ts, p.clock, p.size, at)
+        return
+    }
+    if h.calls[i].talk.len() == 0 || p.video { return }
+    let first = h.calls[i].talk[0].media.packets == 0
+    if first {
+        h.calls[i].talk[0].media.first_ms = if h.calls[i].connected == 0 { 0.0 } else { (at - std.num.min(at, h.calls[i].connected)).to_f64() / 1e6 }
+        h.calls[i].talk[0].media.tracks_received = 1
+    }
+    h.calls[i].talk[0].media.packets += 1
+    h.calls[i].talk[0].media.bytes_in += p.to - p.from
+    let loud: Vec<f64> = []
+    h.calls[i].talk[0].ear.hear(mut h.desk, h.calls[i].client[0].peers[peer].peer.payload(p), mut loud)
+    if h.calls[i].talk[0].script.len() == 0 { return }
+    for db in loud { h.calls[i].talk[0].script[0].heard(prog.voice_spec(h.calls[i].talk[0].spec), prog.clips, db, at) }
+}
+
+/// Разбирает события клиента и заканчивает звонок, когда сценарий дошёл до конца.
+priv fn RtcHub.settle(mut h: RtcHub, mut net: Net, prog: Program, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while h.calls[i].live && h.calls[i].client.len() > 0 {
+        let .Some(e) = h.calls[i].client[0].events.pop_front() else { break }
+        if h.calls[i].talk.len() > 0 { h.talk_event(prog, i, e, now) } else { h.member_event(mut net, i, e, now) }
+    }
+    if h.calls[i].live && h.calls[i].talk.len() > 0 {
+        let failed = h.calls[i].talk[0].media.fail_reason
+        if h.calls[i].talk[0].script.len() == 0 {
+            if failed != "" { h.talk_over(mut net, i, VoiceResult { fail_reason: failed.clone() }, now) }
+        } else if h.calls[i].talk[0].script[0].finished() {
+            let result = std.mem.replace<VoiceResult>(mut h.calls[i].talk[0].script[0].result, VoiceResult {})
+            h.talk_over(mut net, i, move result, now)
+        }
+    }
+}
+
+priv fn RtcHub.talk_event(mut h: RtcHub, prog: Program, i: u64, e: RtcEvent, now: u64) {
+    match e {
+        .Connected => {
+            h.calls[i].connected = now
+            h.calls[i].frame_at = now + VOICE_FRAME
+            h.calls[i].talk[0].media.connected = true
+            // У LiveKit движок на Go начинает отсчёт уже после подключения.
+            if h.calls[i].client[0].transport == .SmallWebRtc { h.calls[i].talk[0].media.connect_ms = (now - h.calls[i].started).to_f64() / 1e6 }
+            h.calls[i].talk[0].script = [VoiceScript.start(prog.voice_spec(h.calls[i].talk[0].spec), prog.clips, now)]
+        }
+        .Refused { why } => h.calls[i].talk[0].media.fail_reason = why.clone()
+        .Lost => {
+            if h.calls[i].client[0].transport == .LiveKit { h.calls[i].talk[0].media.fail_reason = FAIL_DISCONNECTED.clone() }
+            if h.calls[i].talk[0].script.len() > 0 { h.calls[i].talk[0].script[0].call_ended() }
+        }
+        .Ended => if h.calls[i].talk[0].script.len() > 0 { h.calls[i].talk[0].script[0].track_ended(prog.voice_spec(h.calls[i].talk[0].spec), prog.clips, now) }
+        _ => {}
+    }
+}
+
+/// Звонок кончился: итог — в `done`.
+priv fn RtcHub.talk_over(mut h: RtcHub, mut net: Net, i: u64, move result: VoiceResult, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let media = std.mem.replace<MediaResult>(mut h.calls[i].talk[0].media, MediaResult {})
+    if media.connected {
+        media.seconds = (now - h.calls[i].connected).to_f64() / 1e9
+        media.bytes_out = h.calls[i].client[0].bytes_out
+        media.cancelled = result.fail_reason == ""
+    }
+    if media.fail_reason == "" { media.fail_reason = result.fail_reason.clone() }
+    h.done.push(.Voice { iter: h.calls[i].iter, id: h.calls[i].id, result: move result, media: move media })
+    h.release(mut net, i, now)
+}
+
+priv fn RtcHub.member_event(mut h: RtcHub, mut net: Net, i: u64, e: RtcEvent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match e {
+        .Connected => {
+            if h.calls[i].connected == 0 {
+                h.calls[i].connected = now
+                h.calls[i].member[0].media.connected = true
+                h.calls[i].member[0].media.connect_ms = (now - h.calls[i].started).to_f64() / 1e6
+                h.calls[i].member[0].check_at = now + SECOND
+                h.plan_refresh(i, now)
+            }
+            if h.calls[i].member[0].publish != "none" { h.calls[i].frame_at = now + VOICE_FRAME }
+            if h.calls[i].member[0].camera { h.calls[i].member[0].camera_at = now + h.clips[h.clip("camera")].every }
+        }
+        .Refused { why } => h.member_over(mut net, i, if h.calls[i].member[0].media.reconnects > 0 { FAIL_DISCONNECTED } else { why }, now)
+        .Lost => h.member_lost(mut net, i, now)
+        .Ended => {}
+        .Published { id } => h.calls[i].member[0].tracks.published(id, now)
+        .Unpublished { id } => h.calls[i].member[0].tracks.unpublished(id)
+        .Subscribed { id } => h.calls[i].member[0].tracks.subscribed(id, now)
+        .Unsubscribed { id } => h.calls[i].member[0].tracks.unsubscribed(id, now)
+        .Muted { id, muted } => h.calls[i].member[0].tracks.muted(id, muted, now)
+        .Video { id } => h.calls[i].member[0].tracks.video(id)
+    }
+}
+
+/// Разрыв: одно переподключение, со свежим токеном, если прежний кончается.
+priv fn RtcHub.member_lost(mut h: RtcHub, mut net: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if h.calls[i].member[0].media.reconnects > 0 { h.member_over(mut net, i, FAIL_DISCONNECTED, now); return }
+    h.calls[i].member[0].media.reconnects = 1
+    h.drop_client(mut net, i, now)
+    h.calls[i].member[0].tracks.reconnected()
+    let left = token_left(h.calls[i].member[0].token)
+    if left is .Some(t) && t < TOKEN_BEFORE {
+        if h.calls[i].member[0].asking is .Some(_) { h.calls[i].member[0].use = .Again } else { h.ask_token(mut net, i, .Again, now) }
+    } else { h.member_connect(mut net, i, now) }
+}
+
+/// Закрывает соединение и запоминает его счётчики.
+priv fn RtcHub.drop_client(mut h: RtcHub, mut net: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    h.calls[i].frame_at = std.u64.MAX
+    if h.calls[i].client.len() == 0 { return }
+    let c = take_at(mut h.calls[i].client, 0)
+    if h.calls[i].member.len() > 0 {
+        h.calls[i].member[0].camera_at = std.u64.MAX
+        h.calls[i].member[0].media.bytes_out += c.bytes_out
+        h.calls[i].member[0].media.rtt_ms = c.rtt_ms()
+    }
+    c.close(mut net, mut h.io, now)
+}
+
+/// Участник сорвался с причиной `why`.
+priv fn RtcHub.member_over(mut h: RtcHub, mut net: Net, i: u64, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let media = h.member_result(mut net, i, why, false, now)
+    h.done.push(.Member { iter: h.calls[i].iter, id: h.calls[i].id, media: move media })
+    h.release(mut net, i, now)
+}
+
+priv fn RtcHub.member_result(mut h: RtcHub, mut net: Net, i: u64, why: str, cancelled: bool, now: u64) -> MediaResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    h.drop_client(mut net, i, now)
+    let media = std.mem.replace<MediaResult>(mut h.calls[i].member[0].media, MediaResult {})
+    media.fail_reason = why.clone()
+    media.cancelled = cancelled
+    if h.calls[i].connected > 0 {
+        media.seconds = (now - h.calls[i].connected).to_f64() / 1e9
+        h.calls[i].member[0].tracks.fill(h.calls[i].connected, mut media)
+    }
+    media
+}
+
+priv fn RtcHub.release(mut h: RtcHub, mut net: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if h.calls[i].member.len() > 0 && h.calls[i].member[0].asking is .Some(id) {
+        net.cancel(id, now)
+        let _ = h.io.nets.remove(id)
+    }
+    h.drop_client(mut net, i, now)
+    let gen = h.calls[i].gen
+    h.calls[i] = RtcCall { gen }
+    h.free.push(i.to_u32())
+}
+
+/// Сессия участника кончилась: закрывает его и отдаёт итог; `None` — участника нет.
+pub fn RtcHub.leave(mut h: RtcHub, mut net: Net, iter: u64, id: u64, now: u64) -> Option<MediaResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for i in 0..h.calls.len() {
+        if !h.calls[i].live || h.calls[i].iter != iter || h.calls[i].id != id || h.calls[i].member.len() == 0 { continue }
+        let media = h.member_result(mut net, i, "", true, now)
+        h.release(mut net, i, now)
+        return .Some(move media)
+    }
+    .None
+}
+
+/// Итерация остановлена: её звонки сорваны, исходы — в `done`.
+pub fn RtcHub.hang_up(mut h: RtcHub, mut net: Net, iter: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for i in 0..h.calls.len() {
+        if !h.calls[i].live || h.calls[i].iter != iter || h.calls[i].talk.len() == 0 { continue }
+        let result = VoiceResult { fail_reason: FAIL_DISCONNECTED.clone() }
+        if h.calls[i].talk[0].script.len() > 0 {
+            h.calls[i].talk[0].script[0].abort(FAIL_DISCONNECTED)
+            result = std.mem.replace<VoiceResult>(mut h.calls[i].talk[0].script[0].result, VoiceResult {})
+        }
+        h.talk_over(mut net, i, move result, now)
+    }
+}
+
+/// Будильник слота; `None` — заводить нечего или прежний раньше. `gen` отличает звонок от следующего в том же слоте.
+/// Срок всегда позже `now`: просроченный срабатывал бы в одном проходе раннера без конца.
+pub fn RtcHub.arm(mut h: RtcHub, i: u64, now: u64) -> Option<(u64, u32)> {
+    if !h.calls[i].live { return .None }
+    let at = h.calls[i].frame_at
+    if h.calls[i].client.len() > 0 { at = std.num.min(at, h.calls[i].client[0].wake_at()) }
+    if h.calls[i].talk.len() > 0 && h.calls[i].talk[0].script.len() > 0 { at = std.num.min(at, h.calls[i].talk[0].script[0].wake_at() ?? at) }
+    for m in h.calls[i].member { at = std.num.min(at, std.num.min(m.camera_at, std.num.min(m.refresh_at, m.check_at))) }
+    if at == std.u64.MAX || (h.calls[i].armed != 0 && h.calls[i].armed <= at) { return .None }
+    at = std.num.max(at, now + 1)
+    h.calls[i].armed = at
+    .Some((at, h.calls[i].gen))
+}
+
+/// Сработал ли это нужный будильник; тогда его больше нет.
+pub fn RtcHub.disarm(mut h: RtcHub, i: u64, gen: u32, at: u64) -> bool {
+    if !h.calls[i].live || h.calls[i].gen != gen || h.calls[i].armed != at { return false }
+    h.calls[i].armed = 0
+    true
+}
+
+pub fn RtcHub.iter_at(h: RtcHub, i: u64) -> u64 { h.calls[i].iter }

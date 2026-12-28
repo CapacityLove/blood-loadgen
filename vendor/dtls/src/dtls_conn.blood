@@ -1,0 +1,795 @@
+/// The DTLS 1.2 connection state machine (RFC 6347): datagrams and time in, datagrams and a timer deadline out.
+namespace dtls
+
+/// The largest handshake message we reassemble: ample room for a certificate chain.
+priv const DTLS_MAX_MESSAGE: u64 = 16384
+/// How far ahead we keep messages that arrive before their turn. A flight has at most five.
+priv const DTLS_AHEAD: u16 = 8
+/// An honest handshake takes at most seven messages from one side; the limit stops a peer from looping us on cookies.
+priv const DTLS_MAX_SEQ: u16 = 64
+priv const DTLS_MAX_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// The DTLS role: `a=setup:active` is the client, `a=setup:passive` the server.
+@derive(Eq, Show, Copy)
+pub enum DtlsRole { Client, Server }
+
+@derive(Eq, Show, Copy)
+pub enum DtlsState {
+    Handshaking
+    /// The peer is verified and `srtp_keys` are ready, unless the connection does without SRTP.
+    Connected
+    /// Closed by us or by the peer (close_notify).
+    Closed
+    Failed { reason: DtlsFail }
+}
+
+/// Settings; the defaults match pion/webrtc.
+pub struct DtlsConfig {
+    /// ECDHE groups, in order of preference.
+    pub groups: Vec<u16> = [DTLS_X25519, DTLS_P256]
+    /// SRTP profiles, in order of preference.
+    pub srtp_profiles: Vec<u16> = [DTLS_SRTP_AES256_GCM, DTLS_SRTP_AES128_GCM, DTLS_SRTP_AES128_CM_SHA1_80]
+    /// Fail when no profile is agreed. Without it such a connection comes up for application data alone, and `srtp_keys` is empty.
+    pub needs_srtp: bool = true
+    /// The server first checks the client's address with HelloVerifyRequest. After ICE this is a wasted round trip.
+    pub hello_verify: bool = true
+    /// The first retransmission timeout; it then doubles up to a minute.
+    pub first_timeout_ns: u64 = 1_000_000_000
+}
+
+/// What we expect from the peer next.
+@derive(Eq, Copy)
+priv enum DtlsStep { ClientHello, ServerHello, Certificate, ServerKey, RequestOrDone, Done, ClientKey, CertVerify, Finished }
+
+/// Our own handshake message; the whole flight is kept for retransmission.
+priv struct DtlsMessage { priv kind: u8, priv seq: u16, priv body: Vec<u8> }
+
+/// A peer message still being reassembled from fragments or waiting its turn.
+priv struct DtlsPart { priv kind: u8, priv seq: u16, priv body: Vec<u8>, priv have: Vec<bool>, priv missing: u64 }
+
+/// One connection. When dropping it before `Connected`, call `wipe` to erase the secrets.
+pub struct DtlsConn {
+    priv role: DtlsRole
+    priv config: DtlsConfig
+    priv key: [u8; 32]
+    priv cert: Vec<u8>
+    priv peer_fingerprint: [u8; 32]
+
+    priv state: DtlsState = .Handshaking
+    priv step: DtlsStep
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    /// Client: what to return to the server. Server: what to expect from the client.
+    priv cookie: Vec<u8> = []
+    /// The ECDHE private key, valid for both X25519 and P-256.
+    priv secret: [u8; 32]
+    priv group: u16 = 0
+    priv peer_share: Vec<u8> = []
+    priv peer_key: DtlsPeerKey
+    priv suite: u16 = 0
+    priv profile: u16 = 0
+    priv extended_master: bool = false
+    priv cert_requested: bool = false
+
+    /// Hash of all handshake messages except the first ClientHello and HelloVerifyRequest.
+    priv transcript: std.crypto.Sha256
+    /// Hash through ClientKeyExchange inclusive: the client signs it, and the extended master secret is derived from it.
+    priv key_exchange_hash: [u8; 32]
+    priv master: [u8; 48]
+    priv srtp: Option<DtlsSrtpKeys> = .None
+
+    priv seal: DtlsSeal
+    priv open: DtlsSeal
+    priv can_seal: bool = false
+    priv can_open: bool = false
+    /// Next record sequence numbers, per epoch.
+    priv plain_seq: u64 = 0
+    priv sealed_seq: u64 = 0
+    priv window: DtlsWindow = DtlsWindow {}
+
+    priv next_send: u16 = 0
+    priv next_recv: u16 = 0
+    priv parts: Vec<DtlsPart> = []
+    /// Epoch 1 records that overtook the key exchange.
+    priv early: Vec<Vec<u8>> = []
+    priv flight: Vec<DtlsMessage> = []
+    priv outbox: std.VecDeque<Vec<u8>>
+    /// Application data from the peer.
+    priv data: std.VecDeque<Vec<u8>>
+    priv sent_at: u64 = 0
+    priv timeout: u64
+    priv deadline: Option<u64> = .None
+}
+
+/// A new connection. `peer_fingerprint` is the SHA-256 of the peer's certificate from SDP, `random` is 64 fresh bytes from the OS,
+/// `now_ns` is monotonic time. A client has its ClientHello waiting in `poll_transmit` right away.
+pub fn DtlsConn.new(role: DtlsRole, identity: DtlsIdentity, peer_fingerprint: [u8; 32], move config: DtlsConfig, random: [u8; 64], now_ns: u64) -> DtlsConn {
+    let ours = vtls.array32(random[0..32])
+    let c = DtlsConn {
+        role,
+        timeout: config.first_timeout_ns,
+        config,
+        key: identity.key,
+        cert: identity.cert.clone(),
+        peer_fingerprint,
+        step: if role is .Client { .ServerHello } else { .ClientHello },
+        client_random: ours,
+        server_random: ours,
+        secret: dtls_scalar(random[32..64]),
+        peer_key: .None,
+        transcript: std.crypto.Sha256.new(),
+        key_exchange_hash: [0; 32],
+        master: [0; 48],
+        seal: DtlsSeal.blank(),
+        open: DtlsSeal.blank(),
+        outbox: std.VecDeque.new<Vec<u8>>(),
+        data: std.VecDeque.new<Vec<u8>>(),
+    }
+    if role is .Client {
+        c.push_client_hello()
+        c.send_flight(true, now_ns)
+    } else {
+        c.cookie = std.crypto.hmac_sha256(c.secret, "cookie")[0..20].to_vec()
+    }
+    c
+}
+
+/// The state. `Closed` and `Failed` are final.
+pub fn DtlsConn.state(c: DtlsConn) -> DtlsState { c.state }
+
+/// The SRTP keys; present from `Connected` on.
+pub fn DtlsConn.srtp_keys(c: DtlsConn) -> Option<DtlsSrtpKeys> { c.srtp.clone() }
+
+/// The next datagram for the peer. Call until `None` after `new`, `feed`, `on_timeout` and `close`.
+pub fn DtlsConn.poll_transmit(mut c: DtlsConn) -> Option<Vec<u8>> {
+    c.outbox.pop_front()
+}
+
+/// Sends application data as one datagram. `false`: not connected, or `data` does not fit.
+pub fn DtlsConn.send(mut c: DtlsConn, data: [u8]) -> bool {
+    if !(c.state is .Connected) || data.len > DTLS_MAX_DATA { return false }
+    let out = std.bytes.Bytes.with_capacity(DTLS_RECORD_HEAD + DTLS_SEAL_EXTRA + data.len)
+    c.push_sealed(DTLS_CT_DATA, data, mut out)
+    c.outbox.push_back(out.into_vec())
+    true
+}
+
+/// The next application data from the peer, one record at a time. Call until `None` after `feed`.
+pub fn DtlsConn.poll_data(mut c: DtlsConn) -> Option<Vec<u8>> { c.data.pop_front() }
+
+/// When to call `on_timeout`; `None` means there is nothing to wait for.
+pub fn DtlsConn.next_timeout(c: DtlsConn) -> Option<u64> { c.deadline }
+
+/// The deadline has passed: resends the flight and doubles the next timeout. Does nothing before the deadline. How long to
+/// wait for the handshake overall is up to the caller.
+pub fn DtlsConn.on_timeout(mut c: DtlsConn, now_ns: u64) {
+    let .Some(at) = c.deadline else { return }
+    if now_ns < at { return }
+    c.timeout = std.num.min(c.timeout * 2, std.num.max(DTLS_MAX_TIMEOUT_NS, c.config.first_timeout_ns))
+    c.send_flight(true, now_ns)
+}
+
+/// A datagram from the peer. Garbage and forgeries are dropped; see `state` and `poll_transmit` for the outcome.
+pub fn DtlsConn.feed(mut c: DtlsConn, datagram: [u8], now_ns: u64) {
+    try {
+        c.read_records(datagram, now_ns)?
+        if c.can_open && !c.early.is_empty() {
+            for record in std.mem.take(mut c.early) { c.read_records(record, now_ns)? }
+        }
+    } catch { reason => c.fail_with(reason) }
+}
+
+/// Closes the connection and queues a close_notify.
+pub fn DtlsConn.close(mut c: DtlsConn) {
+    if !c.is_live() { return }
+    c.push_alert(1, 0)
+    c.finish_as(.Closed)
+}
+
+/// Erases the secrets. `Closed` and `Failed` have already done so, except for the SRTP keys, which stay until `wipe`.
+pub fn DtlsConn.wipe(mut c: DtlsConn) {
+    c.finish_as(.Closed)
+    c.srtp = .None
+}
+
+priv fn DtlsConn.is_live(c: DtlsConn) -> bool { c.state is .Handshaking | .Connected }
+
+priv fn DtlsConn.fail_with(mut c: DtlsConn, reason: DtlsFail) {
+    if !c.is_live() { return }
+    if reason.alert() is .Some(code) { c.push_alert(2, code) }
+    c.finish_as(.Failed { reason })
+}
+
+priv fn DtlsConn.finish_as(mut c: DtlsConn, state: DtlsState) {
+    c.state = state
+    c.deadline = .None
+    c.forget_handshake()
+    c.flight = []
+    c.seal.wipe()
+    c.open.wipe()
+    c.can_seal = false
+    c.can_open = false
+}
+
+/// Frees and erases everything only the handshake needs.
+priv fn DtlsConn.forget_handshake(mut c: DtlsConn) {
+    std.mem.volatile_zero(mut c.key)
+    std.mem.volatile_zero(mut c.secret)
+    std.mem.volatile_zero(mut c.master)
+    c.cert = []
+    c.cookie = []
+    c.peer_share = []
+    c.peer_key = .None
+    c.parts = []
+    c.early = []
+}
+
+// ---- Receiving ----
+
+priv fn DtlsConn.read_records(mut c: DtlsConn, datagram: [u8], now: u64) fails { DtlsFail } {
+    let at: u64 = 0
+    while c.is_live() && datagram.len - at >= DTLS_RECORD_HEAD {
+        let head = datagram[at..at + DTLS_RECORD_HEAD]
+        let len = dtls_be(head[11..13])
+        at += DTLS_RECORD_HEAD
+        if head[1] != 0xfe || len > datagram.len - at { return }
+        let body = datagram[at..at + len]
+        at += len
+        match dtls_be(head[3..5]) {
+            // After the handshake, plaintext records are not trusted.
+            0 if c.state is .Handshaking => c.read_content(0, head[0], body, now)?
+            1 => c.read_sealed(head, body, now)?
+            _ => ()
+        }
+    }
+}
+
+priv fn DtlsConn.read_sealed(mut c: DtlsConn, head: [u8], body: [u8], now: u64) fails { DtlsFail } {
+    let kind = head[0]
+    if !c.can_open {
+        // Finished overtook the rest of the flight: keep it instead of waiting for a retransmission.
+        if kind == DTLS_CT_HANDSHAKE && c.early.len() < 4 && body.len <= 512 {
+            let record = std.bytes.Bytes.with_capacity(DTLS_RECORD_HEAD + body.len)
+            record.push_bytes(head)
+            record.push_bytes(body)
+            c.early.push(record.into_vec())
+        }
+        return
+    }
+    if kind != DTLS_CT_ALERT && kind != DTLS_CT_HANDSHAKE && kind != DTLS_CT_DATA { return }
+    let seq = dtls_be(head[5..11])
+    if c.window.seen(seq) { return }
+    let plain = std.bytes.Bytes.with_capacity(body.len)
+    if !c.open.open_record(head, body, mut plain) { return }
+    c.window.mark(seq)
+    if kind == DTLS_CT_DATA {
+        // Data that overtook Finished is dropped: until then the peer is not verified.
+        // So is what the application does not come for.
+        if c.state is .Connected && c.data.len() < 1024 { c.data.push_back(plain.into_vec()) }
+        return
+    }
+    c.read_content(1, kind, plain, now)?
+}
+
+priv fn DtlsConn.read_content(mut c: DtlsConn, epoch: u64, kind: u8, body: [u8], now: u64) fails { DtlsFail } {
+    if kind == DTLS_CT_ALERT && body.len == 2 {
+        if body[1] == 0 { c.close() } else if body[0] == 2 { fail DtlsFail.PeerAlert { code: body[1] } }
+        return
+    }
+    // ChangeCipherSpec is not needed: the record epoch signals the key change.
+    if kind != DTLS_CT_HANDSHAKE { return }
+    let at: u64 = 0
+    while c.is_live() && body.len - at >= DTLS_MESSAGE_HEAD {
+        let head = body[at..at + DTLS_MESSAGE_HEAD]
+        let len = dtls_be(head[9..12])
+        at += DTLS_MESSAGE_HEAD
+        if len > body.len - at { return }
+        c.read_fragment(epoch, head, body[at..at + len], now)?
+        at += len
+    }
+}
+
+priv fn DtlsConn.read_fragment(mut c: DtlsConn, epoch: u64, head: [u8], data: [u8], now: u64) fails { DtlsFail } {
+    let kind = head[0]
+    let total = dtls_be(head[1..4])
+    let seq = dtls_be(head[4..6]).to_u16()
+    let from = dtls_be(head[6..9])
+    if from + data.len > total || total > DTLS_MAX_MESSAGE { return }
+    if seq < c.next_recv { c.answer_repeat(kind, from, now); return }
+    // Finished, and only Finished, is encrypted; once everything else is in, plaintext messages are not trusted.
+    if (kind == DTLS_FINISHED) != (epoch == 1) || (c.step is .Finished && epoch == 0) { return }
+    if c.state is .Connected || seq - c.next_recv >= DTLS_AHEAD { return }
+
+    if seq == c.next_recv && data.len == total {
+        c.accept(kind, data, now)?
+    } else {
+        c.keep_fragment(kind, seq, total, from, data)
+    }
+    // Hand over everything already reassembled whose turn has come.
+    while c.is_live() {
+        let i: u64 = 0
+        while i < c.parts.len() && c.parts[i].seq < c.next_recv { let _ = c.parts.try_remove(i) }
+        while i < c.parts.len() && (c.parts[i].seq != c.next_recv || c.parts[i].missing > 0) { i += 1 }
+        let .Some(whole) = c.parts.try_remove(i) else { return }
+        c.accept(whole.kind, whole.body, now)?
+    }
+}
+
+priv fn DtlsConn.keep_fragment(mut c: DtlsConn, kind: u8, seq: u16, total: u64, from: u64, data: [u8]) {
+    let i: u64 = 0
+    while i < c.parts.len() && c.parts[i].seq != seq { i += 1 }
+    if i < c.parts.len() && (c.parts[i].kind != kind || c.parts[i].body.len() != total) {
+        // A forged plaintext fragment must not take the place of an authenticated Finished.
+        if kind != DTLS_FINISHED { return }
+        let _ = c.parts.try_remove(i)
+        i = c.parts.len()
+    }
+    if i == c.parts.len() {
+        c.parts.push(DtlsPart { kind, seq, body: std.Vec.filled(total, 0u8), have: std.Vec.filled(total, false), missing: total })
+    }
+    for j in 0..data.len {
+        if !c.parts[i].have[from + j] {
+            c.parts[i].have[from + j] = true
+            c.parts[i].body[from + j] = data[j]
+            c.parts[i].missing -= 1
+        }
+    }
+}
+
+/// The peer repeats what we already accepted, so it did not get our reply.
+priv fn DtlsConn.answer_repeat(mut c: DtlsConn, kind: u8, from: u64, now: u64) {
+    if from != 0 { return }
+    if c.state is .Connected {
+        // The last flight has no timer: it is resent only in reply to the client's Finished. Network duplicates never get here,
+        // the replay window drops them.
+        if c.role is .Server && kind == DTLS_FINISHED { c.send_flight(false, now) }
+        return
+    }
+    if c.step is .ClientHello && kind == DTLS_CLIENT_HELLO { c.send_flight(false, now); return }
+    let last_of_flight = if c.role is .Server { kind == DTLS_CLIENT_HELLO } else { kind == DTLS_SERVER_DONE && c.step is .Finished }
+    // The network duplicates packets too, so no more than once per quarter of the timeout.
+    if last_of_flight && now >= c.sent_at + c.config.first_timeout_ns / 4 { c.send_flight(true, now) }
+}
+
+/// A whole message, in its turn.
+priv fn DtlsConn.accept(mut c: DtlsConn, kind: u8, body: [u8], now: u64) fails { DtlsFail } {
+    if c.next_recv >= DTLS_MAX_SEQ { fail DtlsFail.UnexpectedMessage }
+    let seq = c.next_recv
+    c.next_recv += 1
+    match (c.step, kind) {
+        (.ClientHello, DTLS_CLIENT_HELLO) => c.on_client_hello(seq, body, now)?
+        (.ServerHello, DTLS_HELLO_VERIFY) => c.on_hello_verify(body, now)?
+        (.ServerHello, DTLS_SERVER_HELLO) => { c.absorb(kind, seq, body); c.on_server_hello(body)? }
+        (.Certificate, DTLS_CERTIFICATE) => { c.absorb(kind, seq, body); c.on_certificate(body)? }
+        (.ServerKey, DTLS_SERVER_KEY) => { c.absorb(kind, seq, body); c.on_server_key(body)? }
+        (.RequestOrDone, DTLS_CERT_REQUEST) => { c.absorb(kind, seq, body); c.cert_requested = true; c.step = .Done }
+        (.RequestOrDone, DTLS_SERVER_DONE) => { c.absorb(kind, seq, body); c.on_server_done(body, now)? }
+        (.Done, DTLS_SERVER_DONE) => { c.absorb(kind, seq, body); c.on_server_done(body, now)? }
+        (.ClientKey, DTLS_CLIENT_KEY) => { c.absorb(kind, seq, body); c.on_client_key(body)? }
+        (.CertVerify, DTLS_CERT_VERIFY) => { c.absorb(kind, seq, body); c.on_cert_verify(body)? }
+        (.Finished, DTLS_FINISHED) => c.on_finished(seq, body, now)?
+        _ => fail DtlsFail.UnexpectedMessage
+    }
+}
+
+/// Adds a message to the handshake hash as if it had not been fragmented.
+priv fn DtlsConn.absorb(mut c: DtlsConn, kind: u8, seq: u16, body: [u8]) {
+    let head: [u8; 12] = [0; 12]
+    std.bytes.store_u32_be_slice(mut head, 0, (kind.to_u32() << 24) | body.len.to_u32())
+    std.bytes.store_u16_be_slice(mut head, 4, seq)
+    std.bytes.store_u32_be_slice(mut head, 8, body.len.to_u32())
+    c.transcript.update(head)
+    c.transcript.update(body)
+}
+
+priv fn DtlsConn.transcript_hash(c: DtlsConn) -> [u8; 32] {
+    let h: [u8; 32] = [0; 32]
+    c.transcript.finish_into(mut h)
+    h
+}
+
+// ---- Server ----
+
+priv fn DtlsConn.on_client_hello(mut c: DtlsConn, seq: u16, body: [u8], now: u64) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    let version = r.num(body, 2)?
+    // DTLS version numbers go down: 1.2 is 0xfefd, 1.0 is 0xfeff.
+    if version >> 8 != 0xfe || version > 0xfefd { fail DtlsFail.BadVersion }
+    let random = r.take(body, 32)?
+    let _ = r.vec(body, 1)?
+    let cookie = r.vec(body, 1)?
+    let suites = r.vec(body, 2)?
+    let compression = r.vec(body, 1)?
+    if c.config.hello_verify && !std.bytes.eq(cookie, c.cookie) {
+        let hello = std.bytes.Bytes.new()
+        // RFC 6347 §4.2.1 says to put version 1.0 here.
+        hello.push_u16_be(0xfeff)
+        dtls_put_vec(mut hello, 1, c.cookie)
+        c.begin_flight()
+        c.push_message(DTLS_HELLO_VERIFY, hello.into_vec())
+        c.send_flight(false, now)
+        return
+    }
+    c.transcript = std.crypto.Sha256.new()
+    c.absorb(DTLS_CLIENT_HELLO, seq, body)
+    c.client_random = vtls.array32(random)
+    if !dtls_lists(suites, DTLS_SUITE_ECDSA) || std.bytes.find_byte(compression, 0, compression.len, 0) == compression.len { fail DtlsFail.NothingInCommon }
+    c.suite = DTLS_SUITE_ECDSA
+
+    let renegotiation = dtls_lists(suites, DTLS_RENEGOTIATION_SCSV)
+    let groups: Option<Vec<u8>> = .None
+    if r.left(body) > 0 {
+        let all = r.vec(body, 2)?
+        let e = DtlsCursor {}
+        while e.left(all) > 0 {
+            let code = e.num(all, 2)?.to_u16()
+            let data = e.vec(all, 2)?
+            let inner = DtlsCursor {}
+            match code {
+                DTLS_EXT_GROUPS => groups = .Some(inner.vec(data, 2)?.to_vec())
+                DTLS_EXT_SIG_ALGS => if !dtls_lists(inner.vec(data, 2)?, DTLS_SIG_ECDSA) { fail DtlsFail.NothingInCommon }
+                DTLS_EXT_SRTP => {
+                    let offered = inner.vec(data, 2)?
+                    c.profile = c.config.srtp_profiles.find({ p => dtls_lists(offered, p) }) ?? 0
+                }
+                DTLS_EXT_EMS => c.extended_master = true
+                DTLS_EXT_RENEGOTIATION => {
+                    // There was no previous handshake, so there is nothing to say about one (RFC 5746 §3.6).
+                    if data.len != 1 || data[0] != 0 { fail DtlsFail.IllegalParameter }
+                    renegotiation = true
+                }
+                _ => ()
+            }
+        }
+    }
+    r.finish(body)?
+    c.group = match groups {
+        .Some(list) => c.config.groups.find({ g => dtls_lists(list, g) }) ?? 0
+        // Without a group list, assume P-256, which everyone supports.
+        .None => DTLS_P256
+    }
+    if (c.profile == 0 && c.config.needs_srtp) || c.group == 0 { fail DtlsFail.NothingInCommon }
+
+    c.begin_flight()
+    c.push_server_hello(renegotiation)
+    c.push_certificate()
+    c.push_server_key()
+    let request = std.bytes.Bytes.new()
+    // An ECDSA (64) or RSA (1) certificate will do; the list of issuers is empty.
+    dtls_put_vec(mut request, 1, [64, 1])
+    dtls_put_vec(mut request, 2, DTLS_SIG_ALGS)
+    dtls_put_vec(mut request, 2, "")
+    c.push_message(DTLS_CERT_REQUEST, request.into_vec())
+    c.push_message(DTLS_SERVER_DONE, [])
+    c.step = .Certificate
+    c.send_flight(true, now)
+}
+
+priv const DTLS_SIG_ALGS: [u8; 6] = [0x04, 0x03, 0x08, 0x04, 0x04, 0x01]
+
+priv fn DtlsConn.push_server_hello(mut c: DtlsConn, renegotiation: bool) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0xfefd)
+    b.push_bytes(c.server_random)
+    b.push_byte(0)
+    b.push_u16_be(c.suite)
+    b.push_byte(0)
+    let ext = std.bytes.Bytes.new()
+    if renegotiation { dtls_put_ext(mut ext, DTLS_EXT_RENEGOTIATION, [0]) }
+    if c.extended_master { dtls_put_ext(mut ext, DTLS_EXT_EMS, "") }
+    dtls_put_ext(mut ext, DTLS_EXT_POINT_FORMATS, [1, 0])
+    if c.profile != 0 { dtls_put_ext(mut ext, DTLS_EXT_SRTP, [0, 2, (c.profile >> 8).to_u8(), (c.profile & 0xff).to_u8(), 0]) }
+    dtls_put_vec(mut b, 2, ext)
+    c.push_message(DTLS_SERVER_HELLO, b.into_vec())
+}
+
+priv fn DtlsConn.push_server_key(mut c: DtlsConn) {
+    let b = std.bytes.Bytes.new()
+    // named_curve, the group, the public key.
+    b.push_byte(3)
+    b.push_u16_be(c.group)
+    dtls_put_vec(mut b, 1, c.our_share())
+    let digest = c.signed_params(b)
+    b.push_u16_be(DTLS_SIG_ECDSA)
+    dtls_put_vec(mut b, 2, vtls.ecdsa_p256_sign(c.key, digest))
+    c.push_message(DTLS_SERVER_KEY, b.into_vec())
+}
+
+/// The hash that ServerKeyExchange signs (RFC 8422 §5.4).
+priv fn DtlsConn.signed_params(c: DtlsConn, params: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(c.client_random)
+    h.update(c.server_random)
+    h.update(params)
+    h.finish()
+}
+
+priv fn DtlsConn.on_client_key(mut c: DtlsConn, body: [u8]) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    c.peer_share = r.vec(body, 1)?.to_vec()
+    r.finish(body)?
+    c.derive_keys()?
+    c.step = .CertVerify
+}
+
+priv fn DtlsConn.on_cert_verify(mut c: DtlsConn, body: [u8]) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    let scheme = r.num(body, 2)?.to_u16()
+    let sig = r.vec(body, 2)?
+    r.finish(body)?
+    c.peer_key.verify(scheme, c.key_exchange_hash, sig)?
+    c.step = .Finished
+}
+
+// ---- Client ----
+
+priv fn DtlsConn.push_client_hello(mut c: DtlsConn) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0xfefd)
+    b.push_bytes(c.client_random)
+    b.push_byte(0)
+    dtls_put_vec(mut b, 1, c.cookie)
+    dtls_put_vec(mut b, 2, [0xc0, 0x2b, 0xc0, 0x2f])
+    dtls_put_vec(mut b, 1, [0])
+    let ext = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    dtls_put_vec(mut list, 2, DTLS_SIG_ALGS)
+    dtls_put_ext(mut ext, DTLS_EXT_SIG_ALGS, list)
+    dtls_put_ext(mut ext, DTLS_EXT_RENEGOTIATION, [0])
+    dtls_put_ext(mut ext, DTLS_EXT_GROUPS, dtls_code_list(c.config.groups))
+    dtls_put_ext(mut ext, DTLS_EXT_POINT_FORMATS, [1, 0])
+    let srtp = dtls_code_list(c.config.srtp_profiles)
+    // An empty MKI.
+    srtp.push(0)
+    if c.config.srtp_profiles.len() > 0 { dtls_put_ext(mut ext, DTLS_EXT_SRTP, srtp) }
+    dtls_put_ext(mut ext, DTLS_EXT_EMS, "")
+    dtls_put_vec(mut b, 2, ext)
+    c.push_message(DTLS_CLIENT_HELLO, b.into_vec())
+}
+
+priv fn dtls_code_list(codes: Vec<u16>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be((codes.len() * 2).to_u16())
+    for x in codes { out.push_u16_be(x) }
+    out.into_vec()
+}
+
+priv fn DtlsConn.on_hello_verify(mut c: DtlsConn, body: [u8], now: u64) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    let _ = r.num(body, 2)?
+    c.cookie = r.vec(body, 1)?.to_vec()
+    r.finish(body)?
+    // The first ClientHello and this request are left out of the hash (RFC 6347 §4.2.1).
+    c.transcript = std.crypto.Sha256.new()
+    c.begin_flight()
+    c.push_client_hello()
+    c.send_flight(true, now)
+}
+
+priv fn DtlsConn.on_server_hello(mut c: DtlsConn, body: [u8]) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    if r.num(body, 2)? != 0xfefd { fail DtlsFail.BadVersion }
+    c.server_random = vtls.array32(r.take(body, 32)?)
+    let _ = r.vec(body, 1)?
+    c.suite = r.num(body, 2)?.to_u16()
+    if (c.suite != DTLS_SUITE_ECDSA && c.suite != DTLS_SUITE_RSA) || r.num(body, 1)? != 0 { fail DtlsFail.IllegalParameter }
+    if r.left(body) > 0 {
+        let all = r.vec(body, 2)?
+        let e = DtlsCursor {}
+        while e.left(all) > 0 {
+            let code = e.num(all, 2)?.to_u16()
+            let data = e.vec(all, 2)?
+            match code {
+                DTLS_EXT_SRTP => {
+                    let inner = DtlsCursor {}
+                    let chosen = inner.vec(data, 2)?
+                    if chosen.len != 2 || inner.vec(data, 1)?.len != 0 { fail DtlsFail.IllegalParameter }
+                    c.profile = std.bytes.load_u16_be(chosen, 0)
+                    if !c.config.srtp_profiles.contains(c.profile) { fail DtlsFail.IllegalParameter }
+                }
+                DTLS_EXT_EMS => c.extended_master = true
+                DTLS_EXT_RENEGOTIATION => if data.len != 1 || data[0] != 0 { fail DtlsFail.IllegalParameter }
+                _ => ()
+            }
+        }
+    }
+    r.finish(body)?
+    if c.profile == 0 && c.config.needs_srtp { fail DtlsFail.NothingInCommon }
+    c.step = .Certificate
+}
+
+priv fn DtlsConn.on_server_key(mut c: DtlsConn, body: [u8]) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    if r.num(body, 1)? != 3 { fail DtlsFail.IllegalParameter }
+    c.group = r.num(body, 2)?.to_u16()
+    if !c.config.groups.contains(c.group) { fail DtlsFail.IllegalParameter }
+    c.peer_share = r.vec(body, 1)?.to_vec()
+    let digest = c.signed_params(body[0..r.at])
+    let scheme = r.num(body, 2)?.to_u16()
+    let sig = r.vec(body, 2)?
+    r.finish(body)?
+    c.peer_key.verify(scheme, digest, sig)?
+    c.step = .RequestOrDone
+}
+
+priv fn DtlsConn.on_server_done(mut c: DtlsConn, body: [u8], now: u64) fails { DtlsFail } {
+    if body.len != 0 { fail DtlsFail.Decode }
+    c.begin_flight()
+    if c.cert_requested { c.push_certificate() }
+    let share = std.bytes.Bytes.new()
+    dtls_put_vec(mut share, 1, c.our_share())
+    c.push_message(DTLS_CLIENT_KEY, share.into_vec())
+    c.derive_keys()?
+    if c.cert_requested {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(DTLS_SIG_ECDSA)
+        dtls_put_vec(mut b, 2, vtls.ecdsa_p256_sign(c.key, c.key_exchange_hash))
+        c.push_message(DTLS_CERT_VERIFY, b.into_vec())
+    }
+    c.push_finished()
+    c.step = .Finished
+    c.send_flight(true, now)
+}
+
+// ---- Common to both roles ----
+
+priv fn DtlsConn.on_certificate(mut c: DtlsConn, body: [u8]) fails { DtlsFail } {
+    let r = DtlsCursor {}
+    let chain = r.vec(body, 3)?
+    r.finish(body)?
+    // An empty chain means the peer declined to identify itself.
+    if chain.len == 0 { fail DtlsFail.BadCertificate }
+    let first = DtlsCursor {}
+    let cert = first.vec(chain, 3)?
+    if !std.bytes.eq(std.crypto.sha256(cert), c.peer_fingerprint) { fail DtlsFail.BadFingerprint }
+    c.peer_key = dtls_peer_key(cert)?
+    if c.role is .Client && (c.suite == DTLS_SUITE_RSA) != (c.peer_key is .Rsa { .. }) { fail DtlsFail.BadCertificate }
+    c.step = if c.role is .Client { .ServerKey } else { .ClientKey }
+}
+
+priv fn DtlsConn.on_finished(mut c: DtlsConn, seq: u16, body: [u8], now: u64) fails { DtlsFail } {
+    let want: [u8; 12] = [0; 12]
+    dtls_prf(c.master, if c.role is .Client { "server finished" } else { "client finished" }, c.transcript_hash(), "", mut want)
+    if !std.crypto.ct_eq(want, body) { fail DtlsFail.BadFinished }
+    c.begin_flight()
+    if c.role is .Server {
+        c.absorb(DTLS_FINISHED, seq, body)
+        c.push_finished()
+    }
+    if c.profile != 0 { c.srtp = .Some(dtls_export_srtp(c.master, c.client_random, c.server_random, c.profile)) }
+    c.state = .Connected
+    c.forget_handshake()
+    c.deadline = .None
+    if c.role is .Server { c.send_flight(false, now) }
+}
+
+priv fn DtlsConn.our_share(c: DtlsConn) -> Vec<u8> {
+    if c.group == DTLS_X25519 { return std.crypto.x25519_public(c.secret).to_vec() }
+    let point: [u8; 65] = [0; 65]
+    vtls.p256_public_into(c.secret, mut point)
+    point.to_vec()
+}
+
+/// The shared secret, the master secret and the record keys; the handshake hash already includes ClientKeyExchange.
+priv fn DtlsConn.derive_keys(mut c: DtlsConn) fails { DtlsFail } {
+    let shared: [u8; 32] = [0; 32]
+    if c.group == DTLS_X25519 {
+        if c.peer_share.len() != 32 { fail DtlsFail.IllegalParameter }
+        shared = std.crypto.x25519_shared(c.secret, vtls.array32(c.peer_share)) catch { _ => fail DtlsFail.IllegalParameter }
+    } else {
+        let s = vtls.p256_shared(c.secret, c.peer_share) catch { vtls.BadKeyShare { .. } => fail DtlsFail.IllegalParameter }
+        shared = s.expose()
+        s.wipe()
+    }
+    std.mem.volatile_zero(mut c.secret)
+    c.key_exchange_hash = c.transcript_hash()
+    if c.extended_master {
+        dtls_prf(shared, "extended master secret", c.key_exchange_hash, "", mut c.master)
+    } else {
+        dtls_prf(shared, "master secret", c.client_random, c.server_random, mut c.master)
+    }
+    std.mem.volatile_zero(mut shared)
+
+    let block: [u8; 40] = [0; 40]
+    dtls_prf(c.master, "key expansion", c.server_random, c.client_random, mut block)
+    let ours: u64 = if c.role is .Client { 0 } else { 1 }
+    let theirs = 1 - ours
+    c.seal.load(block[ours * 16..ours * 16 + 16], block[32 + ours * 4..36 + ours * 4])
+    c.open.load(block[theirs * 16..theirs * 16 + 16], block[32 + theirs * 4..36 + theirs * 4])
+    std.mem.volatile_zero(mut block)
+    c.can_open = true
+}
+
+priv fn DtlsConn.push_certificate(mut c: DtlsConn) {
+    let one = std.bytes.Bytes.new()
+    dtls_put_vec(mut one, 3, c.cert)
+    let b = std.bytes.Bytes.new()
+    dtls_put_vec(mut b, 3, one)
+    c.push_message(DTLS_CERTIFICATE, b.into_vec())
+}
+
+/// ChangeCipherSpec and Finished.
+priv fn DtlsConn.push_finished(mut c: DtlsConn) {
+    c.flight.push(DtlsMessage { kind: DTLS_SWITCH, seq: 0, body: [1] })
+    let verify: [u8; 12] = [0; 12]
+    dtls_prf(c.master, if c.role is .Client { "client finished" } else { "server finished" }, c.transcript_hash(), "", mut verify)
+    c.push_message(DTLS_FINISHED, verify.to_vec())
+    c.can_seal = true
+}
+
+// ---- Sending ----
+
+/// The peer's reply is in: the previous flight is no longer needed, and the retransmission timeout is back to its initial value.
+priv fn DtlsConn.begin_flight(mut c: DtlsConn) {
+    c.flight = []
+    c.timeout = c.config.first_timeout_ns
+}
+
+priv fn DtlsConn.push_message(mut c: DtlsConn, kind: u8, move body: Vec<u8>) {
+    if kind != DTLS_HELLO_VERIFY { c.absorb(kind, c.next_send, body) }
+    c.flight.push(DtlsMessage { kind, seq: c.next_send, body })
+    c.next_send += 1
+}
+
+/// Queues the whole flight under new record numbers, packing records into datagrams of at most `DTLS_MAX_DATAGRAM`.
+priv fn DtlsConn.send_flight(mut c: DtlsConn, arm: bool, now: u64) {
+    c.sent_at = now
+    c.deadline = if arm { .Some(now + c.timeout) } else { .None }
+    if c.state is .Handshaking { c.outbox.clear() }
+    let out = std.bytes.Bytes.with_capacity(DTLS_MAX_DATAGRAM)
+    let sealed = false
+    for i in 0..c.flight.len() {
+        let kind = c.flight[i].kind
+        if kind == DTLS_SWITCH {
+            if out.len() + DTLS_RECORD_HEAD + 1 > DTLS_MAX_DATAGRAM { c.flush(mut out) }
+            c.push_plain(DTLS_CT_CCS, c.flight[i].body.clone(), mut out)
+            sealed = true
+            continue
+        }
+        let total = c.flight[i].body.len()
+        let overhead = DTLS_RECORD_HEAD + DTLS_MESSAGE_HEAD + if sealed { DTLS_SEAL_EXTRA } else { 0 }
+        let from: u64 = 0
+        loop {
+            // A scrap shorter than 64 bytes is not worth a fragment of its own.
+            if out.len() + overhead + std.num.min(total - from, 64) > DTLS_MAX_DATAGRAM { c.flush(mut out) }
+            let n = std.num.min(total - from, DTLS_MAX_DATAGRAM - out.len() - overhead)
+            let fragment = std.bytes.Bytes.with_capacity(DTLS_MESSAGE_HEAD + n)
+            fragment.push_byte(kind)
+            fragment.push_u24_be(total.to_u32())
+            fragment.push_u16_be(c.flight[i].seq)
+            fragment.push_u24_be(from.to_u32())
+            fragment.push_u24_be(n.to_u32())
+            fragment.push_bytes(c.flight[i].body.view_of()[from..from + n])
+            if sealed { c.push_sealed(DTLS_CT_HANDSHAKE, fragment, mut out) } else { c.push_plain(DTLS_CT_HANDSHAKE, fragment, mut out) }
+            from += n
+            if from == total { break }
+        }
+    }
+    c.flush(mut out)
+}
+
+priv fn DtlsConn.flush(mut c: DtlsConn, mut out: std.bytes.Bytes) {
+    if out.is_empty() { return }
+    c.outbox.push_back(out.view_of().to_vec())
+    out.clear()
+}
+
+priv fn DtlsConn.push_plain(mut c: DtlsConn, kind: u8, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(kind)
+    out.push_u16_be(0xfefd)
+    // The top two bytes of this number are the epoch, 0.
+    out.push_u64_be(c.plain_seq)
+    dtls_put_vec(mut out, 2, body)
+    c.plain_seq += 1
+}
+
+priv fn DtlsConn.push_sealed(mut c: DtlsConn, kind: u8, body: [u8], mut out: std.bytes.Bytes) {
+    c.seal.push_record(c.sealed_seq, kind, body, mut out)
+    c.sealed_seq += 1
+}
+
+priv fn DtlsConn.push_alert(mut c: DtlsConn, level: u8, code: u8) {
+    let out = std.bytes.Bytes.new()
+    if c.can_seal { c.push_sealed(DTLS_CT_ALERT, [level, code], mut out) } else { c.push_plain(DTLS_CT_ALERT, [level, code], mut out) }
+    c.outbox.push_back(out.into_vec())
+}

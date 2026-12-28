@@ -1,0 +1,114 @@
+/// Счёт кодов gRPC шага.
+namespace loadgen
+
+const MAX_GRPC_REASONS: u64 = 16
+/// Разных причин в памяти: дальше — `other`.
+const GRPC_REASONS_KEPT: u64 = 256
+const GRPC_REASON_CHARS: u64 = 120
+
+/// Один вызов для счёта.
+pub struct GrpcMark { pub code: u64, pub ours: bool, pub why: str, pub bytes: GrpcBytes }
+
+pub fn GrpcEnd.mark(g: GrpcEnd) -> GrpcMark { GrpcMark { code: g.code, ours: g.source == .Client, why: g.why.clone(), bytes: GrpcBytes { sent: g.sent, received: g.received, received_unpacked: g.unpacked } } }
+
+@derive(std.Default)
+struct GrpcStat {
+    codes: Map<str, u64> = Map.new(),
+    deadline_client: u64 = 0,
+    deadline_server: u64 = 0,
+    reasons: Map<str, u64> = Map.new(),
+    bytes: GrpcBytes = GrpcBytes {},
+    sent: u64 = 0,
+    received: u64 = 0,
+    undecoded: u64 = 0,
+    repeats: Repeats = Repeats {},
+    skipped: u64 = 0,
+    unanswered: u64 = 0,
+    endings: Map<str, u64> = Map.new(),
+    tally: Map<str, u64> = Map.new(),
+    first: Histogram = Histogram {},
+    message: Histogram = Histogram {},
+    gap: Histogram = Histogram {},
+    took: Histogram = Histogram {},
+    reply: Histogram = Histogram {},
+    moves: MoveStats = MoveStats {},
+    queue: SendQueue = SendQueue {},
+}
+
+fn GrpcBytes.add(mut b: GrpcBytes, o: GrpcBytes) {
+    b.sent += o.sent
+    b.received += o.received
+    b.received_unpacked += o.received_unpacked
+}
+
+fn GrpcStat.add(mut s: GrpcStat, g: GrpcMark) {
+    bump(mut s.codes, grpc_code_name(g.code), 1)
+    s.bytes.add(g.bytes)
+    if g.code == GRPC_DEADLINE { if g.ours { s.deadline_client += 1 } else { s.deadline_server += 1 } }
+    if g.why.is_empty() { return }
+    let why = short_text(g.why, GRPC_REASON_CHARS)
+    bump(mut s.reasons, if s.reasons.len() < GRPC_REASONS_KEPT || s.reasons.contains(why) { why } else { "other" }, 1)
+}
+
+/// Потоковый вызов; код и байты считает `add`. У оборванного остановкой времени нет, а полученное остаётся.
+fn GrpcStat.add_stream(mut s: GrpcStat, r: GrpcStreamResult, seq: u64) {
+    if r.end != "" { bump(mut s.endings, r.end, 1) }
+    s.sent += r.sent
+    s.received += r.received
+    s.undecoded += r.undecoded
+    s.repeats = s.repeats.plus(r.talk.repeats)
+    s.skipped += r.talk.skipped
+    s.unanswered += r.talk.unanswered
+    bump_all(mut s.tally, r.tally)
+    if r.first is .Some(d) { s.first.record_ns(d) }
+    s.message.merge(r.times)
+    s.gap.merge(r.gaps)
+    if r.end != END_ABORTED && r.end != END_CANCELLED { s.took.record_ns(r.took) }
+    for d in r.talk.replies { s.reply.record_ns(d) }
+    s.moves.add(r.step, r.talk.moves, seq)
+    s.queue.merge(r.queue)
+}
+
+fn GrpcStat.merge(mut s: GrpcStat, o: GrpcStat) {
+    bump_all(mut s.codes, o.codes)
+    s.bytes.add(o.bytes)
+    s.deadline_client += o.deadline_client
+    s.deadline_server += o.deadline_server
+    bump_all(mut s.reasons, o.reasons)
+    s.sent += o.sent
+    s.received += o.received
+    s.undecoded += o.undecoded
+    s.repeats = s.repeats.plus(o.repeats)
+    s.skipped += o.skipped
+    s.unanswered += o.unanswered
+    bump_all(mut s.endings, o.endings)
+    bump_all(mut s.tally, o.tally)
+    s.first.merge(o.first)
+    s.message.merge(o.message)
+    s.gap.merge(o.gap)
+    s.took.merge(o.took)
+    s.reply.merge(o.reply)
+    s.moves.merge(o.moves)
+    s.queue.merge(o.queue)
+}
+
+/// `scale < 0` — без гистограмм.
+fn GrpcStat.build(s: GrpcStat, scale: i64, moves_scale: i64) -> Option<GrpcSummary> {
+    if s.codes.is_empty() && s.endings.is_empty() { return .None }
+    .Some(GrpcSummary { codes: sorted_map(s.codes), deadline_client: nonzero(s.deadline_client), deadline_server: nonzero(s.deadline_server), reasons: cap_counts(s.reasons, MAX_GRPC_REASONS), bytes: s.bytes, stream: s.stream(scale, moves_scale) })
+}
+
+fn GrpcStat.stream(s: GrpcStat, scale: i64, moves_scale: i64) -> Option<GrpcStreamSummary> {
+    if s.endings.is_empty() { return .None }
+    let out = GrpcStreamSummary {
+        sent: s.sent, received: s.received, undecoded: nonzero(s.undecoded), repeats: repeats_summary(s.repeats), answer_skipped: nonzero(s.skipped), answer_unanswered: nonzero(s.unanswered),
+        endings: sorted_map(s.endings), tally: sorted_map(s.tally), stream_ms: s.took.triple(), stream_hist: s.took.encode(scale),
+        first_message_hist: s.first.encode(scale), message_hist: s.message.encode(scale), gap_hist: s.gap.encode(scale), reply_hist: s.reply.encode(scale), moves: s.moves.build(moves_scale),
+        send_queue: if s.queue.delayed > 0 { .Some(SendQueueSummary { max_bytes: s.queue.max, avg_bytes: s.queue.sum / s.queue.writes, delayed: s.queue.delayed }) } else { .None },
+    }
+    if s.first.count > 0 { out.first_message_ms = .Some(s.first.triple()) }
+    if s.message.count > 0 { out.message_ms = .Some(s.message.triple()) }
+    if s.gap.count > 0 { out.gap_ms = .Some(s.gap.triple()) }
+    if s.reply.count > 0 { out.reply_ms = .Some(s.reply.triple()) }
+    .Some(out)
+}

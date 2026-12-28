@@ -1,0 +1,5 @@
+{"maxInFlight":400,"timeoutMs":2000,"target":{"workers":10,"serviceMs":50,"jitterPercent":30,"seed":7},
+"phases":[{"id":"warm","startsAfterSeconds":0,"durationSeconds":20,"startRateMilli":10000,"rateMilli":150000},
+{"id":"150","startsAfterSeconds":20,"durationSeconds":30,"startRateMilli":150000,"rateMilli":150000},
+{"id":"190","startsAfterSeconds":50,"durationSeconds":30,"startRateMilli":190000,"rateMilli":190000},
+{"id":"240","startsAfterSeconds":80,"durationSeconds":30,"startRateMilli":240000,"rateMilli":240000}]}

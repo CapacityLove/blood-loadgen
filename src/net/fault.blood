@@ -1,0 +1,185 @@
+/// Сбои сети: чем кончился запрос без ответа, на каком этапе и по чьей вине. Код выбирается там, где сбой возник, а не
+/// по тексту.
+namespace loadgen
+
+/// Закрытый список `failures[].transport[].code`, общий для всех протоколов. Новый сбой — одна строка здесь: имя в
+/// сводке получается из неё же (`DnsNotFound` → `dns_not_found`). Подпись для отчёта — в `shared/analysis/texts.ts` edge.
+@derive(Copy, std.Eq, std.Show)
+pub enum FaultCode {
+    DnsNotFound,
+    /// Имя есть, но адресов нужной семьи (`dns.family`) у него нет.
+    DnsNoAddress,
+    DnsFailed,
+    DnsTimeout,
+    ConnectRefused,
+    ConnectTimeout,
+    Unreachable,
+    Tls,
+    TlsTimeout,
+    Certificate,
+    /// Сервер требует сертификат клиента или не принял его.
+    TlsClientCertificate,
+    /// Адрес закрыт правилами генератора.
+    ForbiddenAddress,
+    /// Список целей этой машины не пускает; предел её соединений.
+    TargetNotAllowed,
+    TargetLimit,
+    /// Соединение закрыто или сброшено до первого байта ответа.
+    Closed,
+    Reset,
+    /// Тело ответа оборвано.
+    BodyCut,
+    /// Тело не распаковалось.
+    BadEncoding,
+    BadResponse,
+    /// Переход 3xx: предел или цикл, запрещённый адрес (в примере — хост), неразборчивый `Location`.
+    RedirectLimit,
+    RedirectForbidden,
+    DigestChallenge,
+    DigestRejected,
+    AuthToken,
+    RedirectInvalid,
+    /// Адрес из ответа не разобрался или ведёт на чужой хост: запрос не ушёл.
+    UrlInvalid,
+    ForbiddenTarget,
+    /// На странице нет формы или ссылки шага; адрес ведёт не туда, куда шлёт операция; форму так не отправить.
+    FormNotFound,
+    LinkNotFound,
+    AddressNotAllowed,
+    FormRejected,
+    /// Подпись запроса не собралась.
+    SignFailed,
+    /// Браузер не отдал бы ответ странице: разрешения CORS нет. В примере — чего не хватило.
+    CorsPreflightStatus,
+    CorsOrigin,
+    CorsMethod,
+    CorsHeader,
+    CorsCredentials,
+    /// Срок запроса; где он застал, говорит фаза.
+    Timeout,
+    /// Срок этапа: запрос ушёл, а ответ не начался; тело замолчало.
+    FirstByteTimeout,
+    IdleTimeout,
+    /// Запрос оборвал сам сценарий (`http.abort`): это не ошибка.
+    ClientAbort,
+    H2Reset,
+    H2Goaway,
+    H2Protocol,
+    /// Сервер не говорит на версии HTTP, которой требует шаг.
+    HttpVersion,
+    /// У самого генератора кончились файлы, порты или память.
+    GeneratorFiles,
+    GeneratorPorts,
+    GeneratorMemory,
+    /// Очередь к потолку запросов полна.
+    Throttled,
+    /// Прокси перед целью: до него не дойти; он не принял вход; он не пустил к цели.
+    ProxyUnreachable,
+    ProxyAuth,
+    ProxyRefused,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FaultPhase { Dns, Connect, Tls, Send, Wait, Receive }
+
+/// Сбой запроса для учёта. В `sample` — адрес, имя сервера, текст ОС, поля сертификата; у формы и ссылки со страницы —
+/// селектор и замаскированный путь без query. Query, заголовков и тела там быть не может.
+@derive(std.Eq, std.Show)
+pub struct NetFault { pub code: FaultCode, pub phase: FaultPhase, pub sample: str, pub certificate: Option<CertFault> = .None }
+
+const SAMPLE_MAX: u64 = 200
+
+pub fn FaultCode.name(c: FaultCode) -> str { variant_name("$c") }
+/// Причина для отчёта: у заголовка CORS — с его именем.
+pub fn NetFault.reason(f: NetFault) -> str { if f.code == .CorsHeader { "${f.code.name()}:${f.sample}" } else { f.code.name() } }
+pub fn FaultPhase.name(p: FaultPhase) -> str { variant_name("$p") }
+/// Запрос не ушёл: адрес не годится, и о цели это ничего не говорит.
+pub fn FaultCode.unsent(c: FaultCode) -> bool { c == .UrlInvalid || c == .ForbiddenTarget || c == .FormNotFound || c == .LinkNotFound || c == .AddressNotAllowed || c == .FormRejected || c == .SignFailed }
+/// `generator` — виноват генератор или то, что стоит с его стороны.
+pub fn FaultCode.of_proxy(c: FaultCode) -> bool { c == .ProxyUnreachable || c == .ProxyAuth || c == .ProxyRefused }
+pub fn FaultCode.side(c: FaultCode) -> str { if c is .TargetNotAllowed || c is .TargetLimit || c is .Throttled || c.of_proxy() || c.name().starts_with("generator_") { "generator" } else { "target" } }
+
+/// Своя нехватка по имени: звонок несёт причину строкой, а не кодом.
+pub fn own_shortage_named(why: str) -> Option<FaultCode> {
+    for c in [FaultCode.GeneratorFiles, FaultCode.GeneratorPorts, FaultCode.GeneratorMemory] { if c.name() == why { return .Some(c) } }
+    .None
+}
+
+/// `Тип.DnsNotFound` → `dns_not_found`.
+fn variant_name(shown: str) -> str {
+    let out = ""
+    let from = if find_at(shown, ".", 0) is .Some(dot) { dot + 1 } else { 0 }
+    for i in from..shown.len() {
+        let c = shown.byte(i)
+        if c >= 'A' && c <= 'Z' && !out.is_empty() { out.push("_") }
+        out.push(shown[i..i + 1].lower())
+    }
+    out
+}
+
+/// Сбой системного вызова; `lost` — чем он считается, если код ОС ни о чём не говорит.
+fn io_fault(e: std.sys.IoError, lost: FaultCode) -> FaultCode {
+    match e.kind {
+        .Other { code } => match code {
+            12 | 105 => .GeneratorMemory
+            23 | 24 => .GeneratorFiles
+            99 => .GeneratorPorts
+            100 | 101 | 112 | 113 => .Unreachable
+            104 => .Reset
+            110 => if lost == .Unreachable { .ConnectTimeout } else { .Timeout }
+            111 => .ConnectRefused
+            _ => lost
+        }
+        .BrokenPipe => .Reset
+        .TimedOut => if lost == .Unreachable { .ConnectTimeout } else { .Timeout }
+        _ => lost
+    }
+}
+
+/// Меньше `getaddrinfo` молчащий сервер имён не ждёт (`timeout` в resolv.conf — целые секунды): поздний отказ — это срок.
+const DNS_SILENT_NS: u64 = 1_000_000_000
+
+/// Имя у серверов плана, а без них или с пометкой [[DNS_SYSTEM]] — у системы.
+pub fn look_up_at(asked: str, servers: Vec<std.sys.SocketAddr>) -> DnsAnswer needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if asked.starts_with(DNS_SYSTEM) { return DnsAnswer { system: true, ..look_up(asked[1..].clone()) } }
+    if servers.len() > 0 { ask_servers(asked, servers) } else { look_up(asked) }
+}
+
+/// Спрашивает резолвер ОС; поток на это время стоит.
+pub fn look_up(host: str) -> DnsAnswer needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    try { DnsAnswer { host: host.clone(), addrs: std.sys.Dns.resolve(host)? } } catch { e => {
+        let fault: FaultCode = match e {
+            .NotFound { .. } => .DnsNotFound
+            .TemporaryFailure { .. } => if std.sys.Clock.now() - from >= DNS_SILENT_NS { .DnsTimeout } else { .DnsFailed }
+            _ => .DnsFailed
+        }
+        DnsAnswer { host: host.clone(), addrs: [], fault: own_shortage() ?? fault }
+    } }
+}
+
+/// Резолвер ОС не говорит, что ему не хватило сокета: спрашиваем, откроется ли он сейчас.
+priv fn own_shortage() -> Option<FaultCode> needs { std.sys.Net } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), 0)) catch { e => {
+        let code = io_fault(e, .DnsFailed)
+        return if code.side() == "generator" { .Some(code) } else { .None }
+    } }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+/// Код ошибки HTTP/2 по имени (RFC 9113, 7).
+priv fn h2_code_name(code: u32) -> str {
+    let names: [str; 14] = [
+        "NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR", "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR",
+        "REFUSED_STREAM", "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM", "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED",
+    ]
+    if code < 14 { names[code.to_u64()].clone() } else { "$code" }
+}
+
+/// Что записать о сбое; `status` — полученный статус, если ответ начался.
+pub fn NetError.fault(e: NetError, status: u64) -> NetFault {
+    let sample = "${e.place} ${if status > 0 { "status $status, " } else { "" }}${e.detail}"
+    let bytes = std.bytes.of_str(sample)
+    NetFault { code: e.code, phase: e.phase, sample: std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), SAMPLE_MAX)]), certificate: e.certificate.clone() }
+}

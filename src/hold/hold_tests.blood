@@ -1,0 +1,546 @@
+/// Сценарии Go (hold*_synctest_test.go, search*_synctest_test.go) на уровне автоматов: маленькая модель цели вместо
+/// раннера кормит полки событиями и исполняет их эффекты.
+namespace loadgen
+
+const HOLD_SIM_MS: u64 = 1_000_000
+const HOLD_SIM_RING: u64 = 131_072
+
+@derive(Copy)
+struct HoldSimDone { part: u64 = 0, stage: u64, sent: u64, d: u64, id: u64, answered: bool = true, failed: bool = false }
+
+struct HoldSim {
+    kind: str = "http",
+    ms: f64 = 20.0,
+    /// Доля случайного разброса.
+    spread: f64 = 0.05,
+    /// Рост задержки в секунду.
+    growth: f64 = 1.0,
+    /// 0 — без очереди.
+    workers: u64 = 0,
+    in_flight: u64 = 4000,
+    /// Каждый такой поток или ход ждёт ответа 100 с.
+    hang_every: u64 = 0,
+    /// Выше этой частоты цель молчит: ход без ответа 5 с, у HTTP на третьей секунде ступени — target_stop.
+    silent_above: f64 = 1e9,
+    /// Выше этой частоты цель быстро отвечает 503.
+    refuses_above: f64 = 1e9,
+    /// С этой секунды цель молчит.
+    dead_after: u64 = 100_000,
+    /// На столько мс опаздывает цикл генератора и с ним каждый старт.
+    sched_p99: f64 = 0.0,
+    stop_at: u64 = 100_000,
+    /// Запросы делят столько машин; судит первая по сумме, как её отдаёт координатор.
+    parts: u64 = 1,
+    /// Секунды прогона, за которые кадр последней машины опоздал: от и до.
+    late_from: u64 = 0,
+    late_to: u64 = 0,
+    seed: u64 = 1,
+}
+
+struct HoldSimEnd {
+    hold: Hold,
+    /// Остальные машины.
+    others: Vec<Hold> = [],
+    search: Vec<SearchHold> = [],
+    end: u64 = 0,
+    halt: str = "",
+    log: Vec<str> = [],
+    cuts: Vec<(u64, u64)> = [],
+    cancelled: Vec<u64> = [],
+    summary: Summary = Summary {},
+}
+
+fn hold_sim_plan(phases: str, step: str, extra: str) -> Plan fails { BadPlan } {
+    Plan.decode("""
+        {"schema":"capacitylab.load-plan/1","compilerVersion":"t","loadPlanDigest":"sha256:t","targets":{"target":"https://target.test"},"operations":[{"id":"get","method":"GET","path":"/","headers":{},"expectedStatuses":[200],"responseChecks":[],"businessRefusals":[]}],"requiredSecretEnv":[],"secrets":[],"correlation":{"profile":"capacitylab_target_telemetry","traceContext":"w3c","loadRunIdHeader":"x"},"workflows":[{"id":"w","deploymentId":"target","operationId":"get","role":"load","arrivals":{"kind":"open"},"phases":[$phases],"maxInFlight":10000,"drainSeconds":10,"program":{"id":"w","name":"w","steps":[{"stepId":"get","operationId":"get","parameters":[],"replacements":[],"successCriteria":[],"outputs":{}$step}]}}]$extra}
+        """)?
+}
+
+fn hold_sim_phase(id: str, after: u64, duration: u64, rate: u64) -> str {
+    """
+        {"id":"$id","startsAfterSeconds":$after,"durationSeconds":$duration,"startRateMilli":${rate * 1000},"rateMilli":${rate * 1000}}
+        """
+}
+
+fn hold_sim_slo_of(metric: Metric, ms: f64) -> StopConditions {
+    StopConditions { window_seconds: 3600, conditions: [StopCondition { label: "SLO", bounds: [Bound { metric, percentile: 95, max_ms: ms }] }] }
+}
+
+fn hold_sim_hold(phases: str, kind: str, slo: Option<StopConditions>, s: HoldSim) -> HoldSimEnd fails { BadPlan } {
+    let step = if kind == "sse" { ",\"stream\":\"sse\"" } else if kind == "ws" { ",\"websocket\":{\"messages\":[]}" } else { "" }
+    let p = hold_sim_plan(phases, step, ",\"adaptiveHold\":{\"minSeconds\":20}")?
+    let h = Hold.new(p, slo, HoldOptions { stages: hold_sim_stages(p) })?
+    hold_sim_run(move h, [], p.workflows[0].phases, s)
+}
+
+fn hold_sim_stages(p: Plan) -> Vec<SummaryStage> {
+    p.workflows[0].phases.map { ph => SummaryStage {
+        id: ph.id.clone(), start: ph.starts_after_s * SECOND_NS, duration: ph.duration_s * SECOND_NS,
+        start_rps: ph.start_rate_milli.to_f64() / 1000.0, target_rps: ph.rate_milli.to_f64() / 1000.0,
+    } }
+}
+
+fn hold_sim_search(from: u64, to: u64, hold_min: u64, slo: StopConditions, s: HoldSim) -> HoldSimEnd fails { BadPlan } {
+    let step = if s.kind == "ws" { ",\"websocket\":{\"messages\":[]}" } else { "" }
+    let p = hold_sim_plan(hold_sim_phase("h", 0, 60, from), step, ",\"adaptiveHold\":{\"minSeconds\":$hold_min},\"search\":{\"fromMilli\":${from * 1000},\"toMilli\":${to * 1000},\"precision\":0.1}")?
+    let .Some(sp) = p.search else { fail BadPlan { detail: "no search" } }
+    let c = SearchConfig.expand(sp, .Some(hold_min), mut p.workflows)?
+    let h = Hold.new(p, .Some(slo.clone()), HoldOptions { stages: hold_sim_stages(p) })?
+    let sh = SearchHold.new(c, mut h)?
+    let others: Vec<Hold> = []
+    for _ in 1..s.parts { others.push(Hold.new(p, .Some(slo.clone()), HoldOptions { stages: hold_sim_stages(p), partial: true, coordinated: true, role: .Follow })?) }
+    hold_sim_run(move h, [move sh], p.workflows[0].phases, s, move others)
+}
+
+fn hold_sim_run(move h: Hold, move search: Vec<SearchHold>, phases: Vec<Phase>, s: HoldSim, move others: Vec<Hold> = []) -> HoldSimEnd {
+    let r = HoldSimEnd { hold: move h, search: move search, others: move others }
+    let rng = Pcg.new(s.seed, 7)
+    let ring: Vec<Vec<HoldSimDone>> = Vec.from_fn(HOLD_SIM_RING) { _i => [] }
+    let workers: Vec<u64> = Vec.filled(s.workers, 0)
+    let t0 = SECOND_NS * 1000
+    r.hold.run_start = t0
+    for i in 0..r.others.len() { r.others[i].run_start = t0 }
+    let stage: u64 = 0
+    let begin = t0
+    let rate = phases[0].rate_milli.to_f64() / 1000.0
+    let next: u64 = 0
+    // Ступень закрыта, следующая ещё не назначена.
+    let cut = false
+    let n: u64 = 0
+    let flying: u64 = 0
+    let effects: Vec<HoldEffect> = []
+    let seeking = r.search.len() > 0
+    if seeking { effects = r.search[0].begin(mut r.hold, t0) }
+    let ms: u64 = 0
+    let running = true
+    let complete = false
+    while running {
+        let now = t0 + ms * HOLD_SIM_MS
+        for x in std.mem.replace(mut ring[ms % HOLD_SIM_RING], []) {
+            flying -= 1
+            if x.part == 0 { hold_sim_done(mut r.hold, s.kind, x, now) } else { hold_sim_done(mut r.others[x.part - 1], s.kind, x, now) }
+        }
+        let sec = ms / 1000
+        if ms > 0 && ms % 1000 == 0 {
+            let me = HoldSelf { sched_p99_ms: s.sched_p99, in_flight: flying, in_flight_avg: flying.to_f64(), busy: flying }
+            let seen = r.hold.collect(sec - 1, now, me)
+            r.hold.note_own(seen)
+            if r.others.len() > 0 {
+                for i in 0..r.others.len() {
+                    let part = r.others[i].collect(sec - 1, now, HoldSelf { sched_p99_ms: s.sched_p99 })
+                    if i + 1 == r.others.len() && sec >= s.late_from && sec < s.late_to { seen.missing += 1; continue }
+                    seen.join(Evidence.of_val(part.to_val(), SUM_STEPS_MAX))
+                }
+                seen = Evidence.of_val(seen.to_val(), 1)
+            }
+            if seeking {
+                for x in move r.search[0].judge(mut r.hold, now, seen, false) { effects.push(move x) }
+                let since = now.saturating_sub(begin)
+                if s.kind == "http" && since == 3 * SECOND_NS && (rate > s.silent_above || sec > s.dead_after) {
+                    for x in move r.search[0].target_stop(mut r.hold, now) { effects.push(move x) }
+                }
+            } else {
+                effects = r.hold.judge(now, seen, false)
+            }
+            if sec >= s.stop_at { running = false }
+        }
+        for x in move std.mem.replace(mut effects, []) {
+            match move x {
+                .Log { line } => r.log.push(line)
+                .Halt { reason } => { r.halt = reason; running = false }
+                .StopGraceful => running = false
+                .SearchOver => running = false
+                .CutStage { index, end } => r.cuts.push((index, end))
+                .CancelStage { index, .. } => r.cancelled.push(index)
+                .CutPhase { .. } => {
+                    cut = true
+                    if !seeking {
+                        stage += 1
+                        begin = now
+                        next = 0
+                        cut = false
+                    }
+                }
+                .SetStage { index, start, rps } => {
+                    stage = index
+                    begin = t0 + start
+                    rate = rps
+                    next = 0
+                    cut = false
+                }
+                _ => {}
+            }
+        }
+        if !seeking && stage < phases.len() && now >= begin + phases[stage].duration_s * SECOND_NS {
+            stage += 1
+            begin = now
+            next = 0
+        }
+        if stage >= phases.len() {
+            complete = true
+            running = false
+        }
+        if running {
+            if !seeking { rate = phases[stage].rate_milli.to_f64() / 1000.0 }
+            let end = begin + phases[stage].duration_s * SECOND_NS
+            loop {
+                let at = begin + (next.to_f64() / rate * 1e9).to_u64()
+                if cut || at > now || at >= end { break }
+                next += 1
+                if flying >= s.in_flight {
+                    r.hold.unsent(stage, at, true, 1)
+                    continue
+                }
+                n += 1
+                flying += 1
+                let own = s.ms * (1.0 + s.spread * (2.0 * rng.float64() - 1.0)) * std.f64.pow(s.growth, ms.to_f64() / 1000.0)
+                let d = (own * 1e6).to_u64()
+                if s.workers > 0 {
+                    let best: u64 = 0
+                    for w in 1..workers.len() { if workers[w] < workers[best] { best = w } }
+                    workers[best] = std.num.max(workers[best], at) + d
+                    d = workers[best] - at
+                }
+                let x = HoldSimDone { stage, sent: at, d, id: 0, failed: rate > s.refuses_above, part: n % s.parts }
+                if s.hang_every > 0 && n % s.hang_every == 0 { x.d = 100 * SECOND_NS }
+                if s.kind == "ws" && rate > s.silent_above {
+                    x.d = 5 * SECOND_NS
+                    x.answered = false
+                }
+                if x.part > 0 {
+                    r.others[x.part - 1].tick(stage, at, (s.sched_p99 * 1e6).to_u64())
+                    r.others[x.part - 1].request_sent(stage, at)
+                } else {
+                    r.hold.tick(stage, at, (s.sched_p99 * 1e6).to_u64())
+                    r.hold.request_sent(stage, at)
+                }
+                if s.kind == "sse" { x.id = r.hold.stream_start(stage, 0, at) }
+                if s.kind == "ws" { r.hold.ws_sent(stage, 0, at) }
+                let due = std.num.max(ms + 1, (at + x.d - t0) / HOLD_SIM_MS)
+                ring[std.num.min(due, ms + HOLD_SIM_RING - 1) % HOLD_SIM_RING].push(x)
+            }
+        }
+        ms += 1
+    }
+    r.end = (ms - 1) / 1000
+    let now = t0 + r.end * SECOND_NS
+    r.hold.finish(complete, now)
+    r.summary.stages = phases.map { ph => StageSummary { id: ph.id.clone() } }
+    if seeking { r.search[0].apply(r.hold, mut r.summary, now) }
+    r.hold.apply(mut r.summary)
+    r
+}
+
+fn hold_sim_done(mut h: Hold, kind: str, x: HoldSimDone, now: u64) {
+    let q = SummaryRequest { stage: x.stage, actual: x.d, intended: x.d, failed: !x.answered || x.failed }
+    h.request_answered(x.stage, now)
+    if kind == "sse" {
+        h.first_event(x.stage, 0, x.id, x.d)
+        h.stream_end(x.stage, 0, x.id, true, false)
+        q.stream = .Some(StreamResult { first_event: x.d, has_first: true })
+    }
+    if kind == "ws" {
+        if x.answered { h.ws_reply(x.stage, 0, x.sent, x.d) } else { h.ws_unanswered(x.stage, 0, x.sent) }
+        q.ws = .Some(WsResult { replies: if x.answered { [x.d] } else { [] } })
+    }
+    h.record(q, x.sent)
+}
+
+fn hold_sim_end_of(r: HoldSimEnd, i: u64) -> str { if r.summary.stages[i].adaptive_hold is .Some(a) { a.end.clone() } else { "" } }
+
+fn hold_sim_trail_of(r: HoldSimEnd) -> str {
+    let out = ""
+    if r.summary.search is .Some(s) {
+        for d in s.decisions { out = "$out${js_number(d.rps ?? 0.0)}:${d.outcome} " }
+        out = "$out${s.end}"
+    }
+    out
+}
+
+test "hold: a healthy stage passes at the minimum and the next one shifts" {
+    let r = hold_sim_hold("${hold_sim_phase("h1", 0, 60, 20)},${hold_sim_phase("h2", 60, 60, 40)}", "http", .Some(hold_sim_slo_of(.Latency, 250.0)), HoldSim {})?
+    std.test.assert_eq("ends", "${hold_sim_end_of(r, 0)} ${hold_sim_end_of(r, 1)}", "pass pass")
+    assert r.cuts.len() == 2 && r.cuts[0].1 >= 20 * SECOND_NS && r.cuts[0].1 <= 22 * SECOND_NS
+    assert r.summary.stages[0].adaptive_hold is .Some(a) && a.min_s == 20.0 && a.max_s == 60.0
+    std.test.assert_eq("log", r.log[0], "engine: stage h1 closed at 20 s: pass")
+    let live = r.hold.live_stages()
+    assert live.len() == 2 && live[0].verdict == "pass" && live[0].requests >= 295 && live[0].steps.len() == 1
+    assert live[0].p95_ms > 19.0 && live[0].p95_ms < 22.0 && live[1].start_s == live[0].duration_s
+}
+
+test "hold: an overloaded target fails at once and stops the run" {
+    let r = hold_sim_hold("${hold_sim_phase("over", 0, 120, 400)},${hold_sim_phase("next", 120, 60, 800)}", "http", .Some(hold_sim_slo_of(.Latency, 250.0)), HoldSim { ms: 50.0, workers: 10 })?
+    std.test.assert_eq("end", "${hold_sim_end_of(r, 0)} ${hold_sim_end_of(r, 1)} ${r.halt}", "fail  slo_stop")
+    let x = r.summary.slo_stop.clone() ?? SloStop { stage_id: "", breached: [] }
+    assert r.end <= 15 && x.stage_id == "over" && x.breached.len() == 1
+    assert x.breached[0].starts_with("SLO: ") && x.breached[0].ends_with(" within the bound, target 95%")
+}
+
+test "hold: ticks without a slot fail the step objective" {
+    let slo = hold_sim_slo_of(.Latency, 250.0)
+    slo.conditions[0].operations = .Some(["get"])
+    let r = hold_sim_hold(hold_sim_phase("h1", 0, 60, 100), "http", .Some(slo), HoldSim { ms: 200.0, in_flight: 2 })?
+    std.test.assert_eq("end", "${hold_sim_end_of(r, 0)} ${r.halt}", "fail slo_stop")
+    assert r.end <= 15
+}
+
+test "hold: creeping latency closes unstable, a noisy fast target passes" {
+    let r = hold_sim_hold(hold_sim_phase("h", 0, 60, 30), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { growth: 1.05, spread: 0.0 })?
+    std.test.assert_eq("end", hold_sim_end_of(r, 0), "unstable")
+    assert r.end < 60 && r.summary.stages[0].adaptive_hold is .Some(a) && a.unstable_reason == "queue_runaway"
+    let fast = hold_sim_hold(hold_sim_phase("h", 0, 60, 20), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { ms: 2.0, spread: 0.9 })?
+    std.test.assert_eq("fast", hold_sim_end_of(fast, 0), "pass")
+    assert fast.end <= 25
+}
+
+test "hold: slow rate stretches the windows, no objective still closes" {
+    let slow = hold_sim_hold(hold_sim_phase("slow", 0, 180, 2), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { ms: 10.0 })?
+    std.test.assert_eq("slow", hold_sim_end_of(slow, 0), "pass")
+    assert slow.end >= 80 && slow.end <= 90
+    let bare = hold_sim_hold(hold_sim_phase("h", 0, 60, 20), "http", .None, HoldSim { ms: 10.0 })?
+    std.test.assert_eq("bare", hold_sim_end_of(bare, 0), "pass")
+    assert bare.end <= 22
+}
+
+test "hold: stopped, not delivered and too short" {
+    let r = hold_sim_hold(hold_sim_phase("h", 0, 120, 20), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { stop_at: 15 })?
+    std.test.assert_eq("stopped", hold_sim_end_of(r, 0), "stopped")
+    let late = hold_sim_hold(hold_sim_phase("h", 0, 60, 20), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { sched_p99: 12.0 })?
+    std.test.assert_eq("late", hold_sim_end_of(late, 0), "not_delivered")
+    assert late.end <= 21 && late.summary.stages[0].lateness_ms == .Some(12.0)
+    // Насыщенная цель: задержка выше порога больше опоздания генератора — провал, а не «не довёз».
+    let full = hold_sim_hold(hold_sim_phase("h", 0, 60, 400), "http", .Some(hold_sim_slo_of(.Latency, 200.0)), HoldSim { ms: 50.0, workers: 10, in_flight: 600, sched_p99: 8.0 })?
+    std.test.assert_eq("full", "${hold_sim_end_of(full, 0)} ${full.halt}", "fail slo_stop")
+    let short = hold_sim_hold("${hold_sim_phase("first", 0, 10, 20)},${hold_sim_phase("h", 10, 60, 20)}", "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim {})?
+    std.test.assert_eq("short", "${hold_sim_end_of(short, 0)}|${hold_sim_end_of(short, 1)}", "|pass")
+}
+
+test "hold: open streams and websocket turns" {
+    let rate = hold_sim_phase("h", 0, 120, 20)
+    // Порог 30 с длиннее минимума: к минимуму зависшие потоки ещё не просрочены.
+    let first = hold_sim_slo_of(.FirstEvent, 30_000.0)
+    let ok = hold_sim_hold(rate, "sse", .Some(first.clone()), HoldSim { kind: "sse", ms: 300.0 })?
+    std.test.assert_eq("streams", hold_sim_end_of(ok, 0), "pass")
+    assert ok.end >= 35 && ok.end <= 60
+    let hung = hold_sim_hold(rate, "sse", .Some(first), HoldSim { kind: "sse", ms: 300.0, hang_every: 5 })?
+    std.test.assert_eq("hung", hold_sim_end_of(hung, 0), "fail")
+    assert hung.end >= 35 && hung.end <= 60
+    let cases: Vec<(f64, u64, f64, str, u64)> = [(20.0, 0, 500.0, "pass", 20), (900.0, 0, 500.0, "fail", 5), (20.0, 5, 500.0, "fail", 5), (20.0, 5, 30_000.0, "fail", 35)]
+    for (ms, hang, bound, want, after) in cases {
+        let r = hold_sim_hold(rate, "ws", .Some(hold_sim_slo_of(.Reply, bound)), HoldSim { kind: "ws", ms, hang_every: hang })?
+        std.test.assert_eq("ws $ms $hang $bound", hold_sim_end_of(r, 0), want)
+        assert r.end >= after && r.end <= after + 25
+    }
+}
+
+test "hold: two reply bounds are judged each with its own overdue turns" {
+    let two = hold_sim_slo_of(.Reply, 500.0)
+    two.conditions.push(StopCondition { label: "wide", bounds: [Bound { metric: .Reply, percentile: 95, max_ms: 5000.0 }] })
+    let r = hold_sim_hold(hold_sim_phase("h", 0, 60, 20), "ws", .Some(two), HoldSim { kind: "ws", ms: 3000.0 })?
+    assert r.summary.slo_stop is .Some(x) && x.breached.len() == 1 && x.breached[0].starts_with("SLO:")
+}
+
+fn hold_sim_answer(mut h: Hold, at: u64) {
+    h.tick(0, at, 0)
+    h.request_sent(0, at)
+    h.request_answered(0, at + 20_000_000)
+    h.record(SummaryRequest { stage: 0, actual: 20_000_000, intended: 20_000_000 }, at)
+}
+
+/// Две части судит ведущая: замеры ходят проводом туда и обратно, границу ставит команда.
+test "hold: a leading part judges the evidence of both parts" {
+    let p = hold_sim_plan(hold_sim_phase("h", 0, 60, 20), "", ",\"adaptiveHold\":{\"minSeconds\":20}")?
+    let slo = hold_sim_slo_of(.Latency, 250.0)
+    let lead = Hold.new(p, .Some(slo.clone()), HoldOptions { stages: hold_sim_stages(p), partial: true, coordinated: true, role: .Leads })?
+    let rest = Hold.new(p, .Some(slo), HoldOptions { stages: hold_sim_stages(p), partial: true, coordinated: true, role: .Follow })?
+    lead.run_start = SECOND_NS
+    rest.run_start = SECOND_NS
+    let order = StageOrder {}
+    let sec: u64 = 0
+    while order.is_empty() && sec < 40 {
+        let from = (1 + sec) * SECOND_NS
+        for k in 0..10u64 {
+            let at = from + k * 100_000_000
+            hold_sim_answer(mut lead, at)
+            hold_sim_answer(mut rest, at)
+        }
+        let now = from + SECOND_NS
+        let all = Evidence { k: sec }
+        let a = lead.collect(sec, now, HoldSelf { in_flight: 1, in_flight_avg: 0.2 })
+        let b = rest.collect(sec, now, HoldSelf { in_flight: 1, in_flight_avg: 0.2 })
+        all.add(Evidence.of_val(a.to_val(), 1))
+        all.add(Evidence.of_val(b.to_val(), 1))
+        assert all.k == sec && all.in_flight == 2 && all.stages.len() == 1
+        let _ = lead.judge(now, all, false)
+        order = lead.take_order()
+        sec += 1
+    }
+    assert order == StageOrder { cut: "h", end: "pass" } && sec >= 20 && sec <= 22
+    let live = lead.live_stages()
+    assert live.len() == 1 && live[0].requests >= 295
+    assert rest.phase_end("h") == .Some(61 * SECOND_NS)
+    let got = rest.cut("h", 31 * SECOND_NS, "pass", false)
+    assert got.len() == 3 && got[0] is .CutStage { end, .. } && end == 30 * SECOND_NS && got[1] is .CutPhase { id, .. } && id == "h"
+    assert got[2] is .Log { line } && line == "engine: stage h closed by coordinator at 30 s: pass"
+    assert rest.cut("h", 32 * SECOND_NS, "", false).len() == 0
+    let refused = try Hold.new(p, .None, HoldOptions { stages: hold_sim_stages(p), partial: true })
+    assert refused is .Err(e) && e.detail == "engine_feature: adaptiveHold runs from one region only"
+}
+
+test "search: finds the known boundary" {
+    for seed in 1u64..4 {
+        let r = hold_sim_search(10, 1000, 20, hold_sim_slo_of(.Latency, 250.0), HoldSim { ms: 50.0, spread: 0.3, workers: 10, seed })?
+        let s = r.summary.search.clone() ?? SummarySearch {}
+        assert s.end == "precision" && r.halt == ""
+        assert s.last_pass is .Some(lo) && lo >= 180.0 && lo <= 200.0 && s.first_fail is .Some(hi) && hi >= 190.0
+        assert r.summary.stages.len() == s.decisions.len()
+        for i in 1..s.decisions.len() {
+            let prev = s.decisions[i - 1]
+            let pause = prev.pause_s ?? 0.0
+            assert prev.next_rps == s.decisions[i].rps && (if prev.outcome == "pass" { pause == 0.0 } else { pause >= 3.0 && pause <= 30.0 })
+        }
+    }
+}
+
+test "search: fast 503 fail the stage without an error objective" {
+    let r = hold_sim_search(10, 160, 20, hold_sim_slo_of(.Latency, 800.0), HoldSim { ms: 3.0, refuses_above: 40.0 })?
+    assert r.summary.search is .Some(s) && s.last_pass is .Some(low) && s.first_fail is .Some(high) && low <= 40.0 && low >= 35.0 && high > 40.0 && high <= 45.0
+    // Условие клиента на все запросы заменяет порог по умолчанию.
+    let slo = hold_sim_slo_of(.Latency, 800.0)
+    slo.conditions[0].error_ratio = 1.0
+    let off = hold_sim_search(10, 160, 20, slo, HoldSim { ms: 3.0, refuses_above: 40.0 })?
+    assert off.summary.search is .Some(all) && all.end == "holds_to"
+}
+
+test "hold: default error threshold changes the verdict, not the course of the run" {
+    let r = hold_sim_hold(hold_sim_phase("h", 0, 60, 20), "http", .Some(hold_sim_slo_of(.Latency, 800.0)), HoldSim { ms: 3.0, refuses_above: 1.0 })?
+    std.test.assert_eq("end", "${hold_sim_end_of(r, 0)} ${r.halt} ${r.end}", "hold_max  60")
+}
+
+test "search: first stage fails, holds to, pass at the maximum, not delivered" {
+    let slo = hold_sim_slo_of(.Latency, 250.0)
+    let low = hold_sim_search(10, 100, 20, slo, HoldSim { ms: 200.0, spread: 0.3, workers: 1 })?
+    std.test.assert_eq("low", hold_sim_trail_of(low), "10:inconclusive below_from")
+    assert low.summary.stages.len() == 1 && (low.summary.search.clone() ?? SummarySearch {}).first_fail == .Some(10.0) && low.summary.slo_stop is .None && low.cancelled.len() == 1
+    let high = hold_sim_search(10, 75, 20, slo, HoldSim {})?
+    std.test.assert_eq("high", hold_sim_trail_of(high), "10:pass 20:pass 40:pass 75:pass holds_to")
+    let live = high.hold.live_stages()
+    assert live.len() == 4 && live[0].decision is .Some(d) && d.next_rps == .Some(20.0) && live[3].decision is .Some(last) && last.next_rps is .None
+    std.test.assert_eq("log", high.log[1], "engine: search stage s1 at 10/s: pass, next 20/s")
+    let long = hold_sim_search(10, 40, 60, slo, HoldSim {})?
+    std.test.assert_eq("long", "${hold_sim_trail_of(long)} ${hold_sim_end_of(long, 0)}", "10:pass 20:pass 40:pass holds_to hold_max")
+    let late = hold_sim_search(10, 100, 20, slo, HoldSim { sched_p99: 12.0 })?
+    std.test.assert_eq("late", hold_sim_trail_of(late), "10:not_delivered not_delivered")
+    let stopped = hold_sim_search(10, 1000, 20, slo, HoldSim { stop_at: 30 })?
+    std.test.assert_eq("stopped", hold_sim_trail_of(stopped), "10:pass 25:stopped stopped")
+}
+
+test "search: target_stop fails the stage first, twice in a row stops the run" {
+    let slo = hold_sim_slo_of(.Latency, 250.0)
+    let r = hold_sim_search(20, 160, 20, slo, HoldSim { ms: 10.0, silent_above: 85.0 })?
+    let s = r.summary.search.clone() ?? SummarySearch {}
+    assert s.end == "precision" && r.halt == ""
+    assert s.decisions[2].outcome == "target_stop" && s.decisions[2].next_rps is .Some(next) && next < 85.0 && s.decisions[3].outcome == "pass"
+    assert hold_sim_end_of(r, 2) == "fail" && s.last_pass is .Some(lo) && lo >= 75.0 && s.first_fail is .Some(hi) && hi <= 90.0
+    let dead = hold_sim_search(20, 160, 20, slo, HoldSim { ms: 10.0, dead_after: 40 })?
+    assert dead.halt == "target_stop: no_response" && dead.summary.search is .Some(ds) && ds.end == "target_stop"
+}
+
+test "search: bisects when a websocket stops answering" {
+    let r = hold_sim_search(10, 80, 20, hold_sim_slo_of(.Reply, 500.0), HoldSim { kind: "ws", silent_above: 26.0 })?
+    assert r.summary.search is .Some(s) && s.end == "precision" && s.last_pass is .Some(lo) && lo >= 20.0 && s.first_fail is .Some(hi) && hi <= 40.0
+}
+
+test "search: stopped during the pause, coordinated stages" {
+    let r = hold_sim_search(10, 100, 20, hold_sim_slo_of(.Latency, 250.0), HoldSim { ms: 10.0, silent_above: 15.0 })?
+    assert r.log.any { l => l.contains(": pause ") }
+    let p = hold_sim_plan(hold_sim_phase("h", 0, 60, 10), "", ",\"adaptiveHold\":{\"minSeconds\":20},\"search\":{\"fromMilli\":10000,\"toMilli\":100000,\"precision\":0.1}")?
+    let .Some(sp) = p.search else { return }
+    let c = SearchConfig.expand(sp, .Some(20), mut p.workflows)?
+    let h = Hold.new(p, .Some(hold_sim_slo_of(.Latency, 250.0)), HoldOptions { stages: hold_sim_stages(p), partial: true, coordinated: true, role: .Leads })?
+    let s = SearchHold.new(c, mut h)?
+    assert s.begin(mut h, 0).len() == 2
+    h.tick(0, 0, 0)
+    // Цель замолчала у другой части: ступень провалена, решение уходит приказом, а не исполняется.
+    let fx = s.judge(mut h, 9 * SECOND_NS, Evidence { silent: "s1" }, false)
+    let order = h.take_order()
+    assert order.cut == "s1" && order.end == "fail" && order.cancel_streams && order.last && order.next is .None
+    assert !fx.any { x => x is .CutPhase { .. } | .CancelStage { .. } }
+    let got = s.stage(mut h, 1, 5000, 50 * SECOND_NS)
+    assert got.len() == 2 && got[0] is .SetStage { index, start, rps } && index == 1 && start == 50 * SECOND_NS && rps == 5.0
+}
+
+test "hold: seconds missed by a standstill are read together, a second short of its end by a hair is not lost" {
+    let s = HoldStage { index: 0, id: "s", rate: 1.0, max: 60 * SECOND_NS, steps: [], pending: [], waiting: [], counts: Vec.from_fn(12) { i => HoldCounts { late: i + 1 } } }
+    assert s.take_counts(6 * SECOND_NS).late == 6
+    assert s.take_counts(6 * SECOND_NS + 900 * 1000000).late == 0
+    // Процесс стоял до одиннадцатой секунды: пять пропущенных секунд — сразу.
+    assert s.take_counts(11 * SECOND_NS + 37000000).late == 7 + 8 + 9 + 10 + 11
+    assert s.take_counts(11 * SECOND_NS + 37000000).late == 0
+    assert s.take_counts(12 * SECOND_NS - 12242).late == 12
+    // Опоздавший тик записан в плановую секунду, уже прочитанную.
+    s.counts[7].late = 3
+    assert s.take_counts(13 * SECOND_NS).late == 3
+}
+
+/// Проснувшись, процесс читает пропущенные секунды раньше, чем отправит опоздавшие тики.
+test "hold: a second read late is bad even without a late tick, the ones before it are not" {
+    let p = hold_sim_plan(hold_sim_phase("h", 0, 60, 20), "", ",\"adaptiveHold\":{\"minSeconds\":20}")?
+    let h = Hold.new(p, .Some(hold_sim_slo_of(.Latency, 250.0)), HoldOptions { stages: hold_sim_stages(p) })?
+    h.run_start = SECOND_NS
+    for sec in 0..12u64 {
+        let from = (1 + sec) * SECOND_NS
+        hold_sim_answer(mut h, from)
+        // Секунды 8–11 прочитаны разом: процесс стоял с девятой до начала тринадцатой.
+        let now = if sec < 8 { from + SECOND_NS } else { 13 * SECOND_NS + 1000 }
+        let _ = h.judge(now, h.collect(sec, now, HoldSelf { in_flight: 1, in_flight_avg: 0.2 }), false)
+    }
+    assert h.stages[0].overload().bad == [false, false, false, true, true, true, false]
+    assert h.stages[0].seconds[3].late_ms > 3000.0
+}
+
+/// Ступень началась на волосок или на полсекунды позже секунды прогона, генератор простоял первую же судимую секунду.
+test "hold: a stage does not fail before the first second of self-control is known" {
+    for shift in [7u64, 500] {
+        let p = hold_sim_plan(hold_sim_phase("h", 0, 60, 20), "", ",\"adaptiveHold\":{\"minSeconds\":20}")?
+        let h = Hold.new(p, .Some(hold_sim_slo_of(.Latency, 250.0)), HoldOptions { stages: hold_sim_stages(p) })?
+        h.run_start = SECOND_NS
+        for sec in 0..8u64 {
+            let slow = sec == 5
+            for k in 0..200u64 {
+                let at = (1 + sec) * SECOND_NS + k * 5_000_000 + 7_000_000
+                if at < SECOND_NS + shift * 1_000_000 { continue }
+                h.tick(0, at, if slow { 1_400_000_000 } else { 0 })
+                h.request_sent(0, at)
+                h.record(SummaryRequest { stage: 0, actual: if slow { 700_000_000 } else { 10_000_000 }, intended: if slow { 700_000_000 } else { 10_000_000 } }, at)
+                h.request_answered(0, at)
+            }
+            let now = (2 + sec) * SECOND_NS
+            let _ = h.judge(now, h.collect(sec, now, HoldSelf { dispatch_p99_ms: if slow { 1400.0 } else { 0.0 } }), false)
+            std.test.assert_eq("$shift ms, second $sec", h.stages[0].end, "")
+        }
+    }
+}
+
+test "search: fifty machines choose the stages one machine chooses" {
+    for seed in 1u64..4 {
+        let sim = HoldSim { ms: 50.0, spread: 0.3, workers: 10, seed }
+        let one = hold_sim_search(100, 1000, 20, hold_sim_slo_of(.Latency, 250.0), sim)?
+        let many = hold_sim_search(100, 1000, 20, hold_sim_slo_of(.Latency, 250.0), HoldSim { parts: 50, ..sim })?
+        assert hold_sim_trail_of(one).ends_with("precision") && hold_sim_trail_of(many) == hold_sim_trail_of(one)
+    }
+}
+
+test "search: a machine three seconds late neither spoils a stage nor holds it for long" {
+    let sim = HoldSim { ms: 50.0, spread: 0.3, workers: 10, parts: 3 }
+    let whole = hold_sim_search(100, 1000, 20, hold_sim_slo_of(.Latency, 250.0), sim)?
+    let short = hold_sim_search(100, 1000, 20, hold_sim_slo_of(.Latency, 250.0), HoldSim { late_from: 18, late_to: 21, ms: 50.0, spread: 0.3, workers: 10, parts: 3 })?
+    let always = hold_sim_search(100, 1000, 20, hold_sim_slo_of(.Latency, 250.0), HoldSim { late_to: 100_000, ms: 50.0, spread: 0.3, workers: 10, parts: 3 })?
+    assert hold_sim_trail_of(short) == hold_sim_trail_of(whole) && hold_sim_trail_of(always) == hold_sim_trail_of(whole)
+    // Неполные секунды ждут, но не дольше трёх подряд, и окно частоты после них начинают заново.
+    assert short.end >= whole.end && short.end <= whole.end + 3 + HOLD_WINDOW / SECOND_NS
+    // Без трети ответов нужное ступени число набирается не дольше чем в полтора раза медленнее.
+    assert always.end * 2 <= whole.end * 3
+    assert !short.log.any({ l => l.contains("have been late") })
+    assert always.log.count({ l => l.contains("late for 4 s: stages are judged without them") }) == 1
+}

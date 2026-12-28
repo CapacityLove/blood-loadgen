@@ -1,0 +1,818 @@
+/// Клиент против настоящего сокета на loopback. Сервер живёт в том же потоке: клиента крутят до нужного места, затем
+/// сервер отвечает, поэтому порядок событий задан тестом, а не удачей.
+namespace loadgen
+
+const NT_MS: u64 = 1_000_000
+/// Дольше этого клиент ничего не ждёт: дальше — ошибка теста.
+const NT_PATIENCE: u64 = 3_000 * NT_MS
+
+const NT_ROOT: str = "3081ea30819da003020102020203f0300506032b657030133111300f06035504030c086e65742d726f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a30133111300f06035504030c086e65742d726f6f74302a300506032b65700321008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca3133011300f0603551d130101ff040530030101ff300506032b65700341001a03acf5f1667df98732f970a76476abc3e26e0ce9be1e3ab15387fa6a9bb9067ff786da5396e6b8f51501188de18870bab97ba0564410511d260ba1b7d6cc08"
+const NT_GOOD: str = "3082010e3081c1a003020102020203ec300506032b657030133111300f06035504030c086e65742d726f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a300f310d300b06035504030c04676f6f64302a300506032b6570032100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22ca33b3039300c0603551d130101ff0402300030140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b06010505070301300506032b6570034100e536610b1f1cff2b2ce5f49e812ee7204802295c530acf4a0c329760478803cbebfb8e5803c3b9c9385d0eb715449e01d1ea025f6c542761582c9ac5fb733002"
+const NT_SELF: str = "3082010a3081bda003020102020203ec300506032b6570300f310d300b06035504030c0473656c663020170d3230303130313030303030305a180f32313230303130313030303030305a300f310d300b06035504030c0473656c66302a300506032b6570032100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22ca33b3039300c0603551d130101ff0402300030140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b06010505070301300506032b65700341004b85c11a3828907a104a3eb8fd491de09f9aae34fd533a7a9f2e40a5284c3c38a9254490b247c4756f0927ad18331dcd9433392ea0924c76ad4650154d69ed00"
+const NT_FOREIGN: str = "308201133081c6a003020102020203ef300506032b657030153113301106035504030c0a6f746865722d726f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a30123110300e06035504030c07666f726569676e302a300506032b6570032100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22ca33b3039300c0603551d130101ff0402300030140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b06010505070301300506032b6570034100a9dbc31a560faa216afffd8753cabfe1c8fce7602b232be09d0afcd20ab3dcd33d72b80403fb027c1db6855dd5eb344f99d6ae3dfeee51ca49ef538107c75003"
+const NT_WRONG_NAME: str = "308201123081c5a003020102020203ed300506032b657030133111300f06035504030c086e65742d726f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a3010310e300c06035504030c0577726f6e67302a300506032b6570032100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22ca33e303c300c0603551d130101ff0402300030170603551d110410300e820c6578616d706c652e7465737430130603551d25040c300a06082b06010505070301300506032b65700341001ff157014a8f989bda827a2dd7feb290d6a848627e0f3367534eaa2b9d9d3a6df1a19a5984a0012dd035aab0fddd33b3f15b7884ee33f9f3f7ba8d0b283b7b0a"
+const NT_EXPIRED: str = "3082010b3081bea003020102020203eb300506032b657030133111300f06035504030c086e65742d726f6f74301e170d3230303130313030303030305a170d3231303130313030303030305a300e310c300a06035504030c036f6c64302a300506032b6570032100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22ca33b3039300c0603551d130101ff0402300030140603551d11040d300b82096c6f63616c686f737430130603551d25040c300a06082b06010505070301300506032b657003410048ec1496a78d564338edae86e9865f2a38fc8b718887c168e2d5065cb6a5d0f2251b1f6e9ba6d68f2dcb7675073627ecd77e9bd5a81b0760c46d2838459c510f"
+
+priv struct Rig {
+    net: Net,
+    door: std.os.Fd,
+    port: u16,
+    pool: u32,
+    lease: u32,
+    /// Принятые соединения сервера; закрытое — `None`.
+    peers: Vec<Link>,
+    got: Vec<NetEvent> = [],
+}
+
+priv fn Rig.open(policy: AddressPolicy = .Any, per_iteration: bool = false, peer: PoolPeer = .Target) -> Rig
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, vtls.CertRejected }
+{
+    let roots = vtls.TrustStore.new()
+    let der = std.text.from_hex(NT_ROOT) ?? []
+    roots.insert_der(der.view_of())?
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    let port = std.sys.Net.local_port(door) ?? 0
+    let net = Net.open(policy, move roots) catch { e => {
+        std.sys.Net.close_quiet(move door)
+        fail e
+    } }
+    let pool = net.add_pool(per_iteration, peer)
+    let lease = net.acquire(pool, std.sys.Clock.now())
+    Rig { net, door, port, pool, lease, peers: Vec.new_linear<Link>() }
+}
+
+priv fn Rig.close(move r: Rig) needs { std.sys.Net, std.sys.Poll } {
+    let Rig { net, door, peers, .. } = move r
+    Vec.drain_with<Link>(move peers) { move p => close_link(move p) }
+    std.sys.Net.close_quiet(move door)
+    Net.close(move net)
+}
+
+priv fn Rig.call(r: Rig, path: str) -> NetCall { NetCall { method: "GET", url: "http://127.0.0.1:${r.port}$path", sink: .Keep, timeout_ns: NT_PATIENCE } }
+
+priv fn Rig.send(mut r: Rig, move call: NetCall) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    r.net.send(r.lease, move call, std.sys.Clock.now())
+}
+
+priv fn Rig.get(mut r: Rig, path: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let call = r.call(path)
+    r.send(move call)
+}
+
+/// Один оборот клиента, не дольше `wait`.
+priv fn Rig.turn(mut r: Rig, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let left = if r.net.next_deadline() is .Some(t) { t - std.num.min(t, std.sys.Clock.now()) } else { wait }
+    r.net.poll(std.num.min(wait, left))?
+    for e in move r.net.take_events() { r.got.push(move e) }
+}
+
+/// Оборачивает клиента, пока не придёт событие.
+priv fn Rig.event(mut r: Rig) -> NetEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 2 * NT_PATIENCE
+    while r.got.len() == 0 && std.sys.Clock.now() < until {
+        for e in move r.net.take_events() { r.got.push(move e) }
+        if r.got.len() == 0 { r.turn(20 * NT_MS)? }
+    }
+    assert r.got.len() > 0
+    r.got.remove(0) ?? NetEvent.End { call: 0, error: .None, timing: NetTiming {}, trailers: [], at: 0 }
+}
+
+priv fn Rig.reply(mut r: Rig) -> NetReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    match move r.event()? {
+        .Done { reply, .. } => reply
+        _ => {
+            assert false
+            NetReply {}
+        }
+    }
+}
+
+/// Принимает соединение и отдаёт его номер: оно уже в очереди ядра, раз клиент начал connect.
+priv fn Rig.accept(mut r: Rig) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(r.door)?
+    std.sys.Net.set_nonblocking(peer, true) ?? ()
+    r.peers.push_linear(.Clear { fd: move peer })
+    r.peers.len_linear() - 1
+}
+
+/// Сервер закрывает соединение.
+priv fn Rig.hang(mut r: Rig, peer: u64) needs { std.sys.Net } { r.put_peer(peer, .None) }
+
+priv fn Rig.put_peer(mut r: Rig, peer: u64, move link: Link) needs { std.sys.Net } { close_link(std.mem.replace<Link>(mut r.peers[peer], move link)) }
+
+priv fn Rig.say(r: Rig, peer: u64, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    if r.peers[peer] is .Clear { fd } { std.sys.Net.send(fd, text)? }
+}
+
+/// Дочитывает, что прислал клиент; `false` — он закрыл соединение.
+priv fn Rig.hear(r: Rig, peer: u64, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let .Clear { fd } = r.peers[peer] else { return false }
+    match (try std.sys.Net.recv_upto(fd, mut rx, 65_536)) {
+        .Ok(k) => k > 0
+        .Err(e) => e.kind is std.sys.IoKind.WouldBlock
+    }
+}
+
+/// Читает заголовок запроса, пока клиент пишет.
+priv fn Rig.requests(mut r: Rig, peer: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + NT_PATIENCE
+    while std.sys.Clock.now() < until {
+        let _ = r.hear(peer, mut rx)
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if text.split("\r\n\r\n").len() > 1 { return text }
+        r.turn(NT_MS)?
+    }
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+/// Закрыл ли клиент это соединение.
+priv fn Rig.hung_up(mut r: Rig, peer: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..50 {
+        if !r.hear(peer, mut rx) { return true }
+        r.turn(NT_MS)?
+    }
+    false
+}
+
+/// В очереди на приём никого.
+priv fn Rig.nobody(r: Rig) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(r.door, true)?
+    let extra = (try std.sys.Net.accept_nonblocking(r.door))
+    std.sys.Net.set_nonblocking(r.door, false) ?? ()
+    match move extra {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn body_of(r: NetReply) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+priv fn kind_of(r: NetReply) -> Option<NetErrorKind> { if r.error is .Some(e) { .Some(e.kind) } else { .None } }
+
+const NT_OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+test "net: keep-alive reuses one connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let _ = r.get("/one")
+        let peer = r.accept()?
+        let asked = r.requests(peer)?
+        assert asked.starts_with("GET /one HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\n")
+        r.say(peer, NT_OK)?
+        let a = r.reply()?
+        assert a.status == 200 && body_of(a) == "ok" && a.error is .None
+        assert !a.timing.reused && a.timing.got_conn && a.timing.connect > 0
+        // Следующая итерация той же аренды.
+        let now = std.sys.Clock.now()
+        r.net.release(r.lease, now)
+        r.lease = r.net.acquire(r.pool, now)
+        let _ = r.get("/two")
+        assert r.requests(peer)?.starts_with("GET /two ")
+        r.say(peer, NT_OK)?
+        let b = r.reply()?
+        assert b.status == 200 && b.timing.reused && b.timing.connect == 0
+        assert r.net.dials == 1 && r.net.reuses == 1
+    }
+}
+
+test "net: a lease idle for too long loses its connections" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let _ = r.get("/")
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.say(peer, NT_OK)?
+        let _ = r.reply()?
+        let now = std.sys.Clock.now()
+        r.net.release(r.lease, now)
+        r.lease = r.net.acquire(r.pool, now + IDLE_LEASE_NS + 1)
+        assert r.hung_up(peer)?
+    }
+}
+
+test "net: per-iteration closes the connection with the iteration" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open(.Any, true)?
+        defer r.close()
+        let _ = r.get("/")
+        let first = r.accept()?
+        let _ = r.requests(first)?
+        r.say(first, NT_OK)?
+        assert r.reply()?.status == 200
+        // Внутри итерации соединение живёт.
+        let _ = r.get("/again")
+        let _ = r.requests(first)?
+        r.say(first, NT_OK)?
+        assert r.reply()?.timing.reused
+        let now = std.sys.Clock.now()
+        r.net.release(r.lease, now)
+        assert r.hung_up(first)?
+        r.lease = r.net.acquire(r.pool, now)
+        let _ = r.get("/")
+        let second = r.accept()?
+        let _ = r.requests(second)?
+        r.say(second, NT_OK)?
+        assert !r.reply()?.timing.reused
+        assert r.net.dials == 2
+    }
+}
+
+test "net: parallel requests of one lease take their own connections" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let _ = r.get("/a")
+        let _ = r.get("/b")
+        let a = r.accept()?
+        let b = r.accept()?
+        let _ = r.requests(a)?
+        let _ = r.requests(b)?
+        r.say(b, NT_OK)?
+        assert r.reply()?.status == 200
+        r.say(a, NT_OK)?
+        assert r.reply()?.status == 200
+        assert r.net.dials == 2 && r.net.reuses == 0
+    }
+}
+
+/// Второй запрос аренды, чьё соединение сервер закрыл в простое. `seen` — клиент успел это прочесть.
+priv fn after_idle_close(method: str, body: str, seen: bool, parting: str = "") -> NetReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, vtls.CertRejected }
+{
+    let r = Rig.open()?
+    defer r.close()
+    let _ = r.get("/")
+    let first = r.accept()?
+    let _ = r.requests(first)?
+    r.say(first, NT_OK)?
+    let _ = r.reply()?
+    r.say(first, parting)?
+    if parting == "" { r.hang(first) }
+    if seen { for _ in 0..5 { r.turn(NT_MS)? } }
+    let call = r.call("/again")
+    call.method = method.clone()
+    call.body = NetBody.text(body)
+    let _ = r.send(move call)
+    let second = r.accept()?
+    assert r.requests(second)?.starts_with("$method /again ")
+    r.say(second, NT_OK)?
+    let out = r.reply()?
+    assert r.net.dials == 2
+    out
+}
+
+test "net: a connection the server closed while idle is not an error" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for seen in [true, false] {
+            for (method, body) in [("GET", ""), ("GET", "x"), ("POST", ""), ("POST", "x")] {
+                let a = after_idle_close(method, body, seen)?
+                assert a.status == 200 && a.error is .None && !a.timing.reused
+            }
+        }
+    }
+}
+
+test "net: an answer nobody asked for does not go to the next request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for (method, seen) in [("GET", true), ("POST", true), ("POST", false)] {
+            assert after_idle_close(method, "", seen, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n")?.status == 200
+        }
+    }
+}
+
+test "net: chunked body with extensions and trailers keeps the connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let _ = r.get("/")
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.say(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;a=b\r\nWiki\r\n")?
+        for _ in 0..3 { r.turn(NT_MS)? }
+        assert r.got.len() == 0
+        r.say(peer, "5\r\npedia\r\n0\r\nX-Sum: 1\r\n\r\n")?
+        let a = r.reply()?
+        assert body_of(a) == "Wikipedia" && a.bytes_in == 9 && a.error is .None
+        let _ = r.get("/")
+        let _ = r.requests(peer)?
+        r.say(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")?
+        let b = r.reply()?
+        assert b.timing.reused && b.status == 200 && kind_of(b) == .Some(.NoAnswer)
+        assert r.hung_up(peer)?
+    }
+}
+
+test "net: an answer split byte by byte reads the same" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for wire in ["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nX-A: b\r\nContent-Length: 5\r\n\r\nhello", "HTTP/1.1 201 Created\r\nX-A:b \r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"] {
+            let r = Rig.open()?
+            defer r.close()
+            let _ = r.get("/")
+            let peer = r.accept()?
+            let _ = r.requests(peer)?
+            for i in 0..wire.len() {
+                assert r.got.len() == 0
+                r.say(peer, wire[i..i + 1])?
+                r.turn(NT_MS)?
+            }
+            let a = r.reply()?
+            assert a.status == 201 && body_of(a) == "hello" && a.error is .None && header_value(a.headers, "x-a") == .Some("b")
+            r.hang(peer)
+        }
+    }
+}
+
+test "net: the body limit cuts the answer and closes the connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Ровно предел — не обрезано; байтом больше — обрезано.
+        for size in [10u64, 11u64] {
+            let r = Rig.open()?
+            defer r.close()
+            let call = r.call("/")
+            call.body_limit = 10
+            let _ = r.send(move call)
+            let peer = r.accept()?
+            let _ = r.requests(peer)?
+            let body = "0123456789A"
+            r.say(peer, "HTTP/1.1 200 OK\r\nContent-Length: $size\r\n\r\n${body[0..size]}")?
+            let a = r.reply()?
+            assert a.status == 200 && body_of(a) == "0123456789" && a.bytes_in == 10 && a.error is .None
+            assert a.truncated == (size > 10)
+            assert r.hung_up(peer)? == (size > 10)
+            r.hang(peer)
+        }
+    }
+}
+
+test "net: a body the server cut short is an error with a status" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let _ = r.get("/")
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.say(peer, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf")?
+        r.hang(peer)
+        let a = r.reply()?
+        assert a.status == 200 && kind_of(a) == .Some(.NoAnswer) && a.bytes_in == 4
+        // Без длины конец соединения — конец тела.
+        let _ = r.get("/")
+        let next = r.accept()?
+        let _ = r.requests(next)?
+        r.say(next, "HTTP/1.1 200 OK\r\n\r\nall of it")?
+        r.hang(next)
+        let b = r.reply()?
+        assert b.status == 200 && b.error is .None && body_of(b) == "all of it"
+    }
+}
+
+test "net: timeout before and after the headers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for head in [false, true] {
+            let r = Rig.open()?
+            defer r.close()
+            let call = r.call("/")
+            call.timeout_ns = 60 * NT_MS
+            let _ = r.send(move call)
+            let peer = r.accept()?
+            let _ = r.requests(peer)?
+            if head { r.say(peer, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf")? }
+            let a = r.reply()?
+            assert kind_of(a) == .Some(.Timeout) && a.status == (if head { 200 } else { 0 })
+            assert a.timing.total >= 60 * NT_MS && a.timing.total < 1_000 * NT_MS
+            assert r.hung_up(peer)?
+            r.hang(peer)
+        }
+    }
+}
+
+test "net: a refused connection has no answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        // Порт только что был занят этим тестом: слушателя на нём нет.
+        let spare = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(spare) ?? 0
+        std.sys.Net.close_quiet(move spare)
+        let call = r.call("/")
+        call.url = "http://127.0.0.1:$port/"
+        let _ = r.send(move call)
+        let a = r.reply()?
+        assert a.status == 0 && kind_of(a) == .Some(.NoAnswer) && !a.timing.got_conn
+    }
+}
+
+test "net: cancel is silent and drops the connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        // До ответа, но после записи.
+        let id = r.get("/")
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.net.cancel(id, std.sys.Clock.now())
+        assert r.hung_up(peer)? && r.got.len() == 0
+        // До соединения: имя ещё не разрешено, ответ DNS никому не нужен.
+        let call = r.call("/")
+        call.url = "http://late.test:${r.port}/"
+        let early = r.send(move call)
+        assert r.net.take_questions() == ["late.test"]
+        r.net.cancel(early, std.sys.Clock.now())
+        r.net.resolved(DnsAnswer { host: "late.test", addrs: ["127.0.0.1"] }, std.sys.Clock.now())
+        for _ in 0..3 { r.turn(NT_MS)? }
+        assert r.got.len() == 0 && r.nobody()?
+        // Отмена уже законченного и отмена дважды безвредны.
+        r.net.cancel(early, std.sys.Clock.now())
+        r.net.cancel(id, std.sys.Clock.now())
+        let _ = r.get("/")
+        let next = r.accept()?
+        let _ = r.requests(next)?
+        r.say(next, NT_OK)?
+        assert r.reply()?.status == 200
+    }
+}
+
+test "net: the public policy never connects to a private address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open(.Public)?
+        defer r.close()
+        let _ = r.get("/")
+        let a = r.reply()?
+        assert a.status == 0 && kind_of(a) == .Some(.Forbidden)
+        // Один запрещённый адрес в ответе DNS отказывает всему имени.
+        let call = r.call("/")
+        call.url = "http://mixed.test:${r.port}/"
+        let _ = r.send(move call)
+        let _ = r.net.take_questions()
+        r.net.resolved(DnsAnswer { host: "mixed.test", addrs: ["93.184.216.34", "127.0.0.1"] }, std.sys.Clock.now())
+        assert kind_of(r.reply()?) == .Some(.Forbidden)
+        assert r.net.dials == 0 && r.nobody()?
+    }
+}
+
+// Ответ бывает готов ещё до выхода из `send`: владелец находит запрос по слоту и не должен потерять чужой итог.
+test "net: a slot is not taken again until its event is handled" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open(.Public)?
+        defer r.close()
+        let slots: Vec<u64> = [r.get("/a") & 0xffff_ffff, r.get("/b") & 0xffff_ffff]
+        assert r.net.take_events().len() == 2
+        // События розданы, но ещё разбираются: разбор первого может послать новый запрос.
+        slots.push(r.get("/c") & 0xffff_ffff)
+        assert slots == [0, 1, 2]
+        assert r.net.take_events().len() == 1
+        assert r.get("/d") & 0xffff_ffff < 2
+    }
+}
+
+test "net: a name without addresses has no answer, and is asked again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        for _ in 0..2 {
+            let call = r.call("/")
+            call.url = "http://nope.test:${r.port}/"
+            let _ = r.send(move call)
+            assert r.net.take_questions() == ["nope.test"]
+            r.net.resolved(DnsAnswer { host: "nope.test", addrs: [] }, std.sys.Clock.now())
+            assert kind_of(r.reply()?) == .Some(.NoAnswer)
+        }
+    }
+}
+
+/// Код и этап сбоя.
+priv fn fault_of(r: NetReply) -> str { if r.error is .Some(e) { "${e.code.name()}/${e.phase.name()}" } else { "" } }
+
+test "net: a failure says what happened, at which stage and where" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        // Половина тела и закрытое соединение; закрыто до первого байта; не HTTP; срок посреди тела.
+        for (said, hang, want) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789", true, "body_cut/receive"),
+            ("", true, "closed/wait"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n", false, "bad_response/receive"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789", false, "timeout/receive"),
+            ("", false, "timeout/wait"),
+        ] {
+            let call = r.call("/secret-path?token=secret-value")
+            call.timeout_ns = 200 * NT_MS
+            call.headers = [("X-Key", "secret-header")]
+            let _ = r.send(move call)
+            let peer = r.accept()?
+            let _ = r.requests(peer)?
+            if said != "" { r.say(peer, said)? }
+            if hang { r.hang(peer) }
+            let a = r.reply()?
+            assert fault_of(a) == want
+            let .Some(e) = a.error else { continue }
+            let f = e.fault(a.status.to_u64())
+            assert f.sample.starts_with("127.0.0.1:${r.port} ") && !f.sample.contains("secret")
+            assert f.sample.contains("status 200") == (a.status == 200)
+        }
+        // Никто не слушает: место — адрес, к которому шли.
+        let call = r.call("/")
+        call.url = "http://127.0.0.1:1/"
+        let _ = r.send(move call)
+        let a = r.reply()?
+        assert fault_of(a) == "connect_refused/connect" && a.error is .Some(e) && e.place == "127.0.0.1:1"
+        // Резолвер молчит дольше срока запроса, потом отвечает отказом.
+        for (host, fault, want) in [("mute.test", Option<FaultCode>.None, "timeout/dns"), ("gone.test", .Some(.DnsNotFound), "dns_not_found/dns")] {
+            let call = r.call("/")
+            call.url = "http://$host/"
+            call.timeout_ns = 50 * NT_MS
+            let _ = r.send(move call)
+            let _ = r.net.take_questions()
+            if fault is .Some(f) { r.net.resolved(DnsAnswer { host: host.clone(), addrs: [], fault: f }, std.sys.Clock.now()) }
+            let a = r.reply()?
+            assert fault_of(a) == want && a.error is .Some(e) && e.place == host
+        }
+    }
+}
+
+test "net: fault codes are named by their variants, samples are bounded" {
+    assert [FaultCode.DnsNotFound.name(), FaultCode.H2Goaway.name(), FaultCode.Tls.name()] == ["dns_not_found", "h2_goaway", "tls"]
+    assert FaultCode.GeneratorFiles.side() == "generator" && FaultCode.Closed.side() == "target"
+    for (errno, want) in [(24i32, FaultCode.GeneratorFiles), (99, .GeneratorPorts), (105, .GeneratorMemory), (111, .ConnectRefused), (110, .ConnectTimeout), (113, .Unreachable), (5, .Unreachable)] {
+        assert io_fault(std.sys.IoError { kind: .Other { code: errno }, path: "" }, .Unreachable) == want
+    }
+    let long = NetError { kind: .NoAnswer, detail: "я".repeat(300), code: .Tls, phase: .Tls, place: "h" }.fault(0)
+    assert std.bytes.of_str(long.sample).len() <= SAMPLE_MAX + 3
+}
+
+test "net: a stream reports head, data and end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let call = r.call("/")
+        call.sink = .Stream
+        let _ = r.send(move call)
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.say(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n")?
+        assert r.event()? is .Head { status: 200, h2: false, .. }
+        let first = r.event()?
+        assert first is .Data { bytes, .. } && bytes.view_of().eq("one")
+        r.say(peer, "0\r\n\r\n")?
+        assert r.event()? is .End { error: .None, .. }
+    }
+}
+
+test "net: a write before the socket opens keeps its order, a full queue refuses and one message always fits" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let call = r.call("/")
+        call.sink = .Stream
+        call.raw = true
+        call.queue_limit = 65_536
+        call.body = NetBody.text("one ")
+        let id = r.send(move call)
+        assert r.net.write(id, std.bytes.of_str("two "), false, std.sys.Clock.now()) == .Queued { bytes: 8 }
+        let peer = r.accept()?
+        let rx = std.bytes.Bytes.new()
+        for _ in 0..50 {
+            let _ = r.hear(peer, mut rx)
+            r.turn(NT_MS)?
+        }
+        assert std.text.from_utf8_lossy(rx.view_of()) == "one two "
+        assert r.net.write(id, std.bytes.of_str("three"), false, std.sys.Clock.now()) == .Sent
+        // Больше предела и больше буферов ядра: пустая очередь принимает, следующее — нет.
+        let big: Vec<u8> = []
+        for _ in 0..8_000_000 { big.push(7) }
+        assert r.net.write(id, big, false, std.sys.Clock.now()) is .Queued { .. }
+        let left = r.net.unsent(id)
+        assert left > 65_536
+        assert r.net.write(id, std.bytes.of_str("late"), false, std.sys.Clock.now()) == .Full
+        assert r.net.unsent(id) == left
+        r.hang(peer)
+        assert r.event()? is .Head { .. }
+        assert r.event()? is .End { error: .Some(_), .. }
+        assert r.net.write(id, std.bytes.of_str("x"), false, std.sys.Clock.now()) == .Gone
+        assert r.net.unsent(id) == 0
+    }
+}
+
+test "net: an open body needs HTTP/2" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let call = r.call("/")
+        call.sink = .Stream
+        call.open_body = true
+        let _ = r.send(move call)
+        let _ = r.accept()?
+        let e = r.event()?
+        assert e is .End { error: .Some(x), .. } && x.code == .HttpVersion
+    }
+}
+
+priv fn tls_server(cert: str) -> vtls.TlsServer fails { vtls.ServerConfigError } {
+    let seed: [u8; 32] = [7; 32]
+    vtls.TlsServer.from_config(vtls.ServerConfig {
+        identities: [vtls.ServerIdentity { chain: [std.text.from_hex(cert) ?? []], key: vtls.ServerKey.ed25519(seed), names: [] }],
+        fallback: .Some(0), alpn: ["http/1.1"],
+    })?
+}
+
+/// Запрос к https://localhost с этим сертификатом сервера.
+priv fn over_tls(cert: str, any_certificate: bool) -> NetReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, vtls.CertRejected, vtls.ServerConfigError }
+{ over_tls_wire(cert, any_certificate)?.0 }
+
+/// То же вместе с записью о проводе для журнала.
+priv fn over_tls_wire(cert: str, any_certificate: bool) -> (NetReply, Option<NetWire>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, vtls.CertRejected, vtls.ServerConfigError }
+{
+    let r = Rig.open(.Any, false, if any_certificate { .Unchecked } else { .Target })?
+    defer r.close()
+    let call = r.call("/")
+    call.url = "https://localhost:${r.port}/"
+    call.peek = .Some(0)
+    let sent = r.send(move call)
+    let _ = r.net.take_questions()
+    r.net.resolved(DnsAnswer { host: "localhost", addrs: ["127.0.0.1"] }, std.sys.Clock.now())
+    let peer = r.accept()?
+    let server = tls_server(cert)?
+    let seed: [u8; 32] = [9; 32]
+    match move std.mem.replace<Link>(mut r.peers[peer], .None) {
+        .Clear { fd } => r.put_peer(peer, .Shaking { hs: heap_cell<vtls.io.Handshake>(vtls.io.Handshake.server_manual(server, move fd, seed)) })
+        other => close_link(move other)
+    }
+    server.close()
+    let rx = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + NT_PATIENCE
+    while r.got.len() == 0 && std.sys.Clock.now() < until {
+        r.turn(NT_MS)?
+        r.serve(peer, mut rx)
+    }
+    let out = r.reply()?
+    let wire = r.net.take_wire(sent)
+    (out, move wire)
+}
+
+/// Шаг сервера TLS: рукопожатие, затем ответ на первый запрос.
+priv fn Rig.serve(mut r: Rig, peer: u64, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    let next: Link = match move std.mem.replace<Link>(mut r.peers[peer], .None) {
+        .Shaking { hs } => {
+            let own = hs.try_pop()
+            close_link(.Shaking { hs: move hs })
+            let .Some(shake) = move own else { return }
+            match move (try shake.advance()) {
+                .Ok(vtls.io.Drive.Waiting { hs: same }) => .Shaking { hs: heap_cell<vtls.io.Handshake>(same) }
+                .Ok(vtls.io.Drive.Open { stream }) => .Secure { stream: heap_cell<vtls.io.Stream>(stream) }
+                .Err(_) => .None
+            }
+        }
+        .Secure { stream: held } => {
+            let own = held.try_pop()
+            close_link(.Secure { stream: move held })
+            let .Some(stream) = move own else { return }
+            let (heard, _) = stream.read(mut rx)
+            if !std.text.from_utf8_lossy(rx.view_of()).contains("\r\n\r\n") { .Secure { stream: heap_cell<vtls.io.Stream>(heard) } } else {
+                rx.clear()
+                let (sent, _) = heard.write(NT_OK)
+                .Secure { stream: heap_cell<vtls.io.Stream>(sent) }
+            }
+        }
+        other => other
+    }
+    r.put_peer(peer, move next)
+}
+
+test "net: TLS judges the certificate unless the plan says any will do" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let good = over_tls(NT_GOOD, false)?
+        assert good.status == 200 && body_of(good) == "ok" && good.timing.tls > 0
+        assert over_tls(NT_GOOD, true)?.status == 200
+        for bad in [NT_SELF, NT_FOREIGN, NT_WRONG_NAME, NT_EXPIRED] {
+            let refused = over_tls(bad, false)?
+            assert refused.status == 0 && kind_of(refused) == .Some(.Cert)
+            assert over_tls(bad, true)?.status == 200
+        }
+    }
+}
+
+test "net: the journal is told the TLS version and the end of the certificate" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (_, wire) = over_tls_wire(NT_GOOD, false)?
+        assert wire is .Some(_)
+        // NT_GOOD действует до 2120-01-01.
+        if wire is .Some(w) { assert w.tls == .Some(("1.3", 4_733_510_400)) }
+    }
+}
+
+test "net: any-certificate belongs to its pool, not to the client" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let lax = r.net.add_pool(false, .Unchecked)
+        assert r.net.pools[r.pool.to_u64()].peer == .Target && r.net.pools[lax.to_u64()].peer == .Unchecked
+    }
+}
+
+test "http: очередь большого тела не длиннее двух порций, тело доходит целиком" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        let size: u64 = 8_000_000
+        let call = r.call("/upload")
+        call.method = "PUT"
+        for fill in [97u8, 98u8] {
+            let half = std.bytes.Bytes.new()
+            half.resize(size / 2, fill)
+            call.body.push(half.into_vec())
+        }
+        let _ = r.send(move call)
+        let peer = r.accept()?
+        for _ in 0..20 {
+            r.turn(NT_MS)?
+            assert r.net.queued(0) < 2 * BODY_PART
+        }
+        // Сервер ещё не читал: отправка упёрлась в сокет.
+        assert r.net.calls[0].body_at < size
+        let rx = std.bytes.Bytes.new()
+        let until = std.sys.Clock.now() + NT_PATIENCE
+        while std.sys.Clock.now() < until && rx.len() < size {
+            let _ = r.hear(peer, mut rx)
+            r.turn(0)?
+            assert r.net.queued(0) < 2 * BODY_PART
+        }
+        r.say(peer, NT_OK)?
+        let out = r.reply()?
+        assert out.status == 200
+        assert out.timing.send is .Some(_)
+        let head = rx.len() - size
+        assert rx.view_of()[head + size / 2 - 1] == 97
+        assert rx.view_of()[head + size / 2] == 98
+    }
+}
+
+priv fn ip_at(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(text)? }
+
+test "sockets: a request per connection, and the reset leaves no TIME_WAIT" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, SockSys } {
+        let r = Rig.open()?
+        defer r.close()
+        r.lease = r.net.acquire(r.net.add_pool(false, .Target, true, true), std.sys.Clock.now())
+        for _ in 0..2 {
+            let _ = r.get("/")
+            let peer = r.accept()?
+            let _ = r.requests(peer)?
+            r.say(peer, NT_OK)?
+            assert !r.reply()?.timing.reused
+            assert r.net.resets.len_linear() == 1
+            r.net.tend(std.sys.Clock.now())
+            assert r.hung_up(peer)?
+        }
+        assert r.net.dials == 2
+    }
+}
+
+test "sockets: connections leave from the source addresses in turn, a seat keeps one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, SockSys } {
+        let r = Rig.open()?
+        defer r.close()
+        r.net.sources = SourceBook.new([ip_at("127.0.0.2")?, ip_at("127.0.0.3")?, ip_at("::1")?], 1)
+        let picks: Vec<str> = []
+        for _ in 0..3 { picks.push("${r.net.sources.pick(ip_at("127.0.0.1")?, .None) ?? ip_at("::")?}") }
+        assert picks == ["127.0.0.3", "127.0.0.2", "127.0.0.3"]
+        for _ in 0..2 { assert r.net.sources.pick(ip_at("127.0.0.1")?, .Some(4)) == .Some(ip_at("127.0.0.2")?) }
+        assert r.net.sources.pick(ip_at("2001:db8::1")?, .None) == .Some(ip_at("::1")?)
+        let _ = r.get("/")
+        r.net.tend(std.sys.Clock.now())
+        let peer = r.accept()?
+        let _ = r.requests(peer)?
+        r.say(peer, NT_OK)?
+        assert r.reply()?.status == 200
+        r.net.sources = SourceBook.new([ip_at("::1")?], 0)
+        r.net.renew(r.lease)
+        let _ = r.get("/")
+        assert r.reply()?.error is .Some(e) && e.code == .GeneratorPorts && e.detail.contains("no source address")
+        assert source_works(ip_at("127.0.0.9")?) && !source_works(ip_at("192.0.2.1")?)
+    }
+}
+
+test "sockets: the header goes first, and connections of different sources do not mix" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r = Rig.open()?
+        defer r.close()
+        for at in ["203.0.113.7", "203.0.113.8"] {
+            let call = r.call("/")
+            call.proxy = .Some(ProxyLine { version: 1, source: ip_at(at)? })
+            let _ = r.send(move call)
+            let peer = r.accept()?
+            assert r.requests(peer)?.starts_with("PROXY TCP4 $at 127.0.0.1 ")
+            r.say(peer, NT_OK)?
+            assert r.reply()?.status == 200
+        }
+        assert r.net.dials == 2
+    }
+}

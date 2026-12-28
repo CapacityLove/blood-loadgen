@@ -1,0 +1,91 @@
+/// Расход таблиц: итерация, которой строк не хватит, не начинается, а прогон кончается, когда их нет ни у одного потока.
+namespace loadgen
+
+const DATA_EXHAUSTED: str = "data_exhausted"
+
+/// Места таблиц сценариев в учёте; нет таблиц — учёта нет.
+fn Runner.open_tables(mut r: Runner, info: RunInfo) {
+    let n: u64 = 0
+    let limited = false
+    let at: Vec<u64> = []
+    for sc in info.scenarios {
+        at.push(n)
+        if info.engine.scenario(sc.id) is .Some(p) {
+            n += p.rows.len()
+            limited = limited || p.rows.len() > 0 || p.quota is .Some(_)
+        }
+    }
+    if !limited { return }
+    r.dry = Vec.filled(at.len(), false)
+    r.dry_shards = Vec.filled(at.len(), 0)
+    r.tables_at = move at
+}
+
+/// Кончились ли строки у начинаемой итерации; если нет — её расход записан. Номер известен до начала.
+fn Runner.out_of_rows(mut r: Runner, info: RunInfo, sc: u64, stage: u64, tick: Tick, user: Option<ClosedStart>, now: u64) -> bool needs { std.sys.Stdio } {
+    let .Some(p) = info.engine.scenario(info.scenarios[sc].id) else { return false }
+    if p.rows.len() == 0 && p.quota is .None { return false }
+    let seats = std.num.max(info.scenarios[sc].room_size, 1)
+    let index = info.ticks.global(r.counts[sc]) * seats + seats - 1
+    let pass = if user is .Some(u) { u.iter } else { 0 }
+    let stop = false
+    let out = false
+    let whole = false
+    if p.quota is .Some(n) && index >= n { out = true; stop = true; whole = true }
+    for i in 0..p.rows.len() {
+        let u = p.rows[i]
+        if u.limit is .Some(most) && (if u.scope == .User { pass } else { index }) >= most {
+            out = true
+            stop = stop || u.stop
+            whole = whole || u.scope != .User
+            if r.tables_at[sc] + i < DATA_TABLES_MAX { r.col.record_rows_out(r.tables_at[sc] + i, if r.dry[sc] { .None } else { .Some(now - r.start) }) }
+        }
+    }
+    if !out {
+        for i in 0..p.rows.len() {
+            let u = p.rows[i]
+            if r.tables_at[sc] + i < DATA_TABLES_MAX && (u.scope != .User || pass < u.block) { r.col.record_rows(r.tables_at[sc] + i, u.count * seats) }
+        }
+        return false
+    }
+    // Старт выдан, но не состоялся: недоставкой он не считается.
+    if stage != NO_STAGE { r.hold.tick(stage, tick.intended, tick.dispatch_delay) }
+    r.col.record_skipped(info.scenarios[sc].id, stage)
+    r.free_slot(info, sc, if user is .Some(u) { .Some(u.user) } else { .None }, now)
+    let first = !r.dry[sc]
+    if whole { r.dry[sc] = true }
+    if !stop { return true }
+    match r.arrive[sc] {
+        .Closed { at } => {
+            if whole { r.closed[at].stop(now) } else if user is .Some(u) { r.closed[at].retire(u.user, now) }
+            // У каждого человека свои строки: таблица кончилась вместе с последним.
+            if !whole && !r.closed[at].retired() { return true }
+        }
+        .Open { at } => r.stop_open(at, now)
+        _ => ()
+    }
+    r.dry[sc] = true
+    if first { if r.shard > 0 { r.dried.push(sc) } else { r.rows_dry(sc, now) } }
+    true
+}
+
+/// Ещё один поток остался без строк сценария; последний кончает прогон.
+fn Runner.rows_dry(mut r: Runner, sc: u64, now: u64) needs { std.sys.Stdio } {
+    r.dry_shards[sc] += 1
+    if r.dry_shards[sc] == r.shard_count { r.halt(DATA_EXHAUSTED, now) }
+}
+
+/// Ступень и время прогона для `$run.*`; сценарий их не читает — ничего не считается.
+fn Runner.tell_moment(r: Runner, info: RunInfo, it: Iter, mut at: IterationStart, now: u64) {
+    let p = if it.role == "setup" { info.engine.setup() } else if it.role != "" { info.engine.teardown() } else { info.engine.scenario(info.scenarios[it.scenario].id) }
+    if !(p is .Some(x) && x.reads_moment) { return }
+    let begun = if it.role == "setup" || r.start == 0 { now } else { r.start }
+    let passed = now.saturating_sub(begun)
+    let aside = it.role != "" || info.scenarios[it.scenario].background
+    at.moment = RunMoment {
+        started: r.utc(begun), elapsed_ms: passed / 1_000_000,
+        progress: if info.length == 0 { 0.0 } else { std.num.min(passed.to_f64() / info.length.to_f64(), 1.0) },
+        stage: if it.role != "" { it.role.clone() } else if aside { "background" } else { at.phase.clone() },
+        index: if aside || it.stage == NO_STAGE { .None } else { .Some(it.stage) },
+    }
+}

@@ -1,0 +1,327 @@
+/// Замеры полок за секунду. Прогон в одном потоке складывает их и судит сам; поток нагрузки и часть прогона шлют их
+/// ведущему, и судит он — тем же кодом, по замерам всех за одну секунду.
+namespace loadgen
+
+/// Шаги, которые поодиночке никто не судит: в кадре части они одной строкой с этим ключом.
+const REST_STEPS: str = "-1"
+
+/// Замеры полки после перехода: всей или одного её шага.
+@derive(std.Default)
+pub struct HoldStep {
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub stream_requests: u64 = 0,
+    pub voice_turns: u64 = 0,
+    pub samples: SloSamples = SloSamples.new(),
+    pub ws_reply: SloSample = SloSample {},
+    pub intended: Histogram = Histogram {},
+    /// Сколько уже ждут на конец секунды: открытые потоки — первого события, ходы WebSocket — ответа.
+    pub first_wait: Histogram = Histogram {},
+    pub reply_wait: Histogram = Histogram {},
+    pub checks: Vec<CheckTally> = [],
+}
+
+/// Прирост замеров открытой полки за секунду.
+@derive(std.Default)
+pub struct StageEvidence {
+    pub id: str = "",
+    /// Первый тик, мс от начала нагрузки.
+    pub begin_ms: u64 = 0,
+    /// По индексу шага; пусто — замеров не было.
+    pub steps: Vec<HoldStep> = [],
+    pub rest: HoldStep = HoldStep {},
+    pub planned: u64 = 0,
+    pub unsent_dispatch: u64 = 0,
+    pub unsent_slot: u64 = 0,
+    pub started: u64 = 0,
+    pub lost: u64 = 0,
+    pub win: Histogram = Histogram {},
+    /// Секунда после перехода: `sent` и `answered` — её счёты.
+    pub post: bool = false,
+    pub sent: u64 = 0,
+    pub answered: u64 = 0,
+    pub any_answer: bool = false,
+    pub invalid: bool = false,
+    pub lateness_ms: f64 = 0.0,
+    /// Секунду прочли позже срока: процесс стоял, `lateness_ms` — не меньше этого.
+    pub behind: bool = false,
+    /// Самоконтроль машины за эту секунду, без опоздания стартов: оно в `lateness_ms`.
+    pub own: SelfSecond = SelfSecond {},
+    /// Строки условий.
+    pub scopes: Vec<ScopeCell> = [],
+}
+
+/// Замеры части за секунду `k` от начала нагрузки.
+@derive(std.Default)
+pub struct Evidence {
+    pub k: u64 = 0,
+    /// Скольких частей в этой сумме нет: их кадр опоздал.
+    pub missing: u64 = 0,
+    pub in_flight: u64 = 0,
+    pub in_flight_avg: f64 = 0.0,
+    /// Запросов в полёте: их ждёт пауза восстановления.
+    pub busy: u64 = 0,
+    /// Ступень поиска, на которой цель перестала отвечать.
+    pub silent: str = "",
+    /// Чего и сколько секунд подряд не хватает самой части; `None` — следить не просили или судить рано.
+    pub strain: Vec<Strain> = [],
+    pub stages: Vec<StageEvidence> = [],
+    /// Счёт штучных пределов этой части с начала нагрузки, по [[ScopePlan.totals]].
+    pub totals: Vec<f64> = [],
+}
+
+pub fn HoldStep.is_empty(x: HoldStep) -> bool {
+    x.requests == 0 && x.ws_reply.total() == 0 && x.first_wait.count == 0 && x.reply_wait.count == 0 && x.samples.by.all { s => s.total() == 0 }
+}
+
+pub fn HoldStep.add(mut x: HoldStep, o: HoldStep) {
+    x.requests += o.requests
+    x.failed += o.failed
+    x.stream_requests += o.stream_requests
+    x.voice_turns += o.voice_turns
+    x.samples.merge(o.samples)
+    x.ws_reply.hist.merge(o.ws_reply.hist)
+    x.ws_reply.missed += o.ws_reply.missed
+    x.intended.merge(o.intended)
+    x.first_wait.merge(o.first_wait)
+    x.reply_wait.merge(o.reply_wait)
+    merge_tallies(mut x.checks, o.checks)
+}
+
+/// Место шага `j`: строки до него заводятся по мере надобности.
+fn StageEvidence.reach(mut e: StageEvidence, j: u64) { while e.steps.len() <= j { e.steps.push(HoldStep {}) } }
+
+fn StageEvidence.add(mut e: StageEvidence, o: StageEvidence) {
+    if o.steps.len() > 0 { e.reach(o.steps.len() - 1) }
+    for j in 0..o.steps.len() { e.steps[j].add(o.steps[j]) }
+    e.rest.add(o.rest)
+    e.begin_ms = std.num.min(e.begin_ms, o.begin_ms)
+    e.planned += o.planned
+    e.unsent_dispatch += o.unsent_dispatch
+    e.unsent_slot += o.unsent_slot
+    e.started += o.started
+    e.lost += o.lost
+    e.win.merge(o.win)
+    e.post = e.post || o.post
+    e.sent += o.sent
+    e.answered += o.answered
+    e.any_answer = e.any_answer || o.any_answer
+    // Секунда недостоверна, если опоздал хоть один.
+    e.invalid = e.invalid || o.invalid
+    e.lateness_ms = std.f64.max(e.lateness_ms, o.lateness_ms)
+    e.behind = e.behind || o.behind
+    e.own.merge(o.own)
+    merge_scope_cells(mut e.scopes, o.scopes)
+}
+
+/// Замеры другого потока или части за ту же секунду.
+pub fn Evidence.add(mut e: Evidence, move o: Evidence) {
+    e.missing += o.missing
+    e.in_flight += o.in_flight
+    e.in_flight_avg += o.in_flight_avg
+    e.busy += o.busy
+    if e.silent == "" { e.silent = o.silent.clone() }
+    for x in o.strain { e.strain.push(x.clone()) }
+    for i in 0..o.totals.len() { if i < e.totals.len() { e.totals[i] += o.totals[i] } else { e.totals.push(o.totals[i]) } }
+    for s in move o.stages {
+        let id = s.id.clone()
+        if e.stages.find_index({ x => x.id == id }) is .Some(i) { e.stages[i].add(s) } else { e.stages.push(move s) }
+    }
+}
+
+/// То же для суммы, которую координатор отдаёт ведущей: о нехватке судят по той машине, которой не хватает дольше всех.
+fn Evidence.join(mut e: Evidence, move o: Evidence) {
+    e.add(move o)
+    while e.strain.len() > 1 { let _ = e.strain.try_remove(if e.strain[1].seconds > e.strain[0].seconds { 0 } else { 1 }) }
+}
+
+/// Складывает в `rest` шаги без своей строки (`own`): кадр части остаётся небольшим и у плана на сотни операций.
+pub fn Evidence.compact(mut e: Evidence, own: [bool]) {
+    for i in 0..e.stages.len() {
+        for j in 0..e.stages[i].steps.len() {
+            if (j < own.len() && own[j]) || e.stages[i].steps[j].is_empty() { continue }
+            let x = std.mem.replace<HoldStep>(mut e.stages[i].steps[j], HoldStep {})
+            e.stages[i].rest.add(x)
+        }
+    }
+}
+
+// Провод: имена и пропуск пустых полей — как у Go.
+
+priv fn Obj.count(mut o: Obj, key: str, n: u64) { if n > 0 { o.set(key, Val.num(n.to_f64())) } }
+priv fn Obj.real(mut o: Obj, key: str, n: f64) { if n != 0.0 { o.set(key, Val.num(n)) } }
+priv fn Obj.flag(mut o: Obj, key: str, on: bool) { if on { o.set(key, Val.boolean(true)) } }
+priv fn Obj.hist(mut o: Obj, key: str, h: Histogram) { if h.count > 0 { o.set(key, h.to_val()) } }
+
+fn Histogram.to_val(h: Histogram) -> Val {
+    let o = Obj.new()
+    o.count("n", h.count)
+    o.count("z", h.zero_count)
+    o.real("s", h.sum)
+    o.real("lo", h.min)
+    o.real("hi", h.max)
+    o.real("o", h.offset.to_f64())
+    if h.buckets.len() > 0 { o.set("b", Val.List { items: h.buckets.map { n => Val.num(n.to_f64()) } }) }
+    Val.object(move o)
+}
+
+priv fn SloSample.to_val(s: SloSample) -> Val {
+    let o = Obj.new()
+    o.hist("h", s.hist)
+    o.count("m", s.missed)
+    Val.object(move o)
+}
+
+priv fn HoldStep.to_val(x: HoldStep) -> Val {
+    let o = Obj.new()
+    o.count("r", x.requests)
+    o.count("f", x.failed)
+    if x.samples.by.any({ s => s.total() > 0 }) { o.set("s", Val.List { items: x.samples.by.map { s => s.to_val() } }) }
+    if x.ws_reply.total() > 0 { o.set("w", x.ws_reply.to_val()) }
+    o.hist("i", x.intended)
+    o.count("t", x.stream_requests)
+    o.count("v", x.voice_turns)
+    o.hist("fw", x.first_wait)
+    o.hist("rw", x.reply_wait)
+    if x.checks.len() > 0 {
+        let items: Vec<Val> = []
+        for t in x.checks { items.push(Val.num(t.ran.to_f64())); items.push(Val.num(t.failed.to_f64())) }
+        o.set("c", Val.List { items: move items })
+    }
+    Val.object(move o)
+}
+
+priv fn StageEvidence.to_val(e: StageEvidence) -> Val {
+    let steps = Obj.new()
+    for j in 0..e.steps.len() { if !e.steps[j].is_empty() { steps.set("$j", e.steps[j].to_val()) } }
+    if !e.rest.is_empty() { steps.set(REST_STEPS, e.rest.to_val()) }
+    let o = Obj.new()
+    o.count("begin_ms", e.begin_ms)
+    if steps.len() > 0 { o.set("steps", Val.object(move steps)) }
+    o.count("planned", e.planned)
+    o.count("unsent_dispatch", e.unsent_dispatch)
+    o.count("unsent_slot", e.unsent_slot)
+    o.count("started", e.started)
+    o.count("lost", e.lost)
+    o.hist("win", e.win)
+    o.flag("post", e.post)
+    o.count("sent", e.sent)
+    o.count("answered", e.answered)
+    o.flag("any_answer", e.any_answer)
+    o.flag("invalid", e.invalid)
+    o.flag("behind", e.behind)
+    o.real("lateness_ms", e.lateness_ms)
+    o.real("cpu", e.own.cpu)
+    o.real("thread", e.own.thread)
+    o.real("quota_ms", e.own.quota_ms)
+    o.real("memory", e.own.memory)
+    o.real("retrans", e.own.retrans)
+    o.count("files", e.own.files)
+    o.count("ports", e.own.ports)
+    o.count("buffers", e.own.buffers)
+    o.count("proxy", e.own.proxy)
+    if e.scopes.len() > 0 { o.set("scopes", Val.List { items: e.scopes.map { c => c.to_val() } }) }
+    Val.object(move o)
+}
+
+pub fn Evidence.to_val(e: Evidence) -> Val {
+    let o = Obj.new()
+    o.set("k", Val.num(e.k.to_f64()))
+    o.count("missing", e.missing)
+    o.count("in_flight", e.in_flight)
+    o.real("in_flight_avg", e.in_flight_avg)
+    o.count("busy", e.busy)
+    if e.silent != "" { o.set("silent", Val.str(e.silent)) }
+    if e.strain.len() > 0 {
+        let x = Obj.new()
+        x.set("n", Val.num(e.strain[0].seconds.to_f64()))
+        x.set("cause", Val.str(e.strain[0].cause))
+        o.set("strain", Val.object(move x))
+    }
+    if e.totals.len() > 0 { o.set("totals", Val.List { items: e.totals.map { n => Val.num(n) } }) }
+    if e.stages.len() > 0 {
+        let stages = Obj.new()
+        for s in e.stages { stages.set(s.id, s.to_val()) }
+        o.set("stages", Val.object(move stages))
+    }
+    Val.object(move o)
+}
+
+/// Замеры секунды одной строкой на ступень: по ним видно нагрузку, а условия отдельных операций — нет, поэтому секунда
+/// помечена негодной.
+fn coarse_evidence(json: str) -> str {
+    let e = Evidence.of_val(parse_val(json) ?? Val.Undefined, 0)
+    for s in mut e.stages {
+        s.scopes = []
+        s.invalid = true
+    }
+    e.to_val().json()
+}
+
+fn Val.real(v: Val, key: str) -> f64 {
+    let .Some(x) = v.field(key) else { return 0.0 }
+    x.as_num() ?? 0.0
+}
+fn Val.count(v: Val, key: str) -> u64 { std.f64.max(v.real(key), 0.0).to_u64() }
+priv fn Val.flag(v: Val, key: str) -> bool {
+    let .Some(x) = v.field(key) else { return false }
+    x.as_bool() ?? false
+}
+fn Val.hist(v: Val, key: str) -> Histogram {
+    let .Some(x) = v.field(key) else { return Histogram {} }
+    let buckets: Vec<u64> = []
+    if x.field("b") is .Some(b) && b.as_list() is .Some(items) { for n in items { buckets.push(std.f64.max(n.as_num() ?? 0.0, 0.0).to_u64()) } }
+    Histogram { count: x.count("n"), zero_count: x.count("z"), sum: x.real("s"), min: x.real("lo"), max: x.real("hi"), offset: x.real("o").to_i64(), buckets }
+}
+priv fn SloSample.of_val(v: Val) -> SloSample { SloSample { hist: v.hist("h"), missed: v.count("m") } }
+
+priv fn HoldStep.of_val(v: Val) -> HoldStep {
+    let x = HoldStep {
+        requests: v.count("r"), failed: v.count("f"), stream_requests: v.count("t"), voice_turns: v.count("v"), intended: v.hist("i"),
+        first_wait: v.hist("fw"), reply_wait: v.hist("rw"),
+    }
+    if v.field("w") is .Some(w) { x.ws_reply = SloSample.of_val(w) }
+    if v.field("s") is .Some(s) && s.as_list() is .Some(items) {
+        for m in 0..std.num.min(items.len(), x.samples.by.len()) { x.samples.by[m] = SloSample.of_val(items[m]) }
+    }
+    if v.field("c") is .Some(c) && c.as_list() is .Some(items) {
+        for i in 0..items.len() / 2 { x.checks.push(CheckTally { ran: items[2 * i].count_of(), failed: items[2 * i + 1].count_of() }) }
+    }
+    x
+}
+
+priv fn Val.count_of(v: Val) -> u64 { std.f64.max(v.as_num() ?? 0.0, 0.0).to_u64() }
+
+priv fn StageEvidence.of_val(id: str, v: Val, steps: u64) -> StageEvidence {
+    let e = StageEvidence {
+        id: id.clone(), begin_ms: v.count("begin_ms"), planned: v.count("planned"), unsent_dispatch: v.count("unsent_dispatch"),
+        unsent_slot: v.count("unsent_slot"), started: v.count("started"), lost: v.count("lost"), win: v.hist("win"), post: v.flag("post"),
+        sent: v.count("sent"), answered: v.count("answered"), any_answer: v.flag("any_answer"), invalid: v.flag("invalid"), behind: v.flag("behind"), lateness_ms: v.real("lateness_ms"),
+        own: SelfSecond {
+            cpu: v.real("cpu"), thread: v.real("thread"), quota_ms: v.real("quota_ms"), memory: v.real("memory"), retrans: v.real("retrans"),
+            files: v.count("files"), ports: v.count("ports"), buffers: v.count("buffers"), proxy: v.count("proxy"),
+        },
+    }
+    if v.field("scopes") is .Some(c) && c.as_list() is .Some(items) { for x in items { e.scopes.push(ScopeCell.of_val(x)) } }
+    if v.field("steps") is .Some(s) && s.as_obj() is .Some(o) {
+        for i in 0..o.len() {
+            let x = HoldStep.of_val(o.vals[i])
+            let j = std.num.parse_u64(o.keys[i]) ?? steps
+            if j < steps {
+                e.reach(j)
+                e.steps[j].add(x)
+            } else { e.rest.add(x) }
+        }
+    }
+    e
+}
+
+/// Замеры части из команды координатора; `steps` — операций в плане.
+pub fn Evidence.of_val(v: Val, steps: u64) -> Evidence {
+    let e = Evidence { k: v.count("k"), missing: v.count("missing"), in_flight: v.count("in_flight"), in_flight_avg: v.real("in_flight_avg"), busy: v.count("busy") }
+    if v.field("strain") is .Some(x) { e.strain.push(Strain { seconds: x.count("n"), cause: row_text(x, "cause") }) }
+    if v.field("silent") is .Some(s) && s.as_str() is .Some(id) { e.silent = id.to_owned() }
+    if v.field("totals") is .Some(t) && t.as_list() is .Some(items) { for x in items { e.totals.push(x.as_num() ?? 0.0) } }
+    if v.field("stages") is .Some(s) && s.as_obj() is .Some(o) { for i in 0..o.len() { e.stages.push(StageEvidence.of_val(o.keys[i], o.vals[i], steps)) } }
+    e
+}

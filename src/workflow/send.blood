@@ -1,0 +1,713 @@
+/// Запрос шага: параметры, замены, формы, трассировка — и суд над ответом.
+namespace loadgen
+
+/// Запрос после параметров и замен: повторы шлют тот же.
+pub struct StepTarget {
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub cookies: Vec<(str, str)>,
+    /// `None` — тело операции без замен.
+    pub body: Option<Val>,
+    pub request_path: Obj,
+    /// Значения уровня итерации для сессии или потока.
+    pub values: Map<str, Val>,
+    /// Готовые значения `auth`.
+    pub login: Vec<Val>,
+    /// Готовые значения выражений `sign`.
+    pub signed: Vec<str>,
+    /// Адрес из ответа вместо адреса цели или причина не отправлять.
+    pub url: Option<AnswerUrl>,
+    pub refused: Option<NetFault>,
+    pub parts: Vec<PartHead>,
+    /// Поля формы со страницы: они и есть тело; пара — вид тела и поля.
+    pub form: Option<(str, Vec<(str, str)>)>,
+    /// Свои поля `baggage`.
+    pub baggage: str,
+}
+
+const QUERYSTRING_MAX_BYTES: u64 = 4096
+const FORM_MAX_PARTS: u64 = 64
+pub const OUTPUT_MAX_BYTES: u64 = 4096
+pub const OUTPUTS_MAX_BYTES: u64 = 65536
+/// Самый длинный адрес с параметрами-списками.
+const URL_MAX_BYTES: u64 = 16384
+/// Дальше адрес режут сами серверы.
+const GRAPHQL_URL_BYTES: u64 = 8192
+const QUERY_LIST_MAX: u64 = 100
+
+priv fn rejected() -> Fault { plain_fault("value_rejected") }
+
+/// `headers[name] = value`: точное имя заменяется на месте.
+fn set_pair(mut list: Vec<(str, str)>, name: str, move value: str) {
+    for i in 0..list.len() { if list[i].0 == name { list[i].1 = move value; return } }
+    list.push((name.clone(), move value))
+}
+
+/// Значение для запроса; у структурной программы ещё и в пределах maxValueBytes.
+pub fn Flow.request_value(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> Val fails { Fault } {
+    let v = f.eval(e, p, frame, x)?
+    if p.structured {
+        let n = v.byte_len() ?? fail plain_fault("bytes_of_undefined")
+        if n > p.limits.max_value_bytes { fail rejected() }
+    }
+    v
+}
+
+/// Собирает запрос. Порядок вычисления значений — как у харнесса: путь, запрос, cookie, заголовки, тело.
+pub fn Flow.build(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> StepTarget fails { Fault } {
+    let op = e.ops[r.op]
+    let path = op.path.clone()
+    let request_path = Obj.new()
+    let queries = false
+    for q in r.params {
+        queries = queries || q.place == .Query
+        if q.place != .Path { continue }
+        let v = f.request_value(e, p, frame, q.value)?
+        let hole = "{${q.name}}"
+        if !path.contains(hole) { fail plain_fault("Unknown path placeholder: ${q.name}") }
+        if !(v is .Str { .. } | .Num { .. }) { fail rejected() }
+        let text = v.js_string()
+        if text.is_empty() || text == "." || text == ".." { fail rejected() }
+        for i in 0..text.len() { if one_of(text.byte(i), if op.object_key { "\\\r\n?#" } else { "/\\\r\n?#" }) { fail rejected() } }
+        path = path.replace(hole, encode_uri_component(text))
+        request_path.set(q.name, move v)
+    }
+    // У шага не по HTTP путь — только подпись строки сводки.
+    if r.wire is .None && r.url is .None && r.form is .None && r.follow is .None && has_placeholder(path) { fail plain_fault("Unfilled path placeholder") }
+    if queries { path = f.fill_query(e, p, frame, r, path)? }
+    for q in r.params {
+        if q.place != .QueryString { continue }
+        let v = f.request_value(e, p, frame, q.value)?
+        let .Some(s) = v.as_str() else { fail rejected() }
+        if s.len() > QUERYSTRING_MAX_BYTES { fail rejected() }
+        for i in 0..s.len() { if s.byte(i) == 0 || one_of(s.byte(i), "#\r\n") { fail rejected() } }
+        path = path[0..find_at(path, "?", 0) ?? path.len()].clone()
+        if !s.is_empty() { path = "$path?${encode_query_string(s)}" }
+        break
+    }
+    let url: Option<AnswerUrl> = .None
+    let refused: Option<NetFault> = .None
+    if r.url is .Some(x) {
+        let v = f.request_value(e, p, frame, x)?
+        let home = "${target_of(f.start.spin, e, p, op)?.base}/"
+        let from = if x.source() is .Some(slot) { f.output_url(frame, slot) } else { "" }
+        match e.answer_url(v.as_str() ?? "\0", if from.is_empty() { home } else { from }, home) {
+            .Ok(found) => { path = found.target.clone(); url = .Some(found) }
+            .Err(why) => { path = "/"; refused = .Some(why) }
+        }
+    }
+    let form: Option<(str, Vec<(str, str)>)> = .None
+    if r.form is .Some(_) || r.follow is .Some(_) {
+        match move f.page_request(e, p, frame, r)? {
+            .Ok(found) => { path = found.url.target.clone(); url = .Some(found.url.clone()); form = .Some((found.kind.clone(), found.pairs.clone())) }
+            .Err(why) => { path = "/"; refused = .Some(why) }
+        }
+    }
+    let cookies: Vec<(str, str)> = []
+    for q in r.params {
+        if q.place != .Cookie { continue }
+        let v = f.request_value(e, p, frame, q.value)?
+        let .Some(s) = v.as_str() else { fail rejected() }
+        if !cookie_value_ok(s) { fail rejected() }
+        set_pair(mut cookies, q.name, s.to_owned())
+    }
+    let headers: Vec<(str, str)> = []
+    for q in r.params {
+        if q.place != .Header { continue }
+        let v = f.request_value(e, p, frame, q.value)?
+        // Метаданное gRPC со списком значений уходит столько же раз; порядок пар сохраняет сборка.
+        let items: Vec<Val> = if r.grpc is .Some(_) && v is .List { items } { items.clone() } else { [v] }
+        for x in items {
+            let s = parameter_text(x)?
+            if s.contains("\r") || s.contains("\n") { fail rejected() }
+            if !q.reserved { headers.push((q.name.clone(), move s)) }
+        }
+    }
+    let body: Option<Val> = .None
+    if r.replacements.len() > 0 {
+        let doc = op.body.clone()
+        for x in r.replacements {
+            if doc.is_undefined() { fail plain_fault("A replacement needs a body") }
+            if x.mode == .Remove {
+                if x.when_empty {
+                    let v = f.request_value(e, p, frame, x.value) catch { Fault { kind, code } => {
+                        if kind == .Room || !value_missing(code) { fail Fault { kind, code } }
+                        Val.Undefined
+                    } }
+                    if !(v is .Null) && !v.is_undefined() { continue }
+                }
+                remove_pointer(mut doc, x.target)
+                continue
+            }
+            let v = if x.value is .Built { .. } { f.built(e, p, frame, r, x.value)? ?? Val.Null } else { f.request_value(e, p, frame, x.value)? }
+            if x.mode == .Add { add_pointer(mut doc, x.target, move v) ?? fail plain_fault("value_rejected"); continue }
+            set_pointer_in(mut doc, x.target, move v) ?? fail plain_fault("Secret placement pointer does not resolve")
+        }
+        if !doc.is_undefined() { body = .Some(move doc) }
+    }
+    let values: Map<str, Val> = Map.new()
+    for x in r.refs {
+        // Значение, которое не вычислилось, сессия просто не получает.
+        let v = f.request_value(e, p, frame, x.1) catch { Fault { kind, code } => {
+            if kind == .Room { fail Fault { kind, code } }
+            continue
+        } }
+        if !v.is_undefined() { values.insert(x.0.clone(), move v) }
+    }
+    f.apply_cookies(e, p, frame, r, url)?
+    StepTarget { path: move path, headers: move headers, cookies: move cookies, body: move body, request_path: move request_path, values: move values, login: f.auth_values(e, p, frame, r)?, signed: f.sign_values(e, p, frame, r)?, url: move url, refused: move refused, parts: f.part_heads(e, p, frame, r)?, form: move form, baggage: f.trace_baggage(e, p, frame, r) }
+}
+
+priv fn has_placeholder(path: str) -> bool {
+    let open = find_at(path, "{", 0) ?? return false
+    let close = find_at(path, "}", open) ?? return false
+    close > open + 1 || find_at(path, "}", close + 1) is .Some(_)
+}
+
+/// Значение параметра; `Undefined` — параметра не будет.
+priv fn Flow.query_value(mut f: Flow, e: Engine, p: Program, frame: u64, q: StepParam) -> Val fails { Fault } {
+    if !q.query.optional { return f.request_value(e, p, frame, q.value)? }
+    let v = f.eval(e, p, frame, q.value) catch { Fault { kind, code } => {
+        if code == "input_unavailable" || code == "output_unavailable" { return Val.Undefined }
+        fail Fault { kind, code }
+    } }
+    if v is .Null { return Val.Undefined }
+    if p.structured && (v.byte_len() ?? 0) > p.limits.max_value_bytes { fail rejected() }
+    v
+}
+
+priv fn QueryStyle.pairs(s: QueryStyle, name: str, value: Val) -> Vec<str> fails { Fault } {
+    if s.optional && value.is_undefined() { return [] }
+    let .Some(list) = value.as_list() else { return ["$name=${s.encoded(value)?}"] }
+    if list.len() > QUERY_LIST_MAX { fail rejected() }
+    let items: Vec<str> = []
+    for x in list { items.push(s.encoded(x)?) }
+    if items.len() == 0 { return [] }
+    if s.explode { return ["$name=$x" for x in items] }
+    ["$name=${std.text.join(items, match s.join { .Comma => ",", .Space => "%20", .Pipe => "%7C" })}"]
+}
+
+priv fn QueryStyle.encoded(s: QueryStyle, value: Val) -> str fails { Fault } {
+    let text = parameter_text(value)?
+    if s.allow_reserved { encode_reserved(text) } else { encode_uri_component(text) }
+}
+
+priv fn Flow.fill_query(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest, path: str) -> str fails { Fault } {
+    let cut = find_at(path, "?", 0) ?? path.len()
+    let query: Vec<str> = []
+    let rest = if cut < path.len() { path[cut + 1..path.len()].clone() } else { "" }
+    let wide = false
+    for x in rest.split("&") { if !x.is_empty() { query.push(x.clone()) } }
+    for q in r.params {
+        if q.place != .Query { continue }
+        let pairs: Vec<str> = q.query.pairs(encode_uri_component(q.name), f.query_value(e, p, frame, q)?)?
+        wide = wide || pairs.len() != 1 || q.query != (QueryStyle { join: .Comma })
+        if query.len() == 0 { query = move pairs; continue }
+        // Одноимённые пары адреса уходят все, новые встают на место первой.
+        let kept: Vec<str> = []
+        let at: Option<u64> = .None
+        for x in query {
+            let name = x[0..find_at(x, "=", 0) ?? x.len()].clone().replace("+", " ")
+            if (decode_uri_component(name) ?? fail plain_fault("URIError")) != q.name { kept.push(x.clone()); continue }
+            if at is .None { at = .Some(kept.len()) }
+        }
+        let own = at ?? kept.len()
+        let after = kept[own..kept.len()].to_vec()
+        kept.truncate(own)
+        kept.append_move(move pairs)
+        kept.append_move(move after)
+        query = move kept
+    }
+    if query.len() == 0 { return path[0..cut].clone() }
+    let out = "${path[0..cut]}?${std.text.join(query, "&")}"
+    if wide && out.len() > URL_MAX_BYTES { fail rejected() }
+    out
+}
+
+/// Цель операции, у операции своя или та, что у программы, по адресу этой итерации.
+pub fn target_of(spin: Option<u64>, e: Engine, p: Program, op: OpTemplate) -> view TargetOrigin from { e } fails { Fault } {
+    e.place(if op.deployment_id.is_empty() { p.deployment_id } else { op.deployment_id }, spin)?
+}
+
+/// Чьи cookie у запроса: его адреса или имени из `host`.
+fn site_as(site: Site, http: StepHttp) -> Site {
+    if http.host.is_empty() { return site.clone() }
+    Site.origin("${if site.https { "https" } else { "http" }}://${http.host}") ?? site.clone()
+}
+
+/// Предел cookie структурной программы, до отправки.
+pub fn Flow.admit(f: Flow, e: Engine, p: Program, r: StepRequest, t: StepTarget) fails { Fault } {
+    let origin = target_of(f.start.spin, e, p, e.ops[r.op])?
+    if t.url is .None { check_path(t.path)? }
+    if f.jar_at(r.cookies.bank).bytes(site_as(if t.url is .Some(u) { u.origin.site() } else { origin.site.clone() }, r.http), t.path, f.wall_ms()) > p.limits.max_value_bytes { fail budget_fault("workflow_cookie_budget_exhausted") }
+}
+
+/// Адрес, который не разобрал бы и `url.Parse`.
+priv fn check_path(path: str) fails { Fault } {
+    let query = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '?' { query = true } else if c == '#' { query = false }
+        if c < ' ' || c == 0x7f || (c == '%' && !query && !percent_ok(path, i)) { fail plain_fault("The request address is not on the target origin") }
+    }
+}
+
+/// Шаг не по HTTP: тело — вычисленные значения шага; заголовков, cookies и трассировки у него нет.
+priv fn Flow.wire_call(f: Flow, e: Engine, p: Program, r: StepRequest, t: StepTarget, spec: u64, timeout: u64) -> BuiltCall fails { Fault } {
+    let op = e.ops[r.op]
+    let origin = target_of(f.start.spin, e, p, op)?
+    let input = if t.body is .Some(own) { own.clone() } else { op.body.clone() }
+    let sent = SentRequest {}
+    if p.reads_request && op.body_secrets.len() == 0 && !p.secret_inputs { sent.body = input.clone() }
+    for s in op.body_secrets { set_pointer_in(mut input, s.0, s.1.clone()) ?? fail plain_fault("Secret placement pointer does not resolve") }
+    BuiltCall { call: HttpCall { method: op.method.clone(), url: origin.base.clone(), timeout, operation: op.id.clone(), step: r.name.clone(), kind: .Wire { spec, input } }, sent }
+}
+
+priv struct FormBody { content_type: str, body: NetBody }
+
+/// Имя в кавычках заголовка части: кодируется то же, что у браузеров.
+priv fn form_name(s: str) -> str { s.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+/// Свойства части формы: номер в списке и выражения.
+pub struct StepPart { pub at: u64, pub fields: Vec<(str, Expr)> }
+/// Они же, посчитанные. Имена — `contentType`, `filename`, `contentId`, `disposition`; остальное — свой заголовок с `:` впереди.
+pub struct PartHead { pub at: u64, pub fields: Vec<(str, str)> }
+
+pub fn step_parts(mut l: Layout, site: ExprSite, v: Val) -> Vec<StepPart> fails { BadPlan } {
+    let out: Vec<StepPart> = []
+    if v.is_absent() { return out }
+    let .Some(all) = v.as_obj() else { fail site.bad("http.parts must be an object") }
+    for i in 0..all.len() {
+        let at = std.num.parse_u64(all.keys[i]) catch { _ => fail site.bad("http.parts: ${quoted(all.keys[i])} is not a number of a part") }
+        let part = StepPart { at, fields: [] }
+        for key in obj_keys(all.vals[i]) {
+            let x = all.vals[i].field(key) ?? Val.Undefined
+            if key == "headers" { for name in obj_keys(x) { part.fields.push((":$name", Expr.compile(mut l, site, x.field(name) ?? Val.Undefined)?)) } }
+            else if ["contentType", "filename", "contentId", "disposition"].to_vec().contains(key) { part.fields.push((key.clone(), Expr.compile(mut l, site, x)?)) }
+            else { fail site.bad("http.parts: unknown field ${quoted(key)}") }
+        }
+        out.push(move part)
+    }
+    out
+}
+
+priv fn Flow.part_heads(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> Vec<PartHead> fails { Fault } {
+    let out: Vec<PartHead> = []
+    for part in r.parts {
+        let head = PartHead { at: part.at, fields: [] }
+        for x in part.fields {
+            let s = parameter_text(f.request_value(e, p, frame, x.1)?)?
+            for i in 0..s.len() { if s.byte(i) == 0 || s.byte(i) == '\r' || s.byte(i) == '\n' { fail rejected() } }
+            if x.0 == "filename" && s.len() > 255 { fail rejected() }
+            head.fields.push((x.0.clone(), move s))
+        }
+        out.push(move head)
+    }
+    out
+}
+
+/// Заголовки части; `filename` и `kind` — от файла, у поля пусты.
+priv fn part_header(heads: Vec<PartHead>, at: u64, name: str, filename: str, kind: str) -> str {
+    let filename = filename.clone()
+    let kind = kind.clone()
+    let disposition = "form-data"
+    let star = ""
+    let rest = ""
+    for h in heads {
+        if h.at != at { continue }
+        for x in h.fields {
+            match x.0 {
+                "contentType" => { kind = x.1.clone() }
+                "filename" => { filename = x.1.clone() }
+                "disposition" => { disposition = x.1.clone() }
+                "contentId" => { rest.push("Content-ID: <${x.1}>\r\n") }
+                _ => { rest.push("${x.0[1..x.0.len()]}: ${x.1}\r\n") }
+            }
+        }
+        for i in 0..filename.len() { if filename.byte(i) >= 0x80 { star = "; filename*=UTF-8''${encode_uri_component(filename).replace("'", "%27").replace("(", "%28").replace(")", "%29").replace("*", "%2A")}"; break } }
+    }
+    let out = "Content-Disposition: $disposition; name=\"$name\""
+    if !filename.is_empty() { out.push("; filename=\"${form_name(filename)}\"$star") }
+    out.push("\r\n")
+    if !kind.is_empty() { out.push("Content-Type: $kind\r\n") }
+    out.push(rest)
+    out
+}
+
+/// Тело формы из списка `{name, value}` и `{name, file}`.
+priv fn Flow.form(mut f: Flow, e: Engine, kind: str, parts: Val, heads: Vec<PartHead>, sort: str) -> FormBody fails { Fault } {
+    let .Some(list) = parts.as_list() else { fail plain_fault("form_rejected") }
+    if list.len() > FORM_MAX_PARTS { fail plain_fault("form_rejected") }
+    if kind == "urlencoded" {
+        let pairs: Vec<str> = []
+        for x in list {
+            let name = parameter_text(x.field("name") ?? Val.Undefined)?
+            let value = parameter_text(x.field("value") ?? Val.Undefined)?
+            pairs.push("${form_encode(name)}=${form_encode(value)}")
+        }
+        return FormBody { content_type: "application/x-www-form-urlencoded", body: NetBody.text(std.text.join(pairs, "&")) }
+    }
+    let boundary = f.form_boundary()
+    let body = NetBody {}
+    let out = ""
+    for i in 0..list.len() {
+        let x = list[i]
+        let name = form_name(field_str(x, "name"))
+        if !(x.field("name") is .Some(.Str { .. })) { fail plain_fault("form_rejected") }
+        for i in 0..name.len() { if name.byte(i) == 0 { fail plain_fault("form_rejected") } }
+        if x.field("file") is .Some(which) {
+            let .Some(file) = e.files.get_view_str(which.as_str() ?? "") else { fail plain_fault("fixture_unavailable") }
+            out.push("--$boundary\r\n${part_header(heads, i, name, file.filename, file.content_type)}\r\n")
+            body.push(std.bytes.of_str(out))
+            body.push_file(file.at, file.size)
+            out = "\r\n"
+            continue
+        }
+        let value = parameter_text(x.field("value") ?? Val.Undefined)?
+        out.push("--$boundary\r\n${part_header(heads, i, name, "", "")}\r\n$value\r\n")
+    }
+    out.push("--$boundary--\r\n")
+    body.push(std.bytes.of_str(out))
+    FormBody { content_type: "$sort; boundary=$boundary", body }
+}
+
+/// Поля страницы частями, как их шлют браузеры.
+priv fn Flow.multipart(mut f: Flow, pairs: Vec<(str, str)>) -> FormBody {
+    let boundary = f.form_boundary()
+    let out = ""
+    for x in pairs { out.push("--$boundary\r\nContent-Disposition: form-data; name=\"${form_name(x.0)}\"\r\n\r\n${x.1}\r\n") }
+    out.push("--$boundary--\r\n")
+    FormBody { content_type: "multipart/form-data; boundary=$boundary", body: NetBody.text(out) }
+}
+priv fn Flow.form_boundary(mut f: Flow) -> str { "capacitylab-${std.text.fmt_hex_u64(f.unique.next_u64(), 16)}${std.text.fmt_hex_u64(f.unique.next_u64(), 16)}" }
+
+/// Готовый запрос и, если выражения его читают, вид отправленного.
+pub struct BuiltCall { pub call: HttpCall, pub sent: SentRequest }
+
+/// Сеть итерации по весам шага.
+fn Flow.net_shape(mut f: Flow, http: StepHttp) -> NetShape {
+    if http.network.len() == 0 { return NetShape {} }
+    let lane = f.lane ?? f.rng.float64()
+    f.lane = .Some(lane)
+    let left = lane * http.network.fold(0.0) { n, x => n + x.weight }
+    for x in http.network {
+        left -= x.weight
+        if left < 0.0 { return x.shape }
+    }
+    http.network[http.network.len() - 1].shape
+}
+
+/// Сообщение gRPC больше предела шага.
+priv fn Flow.too_much(mut f: Flow, r: StepRequest, size: u64, limit: u64) -> Fault {
+    f.encode_fail = "step ${r.name}: the message is $size bytes, the limit is $limit"
+    let _ = f.fn_fail(r.id, "body", "protobuf", "encode_failed")
+    Fault { kind: .Step, code: "encode_failed" }
+}
+
+/// Собирает отправку; `attempt` с 1: у каждой попытки свой span.
+pub fn Flow.assemble(mut f: Flow, e: Engine, p: Program, r: StepRequest, t: StepTarget, attempt: u64, timeout: u64, token: AuthToken) -> BuiltCall fails { Fault } {
+    let op = e.ops[r.op]
+    if r.wire is .Some(spec) { return f.wire_call(e, p, r, t, spec, timeout)? }
+    let headers = op.headers.clone()
+    for i in 0..t.headers.len() {
+        let h = t.headers[i]
+        if i > 0 && t.headers[i - 1].0 == h.0 { headers.push((h.0.clone(), h.1.clone())) } else { set_pair(mut headers, h.0, h.1.clone()) }
+    }
+    set_pair(mut headers, e.run_header, e.options.load_run_id.clone())
+    let text: Option<str> = .None
+    let binary: Option<Vec<u8>> = .None
+    let body = NetBody {}
+    let view_body = Val.Undefined
+    let query = ""
+    let shows = p.reads_request && op.body_secrets.len() == 0 && !p.secret_inputs
+    let doc = if t.body is .Some(own) { own } else { op.body }
+    match if t.form is .Some(own) { "page ${own.0}" } else if r.form is .Some(_) || r.follow is .Some(_) { "" } else { op.body_kind.clone() } {
+        "page urlencoded" | "page multipart" => {
+            headers.retain(|h| !h.0.eq_ignore_ascii_case("content-type"))
+            let .Some(own) = t.form else { fail plain_fault("form_rejected") }
+            if own.0 == "multipart" {
+                let made = f.multipart(own.1)
+                headers.push(("Content-Type", made.content_type.clone()))
+                body = made.body
+            } else {
+                headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+                text = .Some(form_text(own.1))
+            }
+            if shows { view_body = Val.str(if text is .Some(s) { s } else { std.text.from_utf8_lossy(body.flat([])) }) }
+        }
+        "json" => {
+            // Сообщения потока кодирует сама сессия.
+            if r.protobuf is .Some(x) && !x.request.is_empty() && r.grpc_stream is .None {
+                let value = doc.clone()
+                for s in op.body_secrets {
+                    set_pointer_in(mut value, s.0, s.1.clone()) ?? fail plain_fault("Secret placement pointer does not resolve")
+                }
+                let .Some(schema) = e.protobufs.get_view_str(x.schema) else { fail plain_fault("encode_failed") }
+                binary = .Some(schema.encode(x.request, value) catch { err => {
+                    f.encode_fail = "step ${r.name}: ${err.detail}"
+                    let _ = f.fn_fail(r.id, "body", "protobuf", "encode_failed")
+                    fail Fault { kind: .Step, code: "encode_failed" }
+                } })
+            }
+            else if !op.graphql.is_empty() && (op.method == "GET" || op.persisted) {
+                let ask = doc.clone()
+                for s in op.body_secrets { set_pointer_in(mut ask, s.0, s.1.clone()) ?? fail plain_fault("Secret placement pointer does not resolve") }
+                if op.persisted {
+                    // Сервер без хранилища отвергает и текст, если рядом с ним остался хеш.
+                    if f.persisted_off { ask = graphql_without(ask, "extensions") } else if !f.whole_query { ask = graphql_without(ask, "query") }
+                }
+                if op.method == "GET" {
+                    query = graphql_query(ask)
+                    headers.retain(|h| !h.0.eq_ignore_ascii_case("content-type"))
+                } else { text = ask.stringify() }
+            }
+            else if t.body is .None && op.body_text is .Some(ready) { text = .Some(ready.clone()) }
+            else if op.body_secrets.len() == 0 { text = doc.stringify() }
+            else {
+                let copy = doc.clone()
+                for s in op.body_secrets {
+                    set_pointer_in(mut copy, s.0, s.1.clone()) ?? fail plain_fault("Secret placement pointer does not resolve")
+                }
+                text = copy.stringify()
+            }
+            if shows { view_body = doc.clone() }
+        }
+        "text" => { text = .Some(body_text_of(doc)?) }
+        "binary" => {
+            if doc.field("file") is .Some(which) {
+                let .Some(file) = e.files.get_view_str(which.as_str() ?? "") else { fail plain_fault("fixture_unavailable") }
+                body.push_file(file.at, file.size)
+            } else if op.made_body() > 0 {
+                // Последняя часть загрузки короче остальных: размер подставил шаг.
+                let size = if doc.field("generated") is .Some(n) && n.as_num() is .Some(x) && x >= 1.0 && x <= MADE_BODY_MAX { x.to_u64() } else { fail plain_fault("body_rejected") }
+                body.push_made(e.made_at(), size)
+            } else {
+                body.push(std.enc.base64_decode_vec(field_str(doc, "base64"), .Standard) catch { _ => fail plain_fault("body_rejected") })
+            }
+        }
+        "urlencoded" | "multipart" => {
+            let copy = doc.clone()
+            for s in op.body_secrets {
+                set_pointer_in(mut copy, s.0, s.1.clone()) ?? fail plain_fault("Secret placement pointer does not resolve")
+            }
+            let form = f.form(e, op.body_kind, copy, t.parts, header_value(op.headers, "content-type") ?? "multipart/form-data")?
+            headers.retain(|h| !h.0.eq_ignore_ascii_case("content-type"))
+            headers.push(("Content-Type", form.content_type.clone()))
+            body = form.body
+            // Файлы выражения видят только по имени.
+            if shows { view_body = if op.body_kind == "multipart" { doc.clone() } else { Val.str(std.text.from_utf8_lossy(body.flat([]))) } }
+        }
+        _ => {}
+    }
+    let grpc: Option<GrpcCall> = .None
+    if r.grpc_stream is .Some(at) && r.grpc is .Some(g) {
+        if p.grpc_spec(at).single { text = .Some("[${text ?? "{}"}]") }
+        grpc_headers(mut headers, g.gzip)?
+    }
+    else if r.grpc is .Some(g) && g.codec == "bytes" && doc.field("file") is .Some(_) {
+        // Файл в память не берётся: перед ним идёт только заголовок кадра.
+        let size = body.len
+        if size > g.max_send { fail f.too_much(r, size, g.max_send) }
+        let framed = NetBody.of([0, (size >> 24).to_u8(), ((size >> 16) & 255).to_u8(), ((size >> 8) & 255).to_u8(), (size & 255).to_u8()])
+        let .Some(file) = e.files.get_view_str(field_str(doc, "file")) else { fail plain_fault("fixture_unavailable") }
+        framed.push_file(file.at, file.size)
+        body = move framed
+        grpc = .Some(GrpcCall { limit: g.max_receive, authority: g.authority.clone(), sent: size })
+        grpc_headers(mut headers, false)?
+    }
+    else if r.grpc is .Some(g) {
+        if !g.codec.is_empty() {
+            binary = .Some(if text is .Some(s) { std.bytes.of_str(s) } else { body.flat([]) })
+            text = .None
+            body = NetBody {}
+        }
+        let frame = grpc_frame(binary ?? [], g.gzip)
+        if frame.len() - GRPC_PREFIX > g.max_send {
+            fail f.too_much(r, frame.len() - GRPC_PREFIX, g.max_send)
+        }
+        grpc = .Some(GrpcCall { limit: g.max_receive, authority: g.authority.clone(), sent: frame.len() - GRPC_PREFIX })
+        binary = .Some(move frame)
+        grpc_headers(mut headers, g.gzip)?
+    }
+    if shows && op.body_kind == "text" && text is .Some(s) { view_body = Val.str(s) }
+    if r.http.pack != .Plain { set_pair(mut headers, "Content-Encoding", r.http.pack.name()) }
+    r.auth.sign(t.login, token, mut headers)
+    let seed = if attempt > 1 { "${f.start.trace_seed}:${r.name}:attempt:$attempt" } else { "${f.start.trace_seed}:${r.name}" }
+    let span = std.enc.hex_32(std.crypto.sha256(seed))[0..16].clone()
+    let origin = target_of(f.start.spin, e, p, op)?
+    let baggage = "${op.baggage},capacitylab.stage_id=${if f.start.phase.is_empty() { p.default_phase } else { f.start.phase }}${t.baggage}"
+    let quiet = r.trace is .Some(x) && (x.off || (t.url is .Some(u) && !e.traces_to(x.hosts, u.origin)))
+    if !quiet { (r.trace ?? RequestTrace { forms: ["w3c"] }).write(f.start.trace_id, span, !f.start.unsampled, baggage, mut headers) }
+    if t.url is .None { check_path(t.path)? }
+    let url = if t.url is .Some(u) { u.url.clone() } else { "${origin.base}${t.path}" }
+    if !query.is_empty() {
+        url.push(if find_at(url, "?", 0) is .Some(_) { "&" } else { "?" })
+        url.push(query)
+        if url.len() > GRAPHQL_URL_BYTES {
+            f.encode_fail = "step ${r.name}: the GraphQL address is ${url.len()} bytes, the limit is $GRAPHQL_URL_BYTES: send it with POST or persisted"
+            let _ = f.fn_fail(r.id, "body", "graphql", "encode_failed")
+            fail Fault { kind: .Step, code: "encode_failed" }
+        }
+    }
+    let cookies = f.jar_at(r.cookies.bank).matching(site_as(if t.url is .Some(u) { u.origin.site() } else { origin.site.clone() }, r.http), t.path, f.wall_ms())
+    let foreign = t.url is .Some(u) && u.foreign
+    let private_headers = op.credential_headers.clone()
+    if r.auth is .Jwt { spec } { private_headers.push(spec.header.lower()) }
+    if foreign { e.keep_public(mut headers, private_headers) }
+    if !foreign { for c in t.cookies { set_pair(mut cookies, c.0, c.1.clone()) } }
+    let sent = if p.reads_request {
+        SentRequest {
+            url: url.clone(), method: op.method.clone(), path: t.request_path.clone(), query: request_query(t.path),
+            header: visible_headers(e, op, headers), body: move view_body,
+        }
+    } else { SentRequest {} }
+    let kind: CallKind = if r.joins is .Some(name) { .Part { name: name.clone(), spec: if r.websocket is .Some(_) { r.websocket } else { r.stream }, values: t.values.clone() } } else if r.session() is .Some(spec) {
+        .Session { spec, values: t.values.clone(), seat: if f.start.room_id.is_empty() { -1 } else { f.start.seat.to_i64() }, hold: r.stream_hold }
+    } else { .Plain }
+    let settings = e.http_for(r.http, url)
+    let sign: Option<SignJob> = .None
+    if r.sign is .Some(spec) && !foreign { sign = .Some(SignJob { way: .Mac { spec: spec.clone() }, values: t.signed.clone(), unix_ms: f.wall_ms(), nonce: f.uuid() }) }
+    if r.auth is .Aws { spec, .. } && !foreign {
+        let words: Vec<str> = [(x.as_str() ?? "").to_owned() for x in t.login]
+        let own = spec.clone()
+        // Хеш порождённого тела стоил бы копии на запрос; по https хранилище его не требует.
+        if op.made_body() > 0 && own.stores() && url.starts_with("https:") { own.unsigned = true }
+        sign = .Some(SignJob { way: .Aws { spec: move own, login: SigV4Login { id: words[0].clone(), secret: words[1].clone(), token: if words.len() > 2 { words[2].clone() } else { "" } } }, values: [], unix_ms: f.wall_ms(), nonce: "" })
+    }
+    let abort: u64 = 0
+    if settings.abort.max > 0 && !f.start.roomy {
+        let (luck, when) = (f.rng.float64(), f.rng.float64())
+        if luck < settings.abort.share { abort = settings.abort.min + ((settings.abort.max - settings.abort.min).to_f64() * when).to_u64() }
+    }
+    let shape = f.net_shape(settings)
+    let has_body = text is .Some(_) || binary is .Some(_) || body.len > 0
+    if move binary is .Some(bytes) { body.push(bytes) }
+    if text is .Some(s) { body = NetBody.text(s) }
+    BuiltCall {
+        call: HttpCall {
+            method: op.method.clone(), url: move url, header: move headers, cookies: move cookies, body: move body, has_body, packed: e.packed(r), timeout, own_timeout: r.timeout > 0, abort, shape, http: settings, proxy: f.proxy(e, p)?, certificate: f.certificate(e, p)?, detours: f.detours(e, p)?,
+            grpc: move grpc, sign: move sign, upload: op.object_key && op.method == "POST",
+            read_body: r.grpc is .Some(_) || op.reads_body || r.reads_body || p.reads_body, count_body: p.reads_length || (p.sums | r.sums) != 0, sums: p.sums | r.sums, operation: op.id.clone(), step: r.name.clone(), kind: move kind,
+            expected_statuses: if r.stream is .Some(_) { op.expected.clone() } else { [] }, base_url: if t.url is .Some(u) { u.origin.key() } else { origin.base.clone() }, refused: t.refused.clone(), capture: r.capture,
+            span: move span, untraced: quiet, trace_hosts: if r.trace is .Some(x) { .Some(x.hosts.clone()) } else { .None },
+            quiet_statuses: if r.error_text is .Some(_) { op.expected.clone() } else { [] },
+            secret_headers: if r.http.redirects.max > 0 { move private_headers } else { [] },
+        },
+        sent: move sent,
+    }
+}
+
+/// Кроме имён секретов (`REDACT_WORDS`) выражениям не видны любая авторизация, cookie и трассировка.
+const CLOSED_WORDS: [str; 5] = ["authorization", "cookie", "traceparent", "tracestate", "baggage"]
+
+/// Заголовки без учётных данных, именами в нижнем регистре.
+priv fn visible_headers(e: Engine, op: OpTemplate, headers: Vec<(str, str)>) -> Obj {
+    let out = Obj.new()
+    for h in headers {
+        let name = h.0.lower()
+        let hidden = op.credential_headers.contains(name)
+        hidden = hidden || secret_name(name) || e.redactor.hides(name)
+        for w in CLOSED_WORDS { hidden = hidden || name.contains(w) }
+        for s in e.secret_values { hidden = hidden || h.1.contains(s) }
+        if !hidden { out.set(name, Val.str(h.1)) }
+    }
+    out
+}
+
+priv fn request_query(path: str) -> Obj {
+    let out = Obj.new()
+    let cut = find_at(path, "?", 0) ?? return out
+    let text = path[cut + 1..path.len()].clone()
+    for pair in text.split("&") {
+        if pair.is_empty() { continue }
+        let eq = find_at(pair, "=", 0) ?? pair.len()
+        let key = decode_query_part(pair[0..eq].clone())
+        if !out.has(key) { out.set(key, Val.Str { value: decode_query_part(if eq < pair.len() { pair[eq + 1..pair.len()].clone() } else { "" }) }) }
+    }
+    out
+}
+
+const PROTOBUF_TYPES: [str; 3] = ["application/protobuf", "application/x-protobuf", "application/proto"]
+
+/// Заменяет тело protobuf его JSON: проверки, выходы и критерии видят сообщение. Чужой тип тела остаётся как есть.
+/// `false` — ожидаемый ответ обещанным сообщением не стал. Время раскодирования во время ответа не входит.
+pub fn StepAnswer.unpack(mut a: StepAnswer, e: Engine, want: PlanProtobuf, expected: bool) -> bool {
+    if a.unread || a.too_long() || a.status == 0 { return true }
+    let known = a.media_type() is .Some(kind) && PROTOBUF_TYPES.any(|x| x == kind)
+    if !known && (a.body.len() > 0 || !expected) { return !expected }
+    let .Some(schema) = e.protobufs.get_view_str(want.schema) else { return false }
+    a.doc = schema.decode(want.response, a.body) catch { _ => return !expected }
+    a.parsed = true
+    a.body = std.bytes.of_str(a.doc.json())
+    // Предел считал байты цели; их JSON длиннее.
+    if a.max_bytes > 0 { a.max_bytes = std.num.max(a.max_bytes, a.body.len()) }
+    true
+}
+
+/// Ответ — объявленный бизнес-отказ.
+pub fn OpTemplate.refuses(op: OpTemplate, mut a: StepAnswer) -> bool {
+    for r in op.refusals {
+        if !r.statuses.contains(a.status) { continue }
+        let .Some(m) = r.match_ else { return true }
+        if check_run(m, mut a) == .Fine { return true }
+    }
+    false
+}
+
+/// Статус, поток или сессия уже говорят о провале.
+pub fn transport_failed(e: Engine, p: Program, r: StepRequest, a: HttpAnswer) -> bool {
+    if a.wire is .Some(w) { return !w.reason.is_empty() }
+    if r.grpc is .Some(g) { return !(a.grpc is .Some(end) && g.accepts(end.code) && end.reason.is_empty()) }
+    if !e.ops[r.op].expected.contains(a.status) || a.judged() is .Some(_) { return true }
+    let .Some(held) = a.session else { return false }
+    let session = held.view()
+    if session.stream is .Some(st) {
+        if !stream_failure(st).is_empty() || !session_failure(st.end).is_empty() || st.expect_failed { return true }
+        // Лента может пройти hold с одними комментариями, а двухканальный шаг или явный expect — без событий с выводом.
+        let explicit = r.stream is .Some(i) && (p.stream_specs[i].expects.len() > 0 || p.stream_specs[i].commands.len() > 0)
+        return st.part == .Whole && !explicit && st.end != END_HELD && st.events == 0
+    }
+    !session_failure(session.end).is_empty()
+}
+
+/// Класс неожиданного HTTP-статуса для отчёта (общий для шагов и команд потока).
+pub fn status_failure_reason(status: u64) -> str {
+    let exact: [u64; 21] = [301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 408, 409, 410, 413, 415, 422, 429, 500, 502, 503, 504]
+    for s in exact { if s == status { return "$status" } }
+    if status < 300 { "2xx" } else if status < 400 { "3xx" } else if status < 500 { "4xx" } else { "5xx" }
+}
+
+/// Ответ цели есть, но дальше идти нельзя: переход запрещён, вход отвергнут.
+pub fn HttpAnswer.judged(a: HttpAnswer) -> Option<str> {
+    let .Some(x) = a.fault else { return .None }
+    let name = x.reason()
+    if a.status > 0 && (name.starts_with("redirect_") || name.starts_with("digest_") || name.starts_with("auth_") || name == "bad_encoding") || name.starts_with("cors_") || x.code.unsent() { .Some(name) } else { .None }
+}
+
+/// Причина провала потока; "" — исход успешен.
+priv fn stream_failure(st: StreamResult) -> str {
+    if st.limit_exceeded { return "stream_output_limit" }
+    if st.assert_failed { return "check" }
+    match st.end {
+        "closed_early" | "refused" | "timeout" => st.end.clone()
+        "error" => if st.command_status > 0 { status_failure_reason(st.command_status) } else { "stream_error" }
+        "broken" => if st.command_transport_err { "no_response" } else { "stream_error" }
+        _ => ""
+    }
+}
+
+/// Класс провала запроса для отчёта.
+pub fn failure_reason(op: OpTemplate, a: HttpAnswer) -> str {
+    if a.grpc is .Some(end) { return end.failure() }
+    if a.session is .Some(held) {
+        let session = held.view()
+        let why = if session.stream is .Some(st) { stream_failure(st) } else { "" }
+        if why.is_empty() { why = session_failure(session.end) }
+        if !why.is_empty() { return why }
+    }
+    if a.wire is .Some(w) { return if w.reason.is_empty() { "check" } else { w.reason.clone() } }
+    if a.judged() is .Some(name) { return name }
+    if a.status == 0 { return if a.timed_out { "timeout" } else { "no_response" } }
+    if op.expected.contains(a.status) { return "check" }
+    status_failure_reason(a.status)
+}

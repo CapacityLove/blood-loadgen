@@ -1,0 +1,227 @@
+/// Сырые запросы `capacitylab.samples/1` (3.34, 3.35): строка на запрос, без тел, заголовков и параметров адреса. Поток нагрузки
+/// копит текст и раз в секунду отдаёт его потоку записи; не поместилось в очередь — строки пропали и посчитаны.
+namespace loadgen
+
+pub const RAW_SCHEMA: str = "capacitylab.samples/1"
+const RAW_CHUNK: u64 = 65_536
+/// Файлов у одной машины; последний растёт до предела прогона.
+pub const RAW_FILES_MAX: u64 = 200
+
+/// Имя файла задаёт формат и сжатие.
+pub fn raw_kind(path: str) -> Option<(bool, BodyPack)> {
+    let pack = if path.ends_with(".gz") { BodyPack.Gzip } else if path.ends_with(".zst") { BodyPack.Zstd } else { BodyPack.Plain }
+    let rest = path[0..path.len - (match pack { .Gzip => 3, .Zstd => 4, _ => 0 })].clone()
+    if rest.ends_with(".jsonl") { .Some((false, pack)) } else if rest.ends_with(".csv") { .Some((true, pack)) } else { .None }
+}
+
+/// `out.jsonl.zst` → `out.0002.jsonl.zst`; у первой части имя как названо.
+pub fn raw_part(path: str, n: u64) -> str {
+    let ext: u64 = 0
+    for e in [".jsonl", ".csv", ".jsonl.gz", ".csv.gz", ".jsonl.zst", ".csv.zst"] { if path.ends_with(e) { ext = std.num.max(ext, e.len) } }
+    let at = path.len - ext
+    let num = "0000$n"
+    "${path[0..at]}.${num[num.len - 4..]}${path[at..]}"
+}
+
+/// Для чего поток записи начинает новую часть и чем.
+pub struct RawShape { pub head: str, pub csv: bool, pub split_bytes: u64, pub split_ns: u64 }
+
+/// `requests` и `failed` — все запросы сводки, и не попавшие в файл.
+@derive(Copy)
+pub struct RawCount { pub rows: u64 = 0, pub requests: u64 = 0, pub failed: u64 = 0, pub dropped: u64 = 0 }
+
+fn RawCount.add(mut c: RawCount, o: RawCount) {
+    c.rows += o.rows
+    c.requests += o.requests
+    c.failed += o.failed
+    c.dropped += o.dropped
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RawFile { @std.Json(omit_empty: true) pub path: str = "", pub bytes: u64, pub sha256: str, pub rows: u64 }
+
+/// `samples` сводки: записано и пропало строк, доля, почему запись кончилась раньше прогона.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RawTotals {
+    pub written: u64 = 0,
+    pub dropped: u64 = 0,
+    pub share: f64 = 1.0,
+    @std.Json(omit_empty: true) pub stopped: str = "",
+    pub files: Vec<RawFile> = [],
+}
+
+fn RawTotals.names(t: RawTotals, path: str) -> bool { t.files.any { f => f.path == path } }
+
+/// Файлы частей прогона — рядом; больше [[RAW_ROWS_MAX]] сводке не поместить.
+const RAW_ROWS_MAX: u64 = 1000
+fn merge_raw(list: Vec<RawTotals>) -> RawTotals {
+    let out = RawTotals {}
+    for x in list {
+        out.written += x.written
+        out.dropped += x.dropped
+        out.share = x.share
+        if out.stopped == "" { out.stopped = x.stopped.clone() }
+        for f in x.files { if out.files.len() < RAW_ROWS_MAX { out.files.push(f.clone()) } }
+    }
+    out
+}
+
+/// Строки одного потока, ещё не отданные на запись.
+pub struct RawLog {
+    pub file: u64,
+    plan: PlanSamples,
+    /// Какие столбцы нужны: [[RAW_FIELDS]] по порядку, затем имена меток и метаданных.
+    on: Vec<bool>,
+    labels: Vec<str>,
+    meta: Vec<str>,
+    steps: Vec<bool>,
+    text: str = "",
+    count: RawCount = RawCount {},
+    since: u64 = 0,
+}
+
+/// Одно и то же для каждого потока; файл открывает главный.
+fn Runner.open_raw(mut r: Runner, info: RunInfo, path: str) {
+    let .Some(plan) = info.plan.samples else { return }
+    let all = info.plan.raw_columns()
+    let log = RawLog { file: if info.plan.detail { 1 } else { 0 }, plan: plan.clone(), on: [], labels: [], meta: [], steps: info.plan.operations.map { o => plan.steps.len() == 0 || plan.steps.contains(o.id) } }
+    let names: Vec<str> = []
+    for i in 0..all.len() {
+        let on = plan.fields.len() == 0 || plan.fields.contains(all[i])
+        if i < RAW_FIELDS.len() { log.on.push(on) } else if on {
+            if all[i].starts_with("label.") { log.labels.push(all[i]["label.".len..].clone()) } else { log.meta.push(all[i]["meta.".len..].clone()) }
+        }
+        if on { names.push(all[i].clone()) }
+    }
+    if info.shard == 0 {
+        let head = go_json(RawHead { schema: RAW_SCHEMA.clone(), run_id: info.run_id.clone(), part: info.plan.execution_segment.clone(), share: plan.share, fields: names.clone() })
+        let (_, pack) = raw_kind(path) ?? (plan.csv, BodyPack.Plain)
+        r.bulk.push(BulkFile {
+            path: path.clone(), pack, limit: info.segment.machine_below(plan.max_bytes), every: SECOND_NS,
+            raw: .Some(RawShape { head: if plan.csv { "# $head\n${csv_line(names)}\n" } else { "$head\n" }, csv: plan.csv, split_bytes: plan.split_bytes, split_ns: plan.split_s * SECOND_NS }),
+        })
+    }
+    r.raw.push(move log)
+}
+
+@derive(std.Json)
+struct RawHead { schema: str, run_id: str, part: str, share: f64, fields: Vec<str> }
+
+/// Накопленное — на запись. `last` — поток кончил: эти строки очередь берёт и сверх предела.
+fn Runner.raw_flush(mut r: Runner, crew: Crew, last: bool) {
+    if r.raw.len() == 0 { return }
+    let count = r.raw[0].count
+    if count.rows == 0 && !last { return }
+    let rows = count.rows
+    if crew.bulk.offer(.Rows { file: r.raw[0].file, text: std.mem.take(mut r.raw[0].text), count }, last) { r.raw[0].count = RawCount {} } else {
+        r.raw[0].count.dropped += rows
+        r.raw[0].count.rows = 0
+    }
+}
+
+/// Дописывает файл: строки всех потоков уже в очереди.
+fn Runner.raw_end(mut r: Runner, crew: Crew) -> Option<RawTotals> {
+    if r.raw.len() == 0 { return .None }
+    r.raw_flush(crew, true)
+    let _ = crew.bulk.offer(.End { file: r.raw[0].file, text: "" })
+    let done = crew.bulk.done.recv() catch { _ => return .None }
+    .Some(RawTotals { share: r.raw[0].plan.share, ..done.raw })
+}
+
+/// Строка в сборке: в CSV пустая ячейка стоит на месте, в JSON отсутствующего поля нет.
+struct RawLine { csv: bool, any: bool = false, out: str = "" }
+
+priv fn RawLine.name(mut l: RawLine, name: str) {
+    if l.any { l.out.push(",") } else if !l.csv { l.out.push("{") }
+    l.any = true
+    if !l.csv {
+        write_json_str(mut l.out, name)
+        l.out.push(":")
+    }
+}
+
+/// Число или `true`; пусто — значения нет.
+priv fn RawLine.bare(mut l: RawLine, on: bool, name: str, value: str) {
+    if !on || (value == "" && !l.csv) { return }
+    l.name(name)
+    l.out.push(value)
+}
+
+/// Текст: ячейку, которую таблица приняла бы за формулу, начинает апостроф.
+fn RawLine.word(mut l: RawLine, on: bool, name: str, value: str) {
+    if !on || (value == "" && !l.csv) { return }
+    if l.csv {
+        l.name(name)
+        if value == "" { return }
+        let risky = value.starts_with("=") || value.starts_with("+") || value.starts_with("-") || value.starts_with("@")
+        let cell = if risky { "'$value" } else { value.clone() }
+        // Строка файла — один запрос: перевод строки внутри ячейки читающий построчно не склеит.
+        if cell.contains("\n") || cell.contains("\r") { cell = cell.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+        l.out.push(csv_quoted(cell))
+    } else {
+        l.name(name)
+        write_json_str(mut l.out, value)
+    }
+}
+
+priv fn raw_ms(ns: u64) -> str { "${r3(ns_to_ms(ns))}" }
+
+/// Запрос итерации `i` кончился. `role` — чей он, если не нагрузки: такие строки в счёт запросов не входят.
+fn Runner.raw_row(mut r: Runner, info: RunInfo, i: u64, step: u64, s: SentInfo, rec: CallRecord, role: str, now: u64) {
+    if r.raw.len() == 0 { return }
+    if role == "" {
+        r.raw[0].count.requests += 1
+        if rec.failed { r.raw[0].count.failed += 1 }
+    }
+    if step < r.raw[0].steps.len() && !r.raw[0].steps[step] { return }
+    let plan = r.raw[0].plan
+    let picked = match plan.only { .All => false, .Errors => rec.failed, .Slow { ms } => s.actual > ms * 1_000_000 }
+    let kept = match plan.only { .All => "", .Errors => "error", .Slow { .. } => "slow" }
+    if !picked {
+        if (!(plan.only is .All) && !plan.shared) || !trace_below(r.iters[i].trace, plan.share) { return }
+        if kept != "" { kept = "share" }
+    }
+    let status = if rec.answer.wire is .Some(_) { 0 } else { rec.answer.status }
+    let reason = if !rec.failed { "" } else if rec.reason == "" { "${rec.answer.status}" } else { rec.reason.clone() }
+    let op = info.plan.operations[step]
+    let it = r.iters[i]
+    let l = RawLine { csv: plan.csv }
+    let on = r.raw[0].on
+    l.word(on[0], "t", r.utc(s.sent))
+    l.word(on[1], "stage", if it.stage < info.stages.len() { info.stages[it.stage].id.clone() } else { "" })
+    l.word(on[2], "workflow", if it.scenario < info.scenarios.len() { info.scenarios[it.scenario].id.clone() } else { "" })
+    l.word(on[3], "step", op.id)
+    l.bare(on[4], "iteration", "${it.number}")
+    l.bare(on[5], "attempt", "${if rec.attempt is .Some(a) { a.n } else { 1 }}")
+    l.word(on[6], "method", op.method)
+    l.word(on[7], "path", op.path)
+    l.bare(on[8], "status", if status == 0 { "" } else { "$status" })
+    l.word(on[9], "reason", reason)
+    l.bare(on[10], "ms", raw_ms(s.actual))
+    l.bare(on[11], "intended_ms", raw_ms(s.intended))
+    let t = s.timing
+    l.bare(on[12], "dns_ms", if t.dns == 0 { "" } else { raw_ms(t.dns) })
+    l.bare(on[13], "connect_ms", if t.connect == 0 { "" } else { raw_ms(t.connect) })
+    l.bare(on[14], "tls_ms", if t.tls == 0 { "" } else { raw_ms(t.tls) })
+    l.bare(on[15], "ttfb_ms", if t.ttfb == 0 { "" } else { raw_ms(t.ttfb) })
+    l.bare(on[16], "download_ms", if t.download == 0 { "" } else { raw_ms(t.download) })
+    l.bare(on[17], "body_in", "${s.bytes_in}")
+    l.bare(on[18], "new_conn", "${t.got_conn && !t.reused}")
+    l.word(on[19], "trace_id", hex_text(it.trace[..].to_vec()))
+    l.bare(on[20], "in_flight", "${r.load_in_flight}")
+    l.word(on[21], "role", role)
+    l.word(on[22], "kept_by", kept)
+    for name in r.raw[0].labels { l.word(true, "label.$name", raw_named(rec.labels, name)) }
+    for name in r.raw[0].meta { l.word(true, "meta.$name", raw_named(rec.metadata, name)) }
+    l.out.push(if plan.csv { "\n" } else { "}\n" })
+    r.raw[0].text.push(l.out)
+    r.raw[0].count.rows += 1
+}
+
+priv fn raw_named(list: Vec<(str, str)>, name: str) -> str {
+    for x in list { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+/// Большие куски уходят, не дожидаясь секунды.
+fn Runner.raw_full(r: Runner) -> bool { r.raw.len() > 0 && r.raw[0].text.len >= RAW_CHUNK }

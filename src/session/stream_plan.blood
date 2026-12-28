@@ -1,0 +1,414 @@
+/// Описание потокового шага (`streamConfig` плана): переподключение, правила, команды, финальные условия, цена.
+namespace loadgen
+
+/// Переподключение GET SSE с Last-Event-ID и `retry:`.
+@derive(Copy)
+pub struct ReconnectSpec {
+    pub max_attempts: u64 = 0,
+    pub delay: u64 = SECOND,
+    pub respect_retry: bool = true,
+    pub on_broken: bool = false,
+    pub on_eof: bool = false,
+}
+
+/// HTTP-команда внутри двухканального потока.
+pub struct StreamSend {
+    pub method: str = "POST",
+    pub path: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<Val> = .None,
+    pub statuses: Vec<u64> = [200, 201, 202, 204],
+}
+
+pub enum StreamCommand {
+    Hold { hold: u64 }
+    Expect { expect: Vec<Condition>, timeout: u64 }
+    Send { send: StreamSend, reply: Vec<Condition>, timeout: u64, name: str }
+}
+
+/// Цена провайдера за 1M токенов (USD).
+@derive(Copy)
+pub struct StreamPricing {
+    pub input_per_mtok: Option<f64> = .None,
+    pub output_per_mtok: Option<f64> = .None,
+    pub cache_read_per_mtok: Option<f64> = .None,
+    pub cache_write_per_mtok: Option<f64> = .None,
+    pub reasoning_per_mtok: Option<f64> = .None,
+}
+
+pub enum AssertKind {
+    Equals { value: Val }
+    In { values: Vec<Val> }
+    Present { yes: bool }
+    Contains { text: str }
+}
+
+/// Финальное условие по нормализованному итогу потока.
+pub struct StreamAssert { pub pointer: str, pub kind: AssertKind }
+
+/// Правило извлечения строки из события.
+pub struct AccumulateRule { pub when: Vec<Condition> = [], pub pointer: str = "" }
+
+pub struct StreamSpec {
+    /// stepId шага для именованных ходов.
+    pub step: str = "",
+    /// "sse" или "ndjson".
+    pub format: str = "sse",
+    pub pricing: Option<StreamPricing> = .None,
+    /// "", "auto", "http1", "h2-multiplex".
+    pub transport: str = "",
+    pub reconnect: Option<ReconnectSpec> = .None,
+    pub captures: Vec<Capture> = [],
+    pub errors: Vec<Vec<Condition>> = [],
+    pub expects: Vec<Vec<Condition>> = [],
+    pub tallies: Vec<Tally> = [],
+    pub asserts: Vec<StreamAssert> = [],
+    /// `accumulate`: заменяют автоматическое извлечение своего поля; пустые — нет.
+    pub accumulate_text: Vec<AccumulateRule> = [],
+    pub accumulate_reasoning: Vec<AccumulateRule> = [],
+    pub commands: Vec<StreamCommand> = [],
+    /// Имя сессии, которая живёт между шагами; пусто — поток на один шаг.
+    pub named: str = "",
+    /// Просмотр назад именованной сессии; 0 — его нет.
+    pub back_messages: u64 = 0,
+    pub back_age: u64 = 0,
+    /// Переменные из путей команд: обрыв их стирает.
+    pub addresses: Vec<str> = [],
+}
+
+priv const MAX_COMMANDS_TOTAL: u64 = 600 * SECOND
+
+priv fn stream_bad(detail: str) -> BadPlan { BadPlan { detail: "stream: $detail" } }
+
+/// Сколько запросов шлют команды.
+pub fn StreamSpec.sends(s: StreamSpec) -> u64 {
+    let n: u64 = 0
+    for c in s.commands { if c is .Send { .. } { n += 1 } }
+    n
+}
+
+/// Есть ли команда send с reply.
+pub fn StreamSpec.has_command_reply(s: StreamSpec) -> bool {
+    for c in s.commands { if c is .Send { reply, .. } && !reply.is_empty() { return true } }
+    false
+}
+
+priv fn StreamCommand.span(c: StreamCommand) -> u64 {
+    match c { .Hold { hold } => hold, .Expect { timeout, .. } => timeout, .Send { timeout, .. } => timeout }
+}
+
+/// Сумма сроков всех команд.
+pub fn StreamSpec.commands_total_timeout(s: StreamSpec) -> u64 {
+    let sum: u64 = 0
+    for c in s.commands { sum += c.span() }
+    sum
+}
+
+/// `streamConfig` шага формата `format`; `None` — шаг не потоковый.
+pub fn StreamSpec.parse(format: str, v: Val, named: Option<PlanSession> = .None) -> Option<StreamSpec> fails { BadPlan } {
+    if format.is_empty() { return .None }
+    if format != "sse" && format != "ndjson" { fail stream_bad("unknown format \"$format\"") }
+    let s = StreamSpec { format: format.clone() }
+    if v.is_absent() {
+        if named is .Some(n) { s.name(v, n)? }
+        return .Some(move s)
+    }
+    let .Obj { value: o } = v else { fail stream_bad("streamConfig must be an object") }
+    for key in o.keys {
+        match key {
+            "pricing" | "transport" | "reconnect" | "capture" | "error" | "expect" | "tally" | "assert" | "accumulate" | "commands" => {}
+            _ => fail stream_bad("unknown streamConfig field \"$key\"")
+        }
+    }
+    if v.field("pricing") is .Some(x) { s.pricing = .Some(parse_pricing(x)?) }
+    if v.field("transport") is .Some(x) {
+        let t = x.js_string()
+        if t != "auto" && t != "http1" && t != "h2-multiplex" { fail stream_bad("unknown transport \"$t\"") }
+        s.transport = move t
+    }
+    if v.field("reconnect") is .Some(x) { s.reconnect = .Some(parse_reconnect(x, format)?) }
+    if v.field("capture") is .Some(x) { s.captures = parse_stream_captures(x, format)? }
+    s.errors = parse_match_list(v, "error", format)?
+    s.expects = parse_match_list(v, "expect", format)?
+    if v.field("tally") is .Some(x) {
+        let .Obj { value: rules } = x else { fail stream_bad("tally must be an object") }
+        for i in 0..rules.len() { s.tallies.push(Tally { name: rules.keys[i].clone(), when: stream_match_of(rules.vals[i], format)? }) }
+    }
+    if v.field("assert") is .Some(x) { s.asserts = parse_stream_asserts(x)? }
+    if v.field("accumulate") is .Some(x) {
+        let .Obj { value: rules } = x else { fail BadPlan { detail: "accumulate must be an object" } }
+        if rules.len() == 0 { fail BadPlan { detail: "accumulate must declare text and/or reasoning" } }
+        for i in 0..rules.len() {
+            match rules.keys[i] {
+                "text" => s.accumulate_text = parse_accumulate(rules.vals[i], "text")?
+                "reasoning" => s.accumulate_reasoning = parse_accumulate(rules.vals[i], "reasoning")?
+                _ => fail BadPlan { detail: "accumulate only supports text and reasoning" }
+            }
+        }
+    }
+    if v.field("commands") is .Some(x) {
+        s.parse_commands(x)?
+    }
+    if named is .Some(n) { s.name(v, n)? }
+    .Some(move s)
+}
+
+/// Правила шага именованной сессии: открытие слушает, работа шлёт команды.
+priv fn StreamSpec.name(mut s: StreamSpec, v: Val, n: PlanSession) fails { BadPlan } {
+    for key in ["pricing", "expect", "assert", "accumulate"] { if v.field(key) is .Some(_) { fail stream_bad("$key needs a stream of one step") } }
+    if n.op != "open" {
+        if s.commands.is_empty() { fail stream_bad("a step on an open session needs commands") }
+        for key in ["transport", "reconnect", "error"] { if v.field(key) is .Some(_) { fail stream_bad("$key belongs to the step that opens the session") } }
+        return
+    }
+    if !s.commands.is_empty() { fail stream_bad("commands belong to the steps that use the session") }
+    s.named = n.name.clone()
+    s.back_messages = n.messages
+    s.back_age = n.age
+}
+
+/// Имена `$session.*` в пути команды.
+priv fn path_variables(path: str, mut out: Vec<str>) {
+    let names: Vec<str> = if path.starts_with("$$") { [path.clone()] } else { [] }
+    if template_parts(path, true) is .Some(parts) { for p in parts { if p is .Slot { name } { names.push(name.clone()) } } }
+    for n in names { if n.starts_with("$$session.") && !out.contains(n[9..]) { out.push(n[9..].clone()) } }
+}
+
+priv fn parse_price(v: Val, key: str) -> Option<f64> fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return .None }
+    if x.as_num() is .Some(n) && n >= 0.0 && n <= 100000.0 { return .Some(n) }
+    fail stream_bad("pricing.$key must be a number 0..100000")
+}
+
+priv fn parse_pricing(v: Val) -> StreamPricing fails { BadPlan } {
+    let .Obj { value: o } = v else { fail stream_bad("pricing must be an object") }
+    for key in o.keys { if !["input_per_mtok", "output_per_mtok", "cache_read_per_mtok", "cache_write_per_mtok", "reasoning_per_mtok"].any({ x => x == key }) { fail stream_bad("unknown pricing field \"$key\"") } }
+    if o.index("input_per_mtok") is .None && o.index("output_per_mtok") is .None { fail stream_bad("pricing needs input_per_mtok and/or output_per_mtok") }
+    StreamPricing { input_per_mtok: parse_price(v, "input_per_mtok")?, output_per_mtok: parse_price(v, "output_per_mtok")?,
+        cache_read_per_mtok: parse_price(v, "cache_read_per_mtok")?, cache_write_per_mtok: parse_price(v, "cache_write_per_mtok")?, reasoning_per_mtok: parse_price(v, "reasoning_per_mtok")? }
+}
+
+priv fn parse_reconnect(v: Val, format: str) -> ReconnectSpec fails { BadPlan } {
+    if !(v is .Obj { .. }) { fail stream_bad("reconnect must be an object") }
+    if format != "sse" { fail stream_bad("reconnect applies only to format: sse") }
+    let attempts = if v.field("maxAttempts") is .Some(x) { x.as_num() ?? 0.0 } else { 0.0 }
+    if !(attempts >= 1.0 && attempts <= 20.0) || std.f64.trunc(attempts) != attempts { fail stream_bad("reconnect.maxAttempts must be 1..20") }
+    let r = ReconnectSpec { max_attempts: attempts.to_u64() }
+    let delay = field_ms(v, "delayMs")
+    if delay > 60 * SECOND { fail stream_bad("reconnect.delayMs must be 1..60000") }
+    if delay > 0 { r.delay = delay }
+    if v.field("respectRetry") is .Some(x) { r.respect_retry = x.as_bool() ?? true }
+    let .Some(on) = v.field("on") else {
+        r.on_broken = true
+        return r
+    }
+    let .List { items } = on else { fail stream_bad("reconnect.on must be a non-empty list") }
+    if items.is_empty() { fail stream_bad("reconnect.on must be a non-empty list") }
+    for x in items {
+        match x.as_str() ?? "" {
+            "broken" => r.on_broken = true
+            "eof" => r.on_eof = true
+            _ => fail stream_bad("unknown reconnect.on value ${x.js_string()}")
+        }
+    }
+    r
+}
+
+priv fn parse_stream_captures(v: Val, format: str) -> Vec<Capture> fails { BadPlan } {
+    let .List { items } = v else { fail stream_bad("capture must be a list") }
+    let out: Vec<Capture> = []
+    for x in items {
+        if !(x is .Obj { .. }) { fail stream_bad("capture entry must be an object") }
+        let c = Capture {}
+        if x.field("when") is .Some(w) { c.when = stream_match_of(w, format)? }
+        match field_str(x, "on") {
+            "first" => c.on_first = true
+            "last" | "" => {}
+            on => fail stream_bad("capture.on must be first or last, got \"$on\"")
+        }
+        let .Obj { value: rules } = x.field("set") ?? Val.Undefined else { fail stream_bad("capture.set must be a non-empty object") }
+        if rules.len() == 0 { fail stream_bad("capture.set must be a non-empty object") }
+        for i in 0..rules.len() {
+            let .Str { value: src } = rules.vals[i] else { fail stream_bad("capture.set value must be a string") }
+            c.set.push((rules.keys[i].clone(), src.clone()))
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn parse_match_list(v: Val, key: str, format: str) -> Vec<Vec<Condition>> fails { BadPlan } {
+    let out: Vec<Vec<Condition>> = []
+    let .Some(x) = v.field(key) else { return out }
+    let .List { items } = x else { fail stream_bad("$key must be a non-empty list") }
+    if items.is_empty() { fail stream_bad("$key must be a non-empty list") }
+    for m in items { out.push(stream_match_of(m, format)?) }
+    out
+}
+
+/// Одиночное условие или `{all: [...]}`.
+priv fn stream_match_of(v: Val, format: str) -> Vec<Condition> fails { BadPlan } {
+    let .Obj { value: o } = v else { fail stream_bad("match must be an object") }
+    let .Some(all) = o.get("all") else { return [condition_of(v, format == "sse")?] }
+    if o.len() != 1 { fail stream_bad("{all: [...]} cannot mix other keys") }
+    let .List { items } = all else { fail stream_bad("all must be a non-empty list") }
+    if items.is_empty() { fail stream_bad("all must be a non-empty list") }
+    let out: Vec<Condition> = []
+    for x in items { out.push(condition_of(x, format == "sse")?) }
+    out
+}
+
+priv fn parse_pointer_field(v: Val, what: str) -> str fails { BadPlan } {
+    if (v.field("pointer") ?? Val.Undefined) is .Str { value } && pointer_valid(value) { return value.clone() }
+    fail BadPlan { detail: "$what pointer must be a JSON Pointer" }
+}
+
+priv fn parse_accumulate(v: Val, field: str) -> Vec<AccumulateRule> fails { BadPlan } {
+    let .List { items } = v else { fail BadPlan { detail: "accumulate.$field must have 1..16 rules" } }
+    if items.is_empty() || items.len() > 16 { fail BadPlan { detail: "accumulate.$field must have 1..16 rules" } }
+    let out: Vec<AccumulateRule> = []
+    for x in items {
+        if !(x is .Obj { .. }) { fail BadPlan { detail: "accumulate rule must be an object" } }
+        let when: Vec<Condition> = if x.field("when") is .Some(w) { stream_match_of(w, "sse")? } else { [] }
+        out.push(AccumulateRule { when, pointer: parse_pointer_field(x, "accumulate")? })
+    }
+    out
+}
+
+priv fn parse_stream_asserts(v: Val) -> Vec<StreamAssert> fails { BadPlan } {
+    let .List { items } = v else { fail BadPlan { detail: "assert must have 1..16 conditions" } }
+    if items.is_empty() || items.len() > 16 { fail BadPlan { detail: "assert must have 1..16 conditions" } }
+    let out: Vec<StreamAssert> = []
+    for x in items {
+        if !(x is .Obj { .. }) { fail BadPlan { detail: "assert condition must be an object" } }
+        let pointer = parse_pointer_field(x, "assert")?
+        let kinds: Vec<AssertKind> = []
+        if x.field("equals") is .Some(want) { kinds.push(.Equals { value: want.to_owned() }) }
+        if x.field("in") is .Some(want) {
+            let .List { items: values } = want else { fail BadPlan { detail: "assert in must be a non-empty list" } }
+            if values.is_empty() || values.len() > 32 { fail BadPlan { detail: "assert in must be a non-empty list" } }
+            kinds.push(.In { values: values.clone() })
+        }
+        if x.field("present") is .Some(want) {
+            let .Bool { value: yes } = want else { fail BadPlan { detail: "assert present must be a boolean" } }
+            kinds.push(.Present { yes })
+        }
+        if x.field("contains") is .Some(_) {
+            let text = field_str(x, "contains")
+            if text.is_empty() { fail BadPlan { detail: "assert contains must be a non-empty string" } }
+            kinds.push(.Contains { text })
+        }
+        if kinds.len() != 1 { fail BadPlan { detail: "assert condition needs exactly one of equals, in, present, contains" } }
+        for kind in move kinds { out.push(StreamAssert { pointer: pointer.clone(), kind: move kind }) }
+    }
+    out
+}
+
+/// Срок команды: по умолчанию 10 s, не больше 600 s.
+priv fn command_timeout(v: Val, what: str) -> u64 fails { BadPlan } {
+    let raw = if v.field("timeoutMs") is .Some(x) { x.as_num() ?? 0.0 } else { 0.0 }
+    if raw < 0.0 || raw > 600000.0 { fail stream_bad("command $what timeoutMs must be 1..600000") }
+    if raw == 0.0 { 10 * SECOND } else { (raw * 1e6).to_u64() }
+}
+
+priv fn StreamSpec.parse_commands(mut s: StreamSpec, v: Val) fails { BadPlan } {
+    let .List { items } = v else { fail stream_bad("commands must have 1..64 entries") }
+    if items.is_empty() || items.len() > 64 { fail stream_bad("commands must have 1..64 entries") }
+    let moves: Set<str> = Set.new()
+    for x in items {
+        if !(x is .Obj { .. }) { fail stream_bad("command entry must be an object") }
+        if x.field("holdMs") is .Some(_) {
+            let hold = field_ms(x, "holdMs")
+            if hold == 0 || hold > MAX_COMMANDS_TOTAL { fail stream_bad("command holdMs must be 1..600000") }
+            s.commands.push(.Hold { hold })
+        } else if x.field("expect") is .Some(e) {
+            s.commands.push(.Expect { expect: stream_match_of(e, s.format)?, timeout: command_timeout(x, "expect")? })
+        } else if x.field("send") is .Some(call) {
+            let send = parse_stream_send(call)?
+            path_variables(send.path, mut s.addresses)
+            let reply: Vec<Condition> = if x.field("reply") is .Some(r) { stream_match_of(r, s.format)? } else { [] }
+            let timeout = command_timeout(x, "send")?
+            let name = field_str(x, "name")
+            if !name.is_empty() {
+                if !valid_move_name(name) || reply.is_empty() {
+                    fail BadPlan { detail: "engine_feature: stream: move name \"$name\" needs [a-z][a-z0-9_]{0,31} and a reply" }
+                }
+                let _ = moves.insert(name.clone())
+            }
+            s.commands.push(.Send { send: move send, reply: move reply, timeout, name: move name })
+        } else {
+            fail stream_bad("command needs holdMs, expect or send")
+        }
+    }
+    if moves.len() > MAX_MOVES { fail BadPlan { detail: "engine_feature: stream: ${moves.len()} move names, at most $MAX_MOVES a step" } }
+    if s.commands_total_timeout() > MAX_COMMANDS_TOTAL { fail stream_bad("commands total timeout/hold exceeds 600s") }
+}
+
+priv fn parse_stream_send(v: Val) -> StreamSend fails { BadPlan } {
+    if !(v is .Obj { .. }) { fail stream_bad("command send must be an object") }
+    let out = StreamSend { path: field_str(v, "path") }
+    let method = std.text.ascii_upper_str(field_str(v, "method"))
+    if !method.is_empty() { out.method = move method }
+    match out.method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" => {}
+        m => fail stream_bad("unsupported command send method \"$m\"")
+    }
+    if out.path.is_empty() { fail stream_bad("command send.path must be a non-empty string") }
+    if v.field("headers") is .Some(h) {
+        let .Obj { value: o } = h else { fail stream_bad("command send.headers must be an object") }
+        for i in 0..o.len() { out.headers.push((o.keys[i].clone(), scalar_text(o.vals[i]) ?? "")) }
+    }
+    if v.field("body") is .Some(b) {
+        if out.method == "GET" { fail stream_bad("command send.body is not allowed on GET") }
+        out.body = .Some(b.to_owned())
+    }
+    if v.field("statuses") is .Some(st) {
+        let .List { items } = st else { fail stream_bad("command send.statuses must be a non-empty list") }
+        if items.is_empty() { fail stream_bad("command send.statuses must be a non-empty list") }
+        out.statuses = []
+        for x in items { if x.as_num() is .Some(n) && n >= 100.0 && n <= 599.0 { out.statuses.push(n.to_u64()) } }
+    }
+    out
+}
+
+priv fn text_references(s: str, mut out: Vec<str>) {
+    if s.starts_with("$$") { return push_reference(mut out, s) }
+    if template_parts(s, true) is .Some(parts) { for p in parts { if p is .Slot { name } { push_reference(mut out, name) } } }
+}
+
+priv fn json_references(v: Val, mut out: Vec<str>) {
+    match v {
+        .Str { value } => text_references(value, mut out)
+        .List { items } => for x in items { json_references(x, mut out) }
+        .Obj { value } => for x in value.vals { json_references(x, mut out) }
+        _ => {}
+    }
+}
+
+priv fn match_references(m: Vec<Condition>, mut out: Vec<str>) {
+    for c in m { c.each_value() { v => json_references(v, mut out) } }
+}
+
+/// Ссылки уровня итерации внутри условий и команд: их вычисляют до открытия потока.
+pub fn StreamSpec.references(s: StreamSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.captures { match_references(c.when, mut out) }
+    for m in s.errors { match_references(m, mut out) }
+    for m in s.expects { match_references(m, mut out) }
+    for t in s.tallies { match_references(t.when, mut out) }
+    for r in s.accumulate_text { match_references(r.when, mut out) }
+    for r in s.accumulate_reasoning { match_references(r.when, mut out) }
+    for c in s.commands {
+        match c {
+            .Hold { .. } => {}
+            .Expect { expect, .. } => match_references(expect, mut out)
+            .Send { send, reply, .. } => {
+                match_references(reply, mut out)
+                text_references(send.path, mut out)
+                for h in send.headers { text_references(h.1, mut out) }
+                if send.body is .Some(body) { json_references(body, mut out) }
+            }
+        }
+    }
+    out
+}

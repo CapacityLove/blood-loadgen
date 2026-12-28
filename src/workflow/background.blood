@@ -1,0 +1,153 @@
+/// Спутник итерации: шаги, которые повторяются рядом с основными по своим часам.
+namespace loadgen
+
+const BACKGROUND_MIN_EVERY_MS: u64 = 100
+const BACKGROUND_MAX_EVERY_MS: u64 = 3_600_000
+/// Сколько после основных шагов ждут уже начатый запрос спутника.
+const BACKGROUND_TAIL: u64 = 5_000_000_000
+const MAX_SIDES: u64 = 4
+
+pub struct Side {
+    task: u64,
+    wf: u64,
+    node: u64,
+    visit_at: u64,
+    /// Кадр списка, с которым спутник кончается, и кадр вызова.
+    frame: u64,
+    base: u64,
+    depth: u64,
+    begun: u64,
+    /// Номер прохода по часам: от него срок начала.
+    turn: u64 = 0,
+    passes: u64 = 0,
+    missed: u64 = 0,
+    /// Кадр идущего прохода.
+    local: Option<u64> = .None,
+    live: bool = true,
+    /// Новых запросов и пауз нет: дожидается начатого.
+    halted: bool = false,
+}
+
+fn Flow.side_of(f: Flow, task: u64) -> Option<u64> {
+    if f.sides.len() == 0 { return .None }
+    let at = task
+    while f.tasks[at].parent is .Some(up) { at = up }
+    f.tasks[at].side
+}
+
+fn Flow.halted(f: Flow, task: u64) -> bool { if f.side_of(task) is .Some(k) { f.sides[k].halted } else { false } }
+
+fn Flow.start_side(mut f: Flow, task: u64, wf: u64, node: u64, n: FlowNode, frame: u64, depth: u64) -> FlowSignal {
+    let base = f.frames[frame].base
+    // Повторный заход в узел начинает спутник заново.
+    for k in 0..f.sides.len() { if f.sides[k].live && f.sides[k].visit_at == n.visit_at && f.sides[k].frame == frame { f.halt_side(k) } }
+    if f.side_of(task) is .Some(_) || f.sides.count({ s => s.live && !s.halted }) >= MAX_SIDES { return f.program_failure(n, "background_over_limit") }
+    let k = f.sides.len()
+    for i in 0..f.sides.len() { if !f.sides[i].live { k = i } }
+    let branch = FlowTask { stack: [.Orbit { side: k }], side: .Some(k) }
+    let kid = f.free_tasks.try_pop() ?? f.tasks.len()
+    if kid == f.tasks.len() { f.tasks.push(move branch) } else { f.tasks[kid] = move branch }
+    let side = Side { task: kid, wf, node, visit_at: n.visit_at, frame, base, depth, begun: f.now }
+    if k == f.sides.len() { f.sides.push(move side) } else { f.sides[k] = move side }
+    f.ready.push_back((kid, .Go))
+    .Res { res: StepRes { ok: true, answer_kept: true } }
+}
+
+fn Flow.on_orbit(mut f: Flow, p: Program, task: u64, k: u64, move sig: FlowSignal) -> Option<FlowSignal> {
+    let n = p.wfs[f.sides[k].wf].nodes[f.sides[k].node]
+    let .Background { wf: inner, every, after, max_times } = n.kind else { return .None }
+    let first = f.sides[k].begun + after
+    match move sig {
+        .Woke { fault: .None } => {
+            let local = f.side_frame(p, k)
+            f.sides[k].local = .Some(local)
+            f.sides[k].passes += 1
+            f.push(task, .Orbit { side: k })
+            return f.enter_block(p, task, inner, (f.sides[k].wf, f.sides[k].node), local, f.sides[k].depth)
+        }
+        .Woke { .. } => return f.end_side(p, k)
+        .Go => {}
+        other => {
+            let over = other is .Err { fault } && (f.cancelled || fault.is_budget())
+            f.end_pass(p, n, k, move other)
+            if over { return f.end_side(p, k) }
+            // Сроки, прошедшие за время прохода, пропущены.
+            let next = f.sides[k].turn + 1
+            while first + next * every < f.now { next += 1 }
+            if !f.sides[k].halted { f.sides[k].missed += next - f.sides[k].turn - 1 }
+            f.sides[k].turn = next
+        }
+    }
+    let start = first + f.sides[k].turn * every
+    if f.sides[k].halted || (max_times > 0 && f.sides[k].passes >= max_times) || start >= f.budget.deadline { return f.end_side(p, k) }
+    f.push(task, .Orbit { side: k })
+    f.pause(p, task, start - f.now)
+}
+
+/// Кадр прохода: снимок видимых входов, выходов и исходов. Своя копия переживает конец списка, где спутник объявлен.
+priv fn Flow.side_frame(mut f: Flow, p: Program, k: u64) -> u64 {
+    let from = f.sides[k].frame
+    let at = f.new_frame(p, p.wfs[f.sides[k].wf].root, .None)
+    for i in 0..f.frames[at].ins.len() { if f.input_frame(from, i) is .Some(x) { f.frames[at].ins[i] = f.frames[x].ins[i].clone() } }
+    for i in 0..f.frames[at].outs.len() { f.frames[at].outs[i] = f.frames[f.output_frame(from, i)].outs[i].clone() }
+    if p.follows { for i in 0..f.frames[at].outs.len() { f.keep_url(at, i, f.output_url(from, i)) } }
+    f.frames[at].fates = f.frames[f.frames[from].over].fates.clone()
+    f.frames[at].zone = f.frames[from].zone
+    f.frames[at].guards = f.frames[from].guards.clone()
+    at
+}
+
+/// Итог прохода: выходы удачного видны основным шагам, провал — только если он касается итерации.
+priv fn Flow.end_pass(mut f: Flow, p: Program, n: FlowNode, k: u64, move sig: FlowSignal) {
+    let local = f.sides[k].local ?? return
+    f.sides[k].local = .None
+    let halted = f.sides[k].halted
+    let frame = f.sides[k].frame
+    let (ok, step, code) = match sig {
+        .Res { res } => (res.ok || res.refused, res.breaking.clone(), res.code.clone())
+        .Err { fault } => (fault.is_budget(), "", fault.code.clone())
+        _ => (true, "", "")
+    }
+    if !halted && ok { for list in n.lists() { for x in p.wfs[list].nodes { f.keep_node(p, x, local, f.frames[frame].over) } } }
+    f.free_frame(local)
+    if ok || halted || f.cancelled || !n.affects_outcome { return }
+    let spoil = Spoil { group: f.frames[frame].group, zone: f.frames[frame].zone, step: if step == "" { n.id.clone() } else { move step }, code: move code }
+    if n.on_error == .End {
+        // Провал повтором блока не забыть: итерация кончается.
+        spoil.zone = 0
+        f.budget.fatal = "background_failed"
+        f.wake_all(.None, budget_fault("background_failed"))
+    }
+    f.spoils.push(move spoil)
+}
+
+priv fn Flow.keep_node(mut f: Flow, p: Program, n: FlowNode, from: u64, to: u64) {
+    f.frames[to].fates[n.visit_at] = f.frames[from].fates[n.visit_at]
+    for s in n.slots {
+        f.frames[to].outs[s.1] = f.frames[from].outs[s.1].clone()
+        if p.follows { f.keep_url(to, s.1, f.output_url(from, s.1)) }
+    }
+    if n.repeat is .Some(r) { for c in r.collect { f.frames[to].outs[c.to] = f.frames[from].outs[c.to].clone() } }
+    for list in n.lists() { for x in p.wfs[list].nodes { f.keep_node(p, x, from, to) } }
+}
+
+fn Flow.halt_side(mut f: Flow, k: u64) {
+    if !f.sides[k].live || f.sides[k].halted { return }
+    f.sides[k].halted = true
+    f.wake_all(.Some(k), plain_fault("context canceled"))
+}
+
+/// Список кончился — кончаются и его спутники.
+fn Flow.halt_sides(mut f: Flow, frame: u64) { for k in 0..f.sides.len() { if f.sides[k].frame == frame { f.halt_side(k) } } }
+
+priv fn Flow.end_side(mut f: Flow, p: Program, k: u64) -> Option<FlowSignal> {
+    f.sides[k].live = false
+    let n = p.wfs[f.sides[k].wf].nodes[f.sides[k].node]
+    f.count_node(p, f.sides[k].wf, n, .Passes, f.sides[k].passes)
+    f.count_node(p, f.sides[k].wf, n, .Missed, f.sides[k].missed)
+    f.free_tasks.push(f.sides[k].task)
+    .None
+}
+
+/// Ждать начатое больше нечего: `Done` оборвёт запрос.
+fn Flow.drop_sides(mut f: Flow, p: Program) { for k in 0..f.sides.len() { if f.sides[k].live { let _ = f.end_side(p, k) } } }

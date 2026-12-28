@@ -1,0 +1,1903 @@
+/// Учёт прогона: принимает ответы, тики и самоконтроль, отдаёт снимок хода и сводку.
+///
+/// Каждый ответ ложится в одну клетку «ступень × шаг»; итоги прогона, ступеней и шагов — слияние клеток при сборке.
+/// На том же слиянии стоит [[Collector.merge]]: у каждого потока исполнения свой Collector, раз в секунду его часть
+/// вливается в общий.
+namespace loadgen
+
+const SLOW_PER_STEP: u64 = 10
+const ERRORS_PER_STEP: u64 = 10
+const SLOW_PER_STEP_STAGE: u64 = 2
+const MAX_REASONS: u64 = 32
+/// Строк `transport` у шага; остальные видны как разность с `failed`.
+const MAX_TRANSPORT: u64 = 32
+/// Строк `addresses` вместе с `other`.
+const MAX_ADDRESS_ROWS: u64 = 32
+
+/// Секунда недостоверна, если p99 цикла генератора или задержки отправки её окна больше, мс.
+pub const INVALID_SECOND_MS: f64 = 5.0
+/// От такой длины единственной ступени прогон делится на четверти, с.
+pub const SOAK_MIN_SECONDS: u64 = 600
+/// `SummaryRequest.cache` ответа, который прошёл через кеш, но пришёл от источника.
+pub const CACHE_MISS: str = "miss"
+
+/// Ступень плана, время — от старта нагрузки. `hold_ramp` — разгон перед полкой нужной длины: окна SLO его не судят.
+@derive(std.Eq, std.Show)
+pub struct SummaryStage {
+    pub id: str,
+    pub start: u64 = 0,
+    pub duration: u64 = 0,
+    pub start_rps: f64 = 0.0,
+    pub target_rps: f64 = 0.0,
+    pub hold_ramp: bool = false,
+    /// Секунд от начала, которые самоконтроль не судит: переход полки нужной длины.
+    pub settling: u64 = 0,
+    /// `false` — ступень не входит в `measured`, и окна SLO её не судят.
+    pub measure: bool = true,
+    pub shape: str = "",
+    /// Сценарий со своим расписанием; пусто — ступень общая.
+    pub workflow: str = "",
+    /// Ступень появилась или кончилась по команде на ходу.
+    pub manual: bool = false,
+    /// Её сценарий ещё не начался: `start` — от его начала.
+    pub waits: bool = false,
+    /// Залп всех сценариев ступени и сколько их; 0 — не залп.
+    pub burst: u64 = 0,
+    pub bursts: u64 = 0,
+    /// Население закрытой модели в начале и в конце ступени.
+    pub users: Option<PlanUsers> = .None,
+}
+
+pub fn SummaryStage.add_users(mut s: SummaryStage, u: PlanUsers) {
+    let own = s.users ?? PlanUsers { start_users: 0, users: 0 }
+    s.users = .Some(PlanUsers { start_users: own.start_users + u.start_users, users: own.users + u.users })
+}
+
+@derive(std.Eq, std.Show)
+pub struct SummaryStep { pub name: str, pub method: str = "", pub path: str = "", pub checks: Vec<CheckName> = [], pub slice: Option<u64> = .None, pub measure: StepMeasure = StepMeasure.Plain }
+
+pub struct DataTable { pub workflow: str, pub input: str, pub rows: u64 }
+/// Выдано строк, пропущено итераций и когда таблица кончилась, нс от начала.
+@derive(Copy)
+struct DataCount { given: u64 = 0, skipped: u64 = 0, out_at: u64 = 0 }
+
+pub struct SummaryConfig {
+    /// Число итераций, на котором прогон кончается; 0 — кончается по времени.
+    pub budget: u64 = 0,
+    pub stages: Vec<SummaryStage> = [],
+    pub steps: Vec<SummaryStep> = [],
+    /// Медленные сети плана и их имена.
+    pub networks: Vec<(NetShape, str)> = [],
+    /// Предел памяти на тела ответов, байт, и назвал ли его флаг.
+    pub body_room: u64 = 0,
+    pub body_room_named: bool = false,
+    /// Имена помощников, по порядку плана.
+    pub helpers: Vec<str> = [],
+    /// Условия, которые останавливают прогон.
+    pub stop: Option<StopConditions> = .None,
+    /// Условия SLO прогона; есть и в поиске, где `stop` нет.
+    pub slo: Vec<StopCondition> = [],
+    pub dns_select: DnsSelect = DnsSelect.First,
+    /// В плане есть `dns.family`.
+    pub family_named: bool = false,
+    /// Подмены адреса из плана.
+    pub overrides: Vec<SummaryOverride> = [],
+    /// Окно SLO ждёт ответов своих запросов не дольше.
+    pub request_timeout: u64 = 0,
+    /// `capabilities_used`.
+    pub capabilities: Vec<str> = [],
+    /// Нагрузочные (не фоновые) workflow в порядке плана.
+    pub workflows: Vec<str> = [],
+    /// Что переживает итерацию у сценариев с памятью пользователя.
+    pub kept: Map<str, Vec<str>> = Map.new(),
+    /// Учитываемые таблицы сценариев подряд.
+    pub tables: Vec<DataTable> = [],
+    pub skewed: Vec<DataSkew> = [],
+    /// Индексы шагов в рядах операций.
+    pub series_steps: Vec<u64> = [],
+    pub watched: Vec<WatchedStep> = [],
+    /// Копить времена ответов для [[Collector.take_arrivals]].
+    pub arrivals: bool = false,
+    /// Множитель пауз прогона.
+    pub pause_factor: f64 = 1.0,
+    pub variables: Map<str, str> = Map.new(),
+    pub environment: str = "",
+    /// Запросов в секунду по плану ([[Plan.request_rate]]).
+    pub request_rate: Option<f64> = .None,
+    /// Цели с несколькими адресами: имя и адрес.
+    pub spots: Vec<(str, str)> = [],
+    /// Чем названы потолки запросов.
+    pub caps: Vec<str> = [],
+    pub preview: Vec<str> = [],
+    /// Разрезы по меткам; набор шага называет [[SummaryStep.slice]].
+    pub slices: Vec<SliceSpec> = [],
+    pub metrics: Vec<MetricSpec> = [],
+    /// Копить строки файла подробностей.
+    pub detail: bool = false,
+    /// Отсрочка штучных пределов; `None` — прогон они не останавливают: это поиск.
+    pub count_delay: Option<u64> = .None,
+    /// У какого-то шага есть метаданные.
+    pub notes: bool = false,
+    /// Сводка — часть прогона: точки ряда несут больше причин.
+    pub part: bool = false,
+}
+
+/// Один ответ шага.
+pub struct SummaryRequest {
+    pub stage: u64 = 0,
+    pub step: u64 = 0,
+    pub workflow: str = "",
+    /// Момент отправки от начала нагрузки; у потоков и сессий — их конец.
+    pub at: u64 = 0,
+    /// От запланированного момента.
+    pub intended: u64 = 0,
+    /// От отправки.
+    pub actual: u64 = 0,
+    pub status: u64 = 0,
+    pub failed: bool = false,
+    /// Причина неуспеха; пусто — код статуса.
+    pub reason: str = "",
+    pub output_limit: Option<SummaryOutputLimit> = .None,
+    /// Сбой сети за этой причиной.
+    pub fault: Option<NetFault> = .None,
+    pub timing: NetTiming = NetTiming {},
+    pub trace_id: [u8; 16] = [0; 16],
+    pub sampled: bool = false,
+    pub untraced: bool = false,
+    pub stream: Option<StreamResult> = .None,
+    pub ws: Option<WsResult> = .None,
+    pub grpc_stream: Option<GrpcStreamResult> = .None,
+    pub voice: Option<VoiceResult> = .None,
+    pub grpc: Option<GrpcMark> = .None,
+    pub mcp: Option<McpResult> = .None,
+    pub graphql: Option<GraphqlCount> = .None,
+    pub wire: Option<WireTally> = .None,
+    /// Какой кеш отдал ответ, [[CACHE_MISS]] или пусто — признаков кеша нет.
+    pub cache: str = "",
+    /// Исходы проверок; `blamed` — строка той, что провалила запрос.
+    pub checks: Vec<CheckMark> = [],
+    pub blamed: Option<u64> = .None,
+    pub detail: Option<CheckDetail> = .None,
+    pub error_text: str = "",
+    /// Необязательные выходы, которых не нашлось.
+    pub misses: Vec<OutputMiss> = [],
+    pub largest: u64 = 0,
+    pub redirects: RedirectCount = RedirectCount {},
+    pub unpacked: Option<Unpacked> = .None,
+    /// Запрос отмечен [[Collector.record_sent]]: окно SLO ждёт этот ответ.
+    pub sent: bool = false,
+    pub bytes_in: u64 = 0,
+    pub attempt: Option<StepAttempt> = .None,
+    /// Значения меток в порядке имён набора шага.
+    pub labels: Vec<str> = [],
+    pub note: Option<ExemplarNote> = .None,
+    /// Путь группы шага.
+    pub group: str = "",
+    /// Записи в свои метрики: номер и значение.
+    pub metrics: Vec<(u64, f64)> = [],
+    /// Общий для всех потоков исполнения порядковый номер ответа (больше 0, без повторов): с ним слияние
+    /// выбирает те же первые ошибки и примеры, что и один Collector. 0 — номер ставит сам Collector.
+    pub order: u64 = 0,
+}
+
+/// Есть ли у запроса время: отправка без подтверждения его не имеет.
+fn SummaryRequest.timed(r: SummaryRequest) -> bool { if r.wire is .Some(w) { !w.untimed } else { true } }
+
+/// Самоконтроль одной секунды: p99 задержки цикла генератора, CPU всей машины в процентах, память.
+@derive(std.Eq, std.Show, Copy)
+pub struct SelfSample {
+    pub sched_p99_ms: f64 = 0.0,
+    pub cpu_pct: f64 = 0.0,
+    pub rss_mb: f64 = 0.0,
+    pub throttled_ms: f64 = 0.0,
+    /// Поток, который снял замер, % ядра.
+    pub thread_pct: f64 = 0.0,
+    pub memory_pct: f64 = 0.0,
+    pub retrans_pct: f64 = 0.0,
+}
+
+/// Замер для суда о секунде; опоздание стартов считают отдельно.
+pub fn SelfSample.second(s: SelfSample) -> SelfSecond {
+    SelfSecond { cpu: s.cpu_pct, thread: s.thread_pct, quota_ms: s.throttled_ms, memory: s.memory_pct, retrans: s.retrans_pct }
+}
+
+/// Разбивка времени; dns, connect, tls и dial — только на новых соединениях.
+struct TimingStat {
+    new_conns: u64 = 0,
+    dns: Histogram = Histogram {},
+    connect: Histogram = Histogram {},
+    tls: Histogram = Histogram {},
+    dial: Histogram = Histogram {},
+    /// Только запросы, ждавшие соединения.
+    blocked: Histogram = Histogram {},
+    /// Только запросы с телом.
+    send: Histogram = Histogram {},
+    wait: Histogram = Histogram {},
+    receive: Histogram = Histogram {},
+}
+
+fn TimingStat.record(mut t: TimingStat, x: NetTiming) {
+    if !x.reused {
+        t.new_conns += 1
+        t.dns.record_ns(x.dns)
+        t.connect.record_ns(x.connect)
+        t.tls.record_ns(x.tls)
+        t.dial.record_ns(x.dns + x.connect + x.tls)
+    }
+    if x.send is .Some(took) { t.send.record_ns(took) }
+    if x.blocked > 0 { t.blocked.record_ns(x.blocked) }
+    if !x.early { t.wait.record_ns(x.ttfb) }
+    t.receive.record_ns(x.download)
+}
+
+fn TimingStat.merge(mut t: TimingStat, o: TimingStat) {
+    t.new_conns += o.new_conns
+    t.dns.merge(o.dns)
+    t.connect.merge(o.connect)
+    t.tls.merge(o.tls)
+    t.dial.merge(o.dial)
+    t.blocked.merge(o.blocked)
+    t.send.merge(o.send)
+    t.wait.merge(o.wait)
+    t.receive.merge(o.receive)
+}
+
+@derive(Copy)
+struct Pick {
+    seq: u64,
+    stage: u64,
+    step: u64,
+    at: u64,
+    actual: u64,
+    status: u64,
+    timing: NetTiming,
+    trace_id: [u8; 16],
+    sampled: bool,
+    untraced: bool,
+    fault: Option<(FaultCode, FaultPhase)> = .None,
+}
+
+fn Pick.slower(a: Pick, b: Pick) -> bool { a.actual > b.actual || (a.actual == b.actual && a.seq < b.seq) }
+fn Pick.earlier(a: Pick, b: Pick) -> bool { a.seq < b.seq }
+
+/// Причина провала; `first` — номер первого ответа с ней.
+struct ReasonCount { name: str, first: u64, n: u64 }
+
+/// Чем кончилась итерация нагрузки.
+@derive(Copy, std.Eq)
+pub enum IterationEnd {
+    /// Все шаги прошли.
+    Completed
+    /// Остановлена провалом шага или проверки.
+    Failed
+    /// Остановлена объявленным отказом.
+    Refused
+    /// Оборвана концом прогона или ступени либо потерей комнаты.
+    Interrupted
+    /// Очередь пуста, а вход велел такую итерацию пропустить.
+    Skipped
+    /// Сорвалась на запросе к помощнику: цель тут ни при чём.
+    HelperFailed
+}
+
+fn Outcomes.count(mut o: Outcomes, end: IterationEnd) {
+    match end { .Completed => o.completed += 1, .Failed => o.failed += 1, .Refused => o.refused += 1, .Interrupted => o.interrupted += 1, .Skipped => o.skipped = .Some((o.skipped ?? 0) + 1), .HelperFailed => o.helper_failed = .Some((o.helper_failed ?? 0) + 1) }
+}
+
+fn Outcomes.add(mut o: Outcomes, x: Outcomes) {
+    o.completed += x.completed
+    o.failed += x.failed
+    o.refused += x.refused
+    o.interrupted += x.interrupted
+    if x.skipped is .Some(n) { o.skipped = .Some((o.skipped ?? 0) + n) }
+    if x.helper_failed is .Some(n) { o.helper_failed = .Some((o.helper_failed ?? 0) + n) }
+}
+
+fn Outcomes.total(o: Outcomes) -> u64 { o.completed + o.failed + o.refused + o.interrupted + (o.helper_failed ?? 0) }
+
+/// Исходы итераций одного workflow и длительность дошедших до конца.
+struct EndStat {
+    ends: Outcomes = Outcomes {},
+    /// Шаг, на котором оборвалось, → сколько раз.
+    failed_at: Map<str, u64> = Map.new(),
+    completed: Histogram = Histogram {},
+    users_lost: u64 = 0,
+    pace_missed: u64 = 0,
+    /// Итерации новых и вернувшихся людей и самая большая память.
+    users_started: u64 = 0,
+    users_returned: u64 = 0,
+    user_bytes: u64 = 0,
+    care: CareStat = CareStat {},
+}
+
+/// Подготовка и прощание пользователей одного workflow.
+struct CareStat {
+    runs: u64 = 0,
+    failed: u64 = 0,
+    lost: u64 = 0,
+    renewed: u64 = 0,
+    took: Histogram = Histogram {},
+    requests: u64 = 0,
+    failed_requests: u64 = 0,
+    failed_at: Map<str, u64> = Map.new(),
+    teardowns: u64 = 0,
+    teardowns_failed: u64 = 0,
+    teardowns_missed: u64 = 0,
+}
+
+fn CareStat.merge(mut s: CareStat, o: CareStat) {
+    s.runs += o.runs
+    s.failed += o.failed
+    s.lost += o.lost
+    s.renewed += o.renewed
+    s.took.merge(o.took)
+    s.requests += o.requests
+    s.failed_requests += o.failed_requests
+    bump_all(mut s.failed_at, o.failed_at)
+    s.teardowns += o.teardowns
+    s.teardowns_failed += o.teardowns_failed
+    s.teardowns_missed += o.teardowns_missed
+}
+
+fn EndStat.put(mut s: EndStat, end: IterationEnd, step: str, took: u64) {
+    s.ends.count(end)
+    if end == .Completed { s.completed.record_ns(took) }
+    // Без имени шага — кончился срок или предел самой итерации.
+    if end == .Failed { bump(mut s.failed_at, if step == "" { "other" } else { step }, 1) }
+}
+
+fn EndStat.merge(mut s: EndStat, o: EndStat) {
+    s.ends.add(o.ends)
+    s.completed.merge(o.completed)
+    s.users_lost += o.users_lost
+    s.pace_missed += o.pace_missed
+    s.users_started += o.users_started
+    s.users_returned += o.users_returned
+    s.user_bytes = std.num.max(s.user_bytes, o.user_bytes)
+    bump_all(mut s.failed_at, o.failed_at)
+    s.care.merge(o.care)
+}
+
+fn ClientRetryCounts.count(mut c: ClientRetryCounts, a: StepAttempt, failed: bool) {
+    c.attempts += 1
+    if a.n == 1 && a.again { c.retried += 1 }
+    if a.n > 1 && !a.again { if failed { c.exhausted += 1 } else { c.recovered += 1 } }
+}
+
+fn ClientRetryCounts.add(mut c: ClientRetryCounts, o: ClientRetryCounts) {
+    c.attempts += o.attempts
+    c.retried += o.retried
+    c.recovered += o.recovered
+    c.exhausted += o.exhausted
+}
+
+/// Сбои сети одного вида; `sample` — из первого ответа с номером `first`.
+struct StepLinks { addresses: Vec<AddressCount> = [], tls: Vec<(str, u64)> = [] }
+struct FaultCount { code: FaultCode, phase: FaultPhase, first: u64, n: u64, sample: str, certificate: Option<CertFault> }
+
+struct Cell {
+    stage: u64 = 0,
+    step: u64 = 0,
+    requests: u64 = 0,
+    failed: u64 = 0,
+    bytes_in: u64 = 0,
+    traffic: Traffic = Traffic {},
+    resent: Resent = Resent {},
+    actual: Histogram = Histogram {},
+    intended: Histogram = Histogram {},
+    failed_actual: Histogram = Histogram {},
+    timing: TimingStat = TimingStat {},
+    reasons: Vec<ReasonCount> = [],
+    faults: Vec<FaultCount> = [],
+    /// Самый большой output, не влезший в предел; из равных — первый.
+    output_limit: Option<SummaryOutputLimit> = .None,
+    output_seq: u64 = 0,
+    largest: u64 = 0,
+    slow: Vec<Pick> = [],
+    errors: Vec<Pick> = [],
+    stream: StreamStat = StreamStat {},
+    ws: WsStat = WsStat {},
+    voice: VoiceStat = VoiceStat {},
+    /// Ноль или один счёт протокола не по HTTP.
+    wire: Vec<WireStat> = [],
+    /// Ответы на сообщения для вердикта шага: считаются и у сессии, чей исход в `ws` не входит.
+    reply: Histogram = Histogram {},
+    unanswered: u64 = 0,
+    /// Признаки кеша были: без попаданий строка `cache_hits` тоже нужна.
+    cached: bool = false,
+    cache: Map<str, u64> = Map.new(),
+    retry: ClientRetryCounts = ClientRetryCounts {},
+    /// Запросы, которые были повторами.
+    repeats: u64 = 0,
+    misses: Vec<MissCount> = [],
+    /// Первые тексты ошибок и число ответов с остальными.
+    texts: Vec<FailureText> = [],
+    texts_other: u64 = 0,
+    /// Подробности первых провалов по номеру ответа из `errors`.
+    details: Vec<(u64, CheckDetail)> = [],
+    notes: Vec<(u64, ExemplarNote)> = [],
+    /// По номеру строки проверки у шага.
+    checks: Vec<CheckCount> = [],
+    redirects: RedirectCount = RedirectCount {},
+    grpc: GrpcStat = GrpcStat {},
+    graphql: Option<GraphqlCount> = .None,
+    /// Ноль или один: шаг MCP.
+    mcp: Vec<McpStat> = [],
+    bytes_decoded: u64 = 0,
+    decode_partial: u64 = 0,
+    encodings: Map<str, u64> = Map.new(),
+    /// Ответы по HTTP/1.1 и HTTP/2.
+    http1: u64 = 0,
+    http2: u64 = 0,
+    aborted: u64 = 0,
+    /// Ноль или один: ответы по медленным сетям.
+    slow_net: Vec<NetworkStat> = [],
+}
+
+struct NetworkStat { added: Histogram = Histogram {}, rows: Vec<(NetShape, u64)> = [] }
+fn NetworkStat.add(mut s: NetworkStat, shape: NetShape, n: u64) {
+    for i in 0..s.rows.len() { if s.rows[i].0 == shape { s.rows[i].1 += n; return } }
+    s.rows.push((shape, n))
+}
+
+fn Cell.record(mut c: Cell, r: SummaryRequest, took: HistValue, seq: u64) {
+    c.requests += 1
+    c.bytes_in += r.bytes_in
+    c.traffic = c.traffic.plus(r.timing.traffic)
+    c.resent = c.resent.plus(r.timing.resent)
+    c.redirects = RedirectCount { responses: c.redirects.responses + r.redirects.responses, hops: c.redirects.hops + r.redirects.hops }
+    if r.timing.shape.on() {
+        if c.slow_net.len() == 0 { c.slow_net.push(NetworkStat {}) }
+        c.slow_net[0].added.record_ns(r.timing.added)
+        c.slow_net[0].add(r.timing.shape, 1)
+    }
+    if r.grpc is .Some(g) { c.grpc.add(g) }
+    if r.graphql is .Some(g) { c.graphql = .Some((c.graphql ?? GraphqlCount {}).plus(g)) }
+    if r.mcp is .Some(m) { c.add_mcp(McpStat.of(m)) }
+    if r.status > 0 { if r.timing.version == 2 { c.http2 += 1 } else if r.timing.version == 1 { c.http1 += 1 } }
+    if r.timed() {
+        if r.unpacked is .Some(u) {
+        c.bytes_decoded += u.bytes ?? 0
+        if u.partial { c.decode_partial += 1 }
+        bump(mut c.encodings, u.encoding, 1)
+    }
+    c.actual.put(took)
+        c.intended.record_ns(r.intended)
+    }
+    if r.timing.got_conn && r.stream is .None && r.ws is .None && r.grpc_stream is .None { c.timing.record(r.timing) }
+    let pick = Pick {
+        seq, stage: r.stage, step: r.step, at: r.at, actual: r.actual, status: r.status,
+        timing: r.timing, trace_id: r.trace_id, sampled: r.sampled, untraced: r.untraced,
+        fault: if r.fault is .Some(f) { .Some((f.code, f.phase)) } else { .None },
+    }
+    if c.slow.len() < SLOW_PER_STEP || pick.slower(c.slow[SLOW_PER_STEP - 1]) {
+        c.slow.insert_top_k(pick, SLOW_PER_STEP) { a, b => a.slower(b) }
+    }
+    if r.failed {
+        c.failed += 1
+        c.failed_actual.put(took)
+        if r.reason == "" { c.add_reason(std.text.show(r.status), seq, 1) } else { c.add_reason(r.reason, seq, 1) }
+        if r.output_limit is .Some(l) { c.offer_limit(l, seq) }
+        if r.fault is .Some(f) { c.add_fault(f, seq, 1) }
+        c.errors.insert_top_k(pick, ERRORS_PER_STEP) { a, b => a.earlier(b) }
+        if !r.error_text.is_empty() { c.add_text(if r.reason == "" { std.text.show(r.status) } else { r.reason }, r.error_text, 1) }
+        if r.detail is .Some(d) { c.details.push((seq, d.clone())); c.trim_details() }
+    }
+    if r.note is .Some(n) { c.notes.push((seq, n.clone())); c.trim_notes() }
+    if r.stream is .Some(st) { c.stream.add(st, took, seq) }
+    if r.ws is .Some(ws) {
+        c.ws.add(ws, seq)
+        c.add_replies(ws.replies, ws.answer_unanswered)
+    }
+    if r.grpc_stream is .Some(g) {
+        c.grpc.add_stream(g, seq)
+        c.add_replies(g.talk.replies, g.talk.unanswered)
+    }
+    if r.voice is .Some(v) { c.voice.add(v) }
+    if r.wire is .Some(w) { c.add_wire(w) }
+    if r.attempt is .Some(a) {
+        c.retry.count(a, r.failed)
+        if a.n > 1 { c.repeats += 1 }
+    }
+    c.largest = std.num.max(c.largest, r.largest)
+    for m in r.misses { c.add_miss(MissCount { output: m.output.clone(), defaulted: if m.defaulted { 1 } else { 0 }, absent: if m.defaulted { 0 } else { 1 } }) }
+    if r.checks.len() > 0 { c.count_checks(r.checks, r.blamed) }
+    if r.cache != "" {
+        c.cached = true
+        if r.cache != CACHE_MISS { bump(mut c.cache, r.cache, 1) }
+    }
+}
+
+fn Cell.add_replies(mut c: Cell, replies: Vec<u64>, unanswered: u64) {
+    for d in replies { c.reply.record_ns(d) }
+    c.unanswered += unanswered
+}
+
+/// Разных причин с этой приставкой, кроме `other`.
+fn Cell.coded_reasons(c: Cell, kind: str) -> u64 {
+    let n: u64 = 0
+    for r in c.reasons { if r.name.starts_with(kind) && r.name != "${kind}other" && r.name != "${kind}many" { n += 1 } }
+    n
+}
+
+fn Cell.add_reason(mut c: Cell, name: str, seq: u64, n: u64) {
+    for i in 0..c.reasons.len() {
+        if c.reasons[i].name == name {
+            c.reasons[i].n += n
+            c.reasons[i].first = std.num.min(c.reasons[i].first, seq)
+            return
+        }
+    }
+    // Коды ошибок придумывает цель: разных в счёте не больше предела.
+    let many = "${PARTIAL_REASON}many"
+    if name.starts_with(PARTIAL_REASON) && name != many && c.coded_reasons(PARTIAL_REASON) >= PARTIAL_REASONS_MAX { return c.add_reason(many, seq, n) }
+    for kind in [GRAPHQL_REASON, SOAP_REASON, S3_ERROR_REASON] {
+        let other = "${kind}other"
+        if name.starts_with(kind) && name != other && c.coded_reasons(kind) >= CODED_REASONS_MAX { return c.add_reason(other, seq, n) }
+    }
+    c.reasons.push(ReasonCount { name: name.clone(), first: seq, n })
+}
+
+fn Cell.add_fault(mut c: Cell, f: NetFault, seq: u64, n: u64) {
+    for have in mut c.faults {
+        if have.code != f.code || have.phase != f.phase { continue }
+        have.n += n
+        if seq < have.first {
+            have.first = seq
+            have.sample = f.sample.clone()
+            have.certificate = f.certificate.clone()
+        }
+        return
+    }
+    c.faults.push(FaultCount { code: f.code, phase: f.phase, first: seq, n, sample: f.sample.clone(), certificate: f.certificate.clone() })
+}
+
+/// До `limit` самых частых сбоев; из равных раньше тот, что случился первым.
+fn Cell.transport(c: Cell, limit: u64, sampled: bool) -> Vec<TransportFailure> {
+    let order = c.faults.clone()
+    order.sort_by { (a: FaultCount, b: FaultCount) -> Ordering => if a.n == b.n { a.first.cmp(b.first) } else { b.n.cmp(a.n) } }
+    order.truncate(limit)
+    order.map { f => TransportFailure { code: f.code.name(), phase: f.phase.name(), side: f.code.side(), count: f.n, sample: if sampled { f.sample.clone() } else { "" }, certificate: if sampled { f.certificate.clone() } else { .None } } }
+}
+
+fn Cell.offer_limit(mut c: Cell, l: SummaryOutputLimit, seq: u64) {
+    let bytes = if c.output_limit is .Some(have) { have.bytes } else { 0 }
+    if l.bytes > bytes || (l.bytes == bytes && seq < c.output_seq) {
+        c.output_limit = .Some(l.clone())
+        c.output_seq = seq
+    }
+}
+
+/// Первые `MAX_REASONS - 1` причин по времени, остальные — `other`.
+fn Cell.reason_counts(c: Cell) -> Map<str, u64> {
+    let order = c.reasons.clone()
+    order.sort_by { (a: ReasonCount, b: ReasonCount) -> Ordering => a.first.cmp(b.first) }
+    let out: Map<str, u64> = Map.new()
+    for i in 0..order.len() { bump(mut out, if i < MAX_REASONS - 1 { order[i].name } else { "other" }, order[i].n) }
+    out
+}
+
+fn Cell.merge(mut c: Cell, o: Cell) {
+    c.requests += o.requests
+    c.failed += o.failed
+    c.bytes_in += o.bytes_in
+    c.traffic = c.traffic.plus(o.traffic)
+    c.resent = c.resent.plus(o.resent)
+    c.aborted += o.aborted
+    for x in o.slow_net {
+        if c.slow_net.len() == 0 { c.slow_net.push(NetworkStat {}) }
+        c.slow_net[0].added.merge(x.added)
+        for row in x.rows { c.slow_net[0].add(row.0, row.1) }
+    }
+    c.redirects = RedirectCount { responses: c.redirects.responses + o.redirects.responses, hops: c.redirects.hops + o.redirects.hops }
+    c.grpc.merge(o.grpc)
+    if o.graphql is .Some(g) { c.graphql = .Some((c.graphql ?? GraphqlCount {}).plus(g)) }
+    for m in o.mcp { c.add_mcp(m) }
+    c.bytes_decoded += o.bytes_decoded
+    c.decode_partial += o.decode_partial
+    bump_all(mut c.encodings, o.encodings)
+    c.http1 += o.http1
+    c.http2 += o.http2
+    c.actual.merge(o.actual)
+    c.intended.merge(o.intended)
+    c.failed_actual.merge(o.failed_actual)
+    c.timing.merge(o.timing)
+    for r in o.reasons { c.add_reason(r.name, r.first, r.n) }
+    for f in o.faults { c.add_fault(NetFault { code: f.code, phase: f.phase, sample: f.sample.clone(), certificate: f.certificate.clone() }, f.first, f.n) }
+    c.largest = std.num.max(c.largest, o.largest)
+    if o.output_limit is .Some(l) { c.offer_limit(l, o.output_seq) }
+    for p in o.slow { c.slow.insert_top_k(p, SLOW_PER_STEP) { a, b => a.slower(b) } }
+    for p in o.errors { c.errors.insert_top_k(p, ERRORS_PER_STEP) { a, b => a.earlier(b) } }
+    for d in o.details { c.details.push(d.clone()) }
+    c.trim_details()
+    if o.texts.len() > 0 { c.merge_texts(o.texts, o.texts_other) }
+    for n in o.notes { c.notes.push(n.clone()) }
+    if o.notes.len() > 0 { c.trim_notes() }
+    c.stream.merge(o.stream)
+    c.ws.merge(o.ws)
+    c.voice.merge(o.voice)
+    if o.wire.len() > 0 { c.merge_wire(o.wire[0]) }
+    c.reply.merge(o.reply)
+    c.unanswered += o.unanswered
+    c.cached = c.cached || o.cached
+    bump_all(mut c.cache, o.cache)
+    c.retry.add(o.retry)
+    c.repeats += o.repeats
+    c.merge_checks(o.checks)
+    for m in o.misses { c.add_miss(m.clone()) }
+}
+
+/// Разных строк провалов выражений в памяти: места заданы планом, их немного.
+const EXPRESSION_ROWS: u64 = 1000
+
+fn Collector.add_expression(mut c: Collector, move x: ExpressionFailures) {
+    for i in 0..c.expressions.len() {
+        let have = c.expressions[i]
+        if have.step == x.step && have.place == x.place && have.func == x.func && have.kind == x.kind { c.expressions[i].count += x.count; return }
+    }
+    if c.expressions.len() < EXPRESSION_ROWS { c.expressions.push(move x) }
+}
+
+/// Шаг сказал своё слово.
+pub fn Collector.count_message(mut c: Collector, step: str, count: u64 = 1) {
+    for i in 0..c.messages.len() { if c.messages[i].step == step { c.messages[i].count += count; return } }
+    c.messages.push(StepLogCount { step: step.clone(), count })
+}
+
+/// Провалы выражений кончившейся итерации.
+pub fn Collector.record_expressions(mut c: Collector, list: Vec<FnFailure>) {
+    for x in list { c.add_expression(ExpressionFailures { step: x.step.clone(), place: x.place.clone(), func: x.func.clone(), kind: x.kind.clone(), count: 1 }) }
+}
+
+/// Сколько раз необязательного выхода не было: заменён на `default` или пропущен.
+@derive(Eq, std.Show)
+struct MissCount { output: str, defaulted: u64 = 0, absent: u64 = 0 }
+
+fn Cell.add_miss(mut c: Cell, move m: MissCount) {
+    for i in 0..c.misses.len() { if c.misses[i].output == m.output { c.misses[i].defaulted += m.defaulted; c.misses[i].absent += m.absent; return } }
+    c.misses.push(move m)
+}
+
+/// Место держат первые [[ERROR_TEXTS]] текстов шага.
+fn Cell.add_text(mut c: Cell, reason: str, text: str, n: u64) {
+    for i in 0..c.texts.len() { if c.texts[i].text == text && c.texts[i].reason == reason { c.texts[i].count += n; return } }
+    if c.texts.len() < ERROR_TEXTS { c.texts.push(FailureText { reason: reason.clone(), text: text.clone(), count: n }) } else { c.texts_other += n }
+}
+
+fn Cell.merge_texts(mut c: Cell, list: Vec<FailureText>, other: u64) {
+    let all = c.texts.clone()
+    for t in list { all.push(t.clone()) }
+    let (texts, rest) = merged_texts(all)
+    c.texts = move texts
+    c.texts_other += other + rest
+}
+
+/// Самые частые тексты и число ответов с остальными: сумма точна.
+pub fn merged_texts(list: Vec<FailureText>) -> (Vec<FailureText>, u64) {
+    let out: Vec<FailureText> = []
+    for t in list {
+        let known = false
+        for have in mut out { if have.text == t.text && have.reason == t.reason { have.count += t.count; known = true; break } }
+        if !known { out.push(t.clone()) }
+    }
+    out.sort_by { (a: FailureText, b: FailureText) -> Ordering => if a.count != b.count { b.count.cmp(a.count) } else if a.reason != b.reason { a.reason.cmp(b.reason) } else { a.text.cmp(b.text) } }
+    let rest: u64 = 0
+    for i in ERROR_TEXTS..std.num.max(out.len(), ERROR_TEXTS) { rest += out[i].count }
+    out.truncate(ERROR_TEXTS)
+    (out, rest)
+}
+
+/// Подробности живут, пока их ответ среди первых ошибок.
+fn Cell.trim_details(mut c: Cell) {
+    let kept: Vec<(u64, CheckDetail)> = []
+    for d in move std.mem.take(mut c.details) { if c.errors.any(|p| p.seq == d.0) { kept.push(move d) } }
+    c.details = move kept
+}
+
+/// Метаданные — только у запросов, которые ещё могут стать примером.
+fn Cell.trim_notes(mut c: Cell) {
+    let kept: Vec<(u64, ExemplarNote)> = []
+    for d in move std.mem.take(mut c.notes) { if c.errors.any(|p| p.seq == d.0) || c.slow.any(|p| p.seq == d.0) { kept.push(move d) } }
+    c.notes = move kept
+}
+
+/// Станет ли ответ с таким временем примером: медленным или, если провалится, ошибкой.
+pub fn Collector.noted(c: Collector, stage: u64, step: u64, actual: u64) -> NoteWant {
+    if !c.cfg.notes || stage >= c.cfg.stages.len() || step >= c.cfg.steps.len() { return NoteWant {} }
+    let slot = c.cell_at[stage * c.cfg.steps.len() + step]
+    if slot == 0 { return NoteWant { any: true, failed: true } }
+    NoteWant { any: c.cells[slot - 1].slow.len() < SLOW_PER_STEP || actual > c.cells[slot - 1].slow[SLOW_PER_STEP - 1].actual, failed: c.cells[slot - 1].errors.len() < ERRORS_PER_STEP }
+}
+
+/// Нужны ли подробности ещё одного провала шага.
+pub fn Collector.explains(c: Collector, stage: u64, step: u64) -> bool {
+    if stage >= c.cfg.stages.len() || step >= c.cfg.steps.len() { return false }
+    let slot = c.cell_at[stage * c.cfg.steps.len() + step]
+    slot == 0 || c.cells[slot - 1].errors.len() < ERRORS_PER_STEP
+}
+
+/// Номера ответов чужой части, которая нумеровала сама, сдвигаются за свои.
+fn Cell.shift(mut c: Cell, by: u64) {
+    for r in mut c.reasons { r.first += by }
+    for f in mut c.faults { f.first += by }
+    for p in mut c.slow { p.seq += by }
+    for p in mut c.errors { p.seq += by }
+    for d in mut c.details { d.0 += by }
+    for d in mut c.notes { d.0 += by }
+    c.output_seq += by
+    c.stream.moves.shift(by)
+    c.ws.moves.shift(by)
+    c.grpc.moves.shift(by)
+}
+
+@derive(std.Default)
+struct Second {
+    sent: u64 = 0,
+    failed: u64 = 0,
+    actual: Histogram = Histogram {},
+    dispatch: Histogram = Histogram {},
+    slot_wait: Histogram = Histogram {},
+    in_flight: u64 = 0,
+    in_flight_avg: Option<f64> = .None,
+    /// Соединений MQTT: сумма по потокам.
+    mqtt_open: u64 = 0,
+    /// Тиков с задержкой отправки больше [[INVALID_SECOND_MS]].
+    late_ticks: u64 = 0,
+    self_sample: Option<SelfSample> = .None,
+    /// Замеры всех потоков и ошибки самой машины за секунду.
+    own: SelfSecond = SelfSecond {},
+    /// Байты сокетов и открытые разом соединения всех потоков.
+    wire_in: u64 = 0,
+    wire_out: u64 = 0,
+    open: u64 = 0,
+    /// Память под тела ответов, байт, наибольшая за секунду.
+    bodies: u64 = 0,
+    /// Ответов 2xx, 3xx, 4xx, 5xx и запросов без ответа.
+    codes: [u64; 5] = [0; 5],
+    reasons: Vec<(str, u64)> = [],
+}
+
+/// Причин на секунду в памяти, в точке части и в точке целого прогона; у точек одна из них — `other`.
+const SECOND_REASONS: u64 = 8
+const PART_REASONS: u64 = 5
+const POINT_REASONS: u64 = 3
+
+fn Second.add_reason(mut s: Second, name: str, n: u64, limit: u64) {
+    for x in mut s.reasons { if x.0 == name { x.1 += n; return } }
+    if s.reasons.len() < limit { s.reasons.push((name.clone(), n)) }
+}
+
+/// Место статуса в `codes`; 101 — удачный.
+fn code_class(status: u64) -> u64 { if status == 0 { 4 } else if status < 300 { 0 } else { std.num.min(status / 100 - 2, 3) } }
+
+/// Ошибки генератора одного вида; `first` — с какой секунды.
+struct OwnFaults { code: FaultCode, n: u64, first: u64, sample: str = "" }
+
+fn Second.merge(mut s: Second, o: Second) {
+    s.sent += o.sent
+    s.failed += o.failed
+    s.actual.merge(o.actual)
+    s.dispatch.merge(o.dispatch)
+    s.slot_wait.merge(o.slot_wait)
+    s.in_flight = std.num.max(s.in_flight, o.in_flight)
+    if o.in_flight_avg is .Some(_) { s.in_flight_avg = o.in_flight_avg }
+    s.mqtt_open += o.mqtt_open
+    s.late_ticks += o.late_ticks
+    s.own.merge(o.own)
+    if o.self_sample is .Some(_) { s.self_sample = o.self_sample }
+    s.wire_in += o.wire_in
+    s.wire_out += o.wire_out
+    s.open += o.open
+    s.bodies += o.bodies
+    for i in 0..5 { s.codes[i] += o.codes[i] }
+    for x in o.reasons { s.add_reason(x.0, x.1, SECOND_REASONS) }
+}
+
+/// Назначение запроса, которого шаг не просил.
+@derive(Copy, std.Eq, std.Show)
+pub enum Purpose { Hop, Auth, Preflight, Warmup, Resource, Persisted, Abort, Session }
+
+const RESOURCE_ROWS: u64 = 500
+
+/// Сколько ресурсов страниц запросили и пропустили.
+@derive(Copy)
+struct ResourceCount { loaded: u64 = 0, foreign: u64 = 0, filtered: u64 = 0, over: u64 = 0 }
+
+/// `step` — номер шага плана; [[NO_STEP]] — строка назначения без операции.
+struct AuxiliaryStat { purpose: Purpose, step: u64, name: str = "", requests: u64 = 0, failed: u64 = 0, bytes_in: u64 = 0, took: Histogram = Histogram {}, reasons: Map<str, u64> = Map.new() }
+
+fn AuxiliaryStat.merge(mut a: AuxiliaryStat, o: AuxiliaryStat) {
+    a.requests += o.requests
+    a.failed += o.failed
+    a.bytes_in += o.bytes_in
+    a.took.merge(o.took)
+    bump_all(mut a.reasons, o.reasons)
+}
+
+pub const NO_STEP: u64 = 0xffff_ffff_ffff_ffff
+
+/// Служебный запрос; пустая `reason` — удался.
+pub fn Collector.record_auxiliary(mut c: Collector, purpose: Purpose, step: u64, took: u64, bytes_in: u64, reason: str) { c.count_auxiliary(purpose, step, "", took, bytes_in, reason) }
+/// Запрос токена: операция — имя входа.
+pub fn Collector.record_login(mut c: Collector, name: str, took: u64, bytes_in: u64, reason: str) { c.count_auxiliary(.Auth, NO_STEP, name, took, bytes_in, reason) }
+
+pub fn Collector.record_warmup(mut c: Collector, name: str, took: u64, reason: str) { c.count_auxiliary(.Warmup, NO_STEP, name, took, 0, reason) }
+
+/// Отмена брошенной загрузки S3; операция — шаг, что её начал.
+pub fn Collector.record_abort(mut c: Collector, name: str, took: u64, bytes_in: u64, reason: str) { c.count_auxiliary(.Abort, NO_STEP, name, took, bytes_in, reason) }
+
+/// Рукопожатие и конец сессии MCP; операция — имя сообщения.
+pub fn Collector.record_session(mut c: Collector, name: str, took: u64, reason: str) { c.count_auxiliary(.Session, NO_STEP, name, took, 0, reason) }
+
+/// Ресурс страницы; `name` — его строка, пусто — общая строка шага. Строк не больше [[RESOURCE_ROWS]]: дальше — общая.
+pub fn Collector.record_resource(mut c: Collector, step: u64, name: str, took: u64, bytes_in: u64, reason: str) {
+    let known = name.is_empty() || c.auxiliary.len() < RESOURCE_ROWS || c.auxiliary.any(|a| a.purpose == .Resource && a.name == name)
+    c.count_auxiliary(.Resource, step, if known { name } else { "" }, took, bytes_in, reason)
+    if reason == "" { c.resources.loaded += 1 }
+}
+
+/// Ресурсы, которых не запросили.
+pub fn Collector.record_page(mut c: Collector, foreign: u64, filtered: u64, over: u64) {
+    c.resources.foreign += foreign
+    c.resources.filtered += filtered
+    c.resources.over += over
+}
+
+/// Что сделал кеш браузера.
+pub fn Collector.record_cache(mut c: Collector, what: CacheNote, n: u64) {
+    match what {
+        .Hit => c.cached.hits += n
+        .Revalidated => c.cached.revalidated += n
+        .Stored => c.cached.stored += n
+        .Evicted => c.cached.evicted += n
+    }
+}
+
+priv fn Collector.count_auxiliary(mut c: Collector, purpose: Purpose, step: u64, name: str, took: u64, bytes_in: u64, reason: str) {
+    let k = c.auxiliary_at(purpose, step, name)
+    c.auxiliary[k].requests += 1
+    c.auxiliary[k].bytes_in += bytes_in
+    c.auxiliary[k].took.record_ns(took)
+    if reason != "" {
+        c.auxiliary[k].failed += 1
+        bump(mut c.auxiliary[k].reasons, reason, 1)
+    }
+}
+
+fn Collector.auxiliary_at(mut c: Collector, purpose: Purpose, step: u64, name: str) -> u64 {
+    for k in 0..c.auxiliary.len() { if c.auxiliary[k].purpose == purpose && c.auxiliary[k].step == step && c.auxiliary[k].name == name { return k } }
+    c.auxiliary.push(AuxiliaryStat { purpose, step, name: name.clone() })
+    c.auxiliary.len() - 1
+}
+
+struct BackgroundStat {
+    workflow: str,
+    iterations: u64 = 0,
+    requests: u64 = 0,
+    failed: u64 = 0,
+    latency: Histogram = Histogram {},
+}
+
+struct QuarterStat { requests: u64 = 0, failed: u64 = 0, latency: Histogram = Histogram {} }
+
+pub struct Collector {
+    expressions: Vec<ExpressionFailures> = [],
+    messages: Vec<StepLogCount> = [],
+    /// Итоги хранилищ: их ведёт один поток, сборщики частей о них не знают.
+    stores: Vec<StoreUse> = [],
+    deliveries: Vec<DeliveryUse> = [],
+    helpers: Vec<HelperStat> = [],
+    preflights: PreflightUse = PreflightUse {},
+    priv cfg: SummaryConfig,
+    /// По чему судят проверки сводки: условия прогона и ключи их пределов.
+    priv conditions: Vec<StopCondition> = [],
+    priv check_keys: CheckKeys = CheckKeys {},
+    priv seq: u64 = 0,
+    /// Номера ответов пришли снаружи.
+    priv ordered: bool = false,
+    /// Номер клетки + 1 по `ступень * шагов + шаг`; 0 — клетка ещё пуста.
+    priv cell_at: Vec<u64>,
+    priv cells: Vec<Cell> = [],
+    priv statuses: Map<u64, u64> = Map.new(),
+    priv iterations: Vec<u64>,
+    /// Куда пришли запросы; `spread` — у имени цели было больше одного адреса.
+    pools: Vec<PoolRow> = [],
+    priv addresses: Vec<AddressCount> = [],
+    /// Соединения шагов: строки адресов и TLS по номерам сети этого потока, потом — по именам.
+    priv links: Vec<StepLinks> = [],
+    priv named_links: Vec<StepLinks> = [],
+    /// Смены адресов — в секундах от начала нагрузки.
+    dns: Vec<DnsStat> = [],
+    priv spread: bool = false,
+    /// TLS с целями.
+    pub tls: TlsTally = TlsTally {},
+    /// Готовые соединения по IPv4 и IPv6.
+    priv families: SummaryFamilies = SummaryFamilies {},
+    /// Обмен и соединения прогона и ступеней.
+    priv net: NetCounts = NetCounts {},
+    priv stage_net: Vec<NetCounts>,
+    /// Фазы по времени: connect, wait, receive.
+    priv phases: RowHists = RowHists.new(3),
+    priv own_faults: Vec<OwnFaults> = [],
+    priv proxies: Vec<ProxyRow> = [],
+    /// Счёт адресов целей, у которых их несколько.
+    priv spots: Vec<SpotTally> = [],
+    /// Счёт потолков запросов в порядке плана.
+    pub caps: Vec<CapTally> = [],
+    /// Ответы с прошлого [[Collector.take_arrivals]].
+    priv arrivals: Histogram = Histogram {},
+    /// Строки файла подробностей; без него — ни одной.
+    detail: DetailRows = DetailRows {},
+    priv seconds: Span<Second> = Span<Second> {},
+    priv slo: SloEval,
+    priv shares: TimeShares = TimeShares {},
+    /// Строки `workflows`: годные id без повторов, в порядке плана.
+    priv workflows: Vec<str>,
+    priv workflow_at: Map<str, u64>,
+    priv durations: Vec<Histogram>,
+    priv ends: Vec<EndStat>,
+    tops: Vec<TopIterations>,
+    /// По шагу `cfg.watched`.
+    priv watch: Vec<WatchStat>,
+    priv stage_ends: Vec<Outcomes>,
+    /// Итерации ступеней, оборванные сроком после расписания.
+    priv overdue: Vec<u64>,
+    priv tables: Vec<DataCount>,
+    /// Есть ступени вне замера: итерации остальных копятся ещё и отдельно.
+    priv partial: bool,
+    priv measured_durations: Vec<Histogram>,
+    priv measured_ends: Vec<EndStat>,
+    priv series: Series,
+    priv check_series: CheckSeries = CheckSeries {},
+    priv slices: Vec<SliceSet>,
+    /// Ступень × метрика.
+    custom: Vec<CustomStat>,
+    custom_points: Span<Vec<(u64, f64)>> = Span<Vec<(u64, f64)>> {},
+    /// Строки условий, по ступени и строке; пусто — таких условий нет.
+    scopes: ScopePlan = ScopePlan {},
+    scope_cells: Vec<ScopeCell> = [],
+    priv server: Vec<ServerStat> = [],
+    priv server_invalid: u64 = 0,
+    priv hops: Vec<HopStat> = [],
+    priv game: Game = Game {},
+    priv media: MediaStat = MediaStat {},
+    priv stage_media: Vec<MediaStat>,
+    priv background: Vec<BackgroundStat> = [],
+    priv groups: Vec<GroupCell> = [],
+    priv auxiliary: Vec<AuxiliaryStat> = [],
+    priv resources: ResourceCount = ResourceCount {},
+    priv cached: BrowserCacheUse = BrowserCacheUse {},
+    /// Счётчики узлов по «workflow шаг».
+    priv nodes: Map<str, Vec<(NodeStat, u64)>> = Map.new(),
+    /// Длина ступени soak; 0 — прогон не soak.
+    priv soak: u64 = 0,
+    priv soak_stage: u64 = 0,
+    priv soak_from: u64 = 0,
+    priv quarters: Vec<QuarterStat>,
+    /// По шагу: самый жёсткий порог first_event и самый широкий порог reply; 0 — условия нет.
+    priv first_bound: Vec<u64>,
+    priv reply_bound: Vec<u64>,
+    priv room_members_max: u64 = 0,
+    priv setup: Option<RoleResult> = .None,
+    priv teardown: Option<RoleResult> = .None,
+    /// Ставит главный поток перед сборкой.
+    pub role_rows: RoleRows = RoleRows {},
+    /// Ступеней, назначенных поиском; 0 — без поиска.
+    priv set: u64 = 0,
+}
+
+pub fn Collector.new(move cfg: SummaryConfig) -> Collector {
+    let workflow_at: Map<str, u64> = Map.new()
+    for id in cfg.workflows { if submetric_value(id) { workflow_at.ensure_str(id, workflow_at.len()) } }
+    let workflows = workflow_at.keys()
+    let first_bound = Vec.filled<u64>(cfg.steps.len(), 0)
+    let reply_bound = Vec.filled<u64>(cfg.steps.len(), 0)
+    let conditions: Vec<StopCondition> = if cfg.slo.len() > 0 { cfg.slo.clone() }
+        else if cfg.stop is .Some(stop) { stop.conditions.clone() } else { [] }
+    for i in 0..cfg.steps.len() {
+        for c in conditions {
+            // Условие итераций (`workflows`) шаг не ограничивает.
+            if (c.workflows is .Some(w) && w.len() > 0) || !c.covers(cfg.steps[i].name, "") { continue }
+            if c.bound(.FirstEvent) is .Some(b) && (first_bound[i] == 0 || b.limit() < first_bound[i]) { first_bound[i] = b.limit() }
+            if c.bound(.Reply) is .Some(b) { reply_bound[i] = std.num.max(reply_bound[i], b.limit()) }
+        }
+    }
+    let scopes = cfg.scope_plan(cfg.slo)
+    // Условия с `during` судит [[TimeShares]]: одно плохое окно их не нарушает.
+    let windows = cfg.stop.clone().map { move s => StopConditions { conditions: s.conditions.filter { c => c.time_share is .None }, ..s.clone() } }
+    let stopping = if windows is .Some(stop) { cfg.scope_plan(stop.conditions) } else { ScopePlan {} }
+    let checks = cfg.steps.map { s => s.checks.clone() }
+    let partial = cfg.stages.any { s => !s.measure }
+    let measured = Vec.from_fn(cfg.stages.len()) { i => i }.filter { i => cfg.stages[i].measure }
+    let soak_stage = if measured.len() == 1 { measured[0] } else { 0 }
+    Collector {
+        spots: Vec.from_fn(cfg.spots.len()) { _k => SpotTally {} }, caps: cfg.caps.map { _c => CapTally {} }, scopes, partial, soak_stage, tables: Vec.filled(cfg.tables.len(), DataCount {}), check_keys: CheckKeys.new(conditions, checks), conditions,
+        soak_from: if partial { cfg.stages[soak_stage].start } else { 0 },
+        measured_durations: Vec.from_fn(workflows.len()) { _i => Histogram {} },
+        measured_ends: Vec.from_fn(workflows.len()) { _i => EndStat {} },
+        watch: Vec.from_fn(cfg.watched.len()) { _i => WatchStat {} },
+        cell_at: Vec.filled(cfg.stages.len() * cfg.steps.len(), 0),
+        iterations: Vec.filled(cfg.stages.len(), 0),
+        stage_media: Vec.from_fn(cfg.stages.len()) { _i => MediaStat {} },
+        stage_net: Vec.from_fn(cfg.stages.len()) { _i => NetCounts {} },
+        slo: SloEval.new(windows, cfg.request_timeout, checks, move stopping),
+        shares: TimeShares.new(conditions, cfg.stages.len(), cfg.request_timeout, checks, { own => cfg.scope_plan(own) }),
+        durations: Vec.from_fn(workflows.len()) { _i => Histogram {} },
+        ends: Vec.from_fn(workflows.len()) { _i => EndStat {} },
+        tops: Vec.from_fn(workflows.len()) { _i => TopIterations {} },
+        stage_ends: Vec.from_fn(cfg.stages.len()) { _i => Outcomes {} },
+        overdue: Vec.from_fn(cfg.stages.len()) { _i => 0u64 },
+        series: Series.new(cfg, workflows),
+        custom: Vec.from_fn(cfg.stages.len() * cfg.metrics.len()) { _i => CustomStat {} },
+        slices: cfg.slices.map { s => SliceSet.new(s.clone(), slice_limit(cfg.slices.len())) },
+        soak: if measured.len() == 1 && cfg.stages[soak_stage].duration >= SOAK_MIN_SECONDS * SECOND_NS { cfg.stages[soak_stage].duration } else { 0 },
+        quarters: Vec.from_fn(4) { _i => QuarterStat {} },
+        workflows,
+        workflow_at,
+        first_bound,
+        reply_bound,
+        cfg: move cfg,
+    }
+}
+
+/// Строки условий `conds` с метками шагов по местам в их запросах.
+fn SummaryConfig.scope_plan(c: SummaryConfig, conds: Vec<StopCondition>) -> ScopePlan {
+    if !conds.any({ x => x.scoped() }) { return ScopePlan {} }
+    ScopePlan.new(conds, c.steps.map { s => s.name.clone() }, c.label_names(), c.metrics)
+}
+
+/// Имена меток по шагам, в порядке значений запроса.
+fn SummaryConfig.label_names(c: SummaryConfig) -> Vec<Vec<str>> { c.steps.map { s => if s.slice is .Some(k) { c.slices[k].names.clone() } else { [] } } }
+
+/// Счёт адресов из сети.
+/// Доли пула у потоков складываются: вместе они и есть пул.
+pub fn Collector.add_pools(mut c: Collector, rows: Vec<PoolRow>) {
+    for p in rows {
+        let i = c.pools.find_index(|x| x.target == p.target) ?? {
+            c.pools.push(p.clone())
+            continue
+        }
+        c.pools[i].size += p.size
+        c.pools[i].open_max += p.open_max
+        c.pools[i].taken += p.taken
+        c.pools[i].waited += p.waited
+        c.pools[i].wait_ms += p.wait_ms
+        c.pools[i].wait_timeouts += p.wait_timeouts
+    }
+}
+
+pub fn Collector.add_families(mut c: Collector, more: SummaryFamilies) {
+    c.families.v4 += more.v4
+    c.families.v6 += more.v6
+}
+
+/// Запрос шага по его соединению.
+priv fn Collector.count_link(mut c: Collector, r: SummaryRequest, took: HistValue) {
+    if r.timing.spot == 0 { return }
+    while c.links.len() <= r.step { c.links.push(StepLinks {}) }
+    while c.links[r.step].addresses.len() < r.timing.spot { c.links[r.step].addresses.push(AddressCount { host: "", address: "" }) }
+    let k = r.timing.spot - 1
+    c.links[r.step].addresses[k].requests += 1
+    if r.failed { c.links[r.step].addresses[k].failed += 1 }
+    if r.timed() { c.links[r.step].addresses[k].took.put(took) }
+    if r.timing.cipher == 0 { return }
+    while c.links[r.step].tls.len() < r.timing.cipher { c.links[r.step].tls.push(("", 0)) }
+    c.links[r.step].tls[r.timing.cipher - 1].1 += 1
+}
+
+/// Счёт по номерам сети остаётся в потоке до конца: имена строк знает только его сеть.
+pub fn Collector.keep_links(mut c: Collector, mut from: Collector) { c.links = std.mem.replace<Vec<StepLinks>>(mut from.links, []) }
+
+/// Номера сети — именами: `names` — строки [[Net.row_names]] того же потока.
+pub fn Collector.name_links(mut c: Collector, addresses: Vec<(str, str)>, ciphers: Vec<str>) {
+    let own = std.mem.replace<Vec<StepLinks>>(mut c.links, [])
+    for step in 0..own.len() {
+        let x = own[step]
+        for i in 0..x.addresses.len() { if x.addresses[i].requests > 0 { c.add_link(step, addresses[i].1, x.addresses[i]) } }
+        for i in 0..x.tls.len() { if x.tls[i].1 > 0 { c.add_cipher(step, ciphers[i], x.tls[i].1) } }
+    }
+}
+
+priv fn Collector.add_link(mut c: Collector, step: u64, address: str, x: AddressCount) {
+    while c.named_links.len() <= step { c.named_links.push(StepLinks {}) }
+    let i = reached_at(mut c.named_links[step].addresses, "", address)
+    c.named_links[step].addresses[i].merge(x)
+}
+
+priv fn Collector.add_cipher(mut c: Collector, step: u64, name: str, n: u64) {
+    while c.named_links.len() <= step { c.named_links.push(StepLinks {}) }
+    for x in mut c.named_links[step].tls { if x.0 == name { x.1 += n; return } }
+    c.named_links[step].tls.push((name.clone(), n))
+}
+
+priv fn Collector.merge_links(mut c: Collector, o: Collector) {
+    for step in 0..o.named_links.len() {
+        for a in o.named_links[step].addresses { c.add_link(step, a.address, a) }
+        for x in o.named_links[step].tls { c.add_cipher(step, x.0, x.1) }
+    }
+}
+
+pub fn Collector.add_addresses(mut c: Collector, list: Vec<AddressCount>, spread: bool) {
+    c.spread = c.spread || spread
+    for a in list {
+        let i = reached_at(mut c.addresses, a.host, a.address)
+        c.addresses[i].merge(a)
+    }
+}
+
+/// Счёт сети за секунду `sec`; `None` — обмен вне нагрузки: он только в итоге прогона.
+pub fn Collector.add_net(mut c: Collector, sec: Option<u64>, x: NetCounts) {
+    c.net.merge(x)
+    let .Some(at) = sec else { return }
+    let i = c.second(at * SECOND_NS)
+    c.seconds.items[i].wire_in += x.wire_in
+    c.seconds.items[i].wire_out += x.wire_out
+    c.seconds.items[i].open += x.open
+    c.seconds.items[i].bodies += x.bodies
+    c.seconds.items[i].own.held_ms += x.held_ns.to_f64() / 1e6
+    // В поиске ступени после последней назначенной не начинались.
+    let begun = if c.set > 0 { c.set } else { c.stage_net.len() }
+    if begun == 0 { return }
+    // Ступени разных сценариев идут рядом: соединения общие, и в счёт они идут каждой.
+    if c.cfg.stages.any({ s => s.workflow != "" }) {
+        for i in stages_over(c.cfg.stages, at * SECOND_NS) { c.stage_net[i].merge(x) }
+        return
+    }
+    c.stage_net[std.num.min(stage_at(c.cfg.stages, at * SECOND_NS), begun - 1)].merge(x)
+}
+
+/// Остаток после последней целой секунды; открытые соединения своей секунды уже посчитаны.
+pub fn Collector.add_tail(mut c: Collector, sec: u64, move x: NetCounts) {
+    if sec > 0 { x.open = 0; x.bodies = 0 }
+    c.add_net(.Some(sec.saturating_sub(1)), x)
+}
+
+/// Пустая часть учёта для потока исполнения: те же план и ступени на сейчас. Годится только для записи и
+/// [[Collector.merge]]; на новую меняется раз в секунду. Смену ступеней (`set_stage`, `cut_stage`, `set_hold_ramp`,
+/// `skip_slo_stage`) получают и живые части.
+pub fn Collector.add_dns(mut c: Collector, list: Vec<DnsStat>) { add_dns_stats(mut c.dns, list) }
+
+pub fn Collector.part(c: Collector) -> Collector {
+    let p = Collector.new(c.cfg.clone())
+    p.seconds.floating = true
+    p.series.counts.floating = true
+    p.series.hists.float()
+    p.check_series.seconds.floating = true
+    p.custom_points.floating = true
+    p.game.seconds.floating = true
+    p.game.hists.float()
+    p.phases.float()
+    p
+}
+
+/// id, допустимый в `workflows` сводки.
+fn submetric_value(id: str) -> bool {
+    if id.len() == 0 || id.len() > MAX_NAME_LEN { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn Collector.cell(mut c: Collector, stage: u64, step: u64) -> u64 {
+    let slot = stage * c.cfg.steps.len() + step
+    if c.cell_at[slot] == 0 {
+        c.cells.push(Cell { stage, step })
+        c.cell_at[slot] = c.cells.len()
+    }
+    c.cell_at[slot] - 1
+}
+
+fn Collector.second(mut c: Collector, at: u64) -> u64 {
+    c.seconds.reach(at / SECOND_NS)
+}
+
+/// Учитывает ответ. Шаг или ступень вне плана игнорируются.
+pub fn Collector.record(mut c: Collector, r: SummaryRequest) {
+    if r.step >= c.cfg.steps.len() || r.stage >= c.cfg.stages.len() { return }
+    let seq = if r.order > 0 { c.ordered = true; r.order } else { c.seq + 1 }
+    c.seq = std.num.max(c.seq, seq)
+    let took = HistValue.of_ns(r.actual)
+    let i = c.cell(r.stage, r.step)
+    c.cells[i].record(r, took, seq)
+    if r.wire is .None {
+        let status = c.statuses.ensure(r.status, 0)
+        let counts = c.statuses.values_view_mut()
+        counts[status] += 1
+    }
+    if c.cfg.detail {
+        let d = c.detail.row(r.at / SECOND_NS, r.stage * c.cfg.steps.len() + r.step, r.stage, r.step)
+        c.detail.rows[d].n += 1
+        if r.failed { c.detail.rows[d].failed += 1 }
+        if r.timed() { c.detail.rows[d].took.put(took) }
+    }
+    let s = c.second(r.at)
+    c.seconds.items[s].sent += 1
+    if r.failed {
+        c.seconds.items[s].failed += 1
+        if r.reason == "" { c.seconds.items[s].add_reason(std.text.show(r.status), 1, SECOND_REASONS) } else { c.seconds.items[s].add_reason(r.reason, 1, SECOND_REASONS) }
+    }
+    c.seconds.items[s].codes[code_class(r.status)] += 1
+    if r.timed() { c.seconds.items[s].actual.put(took) }
+    if r.timing.got_conn && r.stream is .None && r.ws is .None && r.grpc_stream is .None && r.timed() {
+        let sec = r.at / SECOND_NS
+        if !r.timing.reused { c.phases.record(0, sec, HistValue.of_ns(r.timing.connect)) }
+        if !r.timing.early { c.phases.record(1, sec, HistValue.of_ns(r.timing.ttfb)) }
+        c.phases.record(2, sec, HistValue.of_ns(r.timing.download))
+    }
+    c.count_link(r, took)
+    if c.cfg.arrivals && r.timed() { c.arrivals.put(took) }
+    c.series.record(r.step, r.at / SECOND_NS, took, r.failed)
+    if c.cfg.steps[r.step].slice is .Some(k) { c.slices[k].record(r.labels, took, r.failed) }
+    if !c.scopes.idle() { c.scopes.request(mut c.scope_cells, r.stage * c.scopes.rows.len(), r) }
+    if r.checks.len() > 0 { c.check_series.record(r.at / SECOND_NS, r.step, r.checks) }
+    c.slo.record(c.cfg.stages, c.cfg.steps[r.step].name, r)
+    for i in 0..c.shares.rows.len() { c.shares.rows[i].eval.record(c.cfg.stages, c.cfg.steps[r.step].name, r) }
+    if c.soak > 0 && r.stage == c.soak_stage {
+        let q = std.num.min(4 * r.at.saturating_sub(c.soak_from) / c.soak, 3)
+        c.quarters[q].requests += 1
+        if r.failed { c.quarters[q].failed += 1 }
+        if r.timed() { c.quarters[q].latency.put(took) }
+    }
+}
+
+/// Счётчик протокола, который пришёл уже после конца шага: опоздавший ответ.
+pub fn Collector.record_wire_count(mut c: Collector, stage: u64, step: u64, name: str, n: u64) {
+    if step >= c.cfg.steps.len() || stage >= c.cfg.stages.len() { return }
+    let i = c.cell(stage, step)
+    c.cells[i].add_wire(WireTally { counts: [(name.clone(), n)] })
+}
+
+/// Запрос шага отправляется сейчас, в момент `at`; его ответ несёт то же `at` и `sent: true`. Сессии и потоки сюда не
+/// идут: они учитываются по концу. Окно закрывает [[Collector.record_second]], поэтому отправки до конца секунды
+/// должны быть учтены (и влиты) раньше неё.
+pub fn Collector.record_sent(mut c: Collector, stage: u64, at: u64, step: u64, workflow: str) {
+    if step >= c.cfg.steps.len() { return }
+    c.slo.sent(c.cfg.stages, stage, at, c.cfg.steps[step].name, workflow, 1)
+    for i in 0..c.shares.rows.len() { c.shares.rows[i].eval.sent(c.cfg.stages, stage, at, c.cfg.steps[step].name, workflow, 1) }
+}
+
+/// Запрос, отмеченный [[Collector.record_sent]], так и не получил ответа: прогон остановлен.
+pub fn Collector.record_unanswered(mut c: Collector, stage: u64, at: u64, step: u64, workflow: str) {
+    if step >= c.cfg.steps.len() { return }
+    c.slo.sent(c.cfg.stages, stage, at, c.cfg.steps[step].name, workflow, -1)
+    for i in 0..c.shares.rows.len() { c.shares.rows[i].eval.sent(c.cfg.stages, stage, at, c.cfg.steps[step].name, workflow, -1) }
+}
+
+/// Запрос, который оборвал сам сценарий: он отправлен, но судить в нём нечего.
+pub fn Collector.record_client_abort(mut c: Collector, stage: u64, at: u64, step: u64, x: Traffic) {
+    if step >= c.cfg.steps.len() || stage >= c.cfg.stages.len() { return }
+    let i = c.cell(stage, step)
+    c.cells[i].requests += 1
+    c.cells[i].aborted += 1
+    c.cells[i].traffic = c.cells[i].traffic.plus(x)
+    let s = c.second(at)
+    c.seconds.items[s].sent += 1
+}
+
+/// Именованная сессия кончилась вне шага: исход, время и полученное после последнего шага.
+pub fn Collector.record_session_end(mut c: Collector, stage: u64, step: u64, r: SessionResult) {
+    if stage >= c.cfg.stages.len() || step >= c.cfg.steps.len() { return }
+    let i = c.cell(stage, step)
+    if r.stream is .Some(st) { c.cells[i].stream.add(st, HistValue.of_ns(r.took), c.seq) }
+    let .Some(w) = r.websocket else { return }
+    c.cells[i].ws.add(w, c.seq)
+    c.cells[i].add_replies(w.replies, w.answer_unanswered)
+}
+
+/// Сессия или поток, открытые в момент остановки прогона: исход и уже полученное остаются, `requests` и время — нет.
+/// `waited` — сколько поток ждал первого события: дольше самого жёсткого порога шага — пропуск.
+pub fn Collector.record_aborted(mut c: Collector, stage: u64, step: u64, move r: SessionResult) {
+    let SessionResult { websocket: ws, stream, grpc, took: waited, .. } = move r
+    if stage >= c.cfg.stages.len() || step >= c.cfg.steps.len() || (ws is .None && stream is .None && grpc is .None) { return }
+    let i = c.cell(stage, step)
+    let seq = c.seq
+    if ws is .Some(w) {
+        if w.end == END_CANCELLED || w.end == END_ABORTED { c.cells[i].ws.keep(w, seq) }
+        if w.end != "" { bump(mut c.cells[i].ws.endings, w.end, 1) }
+        c.cells[i].add_replies(w.replies, w.answer_unanswered)
+        return
+    }
+    if grpc is .Some(g) {
+        c.cells[i].grpc.add_stream(g, seq)
+        c.cells[i].add_replies(g.talk.replies, g.talk.unanswered)
+        return
+    }
+    if stream is .Some(st) {
+        let bound = c.first_bound[step]
+        c.cells[i].stream.received(st, !st.has_first && bound > 0 && waited > bound, seq)
+    }
+}
+
+/// Байты сессии или потока, оборванных остановкой.
+pub fn Collector.record_traffic(mut c: Collector, stage: u64, step: u64, x: Traffic) {
+    if stage >= c.cfg.stages.len() || step >= c.cfg.steps.len() || x.wire_in + x.wire_out == 0 { return }
+    let i = c.cell(stage, step)
+    c.cells[i].traffic = c.cells[i].traffic.plus(x)
+}
+
+pub fn Collector.record_spot(mut c: Collector, spot: u64, first: bool, failed: bool, took: u64) {
+    if first { c.spots[spot].iterations += 1 }
+    c.spots[spot].requests += 1
+    if failed { c.spots[spot].failed += 1 }
+    c.spots[spot].took.record_ns(took)
+}
+
+fn Collector.spot_rows(c: Collector) -> Vec<TargetAddressRow> {
+    Vec.from_fn(c.spots.len()) { k => TargetAddressRow { target: c.cfg.spots[k].0.clone(), url: c.cfg.spots[k].1.clone(), iterations: c.spots[k].iterations, requests: c.spots[k].requests, failed: c.spots[k].failed, latency_ms: c.spots[k].took.triple() } }
+}
+
+/// Запрос не ушёл: у генератора кончились файлы, порты или память. Цели он не касается.
+pub fn Collector.record_own_fault(mut c: Collector, at: u64, code: FaultCode, sample: str = "") {
+    // Потолок просил автор: его счёт — в `throttle`.
+    if code == .Throttled { return }
+    let s = c.second(at)
+    match code {
+        .GeneratorFiles => c.seconds.items[s].own.files += 1
+        .GeneratorPorts => c.seconds.items[s].own.ports += 1
+        .ProxyUnreachable | .ProxyAuth | .ProxyRefused => c.seconds.items[s].own.proxy += 1
+        _ => c.seconds.items[s].own.buffers += 1
+    }
+    c.add_own_faults(code, 1, at / SECOND_NS, if code.of_proxy() { sample } else { "" })
+}
+
+/// Чем чаще всего отвечал прокси.
+pub fn Collector.proxy_cause(c: Collector) -> str {
+    let (best, most) = ("", 0u64)
+    for f in c.own_faults { if f.code.of_proxy() && f.n > most { best = f.code.name(); most = f.n } }
+    best
+}
+
+pub fn Collector.record_proxy(mut c: Collector, place: str, requests: u64, failed: u64) {
+    let k = c.proxies.find_index({ x => x.proxy == place }) ?? if c.proxies.len() < PROXY_URLS_MAX { c.proxies.push(ProxyRow { proxy: place.clone() }); c.proxies.len() - 1 } else { c.proxies.len() - 1 }
+    c.proxies[k].requests += requests
+    c.proxies[k].failed += failed
+}
+
+/// Первые по числу запросов; остальные — строкой `other`.
+fn Collector.proxy_rows(c: Collector) -> Vec<ProxyRow> {
+    let rows = c.proxies.clone()
+    rows.sort_by({ a, b => if a.requests == b.requests { a.proxy.cmp(b.proxy) } else { b.requests.cmp(a.requests) } })
+    if rows.len() <= PROXY_ROWS_MAX { return rows }
+    let rest = ProxyRow { proxy: "other" }
+    for r in rows[PROXY_ROWS_MAX..] { rest.requests += r.requests; rest.failed += r.failed }
+    rows.truncate(PROXY_ROWS_MAX)
+    rows.push(rest)
+    rows
+}
+
+fn Collector.add_own_faults(mut c: Collector, code: FaultCode, n: u64, first: u64, sample: str) {
+    for f in mut c.own_faults {
+        if f.code != code { continue }
+        f.n += n
+        f.first = std.num.min(f.first, first)
+        return
+    }
+    c.own_faults.push(OwnFaults { code, n, first, sample: sample.clone() })
+}
+
+/// Тик диспетчера: задержка отправки без ожидания слота, ожидание слота и итераций в полёте во всём движке.
+pub fn Collector.record_tick(mut c: Collector, at: u64, dispatch_delay: u64, slot_wait: u64, in_flight: u64) {
+    let s = c.second(at)
+    let delay = HistValue.of_ns(dispatch_delay)
+    c.seconds.items[s].dispatch.put(delay)
+    if delay.us > INVALID_SECOND_MS * 1000.0 { c.seconds.items[s].late_ticks += 1 }
+    if slot_wait > 0 { c.seconds.items[s].slot_wait.record_ns(slot_wait) }
+    c.seconds.items[s].in_flight = std.num.max(c.seconds.items[s].in_flight, in_flight)
+}
+
+/// Завершённая итерация ступени (`business_operations`).
+pub fn Collector.record_iteration(mut c: Collector, stage: u64) {
+    if stage < c.iterations.len() { c.iterations[stage] += 1 }
+}
+
+/// Самоконтроль секунды `sec`; закрывает окна SLO, кончившиеся к её концу.
+pub fn Collector.record_second(mut c: Collector, sec: u64, s: SelfSample, in_flight: u64, in_flight_avg: Option<f64>) {
+    let i = c.second(sec * SECOND_NS)
+    c.seconds.items[i].self_sample = .Some(s)
+    c.seconds.items[i].own.merge(s.second())
+    c.seconds.items[i].in_flight = std.num.max(c.seconds.items[i].in_flight, in_flight)
+    if in_flight_avg is .Some(_) { c.seconds.items[i].in_flight_avg = in_flight_avg }
+    c.slo.close(c.cfg.stages, .Some((sec + 1) * SECOND_NS))
+    if c.shares.rows.len() > 0 && c.shares.close(c.cfg.stages, .Some((sec + 1) * SECOND_NS)) { c.judge_time_shares(sec) }
+}
+
+/// Зовётся раз в секунду каждым потоком; у главного числа остальных уже сложены.
+pub fn Collector.record_mqtt_open(mut c: Collector, sec: u64, n: u64) {
+    let i = c.second(sec * SECOND_NS)
+    c.seconds.items[i].mqtt_open += n
+}
+
+/// CPU потока за секунду `sec`: главный поток узнаёт о нём при слиянии.
+pub fn Collector.record_thread(mut c: Collector, sec: u64, pct: f64) {
+    let i = c.second(sec * SECOND_NS)
+    c.seconds.items[i].own.merge(SelfSecond { thread: pct })
+}
+
+/// Итерация нагрузочного workflow из ступени `stage`, завершённая в момент `at`, длилась `took` вместе с паузами.
+pub fn Collector.record_workflow(mut c: Collector, workflow: str, stage: u64, at: u64, took: u64) {
+    let k = c.workflow_at.lookup(workflow)
+    c.series.finished(k, at / SECOND_NS)
+    let .Some(i) = k else { return }
+    c.durations[i].record_ns(took)
+    if c.measures(stage) { c.measured_durations[i].record_ns(took) }
+}
+
+/// Итерация или проход группы (`x.group`) из ступени `stage` — строкам условий.
+pub fn Collector.record_pass(mut c: Collector, stage: u64, x: ScopePass) {
+    if stage >= c.cfg.stages.len() { return }
+    if !c.scopes.idle() { c.scopes.pass(mut c.scope_cells, stage * c.scopes.rows.len(), x) }
+    c.slo.pass(c.cfg.stages, stage, x)
+}
+
+/// Доставка `name`, отправленная в ступени `stage`: дошла за `took` или потеряна.
+pub fn Collector.record_delivery(mut c: Collector, name: str, stage: u64, took: u64, lost: bool, at: u64) {
+    if stage >= c.cfg.stages.len() { return }
+    if !c.scopes.idle() { c.scopes.delivery(mut c.scope_cells, stage * c.scopes.rows.len(), name, took, lost, at) }
+    c.slo.delivery(c.cfg.stages, stage, name, took, lost, at)
+}
+
+/// Старты сценария: `sent` ждали слота `wait`, `lost` его не получили.
+pub fn Collector.record_slots(mut c: Collector, stage: u64, workflow: str, sent: u64, wait: u64, lost: u64, at: u64) {
+    if stage >= c.cfg.stages.len() { return }
+    if !c.scopes.idle() { c.scopes.slots(mut c.scope_cells, stage * c.scopes.rows.len(), workflow, sent, wait, lost, at) }
+    c.slo.slots(c.cfg.stages, stage, workflow, sent, wait, lost, at)
+    c.shares.lost(c.cfg.stages, stage, workflow, lost, at)
+}
+
+/// Счёт штучных пределов с начала прогона без ступеней вне замера.
+pub fn Collector.scope_totals(c: Collector) -> Vec<f64> {
+    if c.cfg.count_delay is .None || c.scopes.idle() { return [] }
+    c.scopes.totals(c.scope_cells, { s => c.cfg.stages[s].measure })
+}
+
+/// Останавливает прогон на превышенном штучном пределе; `totals` — счёт всех частей к концу секунды `sec`.
+pub fn Collector.judge_totals(mut c: Collector, totals: Vec<f64>, sec: u64) {
+    let .Some(delay) = c.cfg.count_delay else { return }
+    if totals.len() == 0 || c.cfg.stages.len() == 0 { return }
+    let over = c.scopes.over(totals)
+    if over.len() > 0 { c.slo.judge_totals(over, c.cfg.stages[stage_at(c.cfg.stages, sec * SECOND_NS)].id, (sec + 1) * SECOND_NS >= delay) }
+}
+
+/// Итерация workflow, начатая в ступени `stage`, кончилась исходом `end`; `step` — на чём оборвалась.
+pub fn Collector.record_outcome(mut c: Collector, workflow: str, stage: u64, end: IterationEnd, step: str, took: u64) {
+    if stage < c.stage_ends.len() { c.stage_ends[stage].count(end) }
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].put(end, step, took)
+    if c.measures(stage) { c.measured_ends[i].put(end, step, took) }
+}
+
+/// Итерация взяла `n` строк таблицы `at`.
+pub fn Collector.record_rows(mut c: Collector, at: u64, n: u64) { c.tables[at].given += n }
+
+/// Таблица кончилась, итерация не начата; `first` — момент, если для этого потока это впервые.
+pub fn Collector.record_rows_out(mut c: Collector, at: u64, first: Option<u64>) {
+    c.tables[at].skipped += 1
+    if first is .Some(t) { c.tables[at].out_at = std.num.max(t, 1) }
+}
+
+/// Итерация, которой не досталось строк: в число начатых она не входит.
+pub fn Collector.record_skipped(mut c: Collector, workflow: str, stage: u64) {
+    if stage < c.stage_ends.len() { c.stage_ends[stage].skipped = .Some((c.stage_ends[stage].skipped ?? 0) + 1) }
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].ends.skipped = .Some((c.ends[i].ends.skipped ?? 0) + 1)
+    if c.measures(stage) { c.measured_ends[i].ends.skipped = .Some((c.measured_ends[i].ends.skipped ?? 0) + 1) }
+}
+
+/// Пользователь закрытой модели ушёл и не вернётся.
+pub fn Collector.record_user_lost(mut c: Collector, workflow: str, stage: u64) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].users_lost += 1
+    if c.measures(stage) { c.measured_ends[i].users_lost += 1 }
+}
+
+/// Подготовка пользователя кончилась; `why` — шаг и код провала через пробел.
+pub fn Collector.record_user_setup(mut c: Collector, workflow: str, ok: bool, took: u64, why: str) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].care.runs += 1
+    c.ends[i].care.took.record_ns(took)
+    if ok { return }
+    c.ends[i].care.failed += 1
+    bump(mut c.ends[i].care.failed_at, if why == "" { "other" } else { why }, 1)
+}
+pub fn Collector.record_user_teardown(mut c: Collector, workflow: str, ok: bool) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].care.teardowns += 1
+    if !ok { c.ends[i].care.teardowns_failed += 1 }
+}
+pub fn Collector.record_pace_missed(mut c: Collector, workflow: str, n: u64) { if c.workflow_at.lookup(workflow) is .Some(i) { c.ends[i].pace_missed += n } }
+
+/// Итерация не дождалась своего конца: срок после расписания вышел.
+pub fn Collector.record_overdue(mut c: Collector, stage: u64) { if stage < c.overdue.len() { c.overdue[stage] += 1 } }
+
+pub fn Collector.record_user_missed(mut c: Collector, workflow: str, n: u64) { if c.workflow_at.lookup(workflow) is .Some(i) { c.ends[i].care.teardowns_missed += n } }
+pub fn Collector.record_user_renewal(mut c: Collector, workflow: str) { if c.workflow_at.lookup(workflow) is .Some(i) { c.ends[i].care.renewed += 1 } }
+pub fn Collector.record_user_out(mut c: Collector, workflow: str) { if c.workflow_at.lookup(workflow) is .Some(i) { c.ends[i].care.lost += 1 } }
+pub fn Collector.record_user_request(mut c: Collector, workflow: str, failed: bool) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].care.requests += 1
+    if failed { c.ends[i].care.failed_requests += 1 }
+}
+
+/// Итерацию начал новый или вернувшийся человек.
+pub fn Collector.record_user(mut c: Collector, workflow: str, stage: u64, back: bool) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    if back { c.ends[i].users_returned += 1 } else { c.ends[i].users_started += 1 }
+    if !c.measures(stage) { return }
+    if back { c.measured_ends[i].users_returned += 1 } else { c.measured_ends[i].users_started += 1 }
+}
+
+pub fn Collector.record_user_bytes(mut c: Collector, workflow: str, stage: u64, n: u64) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    c.ends[i].user_bytes = std.num.max(c.ends[i].user_bytes, n)
+    if c.measures(stage) { c.measured_ends[i].user_bytes = std.num.max(c.measured_ends[i].user_bytes, n) }
+}
+
+/// Копить ли ступень отдельно: только когда есть ступени вне замера.
+fn Collector.measures(c: Collector, stage: u64) -> bool { c.partial && stage < c.cfg.stages.len() && c.cfg.stages[stage].measure }
+
+/// Ответ фонового workflow: ни в ступени, ни в SLO.
+pub fn Collector.record_background(mut c: Collector, workflow: str, actual: u64, failed: bool) {
+    let i = c.background_at(workflow)
+    c.background[i].requests += 1
+    if failed { c.background[i].failed += 1 }
+    c.background[i].latency.record_ns(actual)
+}
+
+pub fn Collector.record_background_iteration(mut c: Collector, workflow: str) {
+    let i = c.background_at(workflow)
+    c.background[i].iterations += 1
+}
+
+/// Счётчик узла структурного workflow.
+pub fn Collector.count_node(mut c: Collector, workflow: str, step: str, what: NodeStat, n: u64) {
+    c.add_node_count("$workflow $step", what, n)
+}
+
+/// Проход группы `path` итерации, начатой в ступени `stage`.
+pub fn Collector.record_group(mut c: Collector, workflow: str, path: str, stage: u64, end: GroupEnd, took: u64, response: Option<u64>) {
+    let i = c.group_at(workflow, path)
+    c.groups[i].total.put(end, took, response)
+    if stage < c.cfg.stages.len() {
+        let k = c.groups[i].stage_at(stage)
+        c.groups[i].stages[k].1.put(end, took, response)
+    }
+}
+
+fn Collector.group_at(mut c: Collector, workflow: str, path: str) -> u64 {
+    for i in 0..c.groups.len() { if c.groups[i].path == path && c.groups[i].workflow == workflow { return i } }
+    c.groups.push(GroupCell { workflow: workflow.clone(), path: path.clone() })
+    c.groups.len() - 1
+}
+
+fn Collector.add_node_count(mut c: Collector, at: str, what: NodeStat, n: u64) {
+    let i = c.nodes.ensure(at.clone(), [])
+    let lists = c.nodes.values_view_mut()
+    for x in mut lists[i] { if x.0 == what { x.1 = if what == .Allowed { n } else { x.1 + n }; return } }
+    lists[i].push((what, n))
+}
+
+fn Collector.background_at(mut c: Collector, workflow: str) -> u64 {
+    for i in 0..c.background.len() { if c.background[i].workflow == workflow { return i } }
+    c.background.push(BackgroundStat { workflow: workflow.clone() })
+    c.background.len() - 1
+}
+
+/// Участников комнат в полёте сейчас, во всём движке; сводка держит максимум.
+pub fn Collector.record_room_members(mut c: Collector, n: u64) { c.room_members_max = std.num.max(c.room_members_max, n) }
+
+/// Комнат и участников в игре сейчас, во всём движке.
+pub fn Collector.record_rooms(mut c: Collector, at: u64, rooms: u64, players: u64) {
+    let s = c.game.second(at)
+    c.game.seconds.items[s].rooms = std.num.max(c.game.seconds.items[s].rooms, rooms)
+    c.game.seconds.items[s].players = std.num.max(c.game.seconds.items[s].players, players)
+}
+
+/// Отправлен ход с ожидаемым ответом; имя может быть пустым.
+pub fn Collector.record_move_sent(mut c: Collector, name: str, at: u64) {
+    let s = c.game.second(at)
+    c.game.seconds.items[s].sent += 1
+    if c.game.move_at(name, at) is .Some(k) { c.game.moves[k].sent += 1 }
+}
+
+/// Сессия комнаты приняла сообщение.
+pub fn Collector.record_message(mut c: Collector, at: u64) {
+    let s = c.game.second(at)
+    c.game.seconds.items[s].messages += 1
+}
+
+/// Ответ на ход, отправленный в момент `sent`, пришёл через `took`.
+pub fn Collector.record_move_reply(mut c: Collector, name: str, sent: u64, took: u64) {
+    let _ = c.game.second(sent)
+    let v = HistValue.of_ns(took)
+    let k = c.game.move_at(name, sent)
+    c.game.hists.record(0, sent / SECOND_NS, v)
+    if k is .Some(row) { c.game.hists.record(row + 1, sent / SECOND_NS, v) }
+}
+
+/// Ступень `i` — разгон перед полкой нужной длины.
+pub fn Collector.set_hold_ramp(mut c: Collector, i: u64) {
+    if i < c.cfg.stages.len() { c.cfg.stages[i].hold_ramp = true }
+}
+
+/// Ступень `i` — полка нужной длины: её переход самоконтроль не судит.
+pub fn Collector.set_hold(mut c: Collector, i: u64) { if i < c.cfg.stages.len() { c.cfg.stages[i].settling = HOLD_TRANSITION / SECOND_NS } }
+
+/// Закрывает ступень `i` в момент `end`; следующие ступени сдвигаются на столько же раньше.
+pub fn Collector.cut_stage(mut c: Collector, i: u64, end: u64) {
+    if i >= c.cfg.stages.len() { return }
+    let start = c.cfg.stages[i].start
+    let until = start + c.cfg.stages[i].duration
+    if end >= until { return }
+    let shift = until - std.num.max(end, start)
+    c.cfg.stages[i].duration -= shift
+    for j in i + 1..c.cfg.stages.len() { if c.cfg.stages[j].workflow == c.cfg.stages[i].workflow { c.cfg.stages[j].start = c.cfg.stages[j].start.saturating_sub(shift) } }
+}
+
+/// Новая ступень посреди прогона; ответ — её номер.
+pub fn Collector.push_stage(mut c: Collector, s: SummaryStage) -> u64 {
+    c.cfg.stages.push(s.clone())
+    for _ in 0..c.cfg.steps.len() { c.cell_at.push(0) }
+    for _ in 0..c.cfg.metrics.len() { c.custom.push(CustomStat {}) }
+    c.iterations.push(0)
+    c.stage_media.push(MediaStat {})
+    c.stage_net.push(NetCounts {})
+    c.stage_ends.push(Outcomes {})
+    c.overdue.push(0)
+    // Прогон со сменой нагрузки ровным не бывает: четверти сравнивать не с чем.
+    c.soak = 0
+    c.cfg.stages.len() - 1
+}
+
+/// Границы и частоты ступени после команды; `duration` 0 — её уже не будет.
+pub fn Collector.place_stage(mut c: Collector, i: u64, x: SummaryStage) {
+    c.cfg.stages[i].start = x.start
+    c.cfg.stages[i].duration = x.duration
+    if x.users is .Some(_) { if c.cfg.stages[i].users is .Some(_) { c.cfg.stages[i].users = x.users } } else { c.cfg.stages[i].target_rps = x.target_rps }
+}
+
+/// Сценарий начался через `at` после начала нагрузки: его ступени встают на свои места.
+pub fn Collector.begin_stages(mut c: Collector, workflow: str, at: u64) {
+    for s in mut c.cfg.stages {
+        if s.workflow != workflow || !s.waits { continue }
+        s.waits = false
+        s.start += at
+    }
+}
+
+/// Начало и частота ступени, которые назначил поиск ёмкости.
+pub fn Collector.set_stage(mut c: Collector, i: u64, start: u64, rps: f64) {
+    if i >= c.cfg.stages.len() { return }
+    c.cfg.stages[i].start = start
+    c.cfg.stages[i].start_rps = rps
+    c.cfg.stages[i].target_rps = rps
+    c.set = std.num.max(c.set, i + 1)
+}
+
+/// Ступени с их границами на сейчас.
+pub fn Collector.stages(c: Collector) -> view Vec<SummaryStage> { c.cfg.stages }
+
+pub fn Collector.label_names(c: Collector) -> Vec<Vec<str>> { c.cfg.label_names() }
+
+/// Окна SLO ступени больше не судят: ранний unstable на полке лестницы.
+pub fn Collector.skip_slo_stage(mut c: Collector, stage: u64) {
+    if stage >= c.cfg.stages.len() { return }
+    c.cfg.stages[stage].hold_ramp = true
+    c.slo.skip_stage(stage, c.cfg.stages[stage].id)
+}
+
+/// Нарушенное условие остановки, если было.
+pub fn Collector.slo_stop(c: Collector) -> Option<view SloStop> {
+    if c.slo.stop is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Самый широкий порог reply шага, нс; 0 — порога нет.
+pub fn Collector.reply_bound(c: Collector, step: u64) -> u64 { c.reply_bound.get_cloned(step) ?? 0 }
+
+/// Итог setup и teardown; `None` — роли не было.
+pub fn Collector.set_roles(mut c: Collector, move setup: Option<RoleResult>, move teardown: Option<RoleResult>) {
+    c.setup = move setup
+    c.teardown = move teardown
+}
+
+/// Вливает [[Collector.part]] (или другой Collector того же плана); границы ступеней остаются свои. Части вливаются до
+/// [[Collector.record_second]] той же секунды: она закрывает окна SLO.
+pub fn Collector.merge(mut c: Collector, move o: Collector) {
+    let tops = std.mem.take(mut o.tops)
+    for i in 0..tops.len() { c.tops[i].merge(tops[i].clone()) }
+    if !o.ordered && c.seq > 0 { for cell in mut o.cells { cell.shift(c.seq) } }
+    c.seq = if o.ordered || c.ordered { std.num.max(c.seq, o.seq) } else { c.seq + o.seq }
+    c.ordered = c.ordered || o.ordered
+    for from in o.cells {
+        let i = c.cell(from.stage, from.step)
+        c.cells[i].merge(from)
+    }
+    let statuses = o.statuses.keys_view()
+    let counts = o.statuses.values_view()
+    for i in 0..statuses.len() {
+        let k = c.statuses.ensure(statuses[i], 0)
+        let to = c.statuses.values_view_mut()
+        to[k] += counts[i]
+    }
+    c.arrivals.merge(o.arrivals)
+    c.detail.merge(o.detail, c.cfg.steps.len())
+    c.merge_helpers(o.helpers)
+    c.preflights.cached += o.preflights.cached
+    c.preflights.refused += o.preflights.refused
+    c.add_addresses(o.addresses, o.spread)
+    c.merge_links(o)
+    c.add_pools(o.pools)
+    c.tls.merge(o.tls)
+    c.add_families(o.families)
+    c.net.merge(o.net)
+    for i in 0..o.stage_net.len() { c.stage_net[i].merge(o.stage_net[i]) }
+    c.add_dns(o.dns)
+    for k in 0..o.spots.len() { c.spots[k].merge(o.spots[k]) }
+    for k in 0..o.caps.len() { c.caps[k].merge(o.caps[k]) }
+    for f in o.own_faults { c.add_own_faults(f.code, f.n, f.first, f.sample) }
+    for x in o.proxies { c.record_proxy(x.proxy, x.requests, x.failed) }
+    for x in o.expressions { c.add_expression(x.clone()) }
+    for x in o.messages { c.count_message(x.step, x.count) }
+    c.media.merge(o.media)
+    for i in 0..o.stage_media.len() { c.stage_media[i].merge(o.stage_media[i]) }
+    for i in 0..o.iterations.len() { c.iterations[i] += o.iterations[i] }
+    for i in 0..o.seconds.items.len() {
+        let s = c.seconds.reach(o.seconds.from + i)
+        c.seconds.items[s].merge(o.seconds.items[i])
+    }
+    for i in 0..o.durations.len() { c.durations[i].merge(o.durations[i]) }
+    for i in 0..o.ends.len() { c.ends[i].merge(o.ends[i]) }
+    for i in 0..o.tables.len() {
+        c.tables[i].given += o.tables[i].given
+        c.tables[i].skipped += o.tables[i].skipped
+        c.tables[i].out_at = std.num.max(c.tables[i].out_at, o.tables[i].out_at)
+    }
+    for i in 0..o.watch.len() { c.watch[i].merge(o.watch[i]) }
+    if c.partial {
+        for i in 0..o.measured_ends.len() {
+            c.measured_ends[i].merge(o.measured_ends[i])
+            c.measured_durations[i].merge(o.measured_durations[i])
+        }
+    }
+    for i in 0..o.stage_ends.len() { c.stage_ends[i].add(o.stage_ends[i]) }
+    for i in 0..o.overdue.len() { c.overdue[i] += o.overdue[i] }
+    for (at, list) in o.nodes.entries() { for x in list { c.add_node_count(at, x.0, x.1) } }
+    for g in o.groups {
+        let i = c.group_at(g.workflow, g.path)
+        c.groups[i].total.merge(g.total)
+        for x in g.stages {
+            let k = c.groups[i].stage_at(x.0)
+            c.groups[i].stages[k].1.merge(x.1)
+        }
+    }
+    c.record_page(o.resources.foreign, o.resources.filtered, o.resources.over)
+    c.resources.loaded += o.resources.loaded
+    for (what, n) in [(CacheNote.Hit, o.cached.hits), (.Revalidated, o.cached.revalidated), (.Stored, o.cached.stored), (.Evicted, o.cached.evicted)] { c.record_cache(what, n) }
+    for a in o.auxiliary {
+        let k = c.auxiliary_at(a.purpose, a.step, a.name)
+        c.auxiliary[k].merge(a)
+    }
+    for b in o.background {
+        let i = c.background_at(b.workflow)
+        c.background[i].iterations += b.iterations
+        c.background[i].requests += b.requests
+        c.background[i].failed += b.failed
+        c.background[i].latency.merge(b.latency)
+    }
+    for i in 0..4 {
+        c.quarters[i].requests += o.quarters[i].requests
+        c.quarters[i].failed += o.quarters[i].failed
+        c.quarters[i].latency.merge(o.quarters[i].latency)
+    }
+    c.room_members_max = std.num.max(c.room_members_max, o.room_members_max)
+    c.set = std.num.max(c.set, o.set)
+    if o.setup is .Some(_) { c.setup = o.setup.clone() }
+    if o.teardown is .Some(_) { c.teardown = o.teardown.clone() }
+    c.check_series.merge(o.check_series)
+    for i in 0..o.slices.len() { c.slices[i].merge(o.slices[i]) }
+    c.merge_extra(o.server, o.hops, o.server_invalid)
+    c.merge_custom(o)
+    merge_scope_cells(mut c.scope_cells, o.scope_cells)
+    let Collector { slo, shares, series, game, phases, .. } = move o
+    c.phases.merge(move phases, [0, 1, 2])
+    c.slo.merge(move slo)
+    c.shares.merge(move shares)
+    c.series.merge(move series)
+    c.game.merge(move game)
+}
+
+/// Времена ответов, пришедших с прошлого вызова (scale 4), для хода прогона из нескольких машин. В счёте секунд ответ
+/// стоит там, где его отправили, а медленный приходит, когда та секунда уже ушла.
+pub fn Collector.take_arrivals(mut c: Collector) -> Option<Hist> { std.mem.replace<Histogram>(mut c.arrivals, Histogram {}).encode(4) }
+
+/// p99 задержки отправки тиков секунды, мс; 0 — тиков не было.
+pub fn Collector.dispatch_p99(c: Collector, sec: u64) -> f64 {
+    if sec < c.seconds.items.len() { c.seconds.items[sec].dispatch.quantile_ms(0.99) } else { 0.0 }
+}
+
+/// Самый занятый поток секунды, % ядра.
+pub fn Collector.thread_pct(c: Collector, sec: u64) -> f64 { if sec < c.seconds.items.len() { c.seconds.items[sec].own.thread } else { 0.0 } }
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Progress { pub sent: u64 = 0, pub failed: u64 = 0, pub p99_ms: f64 = 0.0 }
+
+/// Запросов и ошибок с начала нагрузки и p99 ответов `recent` секунд до `sec`.
+pub fn Collector.progress(c: Collector, sec: u64, recent: u64) -> Progress {
+    let out = Progress {}
+    let window = Histogram {}
+    for i in 0..c.seconds.items.len() {
+        out.sent += c.seconds.items[i].sent
+        out.failed += c.seconds.items[i].failed
+        if i + recent >= sec && i < sec { window.merge(c.seconds.items[i].actual) }
+    }
+    out.p99_ms = window.quantile_ms(0.99)
+    out
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LiveTransaction { pub workflow: str = "", pub iterations: u64 = 0 }
+
+/// Операция в снимке: с начала нагрузки и p95 ответов последних секунд.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LiveOperation {
+    pub operation: str = "",
+    pub sent: u64 = 0,
+    pub failed: u64 = 0,
+    pub recent_p95_ms: f64 = 0.0,
+    pub p50_ms: f64 = 0.0,
+    pub p95_ms: f64 = 0.0,
+    pub p99_ms: f64 = 0.0,
+    pub max_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub reasons: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Eq, std.Show)
+pub struct LiveSeries {
+    pub transactions_total: u64 = 0,
+    pub transactions: Vec<LiveTransaction> = [],
+    pub operations: Vec<LiveOperation> = [],
+    /// Провалы участников по причине.
+    pub media_failed: Map<str, u64> = Map.new(),
+}
+
+/// Причин провала операции в снимке.
+pub const LIVE_REASONS: u64 = 4
+
+/// До [[LIVE_REASONS]] частых причин, остальные — `other`.
+pub fn cap_reasons(reasons: Map<str, u64>) -> Map<str, u64> { cap_counts(reasons, LIVE_REASONS) }
+
+/// Ряды снимка: транзакции и операции с начала нагрузки, p95 операций — по ответам `recent` секунд до `sec`.
+pub fn Collector.live(c: Collector, sec: u64, recent: u64) -> LiveSeries {
+    let s = c.series
+    let first = 2 * s.ops.len()
+    let out = LiveSeries { transactions_total: s.sum(first + s.workflows.len(), 0, s.seconds()), media_failed: sorted_map(c.media.failed) }
+    for k in 0..s.workflows.len() {
+        out.transactions.push(LiveTransaction { workflow: s.workflows[k].clone(), iterations: s.sum(first + k, 0, s.seconds()) })
+    }
+    for k in 0..s.ops.len() {
+        let actual = Histogram {}
+        let reasons = Cell {}
+        for cell in c.cells {
+            if cell.step != s.ops[k] { continue }
+            actual.merge(cell.actual)
+            for r in cell.reasons { reasons.add_reason(r.name, r.first, r.n) }
+        }
+        out.operations.push(LiveOperation {
+            operation: c.cfg.steps[s.ops[k]].name.clone(),
+            sent: actual.count,
+            failed: s.sum(s.ops.len() + k, 0, s.seconds()),
+            recent_p95_ms: s.hists.recent_p95(k, sec, recent),
+            p50_ms: actual.quantile_ms(0.5),
+            p95_ms: actual.quantile_ms(0.95),
+            p99_ms: actual.quantile_ms(0.99),
+            max_ms: r3(actual.max / 1000.0),
+            reasons: sorted_map(reasons.reason_counts()),
+        })
+    }
+    out
+}
+
+/// Ряды игры для снимка (комнаты и участников дописывает драйвер); `None` — прогон без комнат.
+pub fn Collector.live_game(c: Collector, sec: u64, recent: u64) -> Option<LiveGame> { c.game.live(sec, recent) }

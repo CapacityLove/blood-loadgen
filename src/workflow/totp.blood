@@ -1,0 +1,152 @@
+/// Одноразовые коды: TOTP (RFC 6238) и HOTP (RFC 4226). Код живёт одну попытку запроса.
+namespace loadgen
+
+/// Меньше этого до конца окна — запрос ждёт следующего.
+const TOTP_TAIL_MS: i64 = 2000
+/// Окно короче ждать бессмысленно: хвост занял бы его почти целиком.
+const TOTP_WAIT_PERIOD: u64 = 5
+
+pub struct TotpPlan {
+    pub secret: Expr,
+    pub digits: u64,
+    /// Секунд в окне.
+    pub period: u64,
+    pub algorithm: str,
+    /// Сдвиг часов, с.
+    pub offset: i64,
+    /// Номер кода вместо времени.
+    pub counter: Vec<Expr>,
+    pub waits: bool,
+}
+
+fn TotpPlan.of(at_where: str, def: Val, site: ExprSite, mut l: Layout) -> TotpPlan fails { BadPlan } {
+    let digits = row_num(at_where, def, "digits", 8)? ?? 6
+    let period = row_num(at_where, def, "period", 300)? ?? 30
+    let offset = counter_num(at_where, def, "offset")? ?? 0
+    let algorithm = if field_str(def, "algorithm") == "" { "sha1" } else { field_str(def, "algorithm") }
+    if digits < 6 { fail bad_rows(at_where, "digits must be 6 to 8") }
+    if period == 0 { fail bad_rows(at_where, "period must be 1 to 300") }
+    if offset < -300 || offset > 300 { fail bad_rows(at_where, "offset must be -300 to 300") }
+    if !["sha1", "sha256", "sha512"].to_vec().contains(algorithm) { fail bad_rows(at_where, "algorithm ${quoted(algorithm)}") }
+    let secret = Expr.compile(mut l, site, def.field("secret") ?? fail bad_rows(at_where, "totp needs secret"))?
+    if !(secret is .Input { .. } | .Output { .. } | .User { .. }) { fail bad_rows(at_where, "secret is a reference such as $$inputs.seed") }
+    let counter: Vec<Expr> = if def.field("counter") is .Some(v) { [Expr.compile(mut l, site, v.to_owned())?] } else { [] }
+    TotpPlan { secret: move secret, digits, period, algorithm, offset, counter: move counter, waits: !(def.field("waitForWindow") is .Some(.Bool { value: false })) }
+}
+
+/// Base32 (RFC 4648) без учёта регистра, пробелов, дефисов и `=` в конце.
+pub fn base32_key(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    let ended = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '-' { continue }
+        if c == '=' { ended = true; continue }
+        if ended { return .None }
+        let v: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() } else if c >= '2' && c <= '7' { (c - '2').to_u64() + 26 } else { return .None }
+        held = ((held << 5) | v) & 0xffff
+        bits += 5
+        if bits >= 8 { bits -= 8; out.push(((held >> bits) & 255).to_u8()) }
+    }
+    if out.len() == 0 { .None } else { .Some(move out) }
+}
+
+pub fn hotp_code(alg: str, key: [u8], counter: u64, digits: u64) -> str {
+    let data: Vec<u8> = [((counter >> (8 * (7 - k))) & 255).to_u8() for k in 0..8]
+    let .Some(mac) = hmac_of(alg, key, data) else { return "" }
+    let at = (mac[mac.len() - 1] & 15).to_u64()
+    let n = ((mac[at] & 127).to_u64() << 24) | (mac[at + 1].to_u64() << 16) | (mac[at + 2].to_u64() << 8) | mac[at + 3].to_u64()
+    let scale: u64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let text = std.text.show(n % scale)
+    if text.len() < digits { "${"0".repeat(digits - text.len())}$text" } else { text }
+}
+
+priv fn Flow.totp_ms(f: Flow, t: TotpPlan) -> i64 { f.wall_ms() + t.offset * 1000 }
+
+fn Flow.one_time_code(mut f: Flow, e: Engine, p: Program, frame: u64, t: TotpPlan) -> Val fails { Fault } {
+    let secret = f.eval(e, p, frame, t.secret)?
+    let key = base32_key(secret.as_str() ?? fail plain_fault("totp_secret")) ?? fail plain_fault("totp_secret")
+    let n = std.i64.div_floor(f.totp_ms(t), t.period.to_i64() * 1000).to_u64()
+    if t.counter.len() > 0 {
+        let v = f.eval(e, p, frame, t.counter[0])?
+        let given = v.as_num() ?? (std.num.parse_f64(v.js_string()) catch { _ => fail plain_fault("totp_counter") })
+        if given < 0.0 || std.f64.floor(given) != given { fail plain_fault("totp_counter") }
+        n = given.to_u64()
+    }
+    Val.Str { value: hotp_code(t.algorithm, key, n, t.digits) }
+}
+
+/// Сколько ждать нового окна перед запросом, нс.
+fn Flow.code_wait(f: Flow, p: Program, wf: u64, codes: Vec<u64>) -> u64 {
+    let wait: i64 = 0
+    for s in codes {
+        let .Some(g) = p.wfs[wf].inputs[s] else { continue }
+        let .Totp { plan } = g.kind else { continue }
+        if !plan.waits || plan.counter.len() > 0 || plan.period < TOTP_WAIT_PERIOD { continue }
+        let window = plan.period.to_i64() * 1000
+        let left = window - (f.totp_ms(plan) - std.i64.div_floor(f.totp_ms(plan), window) * window)
+        if left < TOTP_TAIL_MS { wait = std.num.max(wait, left + 1) }
+    }
+    wait.to_u64() * 1_000_000
+}
+
+/// Код прошлой попытки не годится: он считается заново при чтении.
+fn Flow.forget_codes(mut f: Flow, frame: u64, codes: Vec<u64>) {
+    let at = f.frames[frame].scope
+    loop {
+        for s in codes { f.frames[at].ins[s] = Val.Undefined }
+        let .Some(up) = f.frames[at].parent else { return }
+        at = f.frames[up].scope
+    }
+}
+
+/// Секреты, известные до нагрузки: негодный Base32 — отказ плану, без значения.
+fn check_codes(e: Engine, at_where: str, names: Vec<str>, inputs: Vec<Option<InputGen>>) fails { BadPlan } {
+    for i in 0..inputs.len() {
+        let .Some(g) = inputs[i] else { continue }
+        let .Totp { plan } = g.kind else { continue }
+        let .Input { slot, at } = plan.secret else { continue }
+        let .Some(from) = inputs[slot] else { continue }
+        let place = "$at_where input ${names[i]}: the secret in ${names[slot]}"
+        match from.kind {
+            .Secret { value: .Some(v) } => if base32_key(v) is .None { fail BadPlan { detail: "$place is not Base32" } }
+            .Row { data, .. } => check_code_rows(e, place, data, at)?
+            .Rows { plan: rows } => if !rows.list { check_code_rows(e, place, rows.data, at)? }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_code_rows(e: Engine, place: str, data: str, at: str) fails { BadPlan } {
+    let .Some(rows) = e.data.get(data) else { return }
+    if !rows.loaded() { return }
+    for i in 0..rows.len() {
+        let good = resolve_pointer(rows.row(i) ?? Val.Undefined, at) is .Some(v) && v.as_str() is .Some(s) && base32_key(s) is .Some(_)
+        if !good { fail BadPlan { detail: "$place, row ${i + 1}, is not Base32" } }
+    }
+}
+
+test "totp: RFC 4226 and RFC 6238 vectors" {
+    let key = std.bytes.of_str("12345678901234567890")
+    let want = ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
+    for i in 0..10 { assert hotp_code("sha1", key, i, 6) == want[i] }
+    let k256 = std.bytes.of_str("12345678901234567890123456789012")
+    let k512 = std.bytes.of_str("1234567890123456789012345678901234567890123456789012345678901234")
+    let rows: Vec<(u64, str, str, str)> = [
+        (59, "94287082", "46119246", "90693936"), (1111111109, "07081804", "68084774", "25091201"), (1111111111, "14050471", "67062674", "99943326"),
+        (1234567890, "89005924", "91819424", "93441116"), (2000000000, "69279037", "90698825", "38618901"), (20000000000, "65353130", "77737706", "47863826"),
+    ]
+    for r in rows {
+        assert hotp_code("sha1", key, r.0 / 30, 8) == r.1
+        assert hotp_code("sha256", k256, r.0 / 30, 8) == r.2
+        assert hotp_code("sha512", k512, r.0 / 30, 8) == r.3
+    }
+}
+
+test "totp: base32 forgives spaces and case only" {
+    assert base32_key("gezd gnbv-GY3T QOJQ GEZD GNBV GY3T QOJQ==") == .Some(std.slice.to_vec(std.bytes.of_str("12345678901234567890")))
+    for bad in ["", "GEZ1", "GE=ZD", "ключ"] { assert base32_key(bad) is .None }
+}

@@ -1,0 +1,1 @@
+<doc><script><![CDATA[if (a < b && c > d) { run("]]"); }]]></script><p>one<![CDATA[ two]]> three</p><p><!-- no -->four<?pi x?>five</p><p>&#x43f;&#1088;&#x1F600;&quot;&apos;</p></doc>

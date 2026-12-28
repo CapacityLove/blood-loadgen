@@ -1,0 +1,335 @@
+/// Сверка Collector с движком на Go: сценарии вызовов и ответы Go пишет oracle/summary/diff_test.go.
+namespace loadgen
+
+@derive(std.Json)
+struct ReplayStage { id: str = "", start: u64 = 0, duration: u64 = 0, start_rps: f64 = 0.0, target_rps: f64 = 0.0 }
+
+@derive(std.Json)
+struct ReplayMove { name: str = "", sent: u64 = 0, unanswered: u64 = 0, replies: Vec<u64> = [] }
+
+@derive(std.Json)
+struct ReplayTally { name: str = "", n: u64 = 0 }
+
+@derive(std.Json)
+struct ReplaySession {
+    end: str = "",
+    step: str = "",
+    moves: Vec<ReplayMove> = [],
+    tally: Vec<ReplayTally> = [],
+    replies: Vec<u64> = [],
+    unanswered: u64 = 0,
+    has_reply: bool = false,
+    connect: u64 = 0,
+    upgraded: bool = false,
+    received: u64 = 0,
+    session: u64 = 0,
+    undecoded: u64 = 0,
+    skipped: u64 = 0,
+    first: Option<u64> = .None,
+    first_text: Option<u64> = .None,
+    first_tool: Option<u64> = .None,
+    tool_calls: u64 = 0,
+    events: u64 = 0,
+    tokens: u64 = 0,
+    input_tokens: Option<u64> = .None,
+    reconnects: u64 = 0,
+    reconnect_failed: u64 = 0,
+    proto: u64 = 0,
+    buffered: bool = false,
+    hold_ms: u64 = 0,
+    transport: str = "",
+    itl: Vec<u64> = [],
+    tpot: Option<u64> = .None,
+    no_tpot: bool = false,
+    finish: str = "",
+    has_pricing: bool = false,
+    cost: Option<u64> = .None,
+    no_cost: bool = false,
+}
+
+@derive(std.Json)
+struct ReplayStat { planned: u64 = 0, unsent_dispatch: u64 = 0, unsent_slot: u64 = 0, delays: Vec<u64> = [], waits: Vec<u64> = [] }
+
+@derive(std.Json)
+struct ReplayOp {
+    op: str,
+    stages: Vec<ReplayStage> = [],
+    steps: Vec<Vec<str>> = [],
+    stop: Option<StopConditions> = .None,
+    slo: Vec<StopCondition> = [],
+    timeout: u64 = 0,
+    caps: Vec<str> = [],
+    workflows: Vec<str> = [],
+    series: Vec<u64> = [],
+    stage: u64 = 0,
+    step: u64 = 0,
+    name: str = "",
+    at: u64 = 0,
+    took: u64 = 0,
+    intended: u64 = 0,
+    status: u64 = 0,
+    failed: bool = false,
+    reason: str = "",
+    timing: Vec<u64> = [],
+    reused: bool = false,
+    got_conn: bool = false,
+    trace: u64 = 0,
+    trace_hex: str = "",
+    sampled: bool = false,
+    limit: u64 = 0,
+    cache: str = "",
+    sent: bool = false,
+    bytes: u64 = 0,
+    stream: Option<ReplaySession> = .None,
+    ws: Option<ReplaySession> = .None,
+    n: u64 = 0,
+    m: u64 = 0,
+    avg: Option<f64> = .None,
+    @std.Json(rename: "self") own: Vec<f64> = [],
+    rps: f64 = 0.0,
+    stats: Vec<ReplayStat> = [],
+    setup: Option<RoleResult> = .None,
+    teardown: Option<RoleResult> = .None,
+}
+
+fn ReplaySession.named(x: ReplaySession) -> Map<str, Move> {
+    let out: Map<str, Move> = Map.new()
+    for m in x.moves { out.insert(m.name.clone(), Move { sent: m.sent, unanswered: m.unanswered, replies: m.replies.clone() }) }
+    out
+}
+
+fn ReplaySession.counted(x: ReplaySession) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for t in x.tally { out.insert(t.name.clone(), t.n) }
+    out
+}
+
+fn ReplaySession.as_stream(x: ReplaySession) -> StreamResult {
+    let itl = Histogram {}
+    for d in x.itl { itl.record_ns(d) }
+    StreamResult {
+        end: x.end.clone(), step: x.step.clone(), moves: x.named(), tally: x.counted(), replies: x.replies.clone(),
+        reply_unanswered: x.unanswered, has_reply_spec: x.has_reply,
+        first_event: x.first ?? 0, has_first: x.first is .Some(_),
+        first_text: x.first_text ?? 0, has_first_text: x.first_text is .Some(_),
+        first_tool: x.first_tool ?? 0, has_first_tool: x.first_tool is .Some(_),
+        tool_calls: x.tool_calls, events: x.events, tokens: x.tokens,
+        input_tokens: x.input_tokens ?? 0, has_input_tokens: x.input_tokens is .Some(_),
+        reconnects: x.reconnects, reconnect_failed: x.reconnect_failed, proto_major: x.proto, buffered: x.buffered,
+        hold_ms: x.hold_ms, requested_transport: x.transport.clone(), itl, itl_gaps: x.itl.len(),
+        tpot: x.tpot ?? 0, has_tpot: x.tpot is .Some(_), no_tpot: x.no_tpot, finish: x.finish.clone(),
+        has_pricing: x.has_pricing, cost_micros: x.cost ?? 0, has_cost: x.cost is .Some(_), no_cost: x.no_cost,
+    }
+}
+
+fn ReplaySession.as_ws(x: ReplaySession) -> WsResult {
+    WsResult {
+        end: x.end.clone(), step: x.step.clone(), moves: x.named(), tally: x.counted(), replies: x.replies.clone(),
+        answer_unanswered: x.unanswered, connect: x.connect, upgraded: x.upgraded, received: x.received, session: x.session,
+        undecoded: x.undecoded, answer_skipped: x.skipped,
+    }
+}
+
+fn hex_nibble(b: u8) -> u8 { if b <= '9' { b - '0' } else { b - 'a' + 10 } }
+
+fn ReplayOp.trace_id(o: ReplayOp) -> [u8; 16] {
+    let id: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        if o.trace_hex == "" { if i >= 8 { id[i] = (o.trace >> (8 * (15 - i)) & 255).to_u8() } }
+        else { id[i] = hex_nibble(o.trace_hex.byte(2 * i)) * 16 + hex_nibble(o.trace_hex.byte(2 * i + 1)) }
+    }
+    id
+}
+
+fn ReplayOp.request(o: ReplayOp, order: u64) -> SummaryRequest {
+    let t = if o.timing.len() == 5 { o.timing.clone() } else { Vec.filled(5, 0u64) }
+    SummaryRequest {
+        stage: o.stage, step: o.step, workflow: o.name.clone(), at: o.at, intended: o.intended, actual: o.took, status: o.status,
+        failed: o.failed, reason: o.reason.clone(), sampled: o.sampled, cache: o.cache.clone(), sent: o.sent, bytes_in: o.bytes, order,
+        timing: NetTiming { dns: t[0], connect: t[1], tls: t[2], ttfb: t[3], download: t[4], reused: o.reused, got_conn: o.got_conn },
+        trace_id: o.trace_id(),
+        output_limit: if o.limit > 0 { .Some(SummaryOutputLimit { step: "s${o.trace}", output: "o", bytes: o.limit, limit: 10 }) } else { .None },
+        stream: if o.stream is .Some(x) { .Some(x.as_stream()) } else { .None },
+        ws: if o.ws is .Some(x) { .Some(x.as_ws()) } else { .None },
+    }
+}
+
+fn ReplayOp.config(o: ReplayOp) -> SummaryConfig {
+    SummaryConfig {
+        stages: o.stages.map { s => SummaryStage { id: s.id.clone(), start: s.start, duration: s.duration, start_rps: s.start_rps, target_rps: s.target_rps } },
+        steps: o.steps.map { s => SummaryStep { name: s[0].clone(), method: s[1].clone(), path: s[2].clone() } },
+        stop: o.stop.clone(), slo: o.slo.clone(), request_timeout: o.timeout, capabilities: o.caps.clone(),
+        workflows: o.workflows.clone(), series_steps: o.series.clone(), arrivals: true,
+    }
+}
+
+/// Вызовы, которые каждый поток исполнения делает у себя.
+fn ReplayOp.apply(o: ReplayOp, mut c: Collector, order: u64) {
+    match o.op {
+        "record" => c.record(o.request(order)),
+        "sent" => c.record_sent(o.stage, o.at, o.step, o.name),
+        "unanswered" => c.record_unanswered(o.stage, o.at, o.step, o.name),
+        "aborted" => c.record_aborted(o.stage, o.step, SessionResult { websocket: if o.ws is .Some(x) { .Some(x.as_ws()) } else { .None },
+            stream: if o.stream is .Some(x) { .Some(x.as_stream()) } else { .None }, took: o.took }),
+        "tick" => c.record_tick(o.at, o.took, o.intended, o.n),
+        "iteration" => c.record_iteration(o.stage),
+        "workflow" => c.record_workflow(o.name, 0, o.at, o.took),
+        "background" => c.record_background(o.name, o.took, o.failed),
+        "background_iteration" => c.record_background_iteration(o.name),
+        "members" => c.record_room_members(o.n),
+        "rooms" => c.record_rooms(o.at, o.n, o.m),
+        "move" => c.record_move_sent(o.name, o.at),
+        "message" => c.record_message(o.at),
+        "move_reply" => c.record_move_reply(o.name, o.at, o.took),
+        "hold_ramp" => c.set_hold_ramp(o.stage),
+        "skip" => c.skip_slo_stage(o.stage),
+        "cut" => c.cut_stage(o.stage, o.at),
+        "set" => c.set_stage(o.stage, o.at, o.rps),
+        _ => assert o.op == "a known call",
+    }
+}
+
+/// Проигрывает сценарий на `workers` Collector-ах, как это делает движок: части вливаются в общий раз в секунду.
+fn replay(script: str, workers: u64) -> Vec<str> fails { std.json.Bad } {
+    let lines = script.split("\n")
+    let first = std.json.decode<ReplayOp>(lines[0])?
+    let main = Collector.new(first.config())
+    let parts: Vec<Collector> = Vec.from_fn(workers) { _i => main.part() }
+    let out: Vec<str> = []
+    for i in 1..lines.len() {
+        if lines[i] == "" { continue }
+        let o = std.json.decode<ReplayOp>(lines[i])?
+        match o.op {
+            "hold_ramp" | "skip" | "cut" | "set" => {
+                o.apply(mut main, 0)
+                for p in 0..parts.len() { o.apply(mut parts[p], 0) }
+            }
+            "second" | "ask" | "build" | "roles" => {
+                for p in 0..parts.len() { main.merge(std.mem.replace(mut parts[p], main.part())) }
+                o.central(mut main, mut out)
+            }
+            // Порядок строк фона — порядок первого появления: между частями он не определён.
+            "background" | "background_iteration" => if parts.len() == 0 { o.apply(mut main, 0) } else { o.apply(mut parts[0], 0) }
+            _ => if parts.len() == 0 { o.apply(mut main, 0) } else { o.apply(mut parts[i * 7919 % 65521 % parts.len()], i) }
+        }
+    }
+    out
+}
+
+fn ReplayOp.central(o: ReplayOp, mut c: Collector, mut out: Vec<str>) {
+    match o.op {
+        "second" => c.record_second(o.m, SelfSample { sched_p99_ms: o.own[0], cpu_pct: o.own[1], rss_mb: o.own[2] }, o.n, o.avg),
+        "roles" => c.set_roles(o.setup.clone(), o.teardown.clone()),
+        "ask" => {
+            let p = c.progress(o.m, o.n)
+            let live = c.live(o.m, o.n)
+            out.push("{\"failed\":${p.failed},\"p99\":${js_number(p.p99_ms)},\"sent\":${p.sent}}")
+            out.push(go_json(live.transactions_total))
+            out.push(go_json(live.transactions))
+            out.push(go_json(live.operations))
+            out.push(go_json(c.live_game(o.m, o.n)))
+            out.push(go_json(c.take_arrivals()))
+            out.push(go_json(c.dispatch_p99(o.m - 1)))
+            out.push(if c.slo_stop() is .Some(s) { go_json(s) } else { "null" })
+        }
+        _ => {
+            let stats: Vec<Stage> = o.stats.map { x =>
+                let s = Stage { id: "", planned: x.planned, unsent_dispatch: x.unsent_dispatch, unsent_slot: x.unsent_slot }
+                for d in x.delays { s.dispatch_delay.record_ns(d) }
+                for d in x.waits { s.slot_wait.record_ns(d) }
+                s
+            }
+            // У Go нет ни `reduced`, ни минимальной сводки: сверяется остальное.
+            // Своих полей у Go тоже нет, и место под них добавлено к пределу. Чем грубее шкалы, тем их меньше: счёт идёт сверху,
+            // от полной сводки, пока добавка не сойдётся с тем, что в сводке осталось.
+            let extra: u64 = 1 << 30
+            let built = try c.reduce(stats, o.at, o.limit + extra, 0)
+            while built is .Ok(b) && b.json.len() - without_own_fields(b.json).len() < extra {
+                extra = b.json.len() - without_own_fields(b.json).len()
+                built = try c.reduce(stats, o.at, o.limit + extra, 0)
+            }
+            if built is .Ok(b) && !b.minimal {
+                let s = b.summary
+                s.reduced = []
+                out.push(go_json(s))
+            } else { out.push("too large") }
+        }
+    }
+}
+
+/// Первое расхождение двух строк с окрестностью.
+fn first_diff(got: str, want: str) -> str {
+    let i: u64 = 0
+    while i < got.len() && i < want.len() && got.byte(i) == want.byte(i) { i += 1 }
+    let from = i.saturating_sub(160)
+    "at $i\n got  ${got[from..std.num.min(i + 80, got.len())]}\n want ${want[from..std.num.min(i + 80, want.len())]}"
+}
+
+/// Сводка без самоконтроля по секундам: его правила у движков разные (0.12 robustness.overload-verdict) — Go считает плохой
+/// и секунду без позднего старта и причин не знает. Их держат `overload_tests.blood`.
+/// Нет у Go и p99 фаз с версией их смысла (3.9 metrics.phases), и строк условий по ступеням (3.19 slo.scope): их держит `oracle/metrics/limits.py`.
+fn without_self_check(text: str) -> str { without_phase_p99(without_fields(text, ["invalid_seconds", "lateness_ms", "unreliable", "causes", "timing_version", "more", "scopes"])) }
+
+/// Только поля, которых нет у Go вовсе: на выбор шкал влияют они, остальные есть у обоих.
+fn without_own_fields(text: str) -> str { without_phase_p99(without_fields(text, ["causes", "timing_version", "more", "scopes"])) }
+
+fn without_phase_p99(text: str) -> str {
+    let parts = text.split("\"timing_ms\":{")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = parts[i].find("}}") ?? 0
+        out.push("\"timing_ms\":{")
+        out.push(without_fields(parts[i][..end].clone(), ["p99"]))
+        out.push(parts[i][end..].clone())
+    }
+    out
+}
+
+fn without_fields(text: str, keys: [str]) -> str {
+    let out = text.clone()
+    for key in keys {
+        let parts = out.split(",\"$key\":")
+        let kept: Vec<str> = [parts[0].clone()]
+        for i in 1..parts.len() {
+            let p = parts[i]
+            let end: u64 = 0
+            if key == "more" || key == "scopes" {
+                let depth: u64 = 0
+                loop {
+                    if p.byte(end) == '{' || p.byte(end) == '[' { depth += 1 }
+                    if p.byte(end) == '}' || p.byte(end) == ']' { depth -= 1 }
+                    end += 1
+                    if depth == 0 { break }
+                }
+            } else if key == "causes" { while p.byte(end) != ']' { end += 1 }; end += 1 } else { while end < p.len() && p.byte(end) != ',' && p.byte(end) != '}' { end += 1 } }
+            kept.push(p[end..].clone())
+        }
+        out = std.text.join(kept, "")
+    }
+    out
+}
+
+/// Пусто, если ответы совпали с Go байт в байт.
+fn replay_file(dir: str, name: str, workers: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let got = replay(std.sys.Fs.read_text("$dir/$name.jsonl")?, workers)?
+    let want = std.sys.Fs.read_text("$dir/$name.out")?.trim_end().split("\n")
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] == want[i] { continue }
+        let (a, b) = (without_self_check(got[i]), without_self_check(want[i]))
+        if a != b { return "$name, $workers workers, line ${i + 1}: ${first_diff(a, b)}" }
+    }
+    if got.len() == want.len() { "" } else { "$name: ${got.len()} lines, want ${want.len()}" }
+}
+
+/// Большие сценарии пишет и проверяет `oracle/summary/check.sh`; без него — только малый из `testdata`.
+test "summary: Go replays, one collector and merged parts" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("SUMMARY_DIFF") ?? "testdata/summary"
+        let names: Vec<str> = ["small"]
+        if dir != "testdata/summary" {
+            for n in ["sample", "soak", "wide"] { names.push(n.clone()) }
+            for i in 0..12 { names.push("random$i") }
+        }
+        for name in names { for workers in [0u64, 1, 4] { assert replay_file(dir, name, workers)? == "" } }
+    }
+}

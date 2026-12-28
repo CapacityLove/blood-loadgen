@@ -1,0 +1,267 @@
+/// Кеш браузера одного пользователя: свежее по RFC 9111 не запрашивается, остальное — с условием, и `304` оживляет сохранённое.
+namespace loadgen
+
+const CACHE_ENTRIES_MAX: u64 = 200
+const CACHE_BYTES_MAX: u64 = 8_388_608
+const CACHE_BODY_MAX: u64 = 1_048_576
+/// Свежесть без сроков: десятая часть возраста, но не больше суток.
+const GUESS_MAX_MS: i64 = 86_400_000
+/// 301 и 308 без сроков помнятся, пока их не вытеснят.
+const FOREVER_MS: i64 = 315_360_000_000
+/// Столько занимает ответ из кеша: без паузы итерация из одних попаданий крутилась бы впустую.
+const CACHE_READ_NS: u64 = 1_000_000
+
+/// `Conditional` — только условия, `Browser` — ещё и ответы без сети.
+@derive(Copy, Eq)
+pub enum CacheMode { Off, Conditional, Browser }
+@derive(Copy, Eq)
+pub enum StepCache { Use, Bypass, Clear }
+@derive(Copy, Eq)
+pub enum CacheNote { Hit, Revalidated, Stored, Evicted }
+
+pub fn CacheMode.of(s: str, at_where: str) -> CacheMode fails { BadPlan } {
+    match s { "" => .Off, "conditional" => .Conditional, "browser" => .Browser, _ => fail BadPlan { detail: "$at_where: cache is conditional or browser" } }
+}
+
+pub struct CacheEntry {
+    /// Адрес без фрагмента и заголовки запроса, названные в `Vary`.
+    url: str,
+    vary: Vec<(str, str)>,
+    status: u64,
+    header: Vec<(str, str)>,
+    body: Vec<u8>,
+    /// Тело сохранено: у ресурсов страниц его никто не читает.
+    whole: bool,
+    length: u64,
+    sums: Vec<(u8, str)>,
+    /// До какого мига часов генератора ответ свеж.
+    until_ms: i64,
+    used: u64 = 0,
+}
+
+pub struct BrowserCache {
+    entries: Vec<CacheEntry> = [],
+    clock: u64 = 0,
+}
+
+/// Чем запрос был для кеша: по этому сохраняется ответ.
+pub struct CacheAsk {
+    url: str,
+    method: str,
+    /// Заголовки запроса: из них берутся значения для `Vary`.
+    header: Vec<(str, str)>,
+    /// Что вернёт `304`; пусто — запрос ушёл без условия.
+    entry: Option<CacheEntry> = .None,
+}
+
+priv fn CacheEntry.size(x: CacheEntry) -> u64 {
+    let n = x.url.len() + x.length
+    for h in x.header { n += h.0.len() + h.1.len() }
+    n
+}
+
+/// Значение директивы: `max-age=60` → `60`, `no-store` → пусто.
+fn directive(list: Vec<str>, name: str) -> Option<str> {
+    for x in list {
+        let cut = find_at(x, "=", 0) ?? x.len()
+        if x[0..cut].trim().eq_ignore_ascii_case(name) { return .Some(if cut < x.len() { x[cut + 1..x.len()].trim().replace("\"", "") } else { "" }) }
+    }
+    .None
+}
+
+/// Секунды из заголовка; кривое число — ноль, как «уже устарел».
+priv fn header_seconds(text: str) -> i64 {
+    let n: i64 = 0
+    for c in std.bytes.of_str(text.trim()) {
+        if c < '0' || c > '9' { return 0 }
+        n = std.num.min(n * 10 + (c - '0').to_i64(), 315_360_000)
+    }
+    n * 1000
+}
+
+priv fn date_ms(headers: Vec<(str, str)>, name: str) -> Option<i64> {
+    if header_value(headers, name) is .Some(x) && http.parse_date(x) is .Some(t) { .Some(t.ns / 1_000_000) } else { .None }
+}
+
+/// Сколько ещё ответ свеж с мига `now`, мс; `None` — хранить нельзя (RFC 9111, личный кеш).
+fn fresh_for(status: u64, headers: Vec<(str, str)>, now: i64) -> Option<i64> {
+    let rules = header_parts(headers, "cache-control")
+    if directive(rules, "no-store") is .Some(_) || header_parts(headers, "vary").contains("*") { return .None }
+    if directive(rules, "no-cache") is .Some(_) || (rules.len() == 0 && header_parts(headers, "pragma").any(|x| x.eq_ignore_ascii_case("no-cache"))) { return .Some(0) }
+    let date = date_ms(headers, "date") ?? now
+    let age = std.num.max(std.num.max(now - date, 0), header_seconds(header_value(headers, "age") ?? "0"))
+    if directive(rules, "max-age") is .Some(x) { return .Some(std.num.max(header_seconds(x) - age, 0)) }
+    if header_value(headers, "expires") is .Some(_) { return .Some(std.num.max((date_ms(headers, "expires") ?? 0) - date - age, 0)) }
+    if status == 301 || status == 308 { return .Some(FOREVER_MS) }
+    let changed = date_ms(headers, "last-modified") ?? return .Some(0)
+    .Some(std.num.max(std.num.min((date - changed) / 10, GUESS_MAX_MS) - age, 0))
+}
+
+/// Условия, с которыми запись проверяют; пусто — проверить нечем.
+fn CacheEntry.conditions(x: CacheEntry) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if header_value(x.header, "etag") is .Some(v) { out.push(("If-None-Match", v)) }
+    if header_value(x.header, "last-modified") is .Some(v) { out.push(("If-Modified-Since", v)) }
+    out
+}
+
+priv fn BrowserCache.find(c: BrowserCache, url: str, header: Vec<(str, str)>) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].url == url && c.entries[i].vary.all(|v| (header_value(header, v.0) ?? "") == v.1) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn BrowserCache.touch(mut c: BrowserCache, at: u64) {
+    c.clock += 1
+    c.entries[at].used = c.clock
+}
+
+/// Кладёт запись вместо прежней; сколько старых вытеснено.
+priv fn BrowserCache.put(mut c: BrowserCache, move x: CacheEntry, header: Vec<(str, str)>) -> u64 {
+    if c.find(x.url, header) is .Some(at) { let _ = c.entries.try_remove(at) }
+    c.entries.push(move x)
+    c.touch(c.entries.len() - 1)
+    let bytes = c.entries.fold(0u64) { n, e => n + e.size() }
+    let gone: u64 = 0
+    while c.entries.len() > CACHE_ENTRIES_MAX || bytes > CACHE_BYTES_MAX {
+        let old: u64 = 0
+        for i in 1..c.entries.len() { if c.entries[i].used < c.entries[old].used { old = i } }
+        bytes -= c.entries[old].size()
+        let _ = c.entries.try_remove(old)
+        gone += 1
+    }
+    gone
+}
+
+priv fn Flow.note_cache(mut f: Flow, what: CacheNote, n: u64 = 1) { if n > 0 { f.out.push(.Cache { what, n }) } }
+
+/// Заголовки запроса, какими их увидит сервер: cookie и кодировки добавляет сеть.
+priv fn sent_headers(header: Vec<(str, str)>, cookies: Vec<(str, str)>, http: StepHttp) -> Vec<(str, str)> {
+    let out = header.clone()
+    if cookies.len() > 0 { out.push(("cookie", std.text.join([ "${x.0}=${x.1}" for x in cookies ], "; "))) }
+    if http.compression.on() { out.push(("accept-encoding", http.compression.header())) }
+    out
+}
+
+/// Готов ли ответ без сети: он в `run.answer`. Иначе запрос уходит, а к сохранённому прибавлены условия.
+fn Flow.from_cache(mut f: Flow, p: Program, r: StepRequest, mut call: HttpCall, mut run: RequestRun) -> bool {
+    run.hit = false
+    run.ask = .None
+    if p.cache == .Off || r.cache == .Bypass || !(call.kind is .Plain) || call.grpc is .Some(_) || call.refused is .Some(_) { return false }
+    let url = "${call.http.host} ${call.url[0..find_at(call.url, "#", 0) ?? call.url.len()]}"
+    let ask = CacheAsk { url, method: call.method.clone(), header: sent_headers(call.header, call.cookies, call.http) }
+    if call.method != "GET" || call.has_body {
+        run.ask = .Some(move ask)
+        return false
+    }
+    // Условие или часть попросил сам шаг: ответ принадлежит ему.
+    for h in ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"] { if header_value(call.header, h) is .Some(_) { return false } }
+    let rules = header_parts(call.header, "cache-control")
+    if directive(rules, "no-store") is .Some(_) { return false }
+    let own = call.read_body
+    call.read_body = own || p.reads_answers
+    let again = directive(rules, "no-cache") is .Some(_) || header_value(call.header, "pragma") is .Some(_)
+    if !again && f.cache.find(ask.url, ask.header) is .Some(at) && (f.cache.entries[at].whole || !own || (call.http.redirects.max > 0 && is_redirect(f.cache.entries[at].status, f.cache.entries[at].header))) {
+        f.cache.touch(at)
+        let x = f.cache.entries[at]
+        if p.cache == .Browser && x.until_ms > f.wall_ms() && directive(rules, "max-age") is .None {
+            run.answer = .Some(Box.new(HttpAnswer { status: x.status, header: x.header.clone(), body: x.body.clone(), bytes_in: x.length, sums: x.sums.clone() }))
+            run.hit = true
+            f.note_cache(.Hit)
+            return true
+        }
+        let conditions = x.conditions()
+        if conditions.len() > 0 && x.status < 300 {
+            for h in conditions { call.header.push(h.clone()) }
+            ask.entry = .Some(x.clone())
+        }
+    }
+    run.ask = .Some(move ask)
+    false
+}
+
+/// Ответ сети: `304` на своё условие становится сохранённым ответом, остальное — запоминается, если можно.
+fn Flow.to_cache(mut f: Flow, e: Engine, p: Program, mut run: RequestRun, mut a: HttpAnswer) {
+    run.renewed = false
+    let .Some(ask) = std.mem.replace<Option<CacheAsk>>(mut run.ask, .None) else { return }
+    if a.status == 0 || a.fault is .Some(_) { return }
+    if a.status == 304 && ask.entry is .Some(x) {
+        let kept = x.clone()
+        f.renew_entry(p, mut kept, a.header, ask.header)
+        a = HttpAnswer { status: kept.status, header: move kept.header, body: move kept.body, duration: a.duration, bytes_in: kept.length, sums: move kept.sums, first_byte: a.first_byte, link: std.mem.replace<Option<LinkFacts>>(mut a.link, .None), explain: a.explain, noted: a.noted }
+        run.renewed = true
+        return
+    }
+    // Тело пройденного перехода никто не читал.
+    let passed = run.chain is .Some(_) && is_redirect(a.status, a.header)
+    let whole = p.reads_answers && !passed
+    if whole && a.body.len() != a.length() { return f.forget_url(ask.url) }
+    f.keep_entry(p, ask, a.status, a.header, if whole && a.length() <= CACHE_BODY_MAX { a.body } else { [] }, whole, a.length(), a.sums)
+}
+
+/// Удачная запись по адресу делает сохранённое негодным.
+priv fn Flow.forget_url(mut f: Flow, url: str) { f.cache.entries.retain(|x| x.url != url) }
+
+priv fn Flow.renew_entry(mut f: Flow, p: Program, mut x: CacheEntry, header: Vec<(str, str)>, asked: Vec<(str, str)>) {
+    for h in header {
+        if ["content-length", "content-encoding", "transfer-encoding", "content-range", "set-cookie", "connection"].any(|n| h.0.eq_ignore_ascii_case(n)) { continue }
+        set_pair(mut x.header, h.0, h.1.clone())
+    }
+    let now = f.wall_ms()
+    x.until_ms = now + (fresh_for(x.status, x.header, now) ?? 0)
+    f.note_cache(.Revalidated)
+    // Соседний шаг мог очистить кеш или вытеснить запись, пока шёл ответ.
+    if f.cache.find(x.url, asked) is .Some(_) { let gone = f.cache.put(x.clone(), asked); f.note_cache(.Evicted, gone) }
+}
+
+priv fn Flow.keep_entry(mut f: Flow, p: Program, ask: CacheAsk, status: u64, header: Vec<(str, str)>, body: Vec<u8>, whole: bool, length: u64, sums: Vec<(u8, str)>) {
+    if ask.method != "GET" {
+        if !(ask.method is "HEAD" | "OPTIONS" | "TRACE") && status >= 200 && status < 400 { f.forget_url(ask.url) }
+        return
+    }
+    if !(status is 200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501) { return }
+    let now = f.wall_ms()
+    let fresh = fresh_for(status, header, now)
+    let x = CacheEntry { url: ask.url.clone(), vary: [], status, header: header.clone(), body: body.clone(), whole, length, sums: sums.clone(), until_ms: now + (fresh ?? 0) }
+    x.header.retain(|h| !h.0.eq_ignore_ascii_case("set-cookie"))
+    for n in header_parts(header, "vary") { if !n.is_empty() { x.vary.push((n.lower(), header_value(ask.header, n) ?? "")) } }
+    let useful = (p.cache == .Browser && (fresh ?? 0) > 0) || (status < 300 && x.conditions().len() > 0)
+    if fresh is .None || !useful || length > CACHE_BODY_MAX {
+        // Прежний ответ по этому адресу уже неверен.
+        if f.cache.find(ask.url, ask.header) is .Some(at) { let _ = f.cache.entries.try_remove(at) }
+        return
+    }
+    let gone = f.cache.put(move x, ask.header)
+    f.note_cache(.Stored)
+    f.note_cache(.Evicted, gone)
+}
+
+/// Ресурс страницы: свежий не запрашивается, к остальному прибавляются условия.
+fn Flow.page_from_cache(mut f: Flow, p: Program, load: PageLoad, mut x: PageItem) -> bool {
+    let ask = CacheAsk { url: " ${x.url}", method: "GET", header: sent_headers(load.header, x.cookies, load.http) }
+    if f.cache.find(ask.url, ask.header) is .Some(at) {
+        f.cache.touch(at)
+        let kept = f.cache.entries[at]
+        if p.cache == .Browser && kept.until_ms > f.wall_ms() {
+            f.note_cache(.Hit)
+            return true
+        }
+        if kept.status < 300 { x.header = kept.conditions() }
+        if x.header.len() > 0 { ask.entry = .Some(kept.clone()) }
+    }
+    x.ask = .Some(move ask)
+    false
+}
+
+fn Flow.page_to_cache(mut f: Flow, p: Program, answers: Vec<PageAnswer>) {
+    for a in answers {
+        if a.status == 304 && a.ask.entry is .Some(x) {
+            let kept = x.clone()
+            f.renew_entry(p, mut kept, a.header, a.ask.header)
+        } else { f.keep_entry(p, a.ask, a.status, a.header, [], false, a.length, []) }
+    }
+}
+
+/// Ответ ресурса для кеша; тела нет — его никто не читает.
+pub struct PageAnswer { pub ask: CacheAsk, pub status: u64, pub header: Vec<(str, str)>, pub length: u64 }

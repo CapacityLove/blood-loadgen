@@ -1,0 +1,390 @@
+/// Договор долгих сессий шага: что драйвер передаёт протоколу, что исполняет за него и что получает в конце.
+/// Новый протокол — свой автомат и строка в каждой функции этого файла; `runner/exchange.blood` о протоколах не знает.
+namespace loadgen
+
+/// Описание сессии шага: протокол и его номер в `Program`.
+@derive(Copy, Eq)
+pub enum SessionSpec { Stream { at: u64 }, Socket { at: u64 }, Grpc { at: u64 }, Mcp { at: u64 } }
+
+/// Что сессия получает от итерации и запроса шага.
+pub struct SessionEnv {
+    /// Запрос шага: метод, адрес http(s), заголовки, тело.
+    pub call: NetCall,
+    /// `Host` и путь с параметрами.
+    pub authority: str = "",
+    pub target: str = "",
+    pub values: Map<str, Val> = Map.new(),
+    pub seat: i64 = -1,
+    pub hold: u64 = 0,
+    pub timeout: u64 = 0,
+    pub expected: Vec<u64> = [],
+    pub base_url: str = "",
+    pub reply_bound: u64 = 0,
+    pub observe: bool = false,
+    pub seed: u64 = 0,
+    /// Предел тела ответа и открытая сессия MCP этой итерации.
+    pub limit: u64 = 10_485_760,
+    pub link: Option<McpLink> = .None,
+    pub tape: Vec<Tape> = [],
+}
+
+pub enum SessionInput {
+    Opened { status: u64, h2: bool, headers: Vec<(str, str)> }
+    Data { bytes: std.bytes.Bytes }
+    /// Чтение кончилось; `error` — соединение не открылось или оборвалось.
+    Closed { error: Option<str>, trailers: Vec<(str, str)> }
+    /// Ответ на `Side`; 0 — ответа нет. Заголовки и тело — только сокету.
+    Side { status: u64, headers: Vec<(str, str)>, body: str }
+    /// Время пришло; лишний вызов безвреден.
+    Wake
+    Cancel
+    Barrier { name: str }
+    MediaFailed { why: str }
+    /// `Write` не принят: очередь отправки дошла до предела запроса.
+    Unsent
+    /// Шаг на открытой сессии: номер его описания в `Program`, значения и тела сообщений.
+    Script { at: u64, values: Map<str, Val>, body: str }
+    /// Закрыть и ждать встречного закрытия не дольше `wait`.
+    Shut { wait: u64 }
+    /// Итерация кончилась при открытой сессии.
+    Forget
+}
+
+/// Что сессия просит у драйвера. После `Close` действий не бывает.
+pub enum SessionAct {
+    /// Открыть соединение; прежнее, если оно ещё есть, закрыть.
+    Open { call: NetCall }
+    /// Дописать в запрос; `end` закрывает свою половину.
+    Write { bytes: Vec<u8>, end: bool }
+    /// HTTP-запрос рядом с сессией: ответ — `SessionInput.Side`.
+    Side { call: SideCall }
+    /// Закрыть соединение и бросить `Side` в полёте; итог готов.
+    Close
+    /// Дойти до барьера комнаты; когда он открыт — `SessionInput.Barrier`.
+    Barrier { name: str }
+    /// Открыть медиа сессии: токен — по `path` (`""` — путь не вычислился); о провале драйвер говорит `MediaFailed`.
+    Media { path: str }
+    /// Сценарий шага кончился, а именованная сессия живёт: итог шага — `take_part`.
+    Part { end: str }
+    /// Служебный запрос сессии кончился: своя строка в `auxiliary`; пустая `why` — удался.
+    Aside { name: str, took: u64, why: str }
+    // Живой учёт.
+    /// Первое событие с выводом, первый текст, первый вызов инструмента, ответ на команду потока (`None` — без ответа).
+    FirstEvent { took: u64 }
+    FirstText { took: u64 }
+    FirstTool { took: u64 }
+    CommandReply { took: Option<u64> }
+    Opened
+    Received
+    Sent { name: str, sent: u64 }
+    /// Каждый `Sent` закрывает ровно одно из трёх с тем же `sent`.
+    Reply { name: str, sent: u64, took: u64 }
+    Unanswered { sent: u64 }
+    Abandoned { sent: u64 }
+}
+
+pub struct SideCall {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Option<str>,
+    /// Сессия читает тело ответа.
+    pub keep: bool = false,
+    pub proxy: Option<ProxyLine> = .None,
+    pub certificate: u64 = 0,
+    pub mode: NetMode = .Auto,
+    pub authority: str = "",
+    pub timeout_ns: u64 = 0,
+}
+
+pub struct SessionResult {
+    pub end: str = "",
+    /// Статус шага: у потока — первого ответа, у WebSocket — рукопожатия, если сессия удалась.
+    pub status: u64 = 0,
+    pub header: Vec<(str, str)> = [],
+    /// Время шага: у WebSocket — рукопожатие.
+    pub took: u64 = 0,
+    /// Цель ответила, чем бы сессия ни кончилась.
+    pub reached: bool = false,
+    pub stream: Option<StreamResult> = .None,
+    pub websocket: Option<WsResult> = .None,
+    pub grpc: Option<GrpcStreamResult> = .None,
+    pub mcp: Option<McpResult> = .None,
+}
+
+/// Байты шага: тела сообщений WebSocket видит только сессия, остальное считает соединение.
+pub fn SessionResult.traffic(r: SessionResult, net: Traffic) -> Traffic {
+    if r.websocket is .Some(w) { Traffic { body_in: w.body_in, body_out: w.body_out, ..net } } else { net }
+}
+
+/// Очередь отправки сессии: замер после каждой записи.
+@derive(Copy)
+pub struct SendQueue { pub writes: u64 = 0, pub sum: u64 = 0, pub max: u64 = 0, pub delayed: u64 = 0 }
+
+/// `before` и `after` — сколько ждало до записи и после неё.
+pub fn SendQueue.wrote(mut q: SendQueue, before: u64, after: u64) {
+    q.writes += 1
+    q.sum += after
+    q.max = std.num.max(q.max, after)
+    if before > 0 { q.delayed += 1 }
+}
+
+pub fn SendQueue.merge(mut q: SendQueue, o: SendQueue) {
+    q.writes += o.writes
+    q.sum += o.sum
+    q.max = std.num.max(q.max, o.max)
+    q.delayed += o.delayed
+}
+
+/// Одна сессия. Занят ровно один список: поле enum в Blood на месте не меняют, а перекладывать автомат на каждое событие дорого.
+pub struct SessionRun {
+    priv at: u64,
+    /// Описание шага, который работает с открытой сессией.
+    priv part: Option<u64> = .None,
+    priv status: u64 = 0,
+    priv header: Vec<(str, str)> = [],
+    priv stream: Vec<StreamSession> = [],
+    priv socket: Vec<WsSession> = [],
+    priv grpc: Vec<GrpcSession> = [],
+    priv mcp: Vec<McpSession> = [],
+}
+
+/// Поиск ёмкости, кончаясь, закрывает потоки сам: лента могла бы идти часами. Сессию доигрывают.
+pub fn SessionSpec.ends_with_search(s: SessionSpec) -> bool { s is .Stream { .. } }
+/// Время до первого события судит SLO.
+pub fn SessionSpec.times_first(s: SessionSpec) -> bool { s is .Stream { .. } }
+pub fn SessionSpec.media(s: SessionSpec, p: Program) -> Option<MediaSpec> {
+    let .Socket { at } = s else { return .None }
+    p.ws_spec(at).media.clone()
+}
+
+/// Ведёт ли сессия ленту сообщений: у MCP её нет, занятое кольцо никто бы не вернул.
+pub fn SessionSpec.tapes(s: SessionSpec) -> bool { !(s is .Mcp { .. }) }
+
+/// Имя сессии, которая живёт между шагами; у прочих пусто.
+pub fn SessionSpec.named(s: SessionSpec, p: Program) -> str {
+    match s { .Socket { at } => p.ws_spec(at).named.clone(), .Stream { at } => p.stream_spec(at).named.clone(), .Grpc { .. } | .Mcp { .. } => "" }
+}
+
+pub fn SessionRun.start(p: Program, spec: SessionSpec, move env: SessionEnv, now: u64, mut out: Vec<SessionAct>) -> SessionRun {
+    match spec {
+        .Stream { at } => {
+            let sp = p.stream_spec(at)
+            if sp.transport != "" && sp.transport != "auto" { env.call.mode = net_mode(sp.transport) }
+            let SessionEnv { call, values, hold, timeout, expected, base_url, tape, .. } = move env
+            let own = StreamEnv { values, hold, timeout, expected, base_url, request: call, tape }
+            SessionRun { at, stream: [StreamSession.start(sp, own, now, mut out)] }
+        }
+        .Socket { at } => {
+            let SessionEnv { call, authority, target, values, seat, reply_bound, observe, seed, tape, .. } = move env
+            let own = WsEnv { values, seat, reply_bound, observe, tape }
+            SessionRun { at, socket: [WsSession.start(p.ws_spec(at), own, call, authority, target, seed, now, mut out)] }
+        }
+        .Grpc { at } => {
+            let SessionEnv { call, values, seat, reply_bound, observe, seed, timeout, tape, .. } = move env
+            let own = WsEnv { values, seat, reply_bound, observe, tape }
+            SessionRun { at, grpc: [GrpcSession.start(p.grpc_spec(at), own, call, timeout, seed, now, mut out)] }
+        }
+        .Mcp { at } => {
+            let SessionEnv { call, timeout, limit, link, .. } = move env
+            SessionRun { at, mcp: [McpSession.start(p.mcp_specs[at], call, link, limit, timeout, now, mut out)] }
+        }
+    }
+}
+
+pub fn SessionRun.spec(s: SessionRun) -> SessionSpec {
+    if s.mcp.len() > 0 { SessionSpec.Mcp { at: s.at } } else if s.stream.len() > 0 { SessionSpec.Stream { at: s.at } } else if s.grpc.len() > 0 { SessionSpec.Grpc { at: s.at } } else { SessionSpec.Socket { at: s.at } }
+}
+
+pub fn SessionRun.input(mut s: SessionRun, p: Program, move ev: SessionInput, now: u64, mut out: Vec<SessionAct>) {
+    if s.finished() { return }
+    s.tick(now)
+    if s.stream.len() > 0 {
+        let sp = p.stream_spec(s.at)
+        if ev is .Script { at, .. } { s.part = .Some(at) }
+        let part = p.stream_spec(s.part ?? s.at)
+        match move ev {
+            .Opened { status, h2, headers } => {
+                // У переподключений статус шага — от первого ответа.
+                if s.status == 0 {
+                    s.status = status
+                    s.header = move headers
+                }
+                s.stream[0].opened(sp, part, status, if h2 { 2 } else { 1 }, now, mut out)
+            }
+            .Data { bytes } => s.stream[0].receive(sp, part, bytes.view_of(), now, mut out)
+            .Closed { error, .. } => if error is .Some(_) { s.stream[0].failed(sp, part, now, mut out) } else { s.stream[0].eof(sp, part, now, mut out) }
+            .Side { status, .. } => if status > 0 { s.stream[0].answered(sp, part, status, now, mut out) } else { s.stream[0].call_failed(sp, part, now, mut out) }
+            .Wake => s.stream[0].wake(sp, part, now, mut out)
+            .Cancel => s.stream[0].cancel(sp, part, now, mut out)
+            .Script { values, .. } => s.stream[0].resume(sp, part, move values, now, mut out)
+            .Shut { .. } => s.stream[0].shut(sp, part, false, now, mut out)
+            .Forget => s.stream[0].shut(sp, part, true, now, mut out)
+            .Barrier { .. } | .MediaFailed { .. } | .Unsent => {}
+        }
+        return
+    }
+    if s.mcp.len() > 0 {
+        let sp: view McpSpec = p.mcp_specs[s.at]
+        match move ev {
+            .Opened { status, headers, .. } => s.mcp[0].opened(status, headers, now)
+            .Data { bytes } => s.mcp[0].receive(sp, bytes.view_of(), now, mut out)
+            .Closed { error, .. } => s.mcp[0].closed(sp, error is .Some(_), now, mut out)
+            .Side { .. } => s.mcp[0].replied(mut out)
+            .Wake => s.mcp[0].wake(sp, now, mut out)
+            .Cancel => s.mcp[0].cancel(now, mut out)
+            .Barrier { .. } | .MediaFailed { .. } | .Unsent | .Script { .. } | .Shut { .. } | .Forget => {}
+        }
+        return
+    }
+    if s.grpc.len() > 0 {
+        let sp = p.grpc_spec(s.at)
+        match move ev {
+            .Opened { status, headers, .. } => s.grpc[0].opened(status, headers, mut out)
+            .Data { bytes } => s.grpc[0].receive(sp, bytes.view_of(), now, mut out)
+            .Closed { error, trailers } => s.grpc[0].closed(sp, error is .Some(_), trailers, now, mut out)
+            .Wake => s.grpc[0].wake(sp, now, mut out)
+            .Cancel => s.grpc[0].cancel(sp, now, mut out)
+            .Barrier { name } => s.grpc[0].barrier_opened(sp, name, now, mut out)
+            .Unsent => s.grpc[0].backlog(sp, now, mut out)
+            .MediaFailed { .. } | .Side { .. } | .Script { .. } | .Shut { .. } | .Forget => {}
+        }
+        return
+    }
+    let sp = p.ws_spec(s.at)
+    if ev is .Script { at, .. } { s.part = .Some(at) }
+    let part = p.ws_spec(s.part ?? s.at)
+    match move ev {
+        .Data { bytes } => s.socket[0].receive(sp, part, bytes.view_of(), now, mut out)
+        .Closed { error, .. } => s.socket[0].closed(sp, part, error ?? "", now, mut out)
+        .Wake => s.socket[0].wake(sp, part, now, mut out)
+        .Cancel => s.socket[0].cancel(sp, part, now, mut out)
+        .Barrier { name } => s.socket[0].barrier_opened(sp, part, name, now, mut out)
+        .MediaFailed { why } => s.socket[0].media_failed(sp, part, why, now, mut out)
+        .Unsent => s.socket[0].backlog(sp, part, now, mut out)
+        .Script { values, body, .. } => s.socket[0].resume(sp, part, move values, body, now, mut out)
+        .Shut { wait } => s.socket[0].shut(sp, wait, now, mut out)
+        .Forget => s.socket[0].forget(sp, part, now, mut out)
+        .Side { status, headers, body } => s.socket[0].polled(sp, part, status, headers, body, now, mut out)
+        .Opened { .. } => {}
+    }
+}
+
+priv fn SessionRun.tick(mut s: SessionRun, now: u64) {
+    if s.stream.len() > 0 { s.stream[0].reader.state.tick(now) } else if s.grpc.len() > 0 { s.grpc[0].state.tick(now) } else if s.socket.len() > 0 { s.socket[0].state.tick(now) }
+}
+
+/// Забирает переписку: целиком или, если сессия живёт дальше, её копию. У MCP её нет: в журнал идут обычные обмены.
+pub fn SessionRun.take_tape(mut s: SessionRun) -> Vec<Tape> {
+    if s.stream.len() > 0 { std.mem.take(mut s.stream[0].reader.state.tape) } else if s.grpc.len() > 0 { std.mem.take(mut s.grpc[0].state.tape) } else if s.socket.len() > 0 { std.mem.take(mut s.socket[0].state.tape) } else { [] }
+}
+
+pub fn SessionRun.put_tape(mut s: SessionRun, move t: Vec<Tape>) {
+    if s.stream.len() > 0 { s.stream[0].reader.state.tape = move t } else if s.grpc.len() > 0 { s.grpc[0].state.tape = move t } else if s.socket.len() > 0 { s.socket[0].state.tape = move t }
+}
+
+/// Итог шага, после которого сессия живёт дальше.
+pub fn SessionRun.take_part(mut s: SessionRun, p: Program, end: str, now: u64) -> SessionResult {
+    if s.stream.len() > 0 {
+        let r = s.stream[0].take_part(p.stream_spec(s.at), end, now)
+        return SessionResult { end: end.clone(), status: s.status, header: if r.part == .Opened { s.header.clone() } else { [] }, took: s.stream[0].part_took(now), reached: true, stream: .Some(r) }
+    }
+    let r = s.socket[0].take_part(p.ws_spec(s.at), end, now)
+    SessionResult { end: end.clone(), status: r.status, header: r.header.clone(), took: if r.part == .Opened { r.connect } else { r.session }, reached: true, websocket: .Some(r) }
+}
+
+/// Когда прислать `Wake`; `None` — сессия кончилась.
+pub fn SessionRun.wake_at(s: SessionRun, p: Program) -> Option<u64> {
+    if s.mcp.len() > 0 { s.mcp[0].wake_at() } else if s.stream.len() > 0 { s.stream[0].wake_at() } else if s.grpc.len() > 0 { s.grpc[0].wake_at(p.grpc_spec(s.at)) } else { s.socket[0].wake_at(p.ws_spec(s.at)) }
+}
+
+pub fn SessionRun.finished(s: SessionRun) -> bool { if s.mcp.len() > 0 { s.mcp[0].finished() } else if s.stream.len() > 0 { s.stream[0].finished() } else if s.grpc.len() > 0 { s.grpc[0].finished() } else { s.socket[0].finished() } }
+
+pub fn SessionRun.into_result(move s: SessionRun) -> SessionResult {
+    let SessionRun { status, header, stream, socket, grpc, mcp, .. } = move s
+    if mcp.len() > 0 {
+        let McpSession { result: r, .. } = move take_at(mut mcp, 0)
+        return SessionResult { end: r.end.clone(), status: r.status, header: r.header.clone(), took: r.took, reached: r.status > 0, mcp: .Some(r) }
+    }
+    if stream.len() > 0 {
+        let took = stream[0].took
+        let r = take_at(mut stream, 0).into_result()
+        return SessionResult { end: r.end.clone(), status, header, took, reached: status > 0, stream: .Some(r) }
+    }
+    if grpc.len() > 0 {
+        let GrpcSession { result: r, .. } = move take_at(mut grpc, 0)
+        return SessionResult { end: r.end.clone(), status: r.status, header: r.header.clone(), took: r.took, reached: r.status > 0, grpc: .Some(r) }
+    }
+    let last = take_at(mut socket, 0)
+    let WsSession { result: r, .. } = move last
+    SessionResult { end: r.end.clone(), status: r.status, header: r.header.clone(), took: if r.upgraded { r.connect } else { r.session },
+        reached: r.upgraded || r.status > 0, websocket: .Some(r) }
+}
+
+/// Меняет конец сессии, которую оборвал драйвер: так его увидит и сводка.
+pub fn SessionResult.cut(mut r: SessionResult, end: str) {
+    r.end = end.clone()
+    if r.stream is .Some(_) { with_some(mut r.stream) { mut st => st.end = end.clone() } }
+    if r.websocket is .Some(_) { with_some(mut r.websocket) { mut ws => ws.end = end.clone() } }
+    if r.grpc is .Some(_) { with_some(mut r.grpc) { mut g => g.end = end.clone() } }
+    with_some(mut r.mcp) { mut m => m.end = end.clone() }
+}
+
+/// Очередь отправки — в итог, если шаг задал ей предел: планы без предела видят прежнюю сводку.
+pub fn SessionResult.measured(mut r: SessionResult, p: Program, spec: SessionSpec, q: SendQueue) {
+    if spec is .Socket { at } && p.ws_spec(at).send_queue > 0 { with_some(mut r.websocket) { mut ws => ws.queue = q } }
+    if spec is .Grpc { .. } { with_some(mut r.grpc) { mut g => g.queue = q } }
+}
+
+/// Медиа сессии сорвала нехватка файлов, портов или памяти у генератора.
+pub fn SessionResult.media_shortage(r: SessionResult) -> Option<FaultCode> { if r.websocket is .Some(ws) { own_shortage_named(ws.media_fail) } else { .None } }
+
+/// Сервер ответил, но не тем, о чём договаривались.
+pub fn SessionResult.mismatch(r: SessionResult) -> Option<NetFault> {
+    let .Some(ws) = r.websocket else { return .None }
+    if ws.mismatch.is_empty() { .None } else { .Some(NetFault { code: .BadResponse, phase: .Wait, sample: ws.mismatch.clone() }) }
+}
+
+/// Поток дошёл до первого события.
+pub fn SessionResult.has_first(r: SessionResult) -> bool { r.stream is .Some(st) && st.has_first }
+
+/// Ошибка самого сценария, о которой движок говорит один раз.
+pub fn SessionResult.own_trouble(r: SessionResult) -> Option<str> {
+    if r.end != END_ENCODE { return .None }
+    if r.websocket is .Some(ws) { return .Some("websocket step ${ws.step}: ${ws.encode_fail}") }
+    if r.grpc is .Some(g) { return .Some("gRPC step ${g.step}: ${g.encode_fail}") }
+    .None
+}
+
+/// Отдаёт итоги в строку сводки.
+pub fn SummaryRequest.take_session(mut req: SummaryRequest, move r: SessionResult) {
+    let SessionResult { stream, websocket, grpc, mcp, .. } = move r
+    req.mcp = move mcp
+    req.stream = move stream
+    req.ws = move websocket
+    req.grpc_stream = move grpc
+}
+
+/// Итог сессии ответа, если она была.
+fn with_session(mut a: HttpAnswer, f: (mut SessionResult) -> ()) {
+    with_some(mut a.session) { mut held =>
+        let place = held.view_of_mut()
+        f(mut place[0])
+    }
+}
+
+fn with_some<T: std.Storable>(mut o: Option<T>, f: (mut T) -> ()) {
+    let was = std.mem.replace<Option<T>>(mut o, .None)
+    if move was is .Some(v) {
+        f(mut v)
+        o = .Some(move v)
+    }
+}
+
+fn net_mode(name: str) -> NetMode {
+    if name == "http1" { .Http1 } else if name == "h2-multiplex" { .Multiplex } else { .Auto }
+}
+
+fn copy_call(c: NetCall) -> NetCall {
+    NetCall { method: c.method.clone(), url: c.url.clone(), headers: c.headers.clone(), body: c.body.clone(), counted: c.counted, mode: c.mode, h2_only: c.h2_only, sink: c.sink, body_limit: c.body_limit, count_all: c.count_all, timeout_ns: c.timeout_ns, limits: c.limits, raw: c.raw, peek: c.peek, authority: c.authority.clone(), proxy: c.proxy.clone(), certificate: c.certificate }
+}

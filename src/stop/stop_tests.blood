@@ -1,0 +1,73 @@
+namespace loadgen
+
+const STOP_MS: u64 = 1_000_000
+const T0: u64 = 5_000_000_000_000
+
+@derive(Copy)
+priv struct StopEvent { r: StopResult, sent: u64, ended: u64 }
+
+/// События в порядке завершения, как их видит движок.
+priv fn by_ended(move events: Vec<StopEvent>) -> Option<(u64, StopReason)> {
+    events.sort_by { (a: StopEvent, b: StopEvent) -> Ordering => a.ended.cmp(b.ended) }
+    let d = Detector.new()
+    for e in events { if d.observe("203.0.113.7:443", e.r, e.sent, e.ended) is .Some(r) { return .Some((e.ended - T0, r)) } }
+    .None
+}
+
+test "stop: a dead address stops at high and low rate" {
+    let fast: Vec<StopEvent> = []
+    for i in 0..9000u64 { let sent = T0 + i * SECOND_NS / 300; fast.push(StopEvent { r: .NoAnswer, sent, ended: sent + STOP_MS }) }
+    assert by_ended(move fast) is .Some(x) && x.1 is .NoResponse && x.0 >= 10_000 * STOP_MS && x.0 <= 10_010 * STOP_MS
+    let slow: Vec<StopEvent> = []
+    for i in 0..30u64 { let sent = T0 + i * 2 * SECOND_NS; slow.push(StopEvent { r: .NoAnswer, sent, ended: sent + STOP_MS }) }
+    assert by_ended(move slow) is .Some(y) && y.0 == 18_001 * STOP_MS
+}
+
+test "stop: blips, slow answers and stale timeouts do not stop" {
+    let blip: Vec<StopEvent> = []
+    let mixed: Vec<StopEvent> = []
+    let stale: Vec<StopEvent> = []
+    let dead: Vec<StopEvent> = []
+    for i in 0..18_000u64 {
+        let at = i * SECOND_NS / 300
+        let sent = T0 + at
+        blip.push(if at >= 5000 * STOP_MS && at < 5030 * STOP_MS { StopEvent { r: .NoAnswer, sent, ended: sent + STOP_MS } } else { StopEvent { r: .Answered, sent, ended: sent + 20 * STOP_MS } })
+        mixed.push(if i % 50 == 0 { StopEvent { r: .NoAnswer, sent, ended: sent + 30_000 * STOP_MS } } else { StopEvent { r: .Answered, sent, ended: sent + 20_000 * STOP_MS } })
+        stale.push(if at < 12_000 * STOP_MS { StopEvent { r: .NoAnswer, sent, ended: sent + 30_000 * STOP_MS } } else { StopEvent { r: .Answered, sent, ended: sent + 10 * STOP_MS } })
+        dead.push(StopEvent { r: .NoAnswer, sent, ended: sent + 30_000 * STOP_MS })
+    }
+    assert by_ended(move blip) is .None
+    assert by_ended(move mixed) is .None
+    assert by_ended(move stale) is .None
+    assert by_ended(move dead) is .Some(_)
+}
+
+test "stop: the earliest sent request starts the streak, per address" {
+    let d = Detector.new()
+    for i in 0..9u64 { assert d.observe("a", .NoAnswer, T0 + i * 100 * STOP_MS, T0 + i * 100 * STOP_MS + 30 * SECOND_NS) is .None }
+    assert d.observe("a", .NoAnswer, T0 + SECOND_NS, T0 + 31 * SECOND_NS) is .Some(r) && r is .NoResponse
+    let two = Detector.new()
+    let fired: u64 = 0
+    for i in 0..40u64 {
+        let sent = T0 + i * SECOND_NS
+        let got = if i % 2 == 1 { two.observe("live", .Answered, sent, sent + STOP_MS) } else { two.observe("dead", .NoAnswer, sent, sent + STOP_MS) }
+        if got is .Some(_) { fired = i; break }
+    }
+    assert fired == 18
+}
+
+test "stop: certificate errors survive a reset, a streak does not" {
+    let d = Detector.new()
+    for i in 1..=20u64 { assert (d.observe("a", .CertError, T0, T0) is .Some(_)) == (i == 20) }
+    d.reset(T0 + 60 * SECOND_NS)
+    assert d.observe("a", .Answered, T0 + 120 * SECOND_NS, T0 + 120 * SECOND_NS) is .Some(r) && r.text() == "certificate"
+
+    let n = Detector.new()
+    for i in 0..10u64 { let _ = n.observe("a", .NoAnswer, T0 + i * 2 * SECOND_NS, T0 + i * 2 * SECOND_NS + SECOND_NS) }
+    assert n.reason() is .Some(_)
+    let from = T0 + 60 * SECOND_NS
+    n.reset(from)
+    for i in 1..=20u64 { assert n.observe("a", .NoAnswer, from - i * 2 * SECOND_NS, from + 60 * SECOND_NS) is .None }
+    for i in 0..10u64 { let _ = n.observe("a", .NoAnswer, from + i * 2 * SECOND_NS, from + i * 2 * SECOND_NS + SECOND_NS) }
+    assert n.reason() is .Some(x) && x.text() == "no_response"
+}

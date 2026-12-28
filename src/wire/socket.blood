@@ -1,0 +1,318 @@
+/// Свой протокол поверх TCP и TLS: границы сообщений, список «отправить — дождаться», код отказа в ответе.
+namespace loadgen
+
+const SOCKET_MAX_ITEMS: u64 = 64
+const SOCKET_ITEM_NS: u64 = 10_000_000_000
+
+/// Где кончается сообщение.
+pub enum SocketFraming {
+    Until { mark: Vec<u8> }
+    Length { bytes: u64, little: bool, whole: bool }
+    Size { bytes: u64 }
+    Close
+    /// Столько тишины после последнего байта, нс.
+    Silence { gap: u64 }
+}
+
+pub struct SocketSpec {
+    pub framing: SocketFraming,
+    /// Код отказа: между какими метками и какие значения; `allowed` — провал вне списка.
+    pub code_left: str = "",
+    pub code_right: str = "",
+    pub coded: bool = false,
+    pub allowed: bool = false,
+    pub code_list: Vec<str> = [],
+    /// Схема protobuf сообщений: `{protobuf}` в `send` и разбор принятого.
+    pub codec: Option<ProtobufSchema> = .None,
+}
+
+pub fn SocketSpec.parse(v: Val) -> SocketSpec fails { BadPlan } {
+    let f = v.field("framing") ?? fail wire_bad("socket: needs framing: how does a message end?")
+    let framing: SocketFraming = match field_str(f, "kind") {
+        "until" => {
+            let mark = wire_bytes(f.field("mark") ?? Val.Undefined) ?? []
+            if mark.len() < 1 || mark.len() > 16 { fail wire_bad("socket: framing.until needs 1..16 bytes") }
+            .Until { mark }
+        }
+        "length" => {
+            let n = plan_count(f, "bytes")?
+            if n != 1 && n != 2 && n != 4 { fail wire_bad("socket: framing.length must be 1, 2 or 4") }
+            .Length { bytes: n, little: plan_bool(f, "little", false)?, whole: plan_bool(f, "includesHeader", false)? }
+        }
+        "size" => {
+            let n = plan_count(f, "bytes")?
+            if n < 1 || n > WIRE_MAX_MESSAGE { fail wire_bad("socket: framing.size must be 1..$WIRE_MAX_MESSAGE") }
+            .Size { bytes: n }
+        }
+        "close" => .Close
+        "silence" => .Silence { gap: field_ms(f, "ms") }
+        other => fail wire_bad("socket: unknown framing ${quoted(other)}")
+    }
+    let s = SocketSpec { framing }
+    if v.field("failWhen") is .Some(w) {
+        s.coded = true
+        s.code_left = plan_str(w, "left")?
+        s.code_right = plan_str(w, "right")?
+        s.allowed = plan_bool(w, "allowed", false)?
+        s.code_list = plan_strs(w, "codes")?
+    }
+    if v.field("codec") is .Some(c) {
+        s.codec = .Some(ProtobufSchema.parse(c) catch { ProtobufError { detail } => fail wire_bad(detail) })
+    }
+    s
+}
+
+/// Что внутри между `left` и `right`: правая граница ищется после левой, пустая — начало или конец текста.
+pub fn between_of(text: str, left: str, right: str) -> Option<str> {
+    let from = if left.is_empty() { 0 } else { (find_at(text, left, 0) ?? return .None) + left.len() }
+    let to = if right.is_empty() { text.len() } else { find_at(text, right, from) ?? return .None }
+    .Some(text[from..to].clone())
+}
+
+@derive(Copy, Eq)
+priv enum SocketWait { Idle, Expect, Hold }
+
+/// Соединение и шаг, который на нём идёт.
+pub struct SocketLine {
+    spec: SocketSpec = SocketSpec { framing: .Close },
+    rx: Vec<u8> = [],
+    /// До этого места метки конца в `rx` нет.
+    clean: u64 = 0,
+    /// Соединение закрыто собеседником.
+    over: bool = false,
+    job: u64 = 0,
+    items: Vec<Val> = [],
+    at: u64 = 0,
+    wait: SocketWait = .Idle,
+    timer: u64 = 0,
+    /// Время последнего байта в `rx`: конец сообщения при `silence`.
+    last: u64 = 0,
+    /// Закрытие уже послужило концом сообщения.
+    ended: bool = false,
+    kept: u64 = 0,
+    messages: Vec<Val> = [],
+    result: WireResult = WireResult {},
+}
+
+pub fn SocketLine.idle(s: SocketLine) -> bool { s.wait == .Idle }
+pub fn SocketLine.wake_at(s: SocketLine) -> Option<u64> {
+    if s.wait == .Idle { return .None }
+    if s.spec.framing is .Silence { gap } && s.rx.len() > 0 && s.wait == .Expect { return .Some(std.num.min(s.timer, s.last + gap)) }
+    .Some(s.timer)
+}
+
+/// `input` — список сообщений шага.
+pub fn SocketLine.begin(mut s: SocketLine, spec: SocketSpec, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    s.spec = spec.clone()
+    s.job = job
+    s.at = 0
+    // У шага своя метка: прошлый поиск ей не указ.
+    s.clean = 0
+    s.kept = 0
+    s.messages = []
+    s.result = WireResult { began: now, ended: now }
+    s.items = if input is .List { items } { items.clone() } else { [] }
+    if s.items.len() == 0 || s.items.len() > SOCKET_MAX_ITEMS { s.done(WIRE_PROTOCOL, now, mut out); return }
+    s.enter(now, mut out)
+}
+
+/// Начинает элемент `at`; последний кончает шаг.
+priv fn SocketLine.enter(mut s: SocketLine, now: u64, mut out: Vec<WireAct>) {
+    while true {
+        if s.at >= s.items.len() { s.done("", now, mut out); return }
+        let x = s.items[s.at].clone()
+        if x.field("send") is .Some(v) {
+            let bytes = s.spec.encoded(v) ?? {
+                s.done("value_rejected", now, mut out)
+                return
+            }
+            s.result.sent += 1
+            s.result.bytes_out += bytes.len()
+            s.result.ended = now
+            out.push(.Write { bytes })
+        }
+        if field_str(x, "close") == "write" { out.push(.HalfClose) }
+        if x.field("expect") is .Some(_) {
+            s.wait = .Expect
+            s.timer = now + wire_ms(x, "timeoutMs", SOCKET_ITEM_NS)
+            s.scan(now, mut out)
+            return
+        }
+        if x.field("holdMs") is .Some(_) {
+            s.wait = .Hold
+            s.timer = now + field_ms(x, "holdMs")
+            return
+        }
+        s.at += 1
+    }
+}
+
+priv fn SocketLine.done(mut s: SocketLine, reason: str, now: u64, mut out: Vec<WireAct>) {
+    let r = std.mem.replace<WireResult>(mut s.result, WireResult {})
+    r.reason = reason.clone()
+    r.messages = Val.List { items: std.mem.take(mut s.messages) }
+    if !reason.is_empty() { r.ended = now }
+    s.items = []
+    s.wait = .Idle
+    out.push(.Done { job: s.job, result: r })
+    // После срока или чужих байт ответ достался бы следующему шагу.
+    if s.over || (!reason.is_empty() && reason != WIRE_PROTOCOL) { out.push(.Close { polite: true }) }
+}
+
+pub fn SocketLine.receive(mut s: SocketLine, bytes: [u8], now: u64, mut out: Vec<WireAct>) {
+    s.rx.push_bytes(bytes)
+    s.last = now
+    if s.wait == .Idle {
+        // Между шагами соединение читают, чтобы заметить закрытие; лишнему есть предел.
+        if s.rx.len() > WIRE_MAX_MESSAGE { out.push(.Close { polite: false }) }
+        return
+    }
+    s.result.answered = true
+    s.result.bytes_in += bytes.len()
+    if s.result.first == 0 { s.result.first = now }
+    s.scan(now, mut out)
+}
+
+/// Следующее целое сообщение: где кончается тело и сколько байт снять; `None` — ещё не пришло.
+priv fn SocketLine.cut(s: SocketLine, f: SocketFraming, now: u64) -> Result<Option<(u64, u64, u64)>, bool> {
+    let n = s.rx.len()
+    match f {
+        .Until { mark } => {
+            let k = mark.len()
+            let i = s.clean
+            while i + k <= n {
+                if s.rx[i] == mark[0] && s.rx[i..i + k] == mark[..] { return .Ok(.Some((0, i, i + k))) }
+                i += 1
+            }
+        }
+        .Length { bytes, little, whole } => {
+            if n < bytes { return .Ok(.None) }
+            let size: u64 = 0
+            for i in 0..bytes { size = (size << 8) | s.rx[if little { bytes - 1 - i } else { i }].to_u64() }
+            if whole && size < bytes { return .Err(false) }
+            if whole { size -= bytes }
+            if size > WIRE_MAX_MESSAGE { return .Err(true) }
+            if n >= bytes + size { return .Ok(.Some((bytes, bytes + size, bytes + size))) }
+            return .Ok(.None)
+        }
+        .Size { bytes } => if n >= bytes { return .Ok(.Some((0, bytes, bytes))) }
+        .Close => if s.over && !s.ended { return .Ok(.Some((0, n, n))) }
+        .Silence { gap } => if n > 0 && (s.over || now >= s.last + gap) { return .Ok(.Some((0, n, n))) }
+    }
+    if n > WIRE_MAX_MESSAGE { .Err(true) } else { .Ok(.None) }
+}
+
+/// Разбирает пришедшее, пока шаг ждёт.
+priv fn SocketLine.scan(mut s: SocketLine, now: u64, mut out: Vec<WireAct>) {
+    while s.wait != .Idle {
+        match s.cut(s.spec.framing, now) {
+            .Err(large) => {
+                s.done(if large { WIRE_TOO_LARGE } else { WIRE_PROTOCOL }, now, mut out)
+                // Где следующее сообщение, уже не узнать: соединение дальше не годится.
+                if !large && !s.over { out.push(.Close { polite: true }) }
+                return
+            }
+            .Ok(.None) => {
+                // Метка не длиннее 16 байт: её начало могло прийти.
+                s.clean = s.rx.len().saturating_sub(15)
+                if s.over { s.done(WIRE_CLOSED, now, mut out) }
+                return
+            }
+            .Ok(.Some((from, to, used))) => {
+                let body = s.rx[from..to].to_vec()
+                s.rx = s.rx[used..].to_vec()
+                s.clean = 0
+                s.ended = s.over && s.spec.framing is .Close
+                // Закрытие кончает и сообщение, и соединение: пустого второго быть не может.
+                let closing = s.over && s.rx.len() == 0
+                let at = if s.spec.framing is .Silence { .. } { s.last } else { now }
+                s.result.received += 1
+                let v = s.spec.decoded(body)
+                if s.kept + body.len() <= WIRE_MAX_MESSAGE {
+                    s.kept += body.len()
+                    s.messages.push(v.clone())
+                }
+                s.result.body = v
+                if s.spec.code_failed(body) is .Some(verdict) {
+                    if !verdict.0.is_empty() { s.result.codes.push(verdict.0.clone()) }
+                    if verdict.1 { s.result.ended = at; s.done(WIRE_PROTOCOL, at, mut out); return }
+                }
+                if s.wait == .Expect && socket_meets(s.items[s.at].field("expect") ?? Val.Undefined, body, if s.spec.codec is .Some(_) { .Some(s.result.body.clone()) } else { .None }) {
+                    s.result.ended = at
+                    s.at += 1
+                    s.wait = .Idle
+                    s.enter(now, mut out)
+                    return
+                }
+                if closing { s.done(WIRE_CLOSED, now, mut out); return }
+            }
+        }
+    }
+}
+
+/// Код в сообщении и провал ли это; `None` — судить нечего.
+priv fn SocketSpec.code_failed(spec: SocketSpec, body: [u8]) -> Option<(str, bool)> {
+    if !spec.coded { return .None }
+    let code = between_of(std.text.from_utf8_lossy(body), spec.code_left, spec.code_right) ?? return if spec.allowed { .Some(("", true)) } else { .None }
+    .Some((code, spec.code_list.contains(code) != spec.allowed))
+}
+
+priv fn SocketSpec.encoded(spec: SocketSpec, v: Val) -> Option<Vec<u8>> {
+    if spec.codec is .Some(codec) && v.field("protobuf") is .Some(x) {
+        return .Some(spec.prefixed(codec.encode(codec.send, x) catch { ProtobufError { .. } => return .None }))
+    }
+    wire_bytes(v)
+}
+
+/// Длину закодированного сообщения сценарий знать не может: префикс ставим сами.
+priv fn SocketSpec.prefixed(spec: SocketSpec, body: Vec<u8>) -> Vec<u8> {
+    let .Length { bytes, little, whole } = spec.framing else { return body.clone() }
+    let size = body.len() + if whole { bytes } else { 0 }
+    let out: Vec<u8> = [((size >> (8 * if little { i } else { bytes - 1 - i })) & 0xff).to_u8() for i in 0..bytes]
+    out.push_bytes(body)
+    out
+}
+
+priv fn SocketSpec.decoded(spec: SocketSpec, body: [u8]) -> Val {
+    let .Some(codec) = spec.codec else { return wire_value(body) }
+    codec.decode(codec.receive, body) catch { ProtobufError { .. } => wire_value(body) }
+}
+
+/// `read` — сообщение, уже разобранное по схеме protobuf.
+fn socket_meets(want: Val, body: [u8], read: Option<Val>) -> bool {
+    let .Some(o) = want.as_obj() else { return false }
+    for i in 0..o.len() {
+        let v = o.vals[i]
+        let ok = match o.keys[i] {
+            "any" => true
+            "contains" => std.text.from_utf8_lossy(body).contains(v.js_string())
+            "exactly" => body == std.bytes.of_str(v.js_string())
+            "hex" => body == (std.text.from_hex(v.js_string().replace(" ", "")) ?? [])[..]
+            "pointer" => {
+                let doc = if read is .Some(x) { x.clone() } else { parse_val_bytes(body) catch { _ => return false } }
+                resolve_pointer(doc, v.js_string()) is .Some(found) && loose_equal(found, want.field("equals") ?? Val.Undefined)
+            }
+            _ => true
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn SocketLine.expire(mut s: SocketLine, now: u64, mut out: Vec<WireAct>) { if s.wait != .Idle { s.done(WIRE_TIMEOUT, now, mut out) } }
+
+/// Соединение кончилось. Чистое закрытие — конец сообщения при `close` и `silence`.
+pub fn SocketLine.closed(mut s: SocketLine, now: u64, mut out: Vec<WireAct>) {
+    s.over = true
+    if s.wait == .Hold { s.done(WIRE_CLOSED, now, mut out) } else { s.scan(now, mut out) }
+}
+
+pub fn SocketLine.wake(mut s: SocketLine, now: u64, mut out: Vec<WireAct>) {
+    if s.wait == .Idle { return }
+    if s.wait == .Expect && s.spec.framing is .Silence { .. } { s.scan(now, mut out) }
+    if s.wait == .Idle || now < s.timer { return }
+    if s.wait == .Expect { s.done(WIRE_TIMEOUT, now, mut out); return }
+    s.wait = .Idle
+    s.at += 1
+    s.enter(now, mut out)
+}

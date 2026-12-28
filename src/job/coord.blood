@@ -1,0 +1,745 @@
+/// Часть прогона под RunCoordinator: sync, старт, нагрузка с кадром на каждую секунду, drain, teardown, сводка. Ступени
+/// судит ведущая часть по замерам всех частей, а моменты назначает координатор. Команды приходят в ответах на запросы. Запрос один за раз, и пока он в полёте, часть ничего не решает; неотправленное
+/// повторяется по порядку, а потерянные вместе с ответом команды координатор отдаёт заново.
+namespace loadgen
+
+const COORD_FRAMES_KEPT: u64 = 15
+/// Координатор считает часть потерянной после 10 s молчания: один зависший запрос столько длиться не должен.
+const COORD_CALL_NS: u64 = 3_000_000_000
+const COORD_POLL_NS: u64 = 200_000_000
+/// Ведущая спрашивает, не сократился ли срок идущего teardown.
+const TEARDOWN_POLL_NS: u64 = 2_000_000_000
+/// Пауза опроса из команды `start`: реже секунды части нельзя, иначе она опоздает к смене ступени.
+const COORD_POLL_MIN_MS: u64 = 200
+const COORD_POLL_MAX_MS: u64 = 1_000
+/// Кадр больше этого координатор не возьмёт (`frame_too_large`).
+const COORD_FRAME_MAX: u64 = 262_144
+const COORD_SYNC_ROUNDS: u64 = 2
+const COORD_SYNC_NS: u64 = 60_000_000_000
+/// Сколько ждать общего старта.
+const COORD_START_NS: u64 = 180_000_000_000
+/// Сколько после drained ждать молчащий координатор: пока он отвечает, часть ждёт остальных до MAX_SECONDS.
+const COORD_QUIET_NS: u64 = 30_000_000_000
+/// Столько без ответа во время нагрузки — и часть её прекращает: координатор за тот же срок счёл её потерянной и
+/// остановил остальных.
+const COORD_LOST_NS: u64 = 10_000_000_000
+/// Сколько начатые итерации дорабатывают после потери связи: срок раннера и запас на сборку сводки.
+const COORD_LOST_DRAIN_NS: u64 = 7_000_000_000
+/// Сколько дорабатывают итерации после сигнала этой машине.
+const COORD_HALT_NS: u64 = 5_000_000_000
+/// Оборот дольше этого: на столько могут разойтись старты машин.
+const COORD_SLOW_RTT_MS: i64 = 200
+/// Часть остановил человек на её машине.
+pub const PART_STOPPED: str = "part_stopped"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CoordKind { Stage, CutStage, Evidence }
+
+/// Команда нагрузке во времени этой машины.
+pub struct CoordCommand {
+    pub kind: CoordKind,
+    pub stage_id: str,
+    pub index: u64,
+    pub total_rate_milli: u64,
+    pub effective_at: u64,
+    pub cancel_streams: bool,
+    /// Нагрузка кончается на этой ступени.
+    pub last: bool,
+    pub end: str,
+    /// `Evidence`: секунда от начала нагрузки и замеры всех частей за неё.
+    pub k: u64,
+    pub parts: Vec<Val>,
+}
+
+/// Чем кончилась часть.
+pub enum CoordEnd {
+    Exit { code: u8 }
+    Send { result: LoadResult }
+}
+
+/// Сообщение координатору: кадр (принят — убран) или вопрос (принятый ждёт команды в ответ).
+priv struct Outgoing { body: str, question: bool, sent: bool = false, wall_ms: i64 = 0 }
+
+@derive(Copy, std.Eq)
+priv enum CoordSending { Out { i: u64 }, Again, Poll }
+
+/// Обмен: всё непринятое, просьба повторить команды и, если `poll`, вопрос о новых.
+priv struct CoordRound { poll: bool, label: str }
+
+@derive(Copy, std.Eq)
+priv enum CoordStep { Check, Checking, Sync, SyncAck, Start, Setup, SetupFailed, T0, Follow, Teardown, Result, Drained, Submit, End }
+
+@derive(Copy, std.Eq)
+priv enum CoordPoll { Idle, Asked, Pause { until: u64 } }
+
+priv enum CoordRecv { Got { cmd: Val }, TimedOut, Wait, Busy }
+
+pub struct CoordRun {
+    priv part: u64,
+    priv url: str,
+    priv step: CoordStep = .Sync,
+    priv end: Option<CoordEnd> = .None,
+    // Обмен.
+    priv inbox: Vec<Val> = [],
+    priv outbox: Vec<Outgoing> = [],
+    priv seq: u64 = 0,
+    priv again: bool = false,
+    priv failed: str = "",
+    priv heard: u64,
+    /// Кончился setup, во время которого координатора не спрашивали.
+    priv woke: u64 = 0,
+    priv round: Option<CoordRound> = .None,
+    priv sending: Option<(u64, CoordSending)> = .None,
+    priv poll: CoordPoll = .Idle,
+    priv poll_ns: u64 = COORD_POLL_NS,
+    /// О слишком больших кадрах уже сказано.
+    priv told_large: bool = false,
+    priv retry_at: u64 = 0,
+    // Часы координатора минус свои; `rtt` — у лучшего раунда.
+    priv rounds: u64 = 0,
+    priv offset_ms: i64 = 0,
+    priv rtt: Option<i64> = .None,
+    /// Срок текущего шага; `None` — ещё не назначен.
+    priv until: Option<u64> = .None,
+    /// Прогон ждёт команду старта: столько сверх обычного срока; 0 — не ждёт.
+    priv armed_ns: u64 = 0,
+    // Нагрузка.
+    priv early: Vec<CoordCommand> = [],
+    priv outputs: Val = .Undefined,
+    /// Поля сводки о setup и teardown из их отдельных вызовов.
+    priv roles: Obj = Obj.new(),
+    /// Ответы на run_setup и run_teardown: на повтор команды — те же.
+    priv setup_done: str = "",
+    priv teardown_done: str = "",
+    priv side: Option<LoadResult> = .None,
+    priv main: Option<LoadResult> = .None,
+    /// Образцы провалов setup, нагрузки и teardown подряд.
+    priv samples: str = "",
+    /// Снимки секунд, которых ещё нет в кадрах: замеры секунды есть только в её снимке.
+    priv unsent: Vec<Snapshot> = [],
+    /// Снимок последнего кадра.
+    priv prev: Snapshot = Snapshot { second: SnapshotSecond {} },
+    /// Ведущая часть: судит ступени.
+    priv leads: bool = false,
+    /// Последняя полученная секунда замеров; -1 — ни одной.
+    priv judged: i64 = -1,
+    priv orders: Vec<StageOrder> = [],
+    /// Когда спросить команды, если раньше нечего отправить.
+    priv ask_at: Option<u64> = .None,
+    priv deadline: u64 = 0,
+    priv draining: bool = false,
+    priv drain_by: u64 = 0,
+    priv lost: bool = false,
+    priv halted: bool = false,
+    priv back: CoordStep = .Start,
+    priv teardown_by: Option<u64> = .None,
+    /// Итог, если остановленная нагрузка не вернётся.
+    priv fallback: RunOutcome = .Stopped,
+    priv fallback_reason: str = "",
+    /// submit_result уже получен: drained не нужен.
+    priv submit: bool = false,
+    priv submit_heard: u64 = 0,
+}
+
+/// `exports` — у плана есть приёмник OTLP: до сверки часов часть его проверит.
+pub fn CoordRun.new(part: u64, move url: str, at: RunTime, exports: bool = false, armed_ns: u64 = 0) -> CoordRun { CoordRun { part, url: move url, heard: at.now, armed_ns, step: if exports { .Check } else { .Sync } } }
+
+pub fn CoordRun.take_end(mut c: CoordRun) -> Option<CoordEnd> { std.mem.replace<Option<CoordEnd>>(mut c.end, .None) }
+pub fn CoordRun.publish(mut c: CoordRun, move s: Snapshot) { c.unsent.push(move s) }
+pub fn CoordRun.order(mut c: CoordRun, move o: StageOrder) { c.orders.push(move o) }
+pub fn CoordRun.loaded(mut c: CoordRun, kind: LoadKind, move res: LoadResult) {
+    c.samples.push(res.samples)
+    if kind == .Check || kind == .Setup || kind == .Teardown { c.side = .Some(move res) } else { c.main = .Some(move res) }
+}
+
+/// Делает всё, что можно сделать без нового ответа, итога или времени.
+pub fn CoordRun.advance(mut c: CoordRun, mut s: Service, at: RunTime) {
+    // Запрос может висеть 3 s: потерю связи ждать его не заставляет.
+    if c.step == .Follow && !c.draining {
+        if at.now >= c.heard + COORD_LOST_NS { c.lose(mut s, at) } else { s.wake_at(c.heard + COORD_LOST_NS) }
+    }
+    while c.sending is .None && c.step != .End {
+        if c.round is .Some(_) { c.post_next(mut s, at); continue }
+        if !c.act(mut s, at) { return }
+    }
+}
+
+// --- Обмен.
+
+/// Следующее сообщение обмена; больше нечего — обмен удался.
+priv fn CoordRun.post_next(mut c: CoordRun, mut s: Service, at: RunTime) {
+    for i in 0..c.outbox.len() {
+        if c.outbox[i].sent { continue }
+        c.outbox[i].wall_ms = at.wall_ms
+        c.post(mut s, c.outbox[i].body.clone(), .Out { i })
+        return
+    }
+    if c.again { c.post(mut s, "{\"again\":true,\"type\":\"poll\"}", .Again); return }
+    if c.round is .Some(r) && r.poll {
+        c.round = .Some(CoordRound { poll: false, label: r.label.clone() })
+        c.post(mut s, "{\"type\":\"poll\"}", .Poll)
+        return
+    }
+    c.round = .None
+}
+
+priv fn CoordRun.post(mut c: CoordRun, mut s: Service, move body: str, what: CoordSending) {
+    c.sending = .Some((s.call("POST", c.url.clone(), COORD_CALL_NS, move body, []), what))
+}
+
+/// Ответ координатора; дальше ведёт `advance`.
+pub fn CoordRun.answer(mut c: CoordRun, mut s: Service, id: u64, a: ServiceAnswer, at: RunTime) {
+    let .Some(sending) = c.sending else { return }
+    if sending.0 != id { return }
+    c.sending = .None
+    // Кадр не по размеру не пройдёт и со второго раза: повторы кончились бы потерей связи.
+    if a is .Status { code: 413, .. } && sending.1 is .Out { i } && !c.outbox[i].question {
+        s.log("coordinator frame dropped: ${c.outbox[i].body.len()} bytes is too large for it")
+        let _ = try c.outbox.remove(i)
+        c.heard = at.now
+        return
+    }
+    let error = match a {
+        .Failed { error } => error.clone()
+        .Status { code, body } => if code >= 300 { "coordinator HTTP $code" } else { c.take_commands(body) }
+    }
+    if error != "" {
+        // Дошло ли сообщение, неизвестно: команды могли пропасть с ответом, и вопрос уходит ещё раз.
+        c.again = true
+        for o in mut c.outbox { o.sent = false }
+        if c.round is .Some(r) && r.label != "" { s.log("coordinator ${r.label} failed: $error") }
+        c.failed = move error
+        c.round = .None
+        c.retry_at = at.now + COORD_POLL_NS
+        return
+    }
+    c.failed = ""
+    c.heard = at.now
+    match sending.1 {
+        .Out { i } => if c.outbox[i].question { c.outbox[i].sent = true } else { let _ = try c.outbox.remove(i) }
+        .Again => { c.again = false }
+        .Poll => {}
+    }
+}
+
+/// Команды ответа в очередь; ответ — ошибка или пусто.
+priv fn CoordRun.take_commands(mut c: CoordRun, body: str) -> str {
+    let v = parse_val(body) catch { BadJson { at } => return "answer is not JSON at byte $at" }
+    if v.is_absent() { return "" }
+    let .Some(items) = v.as_list() else { return "answer is not a list of commands" }
+    for x in items { c.inbox.push(x.clone()) }
+    ""
+}
+
+priv fn CoordRun.begin_round(mut c: CoordRun, label: str, poll: bool) { c.round = .Some(CoordRound { poll, label: label.clone() }) }
+
+/// Вопрос один: до ответа командой (`answered`) он переживает обрыв.
+priv fn CoordRun.ask(mut c: CoordRun, label: str, body: str) {
+    c.answered()
+    c.outbox.push(Outgoing { body: body.clone(), question: true })
+    c.begin_round(label, false)
+}
+
+priv fn CoordRun.answered(mut c: CoordRun) { c.outbox.retain { o => !o.question } }
+
+/// Ставит кадр в очередь; непринятые переживают обрыв, самые старые уступают место.
+priv fn CoordRun.push_frame(mut c: CoordRun, move f: BucketFrame) {
+    c.seq += 1
+    f.part = c.part
+    f.seq = c.seq
+    c.outbox.push(Outgoing { body: go_json(f), question: false })
+    if c.outbox.len() > COORD_FRAMES_KEPT && c.outbox.find_index({ o => !o.question }) is .Some(i) { let _ = try c.outbox.remove(i) }
+}
+
+/// Кадры секунд, кончившихся с прошлого раза; `false` — таких нет.
+priv fn CoordRun.send_frames(mut c: CoordRun, mut s: Service) -> bool {
+    if c.unsent.len() == 0 { return false }
+    for snap in move std.mem.replace<Vec<Snapshot>>(mut c.unsent, []) {
+        let f = bucket_frame(c.prev, snap)
+        if f.shrink(COORD_FRAME_MAX) && !c.told_large {
+            c.told_large = true
+            s.log("engine: this machine's figures for a second do not fit in $COORD_FRAME_MAX bytes: the plan has too many separately judged operations; such seconds are not used to judge stages")
+        }
+        if c.leads {
+            f.stages = snap.stages.clone()
+            f.judged = .Some(c.judged)
+        }
+        c.push_frame(move f)
+        c.prev = move snap
+    }
+    c.begin_round("bucket", false)
+    true
+}
+
+/// Решение ведущей части — кадром без секунд.
+priv fn CoordRun.send_order(mut c: CoordRun, o: StageOrder) {
+    c.push_frame(BucketFrame { watermark: c.prev.elapsed_s.to_i64() - 1, health: c.prev.second.health ?? Health {}, order: .Some(o.wire()) })
+    c.begin_round("order", false)
+}
+
+/// Ведущая отправила секунду, а замеры всех частей за неё ещё не пришли: от них зависит ступень.
+priv fn CoordRun.awaits_evidence(c: CoordRun) -> bool {
+    c.leads && !c.draining && !c.prev.second.evidence.is_undefined() && c.judged < c.prev.elapsed_s.to_i64() - 1
+}
+
+/// Следующая команда: из полученных, затем опросом раз в 200 ms до `until`.
+priv fn CoordRun.recv(mut c: CoordRun, mut s: Service, until: u64, at: RunTime) -> CoordRecv {
+    if c.inbox.len() > 0 {
+        c.poll = .Idle
+        return .Got { cmd: c.inbox.remove(0) ?? Val.Undefined }
+    }
+    if c.poll == .Asked { c.poll = .Pause { until: at.now + c.poll_ns } }
+    if c.poll is .Pause { until: pause } {
+        if at.now >= until { c.poll = .Idle; return .TimedOut }
+        if at.now < pause { s.wake_at(std.num.min(pause, until)); return .Wait }
+    }
+    c.poll = .Asked
+    c.begin_round("", true)
+    .Busy
+}
+
+priv fn CoordRun.timeout_text(c: CoordRun) -> str {
+    if c.failed == "" { "context deadline exceeded" } else { "context deadline exceeded: ${c.failed}" }
+}
+
+// --- Прогон.
+
+/// Один шаг; `false` — нужно ждать.
+priv fn CoordRun.act(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    match c.step {
+        .Check => {
+            s.actions.push(.Load { kind: .Check, outputs: .Undefined, leads: false })
+            c.step = .Checking
+            true
+        }
+        .Checking => {
+            let .Some(res) = std.mem.replace<Option<LoadResult>>(mut c.side, .None) else { return false }
+            c.heard = at.now
+            if res.outcome == .Completed { c.step = .Sync; return true }
+            s.log("engine: ${res.reason}")
+            c.step = .End
+            c.end = .Some(.Send { result: move res })
+            false
+        }
+        .Sync => {
+            c.rounds += 1
+            c.until = .None
+            c.step = .SyncAck
+            c.ask("sync", "{\"client_send_ms\":${at.wall_ms},\"type\":\"sync\"}")
+            true
+        }
+        .SyncAck => c.sync_ack(mut s, at)
+        .Start => c.await_start(mut s, at)
+        .Setup => c.after_setup(mut s, at)
+        .SetupFailed => c.deliver_failure(mut s, at)
+        .T0 => {
+            let t0 = c.until ?? at.now
+            if at.now < t0 { s.wake_at(t0); return false }
+            s.actions.push(.Load { kind: .Body, outputs: c.outputs.clone(), leads: c.leads })
+            for cmd in c.early { s.actions.push(.Stage { command: cmd.clone() }) }
+            c.early = []
+            c.deadline = at.now + s.config.max_seconds * SECOND_NS
+            c.step = .Follow
+            true
+        }
+        .Follow => c.follow(mut s, at)
+        .Teardown => c.after_teardown(mut s, at)
+        .Result => {
+            if c.main is .Some(_) { c.finish(mut s); return true }
+            let until = c.until ?? at.now
+            if at.now < until { s.wake_at(until); return false }
+            c.main = .Some(LoadResult { summary: "{}", outcome: c.fallback, reason: c.fallback_reason.clone() })
+            true
+        }
+        .Drained => {
+            c.until = .None
+            c.step = .Submit
+            if c.submit { c.send(); return true }
+            if !c.inbox.any({ x => command_kind(x) == "submit_result" }) {
+                // SLO или цель остановили эту часть: координатор остановит остальные.
+                let own = if c.halted || c.main is .Some(r) && r.outcome == .SelfStop { ",\"self_stop\":true" } else { "" }
+                c.ask("drained", "{\"part\":${c.part}$own,\"type\":\"drained\"}")
+            }
+            true
+        }
+        .Submit => c.await_submit(mut s, at)
+        .End => false
+    }
+}
+
+/// Смещение часов — из раунда с наименьшим RTT. Последний sync остаётся вопросом до старта: потерянный старт
+/// координатор отдаст на его повтор.
+priv fn CoordRun.sync_ack(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.until is .None { c.until = .Some(at.now + COORD_SYNC_NS) }
+    match c.recv(mut s, c.until ?? 0, at) {
+        .Busy => true
+        .Wait => false
+        .TimedOut => {
+            s.log("coordinator sync_ack failed: ${c.timeout_text()}")
+            c.exit(1)
+        }
+        .Got { cmd } => {
+            if command_kind(cmd) != "sync_ack" {
+                let _ = try c.inbox.insert(0, move cmd) // повторный sync уже привёл к старту
+                c.rounds = COORD_SYNC_ROUNDS
+            } else {
+                // От последней отправки: повтор после потерянного ответа не растягивает RTT.
+                let sent = c.outbox.fold(0i64) { x, o => if o.question { o.wall_ms } else { x } }
+                let (server, rtt) = (command_int(cmd, "server_ms"), at.wall_ms - sent)
+                if server > 0 && (c.rtt is .None || rtt < (c.rtt ?? 0)) {
+                    c.offset_ms = server - (sent + at.wall_ms) / 2
+                    c.rtt = .Some(rtt)
+                }
+            }
+            c.step = .Sync
+            if c.rounds >= COORD_SYNC_ROUNDS {
+                c.step = .Start
+                c.until = .Some(at.now + if s.config.own() { s.config.own_wait_ns } else { COORD_START_NS + c.armed_ns })
+                if s.config.own() && c.rtt is .Some(rtt) {
+                    s.log("join: clock offset ${c.offset_ms} ms, round trip $rtt ms")
+                    if rtt > COORD_SLOW_RTT_MS { s.log("join: warning: the round trip to the coordinator is $rtt ms: the machines may start that far apart") }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// До старта: лидер выполняет setup, ранние ступени ждут нагрузку.
+priv fn CoordRun.await_start(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    let until = c.until ?? 0
+    // Без сервиса пропавшего координатора никто не поднимет: ждать весь срок незачем. Ожидание команды платное и долгое.
+    if s.config.own() || c.armed_ns > 0 { until = std.num.min(until, std.num.max(c.heard, c.woke) + COORD_QUIET_NS) }
+    match c.recv(mut s, until, at) {
+        .Busy => return true
+        .Wait => return false
+        .TimedOut => {
+            s.log("coordinator start failed: ${c.timeout_text()}")
+            return c.exit(1)
+        }
+        .Got { cmd } => match command_kind(cmd) {
+            "start" => {
+                c.answered()
+                c.outputs = command_outputs(cmd)
+                c.leads = command_flag(cmd, "leads")
+                let poll_ms = command_count(cmd, "poll_ms")
+                if poll_ms > 0 { c.poll_ns = std.num.min(std.num.max(poll_ms, COORD_POLL_MIN_MS), COORD_POLL_MAX_MS) * 1_000_000 }
+                let t0 = command_int(cmd, "t0_ms")
+                c.until = .Some(if t0 > 0 && c.rtt is .Some(_) { c.local(t0, at) } else { at.now })
+                c.step = .T0
+            }
+            "refused" => {
+                if !s.config.own() { return c.exit(0) }
+                s.log("join: the coordinator closed the run before the start: ${command_str(cmd, "reason")}")
+                return c.exit(1)
+            }
+            "run_setup" => {
+                c.step = .Setup
+                if c.setup_done == "" { s.actions.push(.Load { kind: .Setup, outputs: .Undefined, leads: false }) }
+            }
+            "run_teardown" => c.run_teardown(mut s, cmd, at)
+            "submit_result" => {
+                // Прогон остановлен раньше старта: сводка пустая.
+                c.main = .Some(LoadResult { summary: "{}", outcome: .Stopped, reason: "stopped" })
+                c.send()
+            }
+            _ => if c.command_of(cmd, at) is .Some(x) { c.early.push(move x) }
+        }
+    }
+    true
+}
+
+/// Момент часов координатора в монотонном времени; прошедший — не раньше нуля.
+priv fn CoordRun.local(c: CoordRun, ms: i64, at: RunTime) -> u64 {
+    let ahead = ms - c.offset_ms - at.wall_ms
+    if ahead >= 0 { return at.now + ahead.to_u64() * 1_000_000 }
+    let ago = (0 - ahead).to_u64() * 1_000_000
+    if ago > at.now { 0 } else { at.now - ago }
+}
+
+/// Команда нагрузке; `None` — она не для нагрузки или уже была.
+priv fn CoordRun.command_of(mut c: CoordRun, cmd: Val, at: RunTime) -> Option<CoordCommand> {
+    let kind: CoordKind = match command_kind(cmd) { "stage" => .Stage, "cut_stage" => .CutStage, "evidence" => .Evidence, _ => return .None }
+    if kind == .Evidence {
+        let k = command_int(cmd, "k")
+        if k <= c.judged { return .None } // повтор после обрыва
+        c.judged = k
+    }
+    let parts: Vec<Val> = if cmd.field("parts") is .Some(.List { items }) { items.clone() } else { [] }
+    .Some(CoordCommand {
+        kind,
+        stage_id: command_str(cmd, "stage_id"),
+        index: command_count(cmd, "index"),
+        total_rate_milli: command_count(cmd, "total_rate_milli"),
+        effective_at: c.local(command_int(cmd, "effective_at_ms"), at),
+        cancel_streams: command_flag(cmd, "cancel_streams"),
+        last: command_flag(cmd, "last"),
+        end: command_str(cmd, "end"),
+        k: command_count(cmd, "k"),
+        parts: move parts,
+    })
+}
+
+priv fn CoordRun.after_setup(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.setup_done == "" {
+        let .Some(res) = std.mem.replace<Option<LoadResult>>(mut c.side, .None) else { return false }
+        if res.outcome != .Completed && res.reason != "" { s.log("setup: ${res.reason}") }
+        let ok = res.setup_ok && res.outcome == .Completed
+        let summary = if res.summary == "" { "{}" } else { res.summary }
+        c.keep_roles(summary)
+        let outputs = if res.outputs.is_absent() { "null" } else { res.outputs.json() }
+        c.setup_done = "{\"ok\":$ok,\"outputs\":$outputs,\"summary\":$summary,\"type\":\"setup_done\"}"
+        if !ok {
+            // Последнее слово части: команды ей уже не нужны.
+            c.outbox = [Outgoing { body: c.setup_done.clone(), question: false }]
+            c.until = .None
+            c.retry_at = 0
+            c.step = .SetupFailed
+            return true
+        }
+    }
+    c.step = .Start
+    c.woke = at.now
+    // Ожидание команды начинается после setup.
+    if c.armed_ns > 0 { c.until = .Some(at.now + COORD_START_NS + c.armed_ns) }
+    c.ask("setup_done", c.setup_done.clone())
+    true
+}
+
+/// Повторяет провал setup, пока координатор его не примет или не выйдет срок молчания.
+priv fn CoordRun.deliver_failure(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.until is .None { c.until = .Some(at.now + COORD_QUIET_NS) }
+    let over = at.now > (c.until ?? 0)
+    if c.outbox.len() == 0 || over {
+        if over && c.outbox.len() > 0 { s.log("coordinator setup_done failed: ${c.failed}") }
+        s.log("setup failed")
+        return c.exit(1)
+    }
+    if at.now < c.retry_at { s.wake_at(c.retry_at); return false }
+    c.again = false
+    c.begin_round("", false)
+    true
+}
+
+/// teardown лидера; `budget_ms` не даёт зависшему задержать сводку.
+priv fn CoordRun.run_teardown(mut c: CoordRun, mut s: Service, cmd: Val, at: RunTime) {
+    if c.teardown_done != "" { c.ask("teardown_done", c.teardown_done.clone()); return }
+    let given = command_outputs(cmd)
+    s.actions.push(.Load { kind: .Teardown, outputs: if given.is_absent() { c.outputs.clone() } else { move given }, leads: false })
+    let budget = command_count(cmd, "budget_ms")
+    c.back = c.step
+    c.ask_at = .None
+    c.step = .Teardown
+    c.teardown_by = if budget > 0 { .Some(at.now + budget * 1_000_000) } else { .None }
+}
+
+priv fn CoordRun.after_teardown(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    let .Some(res) = std.mem.replace<Option<LoadResult>>(mut c.side, .None) else {
+        let .Some(by) = c.teardown_by else { return false }
+        // Просьба остановить сокращает и начатый teardown: ведущая слушает и во время него.
+        for k in 0..c.inbox.len() {
+            match command_kind(c.inbox[k]) {
+                "run_teardown" => { let budget = command_count(c.inbox[k], "budget_ms"); if budget > 0 { by = std.num.min(by, at.now + budget * 1_000_000) } }
+                "submit_result" => by = at.now
+                _ => {}
+            }
+        }
+        c.inbox.retain { x => command_kind(x) != "run_teardown" }
+        c.teardown_by = .Some(by)
+        if at.now < by {
+            let ask_at = c.ask_at ?? at.now + TEARDOWN_POLL_NS
+            c.ask_at = .Some(ask_at)
+            if at.now < ask_at { s.wake_at(std.num.min(by, ask_at)); return false }
+            c.ask_at = .None
+            if c.failed != "" { c.begin_round("", false) } else { c.begin_round("poll", true) }
+            return true
+        }
+        c.teardown_by = .None
+        s.actions.push(.Cancel { kind: .Teardown })
+        return false
+    }
+    let summary = if res.summary == "" { "{}" } else { res.summary }
+    c.keep_roles(summary)
+    c.teardown_done = "{\"summary\":$summary,\"type\":\"teardown_done\"}"
+    c.submit_heard = at.now
+    c.ask_at = .None
+    c.step = c.back
+    c.ask("teardown_done", c.teardown_done.clone())
+    true
+}
+
+/// От старта нагрузки до её итога. Пауза опроса отсчитывается от последнего дела.
+priv fn CoordRun.follow(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.follow_now(mut s, at) { c.ask_at = .None; return true }
+    // С ответом могла пропасть команда ступени: до следующего кадра её не ждут.
+    let pause = if c.failed != "" { COORD_POLL_NS } else if c.awaits_evidence() { c.poll_ns } else { SECOND_NS }
+    let ask_at = c.ask_at ?? at.now + pause
+    c.ask_at = .Some(ask_at)
+    if at.now >= ask_at {
+        c.ask_at = .None
+        // О сбое уже написано: повторяется только непринятое.
+        if c.failed != "" { c.begin_round("", false) } else { c.begin_round("poll", true) }
+        return true
+    }
+    if c.draining { s.wake_at(c.drain_by + 1) }
+    s.wake_at(std.num.min(ask_at, c.deadline))
+    false
+}
+
+/// Дело, которое не ждёт: команда, решение, итог, срок или кадр; `false` — такого нет.
+priv fn CoordRun.follow_now(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.inbox.len() > 0 {
+        let cmd = c.inbox.remove(0) ?? Val.Undefined
+        match command_kind(cmd) {
+            "drain" => {
+                // Повторная команда срок только сокращает.
+                let by = at.now + command_count(cmd, "deadline_ms") * 1_000_000
+                let more = c.draining && !c.lost && cmd.field("grace_ms") is .Some(_)
+                if !c.draining || more { c.drain_by = if more { std.num.min(c.drain_by, by) } else { by } }
+                if more { s.actions.push(.Stop { lost: false, ask: stop_ask(cmd) }) } else { c.stop_load(mut s, stop_ask(cmd)) }
+            }
+            "submit_result" => {
+                c.stop_load(mut s, StopAsk { by: STOP_BY_COMMAND })
+                c.submit = true
+                c.await_result(mut s, at.now + 2 * SECOND_NS, .Stopped, "stopped")
+            }
+            "run_teardown" => c.run_teardown(mut s, cmd, at)
+            "control" => if ControlCommand.of_val(cmd) is .Some(command) { s.actions.push(.Control { command, at: .Some(c.local(command_int(cmd, "effective_at_ms"), at)) }) }
+            "refused" => {
+                if command_str(cmd, "reason") == "part_lost" {
+                    c.lose(mut s, at)
+                    c.submit = true
+                    return true
+                }
+                s.actions.push(.Cancel { kind: .Body })
+                return c.exit(0)
+            }
+            _ => if c.command_of(cmd, at) is .Some(command) { s.actions.push(.Stage { command: move command }) }
+        }
+        return true
+    }
+    // Решение не ждёт конца секунды: чем раньше оно у координатора, тем раньше граница ступени.
+    if (try c.orders.remove(0)) is .Ok(o) { c.send_order(o); return true }
+    if c.main is .Some(_) { c.finish(mut s); return true }
+    if c.draining && at.now > c.drain_by {
+        if c.lost { c.await_result(mut s, at.now + SECOND_NS, .Aborted, COORDINATOR_LOST) } else { c.await_result(mut s, at.now + SECOND_NS, .Stopped, "stopped") }
+        return true
+    }
+    if at.now >= c.deadline {
+        c.stop_load(mut s, StopAsk { by: STOP_BY_SERVICE })
+        c.await_result(mut s, at.now + 3 * SECOND_NS, .Aborted, "max_seconds reached")
+        return true
+    }
+    c.send_frames(mut s)
+}
+
+priv fn CoordRun.stop_load(mut c: CoordRun, mut s: Service, move ask: StopAsk) {
+    if !c.draining { s.actions.push(.Stop { lost: false, ask: move ask }) }
+    c.draining = true
+}
+
+/// Связь потеряна: новых стартов нет, сводка уйдёт обычными повторами. Вернувшаяся связь нагрузку не возобновляет.
+priv fn CoordRun.lose(mut c: CoordRun, mut s: Service, at: RunTime) {
+    if c.draining { return }
+    s.log("engine: no answer from the coordinator for 10 s, stopping")
+    s.actions.push(.Stop { lost: true, ask: StopAsk { by: STOP_BY_SERVICE } })
+    c.draining = true
+    c.lost = true
+    c.drain_by = at.now + COORD_LOST_DRAIN_NS
+}
+
+/// Человек остановил эту машину. До старта она просто уходит: её место освободится.
+pub fn CoordRun.halt(mut c: CoordRun, mut s: Service, at: RunTime) {
+    if c.halted { return }
+    c.halted = true
+    match c.step {
+        .Sync | .SyncAck | .Start | .T0 | .SetupFailed => { let _ = c.exit(EXIT_INTERRUPTED) }
+        .Check => { let _ = c.exit(EXIT_INTERRUPTED) }
+        .Checking => { s.actions.push(.Cancel { kind: .Check }); let _ = c.exit(EXIT_INTERRUPTED) }
+        .Setup => { s.actions.push(.Cancel { kind: .Setup }); let _ = c.exit(EXIT_INTERRUPTED) }
+        .Follow => {
+            s.log("join: stopping this machine; the coordinator stops the others")
+            c.stop_load(mut s, StopAsk { by: STOP_BY_SIGNAL })
+            c.drain_by = at.now + COORD_HALT_NS
+        }
+        _ => {}
+    }
+}
+
+/// Ждёт итог обрываемой нагрузки; не вернулась — пустая сводка с этим исходом.
+priv fn CoordRun.await_result(mut c: CoordRun, mut s: Service, until: u64, o: RunOutcome, reason: str) {
+    s.actions.push(.Cancel { kind: .Body })
+    c.until = .Some(until)
+    c.fallback = o
+    c.fallback_reason = reason.clone()
+    c.step = .Result
+}
+
+/// Хвостовые кадры, затем drained.
+priv fn CoordRun.finish(mut c: CoordRun, mut s: Service) {
+    c.step = .Drained
+    let _ = c.send_frames(mut s)
+}
+
+/// Ждёт submit_result и выполняет teardown; остальные части могут дорабатывать ещё долго.
+priv fn CoordRun.await_submit(mut c: CoordRun, mut s: Service, at: RunTime) -> bool {
+    if c.until is .None {
+        // Нагрузка могла занять весь срок: на teardown и сдачу остаётся тот же запас, что у машины.
+        c.until = .Some(std.num.max(at.now + COORD_QUIET_NS, c.deadline))
+        c.submit_heard = at.now
+    }
+    let until = std.num.min(c.until ?? 0, std.num.max(c.submit_heard, c.heard) + COORD_QUIET_NS)
+    if at.now >= until { c.send(); return true }
+    match c.recv(mut s, until, at) {
+        .Wait => return false
+        .Busy | .TimedOut => {}
+        .Got { cmd } => match command_kind(cmd) {
+            "submit_result" | "refused" => c.send()
+            "run_teardown" => c.run_teardown(mut s, cmd, at)
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn CoordRun.exit(mut c: CoordRun, code: u8) -> bool {
+    c.step = .End
+    c.end = .Some(.Exit { code })
+    true
+}
+
+/// Сводка с блоками setup и teardown, выполненных отдельными вызовами.
+priv fn CoordRun.send(mut c: CoordRun) {
+    c.step = .End
+    let .Some(res) = std.mem.replace<Option<LoadResult>>(mut c.main, .None) else { return }
+    res.samples = std.mem.replace<str>(mut c.samples, "")
+    res.summary = with_roles(res.summary, c.roles)
+    if c.halted { res.outcome = .Aborted; res.reason = PART_STOPPED.clone() }
+    c.end = .Some(.Send { result: move res })
+}
+
+// --- Команды и сводки как JSON. Поле чужого типа читается как отсутствующее.
+
+priv fn command_kind(cmd: Val) -> view str { if cmd.field("type") is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn command_str(cmd: Val, key: str) -> str { if cmd.field(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+priv fn command_int(cmd: Val, key: str) -> i64 { if cmd.field(key) is .Some(x) { (x.as_num() ?? 0.0).to_i64() } else { 0 } }
+fn command_count(cmd: Val, key: str) -> u64 { std.num.max(command_int(cmd, key), 0).to_u64() }
+priv fn command_flag(cmd: Val, key: str) -> bool { cmd.field(key) is .Some(x) && x.as_bool() == .Some(true) }
+priv fn command_outputs(cmd: Val) -> Val { if cmd.field("setup_outputs") is .Some(x) && !x.is_absent() { x.to_owned() } else { Val.Undefined } }
+
+/// Запоминает поля сводки о setup и teardown.
+priv fn CoordRun.keep_roles(mut c: CoordRun, summary: str) {
+    let v = parse_val(summary) ?? Val.Undefined
+    for key in ["setup", "teardown", "setups", "teardowns", "workflows_dropped"] {
+        if v.field(key) is .Some(x) && !x.is_absent() { c.roles.set(key, x.to_owned()) }
+    }
+}
+
+/// Вписывает поля ролей в сводку; без них сводка не меняется.
+pub fn with_roles(summary: str, roles: Obj) -> str {
+    if roles.len() == 0 { return summary.clone() }
+    let v = parse_val(summary) ?? Val.Undefined
+    let .Obj { value: o } = move v else { return summary.clone() }
+    for i in 0..roles.len() { o.set(roles.keys[i], roles.vals[i].clone()) }
+    Val.object(move o).json()
+}

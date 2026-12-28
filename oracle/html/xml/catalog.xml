@@ -1,0 +1,1 @@
+<catalog><item id="1" class="a"><name>Lamp</name><price>12</price></item><item id="2" class="b"><name>Table</name><price>120.5</price><tag>big</tag><tag>wood</tag></item><item id="3"><name>Chair</name><price>45</price><tag>wood</tag></item><item id="4" class="a"><name/><price>-3</price></item><total>174.5</total></catalog>

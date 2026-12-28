@@ -1,0 +1,201 @@
+/// Свои метрики сценария: вид задаёт, что складывается. Ряд по секундам — счёт и сумма, поэтому складывается у любого вида;
+/// gauge в нём — среднее за точку.
+namespace loadgen
+
+/// Метрик с рядом по секундам.
+const CUSTOM_POINTS: u64 = 8
+
+pub struct MetricSpec { pub name: str, pub kind: str, pub unit: str, pub slice: Option<u64> = .None }
+
+struct CustomStat { n: u64 = 0, invalid: u64 = 0, sum: f64 = 0.0, min: f64 = 0.0, max: f64 = 0.0, last: f64 = 0.0, last_at: u64 = 0, hist: Histogram = Histogram {} }
+
+fn CustomStat.put(mut s: CustomStat, kind: str, v: f64, at: u64) {
+    if s.n == 0 || v < s.min { s.min = v }
+    if s.n == 0 || v > s.max { s.max = v }
+    if s.n == 0 || at >= s.last_at { s.last = v; s.last_at = at }
+    s.n += 1
+    s.sum += v
+    // Гистограмма хранит тысячные: точность у неё от 0,0005 до 1,1 млрд.
+    if kind == "histogram" { s.hist.record_us(v * 1000.0) }
+}
+
+/// Замеры, собранные гистограммой времён; значения — мс.
+fn CustomStat.of_times(h: Histogram, at: u64) -> CustomStat {
+    CustomStat { n: h.count, sum: h.sum / 1000.0, min: h.min / 1000.0, max: h.max / 1000.0, last: h.max / 1000.0, last_at: at, hist: h.clone() }
+}
+
+fn CustomStat.merge(mut s: CustomStat, o: CustomStat) {
+    s.invalid += o.invalid
+    if o.n == 0 { return }
+    if s.n == 0 || o.min < s.min { s.min = o.min }
+    if s.n == 0 || o.max > s.max { s.max = o.max }
+    if s.n == 0 || o.last_at > s.last_at { s.last = o.last; s.last_at = o.last_at }
+    s.n += o.n
+    s.sum += o.sum
+    s.hist.merge(o.hist)
+}
+
+/// Поля — по виду: counter — `sum`; gauge — `last`, `min`, `max`; rate — `true`; histogram — `sum`, `min`, `max`, перцентили.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomCell {
+    pub count: u64 = 0,
+    @std.Json(omit_empty: true) pub invalid: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub sum: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub min: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub max: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub last: Option<f64> = .None,
+    /// Когда записано `last`, секунды от начала нагрузки.
+    @std.Json(omit_empty: true) pub last_at_s: Option<f64> = .None,
+    @std.Json(omit_empty: true, rename: "true") pub held: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub p50: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub p95: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub p99: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub hist: Option<Hist> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomStage { pub stage: str, pub value: CustomCell = CustomCell {} }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomRow {
+    pub name: str = "",
+    pub kind: str = "",
+    @std.Json(omit_empty: true) pub unit: str = "",
+    pub value: CustomCell = CustomCell {},
+    @std.Json(omit_empty: true) pub stages: Vec<CustomStage> = [],
+}
+
+fn fine(v: f64) -> f64 { if std.f64.abs(v) < 1e9 { std.f64.round(v * 1e6) / 1e6 } else { v } }
+
+fn CustomStat.cell(s: CustomStat, kind: str, scale: i64) -> CustomCell {
+    let out = CustomCell { count: s.n, invalid: nonzero(s.invalid) }
+    if kind == "rate" { out.held = .Some(s.sum.to_u64()); return out }
+    if kind != "gauge" { out.sum = .Some(fine(s.sum)) }
+    if kind == "counter" || s.n == 0 { return out }
+    out.min = .Some(fine(s.min))
+    out.max = .Some(fine(s.max))
+    if kind == "gauge" { out.last = .Some(fine(s.last)); out.last_at_s = .Some(r3(ns_to_s(s.last_at))); return out }
+    out.p50 = .Some(fine(s.hist.quantile(0.5) / 1000.0))
+    out.p95 = .Some(fine(s.hist.quantile(0.95) / 1000.0))
+    out.p99 = .Some(fine(s.hist.quantile(0.99) / 1000.0))
+    out.hist = s.hist.encode(scale)
+    out
+}
+
+priv fn worst(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.max(x, y)) } else if a is .Some(_) { a } else { b } }
+
+/// Клетки одной метрики вместе. Без гистограммы хоть у одной перцентиль — худший из известных.
+fn sum_cells(cells: Vec<CustomCell>) -> CustomCell {
+    let out = CustomCell {}
+    let hists: Vec<Hist> = []
+    let filled: u64 = 0
+    for c in cells {
+        out.count += c.count
+        out.invalid = nonzero((out.invalid ?? 0) + (c.invalid ?? 0))
+        if c.sum is .Some(x) { out.sum = .Some(fine((out.sum ?? 0.0) + x)) }
+        if c.held is .Some(x) { out.held = .Some((out.held ?? 0) + x) }
+        if c.min is .Some(x) { out.min = .Some(std.num.min(out.min ?? x, x)) }
+        out.max = worst(out.max, c.max)
+        if c.last is .Some(_) && (out.last is .None || (c.last_at_s ?? 0.0) > (out.last_at_s ?? 0.0)) { out.last = c.last; out.last_at_s = c.last_at_s }
+        out.p50 = worst(out.p50, c.p50)
+        out.p95 = worst(out.p95, c.p95)
+        out.p99 = worst(out.p99, c.p99)
+        if c.p50 is .Some(_) { filled += 1; if c.hist is .Some(h) { hists.push(h.clone()) } }
+    }
+    if filled == 0 || hists.len() < filled { return out }
+    out.hist = add_hists(hists)
+    if filled < 2 { return out }
+    let .Some(h) = out.hist else { return out }
+    let (low, high) = (out.min ?? 0.0, out.max ?? 0.0)
+    if h.report_quantile(0.5) is .Some(x) { out.p50 = .Some(fine(std.f64.clamp(x, low, high))) }
+    if h.report_quantile(0.95) is .Some(x) { out.p95 = .Some(fine(std.f64.clamp(x, low, high))) }
+    if h.report_quantile(0.99) is .Some(x) { out.p99 = .Some(fine(std.f64.clamp(x, low, high))) }
+    out
+}
+
+fn merge_custom_rows(rows: Vec<CustomRow>) -> Vec<CustomRow> {
+    let out: Vec<CustomRow> = []
+    for r in rows { if !out.any({ x => x.name == r.name }) { out.push(CustomRow { name: r.name.clone(), kind: r.kind.clone(), unit: r.unit.clone() }) } }
+    for i in 0..out.len() {
+        let same = rows.filter { r => r.name == out[i].name }
+        out[i].value = sum_cells(same.map { r => r.value.clone() })
+        let stages: Vec<CustomStage> = []
+        for r in same { for s in r.stages { stages.push(s.clone()) } }
+        for s in stages {
+            if out[i].stages.any({ x => x.stage == s.stage }) { continue }
+            out[i].stages.push(CustomStage { stage: s.stage.clone(), value: sum_cells(stages.filter({ x => x.stage == s.stage }).map({ x => x.value.clone() })) })
+        }
+    }
+    out
+}
+
+/// Без гистограмм мельче `scale`; без ступеней, если они не нужны.
+fn CustomCell.coarser(c: CustomCell, scale: i64) -> CustomCell { CustomCell { hist: coarser_label(c.hist, scale), ..c.clone() } }
+fn CustomRow.coarser(r: CustomRow, scale: i64, stages: bool) -> CustomRow {
+    CustomRow { name: r.name.clone(), kind: r.kind.clone(), unit: r.unit.clone(), value: r.value.coarser(scale), stages: if stages { r.stages.map { s => CustomStage { stage: s.stage.clone(), value: s.value.coarser(scale) } } } else { [] } }
+}
+
+/// Запись в свою метрику в момент `at` от начала нагрузки; `labels` — в порядке имён её набора.
+pub fn Collector.record_metric(mut c: Collector, stage: u64, metric: u64, at: u64, value: Option<f64>, labels: Vec<str>) {
+    if metric >= c.cfg.metrics.len() || stage >= c.cfg.stages.len() { return }
+    let slot = stage * c.cfg.metrics.len() + metric
+    let .Some(v) = value else { c.custom[slot].invalid += 1; return }
+    c.custom[slot].put(c.cfg.metrics[metric].kind, v, at)
+    if c.cfg.metrics[metric].slice is .Some(k) { c.slices[k].record_metric(labels, v, at) }
+    if metric >= CUSTOM_POINTS { return }
+    let i = c.custom_points.reach(at / SECOND_NS)
+    if c.custom_points.items[i].is_empty() { c.custom_points.items[i] = Vec.filled(std.num.min(c.cfg.metrics.len(), CUSTOM_POINTS), (0, 0.0)) }
+    c.custom_points.items[i][metric] = (c.custom_points.items[i][metric].0 + 1, c.custom_points.items[i][metric].1 + v)
+}
+
+fn Collector.merge_custom(mut c: Collector, o: Collector) {
+    for i in 0..o.custom.len() { c.custom[i].merge(o.custom[i]) }
+    for i in 0..o.custom_points.items.len() {
+        if o.custom_points.items[i].is_empty() { continue }
+        let k = c.custom_points.reach(o.custom_points.from + i)
+        if c.custom_points.items[k].is_empty() { c.custom_points.items[k] = o.custom_points.items[i].clone(); continue }
+        for j in 0..o.custom_points.items[i].len() { let x = o.custom_points.items[i][j]; c.custom_points.items[k][j] = (c.custom_points.items[k][j].0 + x.0, c.custom_points.items[k][j].1 + x.1) }
+    }
+}
+
+/// Строка — у каждой объявленной метрики, даже без записей.
+fn Collector.custom_rows(c: Collector, sc: Scales) -> Vec<CustomRow> {
+    let n = c.cfg.metrics.len()
+    Vec.from_fn(n) { i =>
+        let m = c.cfg.metrics[i]
+        let all = CustomStat {}
+        let stages: Vec<CustomStage> = []
+        for s in 0..c.cfg.stages.len() {
+            let x = c.custom[s * n + i]
+            if x.n + x.invalid == 0 { continue }
+            all.merge(x)
+            if sc.extra_rows { stages.push(CustomStage { stage: c.cfg.stages[s].id.clone(), value: x.cell(m.kind, sc.label_hist) }) }
+        }
+        CustomRow { name: m.name.clone(), kind: m.kind.clone(), unit: m.unit.clone(), value: all.cell(m.kind, sc.label_hist), stages }
+    }
+}
+
+/// Дописывает ряды в точки; имена — первые [[CUSTOM_POINTS]] метрик плана.
+fn Collector.custom_timeline(c: Collector, mut points: Vec<TimelinePoint>) -> Vec<str> {
+    let n = std.num.min(c.cfg.metrics.len(), CUSTOM_POINTS)
+    if n == 0 || c.custom_points.items.len() == 0 { return [] }
+    for i in 0..points.len() {
+        let (from, to) = point_range(points, i, c.custom_points.items.len())
+        let (counts, sums) = (Vec.filled<u64>(n, 0), Vec.filled<f64>(n, 0.0))
+        for t in from..std.num.max(from, std.num.min(to, c.custom_points.items.len())) {
+            for k in 0..c.custom_points.items[t].len() { counts[k] += c.custom_points.items[t][k].0; sums[k] = fine(sums[k] + c.custom_points.items[t][k].1) }
+        }
+        points[i].metric_n = move counts
+        points[i].metric_sum = move sums
+    }
+    Vec.from_fn(n) { k => c.cfg.metrics[k].name.clone() }
+}
+
+/// Имена меток у записи — в порядок набора; чего нет — [[LABEL_NONE]].
+pub fn labels_in_order(names: Vec<str>, given: Vec<(str, str)>) -> Vec<str> {
+    names.map { n =>
+        let out = LABEL_NONE.clone()
+        for x in given { if x.0 == n { out = x.1.clone() } }
+        out
+    }
+}

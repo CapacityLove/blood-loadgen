@@ -1,0 +1,61 @@
+/// Счёт шага MCP по одной операции.
+namespace loadgen
+
+/// Разных кодов ошибок у шага.
+const MCP_ERROR_CODES: u64 = 16
+/// Столько копится до сведения: код выбирает сервер, и у каждого ответа он может быть новым.
+const MCP_ERROR_CODES_HELD: u64 = 64
+
+/// Поле `mcp` операции; времена в мс.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct McpSummary {
+    pub results: u64 = 0,
+    @std.Json(omit_empty: true) pub tool_errors: Option<u64> = .None,
+    /// Ошибки JSON-RPC по коду; `invalid` — ответ не по протоколу.
+    @std.Json(omit_empty: true) pub errors: Map<str, u64> = Map.new(),
+    /// До первого уведомления, у ответов, где они были.
+    @std.Json(omit_empty: true) pub first_notification_ms: Option<MedP95> = .None,
+    @std.Json(omit_empty: true) pub notifications: Option<u64> = .None,
+    /// Ответов телом JSON и потоком событий.
+    @std.Json(omit_empty: true) pub json: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub sse: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub sessions: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub sessions_lost: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub resumed: Option<u64> = .None,
+}
+
+@derive(std.Default)
+struct McpStat { sum: McpSummary = McpSummary {}, first: Histogram = Histogram {} }
+
+fn McpStat.of(r: McpResult) -> McpStat {
+    let s = McpStat { sum: McpSummary {
+        results: if r.answered { 1 } else { 0 }, tool_errors: nonzero(if r.end == END_MCP_TOOL { 1 } else { 0 }),
+        notifications: nonzero(r.notifications), json: nonzero(r.json), sse: nonzero(r.sse), sessions: nonzero(r.sessions), sessions_lost: nonzero(r.lost), resumed: nonzero(r.resumed),
+    } }
+    if !r.code.is_empty() { s.sum.errors.insert(r.code.clone(), 1) }
+    if r.first_notification is .Some(t) { s.first.record_ns(t) }
+    s
+}
+
+priv fn plus(x: Option<u64>, y: Option<u64>) -> Option<u64> { nonzero((x ?? 0) + (y ?? 0)) }
+
+fn Cell.add_mcp(mut c: Cell, o: McpStat) {
+    if c.mcp.len() == 0 { c.mcp.push(McpStat {}) }
+    let a = c.mcp[0].sum.clone()
+    let b: view McpSummary = o.sum
+    bump_all(mut a.errors, b.errors)
+    if a.errors.len() > MCP_ERROR_CODES_HELD { a.errors = cap_counts(a.errors, MCP_ERROR_CODES) }
+    c.mcp[0].sum = McpSummary {
+        results: a.results + b.results, errors: a.errors, tool_errors: plus(a.tool_errors, b.tool_errors), notifications: plus(a.notifications, b.notifications),
+        json: plus(a.json, b.json), sse: plus(a.sse, b.sse), sessions: plus(a.sessions, b.sessions), sessions_lost: plus(a.sessions_lost, b.sessions_lost), resumed: plus(a.resumed, b.resumed),
+    }
+    c.mcp[0].first.merge(o.first)
+}
+
+fn Cell.mcp_row(c: Cell) -> Option<McpSummary> {
+    if c.mcp.len() == 0 { return .None }
+    let out = c.mcp[0].sum.clone()
+    out.errors = cap_counts(out.errors, MCP_ERROR_CODES)
+    if c.mcp[0].first.count > 0 { out.first_notification_ms = .Some(c.mcp[0].first.med_p95()) }
+    .Some(out)
+}

@@ -1,0 +1,96 @@
+/// Условие target_stop: движок перестаёт нагружать цель, которая не отвечает или предъявляет чужой сертификат.
+/// По адресу — серия из `NO_RESPONSE_STREAK` запросов без ответа подряд, растянутая не меньше чем на
+/// `NO_RESPONSE_SPAN_NS`; или `CERT_ERRORS` ошибок сертификата за прогон. Считаются только завершившиеся запросы.
+/// Перенос internal/stop.
+namespace loadgen
+
+pub const NO_RESPONSE_STREAK: u64 = 10
+pub const NO_RESPONSE_SPAN_NS: u64 = 10_000_000_000
+pub const CERT_ERRORS: u64 = 20
+/// `generator_stop.reason`: прокси не довёл до цели ни одного запроса столько же, сколько терпят молчащую цель.
+pub const PROXY_DOWN: str = "proxy"
+/// Так в счёте молчания назван прокси: адресом цели это быть не может.
+pub const PROXY_ADDRESS: str = "proxy "
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StopReason { NoResponse, Cert }
+
+/// Как поле `target_stop.reason` сводки.
+pub fn StopReason.text(r: StopReason) -> str { match r { .NoResponse => "no_response", .Cert => "certificate" } }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StopResult {
+    /// Пришёл любой HTTP-ответ: адрес жив.
+    Answered
+    /// Нет соединения или таймаут.
+    NoAnswer
+    /// Ошибка TLS-сертификата или запрещённый частный адрес.
+    CertError
+}
+
+/// Завершившийся запрос остального потока — для детектора главного.
+pub struct StopSeen { pub addr: str, pub result: StopResult, pub sent: u64, pub ended: u64 }
+
+@derive(Copy)
+priv struct StopAddress {
+    count: u64 = 0,
+    first_sent: u64 = 0,
+    last_answered: u64 = 0,
+    /// Серия набралась, и ответа с тех пор не было.
+    dead: bool = false,
+}
+
+/// Сработав, помнит причину.
+pub struct Detector {
+    priv addrs: Map<str, StopAddress> = Map.new(),
+    priv certs: u64 = 0,
+    /// Адреса одной цели: пока жив хоть один, она стоит под нагрузкой.
+    priv groups: Vec<Vec<str>> = [],
+    priv fired: Option<StopReason> = .None,
+    /// Запросы, отправленные раньше, не считаются.
+    priv from: u64 = 0,
+}
+
+pub fn Detector.new() -> Detector { Detector {} }
+
+pub fn Detector.watching(move groups: Vec<Vec<str>>) -> Detector { Detector { groups } }
+priv fn Detector.group_dead(d: Detector, addr: str) -> bool {
+    for g in d.groups { if g.contains(addr) { return g.all({ a => a == addr || (d.addrs.lookup(a) ?? StopAddress {}).dead }) } }
+    true
+}
+pub fn Detector.reason(d: Detector) -> Option<StopReason> { d.fired }
+
+/// Учитывает завершившийся запрос к адресу `addr` (IP:порт); ответ — причина остановки, если она есть.
+pub fn Detector.observe(mut d: Detector, addr: str, r: StopResult, sent: u64, ended: u64) -> Option<StopReason> {
+    if d.fired is .Some(_) { return d.fired }
+    if sent < d.from { return .None }
+    if r is .CertError {
+        d.certs += 1
+        if d.certs >= CERT_ERRORS { d.fired = .Some(.Cert) }
+        return d.fired
+    }
+    let a = d.addrs.lookup(addr) ?? StopAddress {}
+    if r is .Answered {
+        a.count = 0
+        a.dead = false
+        a.last_answered = std.num.max(a.last_answered, sent)
+    } else if sent >= a.last_answered {
+        // Таймаут запроса старше уже ответившего не считается; первый в серии — самый ранний по отправке.
+        if a.count == 0 || sent < a.first_sent { a.first_sent = sent }
+        a.count += 1
+        if a.count >= NO_RESPONSE_STREAK && ended >= a.first_sent + NO_RESPONSE_SPAN_NS {
+            a.dead = true
+            if d.group_dead(addr) { d.fired = .Some(.NoResponse) }
+        }
+    }
+    d.addrs.insert(addr.clone(), a)
+    d.fired
+}
+
+/// Новая ступень поиска ёмкости: счёт с запросов, отправленных не раньше `from`. Ошибки сертификата не забываются.
+pub fn Detector.reset(mut d: Detector, from: u64) {
+    if d.fired is .Some(r) { if r is .Cert { return } }
+    d.addrs = Map.new()
+    d.fired = .None
+    d.from = from
+}

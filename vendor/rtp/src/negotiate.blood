@@ -1,0 +1,174 @@
+/// Offer and answer (JSEP): a Pipecat call, a LiveKit publisher and subscriber.
+namespace rtp
+
+pub const SDP_MID_URI: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+
+/// Payload type used in our offers; an answer takes the number from the offer.
+pub const SDP_OPUS: u8 = 111
+pub const SDP_VP8: u8 = 96
+
+/// The longest data channel message we take, as announced in our descriptions.
+pub const SDP_SCTP_MESSAGE: u64 = 1048576
+
+/// Our side of the connection. `version` goes up by one with every new description of the same connection.
+pub struct SdpLocal {
+    pub session: u64
+    pub version: u64
+    pub ufrag: str
+    pub pwd: str
+    /// SHA-256 of our DTLS certificate.
+    pub fingerprint: Vec<u8>
+}
+
+/// A track we send.
+pub struct SdpSend {
+    /// VP8 camera; otherwise Opus audio.
+    pub video: bool
+    /// `SendRecv` for a call, `SendOnly` for a publisher. `Inactive`: the track is gone, and its line waits for another of its kind.
+    pub dir: SdpDir
+    pub stream: str
+    pub track: str
+    pub ssrc: u32
+}
+
+/// An offer with `tracks`; `mid` is their index from zero. The DTLS role is up to the peer (`actpass`): pion and aiortc
+/// answer `active`, which makes us the DTLS server.
+/// `data` adds a line for data channels: after the tracks, or before the track number `data_at`. Lines may not move between the offers
+/// of one connection, so repeat the first offer's place when tracks are added later.
+pub fn sdp_offer(local: SdpLocal, tracks: Vec<SdpSend>, data: bool = false, data_at: u64 = std.u64.MAX) -> Sdp {
+    let s = sdp_start(local)
+    for i in 0..tracks.len() {
+        if data && i == data_at { sdp_data_line(mut s, local) }
+        let t = tracks[i]
+        let m = SdpMedia.blank(if t.video { "video" } else { "audio" }, "${s.media.len()}")
+        m.transport = sdp_ours(local, .ActPass)
+        // A line without a track is `recvonly`, which our peers answer with `inactive`: a browser drops the track either way, but pion
+        // 4.2 stops the receiver again at every offer that says `inactive`, and then hears nothing when the line is used again.
+        m.dir = if t.dir == .Inactive { .RecvOnly } else { t.dir }
+        if t.dir != .Inactive {
+            m.stream = t.stream.clone()
+            m.track = t.track.clone()
+            m.cname = t.stream.clone()
+            m.ssrcs = [t.ssrc]
+        }
+        sdp_add_codec(mut m, t.video, if t.video { SDP_VP8 } else { SDP_OPUS })
+        m.exts.push(SdpExt { id: 1, uri: SDP_MID_URI })
+        s.bundle.push(m.mid.clone())
+        s.media.push(move m)
+    }
+    if data && data_at >= tracks.len() { sdp_data_line(mut s, local) }
+    s
+}
+
+priv fn sdp_data_line(mut s: Sdp, local: SdpLocal) {
+    let m = SdpMedia.blank("application", "${s.media.len()}")
+    m.proto = "UDP/DTLS/SCTP"
+    m.formats = ["webrtc-datachannel"]
+    m.transport = sdp_ours(local, .ActPass)
+    m.longest = SDP_SCTP_MESSAGE
+    s.bundle.push(m.mid.clone())
+    s.media.push(move m)
+}
+
+/// Answer to an offer: every `m=` gets its own. We take Opus and, if `video`, VP8; the rest is rejected (port 0).
+/// `m=application` is accepted, as in pion. There is no state: a repeated offer is processed from scratch.
+/// Each of `tracks` takes the first free line of its kind that wants to receive; one that finds none is not in the answer.
+pub fn sdp_answer(local: SdpLocal, offer: Sdp, video: bool, tracks: Vec<SdpSend> = []) -> Sdp {
+    let s = sdp_start(local)
+    let placed: Vec<u64> = []
+    for o in offer.media {
+        let m = SdpMedia.blank(o.kind, o.mid)
+        m.proto = o.proto.clone()
+        m.transport = sdp_ours(local, .Active)
+        if !o.rejected() && o.kind == "application" && o.proto.contains("SCTP") {
+            m.formats = [x.clone() for x in o.formats]
+            m.longest = SDP_SCTP_MESSAGE
+            s.bundle.push(m.mid.clone())
+            s.media.push(move m)
+            continue
+        }
+        if sdp_wanted(o, video) is .Some(c) {
+            sdp_add_codec(mut m, o.kind == "video", c.payload_type)
+            // Only ask for the feedback the peer supports.
+            let i = m.codecs[0].feedback.len()
+            while i > 0 {
+                i -= 1
+                if !c.feedback.contains(m.codecs[0].feedback[i]) { let _ = m.codecs[0].feedback.remove(i) ?? "" }
+            }
+            let gives = o.dir == .SendRecv || o.dir == .SendOnly
+            m.dir = if gives { .RecvOnly } else { .Inactive }
+            for i in 0..tracks.len() {
+                let t = tracks[i]
+                if t.dir == .Inactive || t.video != (o.kind == "video") || !(o.dir == .SendRecv || o.dir == .RecvOnly) || placed.contains(i) { continue }
+                placed.push(i)
+                m.dir = if gives { .SendRecv } else { .SendOnly }
+                m.stream = t.stream.clone()
+                m.track = t.track.clone()
+                m.cname = t.stream.clone()
+                m.ssrcs = [t.ssrc]
+                break
+            }
+            if o.ext(SDP_MID_URI) is .Some(id) { m.exts.push(SdpExt { id, uri: SDP_MID_URI }) }
+            s.bundle.push(m.mid.clone())
+        } else {
+            m.port = 0
+            // As in pion: format 0 and no rtpmap. Given codec names, a LiveKit server would assume we support them and send video.
+            m.formats = ["0"]
+        }
+        s.media.push(move m)
+    }
+    s
+}
+
+/// The codec of an offered track that we will accept.
+priv fn sdp_wanted(o: SdpMedia, video: bool) -> Option<view SdpCodec> {
+    if o.rejected() || !o.proto.contains("RTP/SAVPF") { return .None }
+    if o.kind == "audio" { return o.codec("opus") }
+    if o.kind == "video" && video { return o.codec("VP8") }
+    .None
+}
+
+priv fn sdp_start(local: SdpLocal) -> Sdp {
+    let t = SdpTransport.empty()
+    t.fingerprints.push(SdpFingerprint { hash: "sha-256", value: local.fingerprint.clone() })
+    Sdp { session: local.session, version: local.version, bundle: [], ice_lite: false, transport: move t, media: [] }
+}
+
+priv fn sdp_ours(local: SdpLocal, setup: SdpSetup) -> SdpTransport {
+    SdpTransport { ufrag: local.ufrag.clone(), pwd: local.pwd.clone(), fingerprints: [], setup: .Some(setup) }
+}
+
+priv fn sdp_add_codec(mut m: SdpMedia, video: bool, pt: u8) {
+    m.formats.push("$pt")
+    m.codecs.push(if video {
+        SdpCodec { payload_type: pt, name: "VP8", clock: 90000, channels: 1, fmtp: "", feedback: ["nack", "nack pli"] }
+    } else {
+        SdpCodec { payload_type: pt, name: "opus", clock: 48000, channels: 2, fmtp: "minptime=10;useinbandfec=1", feedback: [] }
+    })
+}
+
+/// Another participant's track from an offer to a subscriber.
+pub struct SdpTrack { pub id: str, pub video: bool }
+
+/// Tracks the offer sends us and [[sdp_answer]] will accept: with a port, sendonly/sendrecv and an msid; video only
+/// with `video` and VP8. Each track id is listed once.
+pub fn sdp_offer_tracks(offer: Sdp, video: bool) -> Vec<SdpTrack> {
+    let out: Vec<SdpTrack> = []
+    for m in offer.media {
+        if m.port == 0 || (m.kind != "audio" && !(m.kind == "video" && video)) { continue }
+        if m.dir != .SendOnly && m.dir != .SendRecv { continue }
+        if m.kind == "video" && m.codec("VP8") is .None { continue }
+        let id = sdp_track_id(m)
+        let again = [t for t in 0..out.len() if out[t].id == id].len() > 0
+        if id.is_empty() || again { continue }
+        out.push(SdpTrack { id, video: m.kind == "video" })
+    }
+    out
+}
+
+/// Track name: in LiveKit the stream is `PA_participant|TR_track`, elsewhere it is the second word of `a=msid`.
+pub fn sdp_track_id(m: SdpMedia) -> str {
+    let parts = m.stream.split("|")
+    if parts.len() == 2 && parts[1].len() > 0 { return parts[1].clone() }
+    m.track.clone()
+}

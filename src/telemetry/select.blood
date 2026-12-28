@@ -1,0 +1,66 @@
+/// Отбор метрик одного приёмника: лишний ряд не доходит до хранилища и не тратит его предел.
+namespace loadgen
+
+@derive(std.Default)
+pub struct OtlpRules { pub include: Vec<str> = [], pub exclude: Vec<str> = [] }
+
+/// `exclude` сильнее `include`; пустой `include` — всё.
+fn OtlpRules.wants(r: OtlpRules, name: str) -> bool {
+    (r.include.len() == 0 || r.include.any({ x => rule_fits(x, name) })) && !r.exclude.any({ x => rule_fits(x, name) })
+}
+
+/// `*` — только в начале или в конце правила.
+priv fn rule_fits(rule: str, name: str) -> bool {
+    if rule == "*" { return true }
+    if rule.starts_with("*") { return name.ends_with(rule[1..]) }
+    if rule.ends_with("*") { return name.starts_with(rule[0..rule.len - 1]) }
+    rule == name
+}
+
+@derive(std.Default)
+pub struct OtlpSelect {
+    pub metrics: OtlpRules = OtlpRules {},
+    pub steps: OtlpRules = OtlpRules {},
+    /// Без шага, шаблона и ступени в атрибутах.
+    pub totals: bool = false,
+    /// Начало имён своих метрик вместо `custom.`.
+    pub prefix: str = "",
+    /// Уже решённое по именам: правила считаются один раз.
+    priv known_metrics: Map<str, bool> = Map.new(),
+    priv known_steps: Map<str, bool> = Map.new(),
+}
+
+pub fn OtlpSelect.metric(mut s: OtlpSelect, name: str) -> bool {
+    if s.metrics.include.len() + s.metrics.exclude.len() == 0 { return true }
+    if s.known_metrics.lookup(name) is .Some(x) { return x }
+    let yes = s.metrics.wants(name)
+    s.known_metrics.insert(name.clone(), yes)
+    yes
+}
+
+pub fn OtlpSelect.step(mut s: OtlpSelect, name: str) -> bool {
+    if s.steps.include.len() + s.steps.exclude.len() == 0 { return true }
+    if s.known_steps.lookup(name) is .Some(x) { return x }
+    let yes = s.steps.wants(name)
+    s.known_steps.insert(name.clone(), yes)
+    yes
+}
+
+pub fn OtlpSelect.own_name(s: OtlpSelect, name: str) -> str { "${if s.prefix == "" { "custom." } else { s.prefix }}$name" }
+
+/// Атрибуты ресурса из плана: свои и метки прогона. Метка делится по первому `=`; без него — в общий список.
+pub fn Telemetry.resource(t: Telemetry) -> Vec<OtlpAttr> {
+    let out: Vec<OtlpAttr> = [OtlpAttr.str(e.0, e.1) for e in t.attributes.entries()]
+    for a in t.tag_attrs() { out.push(a.clone()) }
+    out
+}
+
+pub fn Telemetry.tag_attrs(t: Telemetry) -> Vec<OtlpAttr> {
+    let out: Vec<OtlpAttr> = []
+    let bare: Vec<str> = []
+    for x in t.tags {
+        if (try x.find("=")) is .Ok(i) && i > 0 { out.push(OtlpAttr.str("capacitylab.tag.${x[0..i]}", x[i + 1..].clone())) } else { bare.push(x.clone()) }
+    }
+    if bare.len() > 0 { out.push(OtlpAttr.str("capacitylab.run.tags", std.text.join(bare, ","))) }
+    out
+}

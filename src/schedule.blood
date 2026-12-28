@@ -1,0 +1,119 @@
+/// Расписание открытой модели: чистая функция «фаза и номер тика -> время».
+/// Перенос internal/schedule: равномерные тики считает `Phase`, пуассоновские — `Cursor`.
+namespace loadgen
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// Частота меняется линейно от `start_rate_milli` до `rate_milli` (тысячные итерации в секунду).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Phase {
+    pub id: str,
+    @std.Json(rename: "startsAfterSeconds")
+    pub starts_after_s: u64 = 0,
+    @std.Json(rename: "durationSeconds")
+    pub duration_s: u64,
+    @std.Json(rename: "startRateMilli")
+    pub start_rate_milli: u64,
+    @std.Json(rename: "rateMilli")
+    pub rate_milli: u64,
+    /// `false` — разогрев: в `measured` сводки ступень не входит, SLO её не судят.
+    pub measure: bool = true,
+    /// Имя готовой формы, частью которой служит отрезок.
+    pub shape: str = "",
+    /// Точное число тиков; 0 — сколько выходит по частоте.
+    pub count: u64 = 0,
+    /// Залп: столько тиков разом в начале фазы и дальше каждые `burst_every_s` секунд; 0 — не залп.
+    @std.Json(rename: "burstSize")
+    pub burst: u64 = 0,
+    @std.Json(rename: "burstEverySeconds")
+    pub burst_every_s: u64 = 0,
+}
+
+/// Сколько итераций обещает частота фазы.
+pub fn Phase.area(p: Phase) -> f64 { (p.start_rate_milli + p.rate_milli).to_f64() / 2000.0 * p.duration_s.to_f64() }
+
+/// Залпов в фазе.
+pub fn Phase.bursts(p: Phase) -> u64 {
+    if p.burst == 0 { return 0 }
+    if p.burst_every_s == 0 { 1 } else { (p.duration_s + p.burst_every_s - 1) / p.burst_every_s }
+}
+
+/// Окно без стартов.
+pub fn Phase.silent(p: Phase) -> bool { p.start_rate_milli + p.rate_milli == 0 && p.count == 0 && p.burst == 0 }
+
+/// Момент тика `k` от начала фазы. Решает N(t) = k для линейной частоты в устойчивой форме;
+/// `u64.MAX`, если убывающая рампа столько итераций не набирает.
+pub fn Phase.offset_ns(p: Phase, k: u64) -> u64 {
+    if p.burst > 0 { return k / p.burst * p.burst_every_s * SECOND_NS }
+    if p.count == 0 { return p.offset_of(k.to_f64()) }
+    // Форма рампы прежняя: k-й тик стоит там, где пройдена k/count её площади.
+    std.num.min(p.offset_of(k.to_f64() * p.area() / p.count.to_f64()), p.duration_s * SECOND_NS - 1)
+}
+
+/// То же для дробного числа итераций.
+priv fn Phase.offset_of(p: Phase, x: f64) -> u64 {
+    if x == 0.0 { return 0 }
+    let r0 = p.start_rate_milli.to_f64() / 1000.0
+    let r1 = p.rate_milli.to_f64() / 1000.0
+    let disc = r0 * r0 + 2.0 * x * (r1 - r0) / p.duration_s.to_f64()
+    if disc < 0.0 { return std.u64.MAX }
+    std.f64.round(2.0 * x / (r0 + std.f64.sqrt(disc)) * 1000000000.0).to_u64()
+}
+
+/// Сколько тиков в фазе; тик ровно в её конце в план не входит.
+pub fn Phase.planned(p: Phase) -> u64 {
+    if p.burst > 0 { return p.burst * p.bursts() }
+    if p.count > 0 { return p.count }
+    let n: u64 = std.f64.ceil(p.area()).to_u64()
+    while n > 0 && p.offset_ns(n - 1) >= p.duration_s * SECOND_NS { n -= 1 }
+    n
+}
+
+/// Тики фазы от начала прогона. Равномерный тик — `Phase.offset_ns`; пуассоновские — те же `planned` тиков, но в
+/// моменты упорядоченных равномерных U(k): 1 − U(k+1) = (1 − U(k))·V^(1/(n−k)), переведённые во время обращением
+/// интеграла частоты. Вперёд — O(1) на тик, шаг назад пересчитывает фазу с начала.
+pub struct Cursor {
+    priv phase: Phase,
+    priv count: u64,
+    priv kept: u64 = std.u64.MAX,
+    priv poisson: bool,
+    priv seed: u64,
+    priv rng: Pcg,
+    /// Сколько пуассоновских тиков уже вычислено.
+    priv done: u64 = 0,
+    /// ln(1 − U) последнего из них.
+    priv log_rest: f64 = 0.0,
+    priv last: u64 = 0,
+}
+
+/// `seed` — [[schedule_seed]] от id прогона и workflow; id фазы подмешивается здесь.
+pub fn Cursor.new(p: Phase, seed: u64, poisson: bool) -> Cursor {
+    let own = schedule_seed([p.id.clone()]) ^ seed
+    Cursor { phase: p.clone(), count: p.planned(), poisson, seed: own, rng: Cursor.rng(own) }
+}
+
+priv fn Cursor.rng(seed: u64) -> Pcg { Pcg.new(seed, seed ^ 0x9e37_79b9_7f4a_7c15) }
+
+/// Из тиков фазы остаются первые `n`: их моменты прежние.
+pub fn Cursor.keep(mut c: Cursor, n: u64) { c.kept = std.num.min(c.kept, n) }
+
+pub fn Cursor.planned(c: Cursor) -> u64 { std.num.min(c.count, c.kept) }
+
+/// Время тика `k` от начала прогона; `None` — такого тика в фазе нет.
+pub fn Cursor.at(mut c: Cursor, k: u64) -> Option<u64> {
+    if k >= c.planned() { return .None }
+    let start = c.phase.starts_after_s * SECOND_NS
+    if !c.poisson || c.phase.burst > 0 { return .Some(start + c.phase.offset_ns(k)) }
+    if k + 1 < c.done {
+        c.rng = Cursor.rng(c.seed)
+        c.done = 0
+        c.log_rest = 0.0
+    }
+    let total = c.phase.area()
+    while c.done <= k {
+        c.log_rest += go_ln(1.0 - c.rng.float64()) / (c.count - c.done).to_f64()
+        c.last = std.num.min(c.phase.offset_of(-go_expm1(c.log_rest) * total), c.phase.duration_s * SECOND_NS - 1)
+        c.done += 1
+    }
+    .Some(start + c.last)
+}

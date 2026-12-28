@@ -1,0 +1,284 @@
+/// Какое совпадение берёт выход: `match` у селектора и у заголовка целиком.
+namespace loadgen
+
+@derive(Copy, Eq)
+pub enum Which { First, Last, At { n: u64 }, Random, All, Count, Sample { n: u64, min: u64 } }
+
+/// Столько совпадений хранится; `count` считает дальше, `all` дальше проваливается.
+const MATCHES_MAX: u64 = 10000
+const PICK_MAX: u64 = 100
+
+/// Селектор с `match`. `sel` — `None`: значения самого источника; `raw` — искать в тексте тела.
+pub struct Picking { pub sel: Vec<Selection>, pub from: Vec<Expr>, pub which: Which, pub raw: bool }
+
+/// Поле `match`; `None` — его нет.
+pub fn Which.of(v: Val, at_where: str) -> Option<Which> fails { BadPlan } {
+    let raw = v.field("match") ?? return .None
+    let word = if raw.as_str() is .Some(s) { s.to_owned() } else { "" }
+    match word {
+        "first" => return .Some(.First)
+        "last" => return .Some(.Last)
+        "random" => return .Some(.Random)
+        "all" => return .Some(.All)
+        "count" => return .Some(.Count)
+        _ => {}
+    }
+    if whole_number(raw, 9007199254740991.0) is .Some(n) { return .Some(.At { n }) }
+    if raw.field("sample") is .Some(s) && whole_number(s, PICK_MAX.to_f64()) is .Some(n) && n > 0 {
+        let min: Option<u64> = if raw.field("min") is .Some(m) { whole_number(m, n.to_f64()) } else { .Some(0) }
+        if min is .Some(least) { return .Some(.Sample { n, min: least }) }
+    }
+    fail BadPlan { detail: "$at_where: match is first, last, random, all, count, a number from 0 or {sample: 1-$PICK_MAX, min}" }
+}
+
+priv fn whole_number(v: Val, most: f64) -> Option<u64> {
+    let n = v.as_num() ?? return .None
+    if n >= 0.0 && n <= most && n == std.f64.floor(n) { .Some(n.to_u64()) } else { .None }
+}
+
+/// Совпадения одного источника: первые [[MATCHES_MAX]], последнее и сколько всего.
+pub struct Spans { list: Vec<regex.Span>, last: Option<regex.Span>, total: u64 }
+
+/// Совпадения по порядку, как `FindAll` в Go: пустое вплотную за прежним не считается. `stop` — хватит стольких,
+/// `keep` — столько хранить.
+pub fn TextRegex.spans(r: TextRegex, t: [u8], stop: u64, keep: u64) -> Spans {
+    let out = Spans { list: [], last: .None, total: 0 }
+    let at: u64 = 0
+    let prev: Option<u64> = .None
+    while at <= t.len && out.total < stop {
+        let m = r.probe.find_bytes_at(t, at) ?? break
+        if m.lo == m.hi {
+            at = m.hi + 1
+            while at < t.len && (t[at] & 0xc0) == 0x80 { at += 1 }
+            if prev == .Some(m.lo) { continue }
+        } else { at = m.hi }
+        prev = .Some(m.hi)
+        if out.list.len() < keep { out.list.push(m) }
+        out.last = .Some(m)
+        out.total += 1
+    }
+    out
+}
+
+/// Группа совпадения, которое начинается в `lo`.
+fn TextRegex.group_at(r: TextRegex, t: [u8], m: regex.Span) -> Option<Val> {
+    if r.group == 0 && r.take is .Group { return .Some(Val.str(std.text.from_utf8_lossy(t[m.lo..m.hi]))) }
+    r.taken(t, m.lo)
+}
+
+/// Все значения одного текста.
+pub fn TextRegex.every_text(r: TextRegex, text: str) -> Val {
+    let t = std.bytes.of_str(text)
+    let out: Vec<Val> = []
+    for m in r.spans(t, std.u64.MAX, MATCHES_MAX).list { if r.group_at(t, m) is .Some(v) { out.push(v) } }
+    Val.List { items: move out }
+}
+
+/// Значения источника по порядку; у регулярного выражения и XPath источник — строка.
+fn Selection.every(s: Selection, ctx: Val, most: u64) -> Vec<Val> fails { Fault } {
+    match s {
+        .Html { query } => {
+            let .Some(html) = ctx.as_str() else { fail plain_fault("extract_context") }
+            [Val.str(v) for v in query.find_all(html)]
+        }
+        .Css { .. } | .XPath { .. } => {
+            if ctx.is_undefined() { return [] }
+            let text = (ctx.as_str() ?? fail plain_fault("extract_context")).to_owned()
+            s.of_page(page_of(text, s.reads_xml("", text))?, most)?
+        }
+        .Path { query } => {
+            if !ctx.is_container() { fail plain_fault("extract_context") }
+            query.select(ctx) ?? fail plain_fault("json_selection_failed")
+        }
+        _ => {
+            let v = s.select(ctx)?
+            if v.is_undefined() { [] } else { [move v] }
+        }
+    }
+}
+
+/// Читает ли селектор дерево страницы.
+fn Selection.over_page(s: Selection) -> bool { s is .Css { .. } | .XPath { .. } }
+
+fn Selection.reads_xml(s: Selection, content_type: str, text: str) -> bool {
+    if s is .XPath { pick } { pick.parse == .Xml || (pick.parse == .Auto && looks_xml(content_type, text)) } else { false }
+}
+
+fn Selection.of_page(s: Selection, page: HtmlPage, most: u64) -> Vec<Val> fails { Fault } {
+    match s { .Css { pick } => pick.values(page, most), .XPath { pick } => pick.values(page)?, _ => [] }
+}
+
+fn page_of(text: str, xml: bool) -> HtmlPage fails { Fault } {
+    if !xml { return HtmlPage.parse(text) ?? fail plain_fault("extract_limit") }
+    HtmlPage.parse_xml(text) catch {
+        XmlRefusal.Broken => fail plain_fault("xml_broken")
+        XmlRefusal.Doctype => fail plain_fault("xml_doctype")
+        XmlRefusal.Large => fail plain_fault("extract_limit")
+    }
+}
+
+/// Источник — уже сами значения: дерево страницы у ответа одно.
+priv fn Picking.ready(q: Picking) -> bool { q.raw && q.sel[0].over_page() }
+
+/// `Undefined` — такого совпадения нет.
+pub fn Flow.pick_matches(mut f: Flow, e: Engine, p: Program, q: Picking, sources: Vec<Val>) -> Val fails { Fault } {
+    if q.sel.len() == 1 && q.sel[0] is .Regex { find } { return f.pick_spans(e, p, find, q.which, sources)? }
+    let all: Vec<Val> = []
+    for s in sources {
+        if q.sel.len() == 0 || q.ready() { all.push(s.clone()) } else { let found = q.sel[0].every(s, std.u64.MAX)?; if all.len() == 0 { all = move found } else { for v in found { all.push(v.clone()) } } }
+    }
+    let n = all.len()
+    let at = match f.choose(e, p, q.which, n)? {
+        .Count => return Val.num(n.to_f64())
+        .All => {
+            if n > MATCHES_MAX { fail plain_fault("extract_limit") }
+            return Val.List { items: move all }
+        }
+        .Missing => return Val.Undefined
+        .Places { list } => list
+        .One { at } => return all[at].clone()
+    }
+    Val.List { items: [all[i].clone() for i in at] }
+}
+
+enum Choice { Count, All, Missing, One { at: u64 }, Places { list: Vec<u64> } }
+
+/// Номера из `n` совпадений. Случай — свой у итерации и повторяется с тем же id прогона.
+fn Flow.choose(mut f: Flow, e: Engine, p: Program, which: Which, n: u64) -> Choice fails { Fault } {
+    match which {
+        .Count => .Count
+        .All => .All
+        .First => if n > 0 { .One { at: 0 } } else { .Missing }
+        .Last => if n > 0 { .One { at: n - 1 } } else { .Missing }
+        .At { n: at } => if at < n { .One { at } } else { .Missing }
+        .Random => if n > 0 { .One { at: std.num.min((f.extract_draw(e, p) * n.to_f64()).to_u64(), n - 1) } } else { .Missing }
+        .Sample { n: want, min } => {
+            let from = std.num.min(n, MATCHES_MAX)
+            if from < min { return .Missing }
+            let list: Vec<u64> = []
+            for i in 0..from {
+                if list.len() == want { break }
+                if f.extract_draw(e, p) * (from - i).to_f64() < (want - list.len()).to_f64() { list.push(i) }
+            }
+            .Places { list }
+        }
+    }
+}
+
+priv fn Flow.pick_spans(mut f: Flow, e: Engine, p: Program, r: TextRegex, which: Which, sources: Vec<Val>) -> Val fails { Fault } {
+    let texts: Vec<str> = []
+    for s in sources { texts.push((s.as_str() ?? fail plain_fault("extract_context")).to_owned()) }
+    let stop: u64 = match which { .First => 1, .At { n } => n + 1, _ => std.u64.MAX }
+    // Источник и место каждого хранимого совпадения.
+    let kept: Vec<(u64, regex.Span)> = []
+    let last: Option<(u64, regex.Span)> = .None
+    let total: u64 = 0
+    for i in 0..texts.len() {
+        if total >= stop { break }
+        let found = r.spans(std.bytes.of_str(texts[i]), stop - total, MATCHES_MAX)
+        for m in found.list { if kept.len() < MATCHES_MAX { kept.push((i, m)) } }
+        if found.last is .Some(m) { last = .Some((i, m)) }
+        total += found.total
+    }
+    let list = match f.choose(e, p, which, total)? {
+        .Count => return Val.num(total.to_f64())
+        .Missing => return Val.Undefined
+        .One { at } => {
+            let m = if at == total - 1 { last ?? return Val.Undefined } else if at < kept.len() { kept[at] } else {
+                // Случайный номер за пределом хранения: совпадения считаются заново до него.
+                return f.pick_spans(e, p, r, .At { n: at }, sources)?
+            }
+            return r.group_at(std.bytes.of_str(texts[m.0]), m.1) ?? Val.Undefined
+        }
+        .All => {
+            if total > MATCHES_MAX { fail plain_fault("extract_limit") }
+            [i for i in 0..kept.len()]
+        }
+        .Places { list } => list
+    }
+    let out: Vec<Val> = []
+    for i in list { if r.group_at(std.bytes.of_str(texts[kept[i].0]), kept[i].1) is .Some(v) { out.push(v) } }
+    Val.List { items: move out }
+}
+
+/// Случайное число из потока чисел извлечения: `generate` от него не сдвигается.
+priv fn Flow.extract_draw(mut f: Flow, e: Engine, p: Program) -> f64 {
+    let rng = f.extract_stream(e, p)
+    let x = rng.float64()
+    f.extract_rng = [move rng]
+    x
+}
+
+/// Поток чисел извлечения; взявший кладёт его обратно в `extract_rng`.
+fn Flow.extract_stream(mut f: Flow, e: Engine, p: Program) -> Pcg {
+    f.extract_rng.try_pop() ?? Pcg.new(schedule_seed(f.seed_parts(e, p, "", "extract", 0)), 0x5851_f42d_4c95_7f2d)
+}
+
+/// Источники для `match`: у заголовка — все его значения, у тела целиком — его текст.
+pub fn Flow.match_sources(mut f: Flow, e: Engine, p: Program, frame: u64, q: Picking) -> Vec<Val> fails { Fault } {
+    if q.ready() {
+        let at = f.answer_frame(frame)
+        let page = f.frames[at].answer.build_page(q.sel[0])?
+        return q.sel[0].of_page(f.frames[at].answer.page[page], std.u64.MAX)?
+    }
+    let a = f.frames[f.answer_frame(frame)].answer
+    if q.raw { return [Val.str(a.text()?)] }
+    if q.from[0] is .Answer { what: .SetCookie { name } } { return [Val.str(c) for c in a.set_cookies(name)] }
+    if q.from[0] is .Answer { what: .Header { name } } { return [Val.str(h.1) for h in a.header if h.0.eq_ignore_ascii_case(name)] }
+    let v = f.eval(e, p, frame, q.from[0])?
+    if v.is_undefined() { [] } else { [move v] }
+}
+
+/// Тело текстом, в пределах размера шага.
+pub fn StepAnswer.text(a: StepAnswer) -> str fails { Fault } {
+    if a.too_big() { fail plain_fault("read_failed") }
+    std.text.from_utf8_lossy(a.body)
+}
+
+/// Дерево для этого селектора и его номер: по одному HTML и XML на ответ.
+pub fn StepAnswer.build_page(mut a: StepAnswer, s: Selection) -> u64 fails { Fault } {
+    if a.page_for(s) is .Some(at) { return at }
+    let text = a.text()?
+    a.build_tree(s.reads_xml(a.content_type(), text))?
+}
+
+fn StepAnswer.build_tree(mut a: StepAnswer, xml: bool) -> u64 fails { Fault } {
+    for i in 0..a.page.len() { if a.page[i].xml == xml { return i } }
+    let text = a.text()?
+    a.page.push(page_of(text, xml)?)
+    a.page.len() - 1
+}
+
+priv fn StepAnswer.content_type(a: StepAnswer) -> str {
+    for h in a.header { if h.0.eq_ignore_ascii_case("content-type") { return h.1.clone() } }
+    ""
+}
+
+fn StepAnswer.page_for(a: StepAnswer, s: Selection) -> Option<u64> {
+    if a.page.len() == 0 { return .None }
+    let xml = s.reads_xml(a.content_type(), a.page[0].text)
+    for i in 0..a.page.len() { if a.page[i].xml == xml { return .Some(i) } }
+    .None
+}
+
+/// Строки `Имя: значение` в порядке ответа.
+pub fn StepAnswer.header_text(a: StepAnswer) -> str { std.text.join([ "${h.0}: ${h.1}" for h in a.header ], "\n") }
+
+/// Значения cookie из `Set-Cookie` этого ответа.
+pub fn StepAnswer.set_cookies(a: StepAnswer, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in a.header {
+        if !h.0.eq_ignore_ascii_case("set-cookie") { continue }
+        if cookie_pair(h.1) is .Some(c) && c.0 == name { out.push(c.1.clone()) }
+    }
+    out
+}
+
+/// Cookie, которая ушла бы на адрес операции; `None` — её нет, истекла или она не для этого пути.
+pub fn Flow.cookie_for(f: Flow, e: Engine, p: Program, name: str, operation: str) -> Val fails { Fault } {
+    let at = f.sent_op
+    if !operation.is_empty() { for i in 0..e.ops.len() { if e.ops[i].id == operation { at = i } } }
+    let path = if operation.is_empty() { f.sent_path.clone() } else { e.ops[at].path.clone() }
+    for c in f.jar_at(f.sent_bank).matching(if operation.is_empty() && f.sent_from is .Some(o) { o.site() } else { target_of(f.start.spin, e, p, e.ops[at])?.site.clone() }, path, f.wall_ms()) { if c.0 == name { return Val.str(c.1) } }
+    Val.Undefined
+}

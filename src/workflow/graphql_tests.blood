@@ -1,0 +1,93 @@
+/// Исходы ответа GraphQL: пять ответов в трёх режимах.
+namespace loadgen
+
+fn graphql_run(mode: str, body: str) -> CallRecord fails { BadPlan } {
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[{\"stepId\":\"s\",\"operationId\":\"a\",\"successCriteria\":[],\"outputs\":{}}]}", "", "").replace("\"path\":\"/a\",", "\"path\":\"/a\",\"graphql\":{\"errors\":\"$mode\"},")
+    let r = run_main(Plan.decode(text)?) { _c, _n => json_answer(200, body) }
+    r.records[0].clone()
+}
+
+test "graphql: outcome by mode" {
+    let coded = "{\"errors\":[{\"message\":\"secret\",\"extensions\":{\"code\":\"NOT_FOUND\"}}]"
+    for (body, any, none, ignore, errors, partial) in [
+        ("{\"data\":{\"a\":1}}", "", "", "", 0u64, 0u64),
+        ("$coded}", "graphql:NOT_FOUND", "graphql:NOT_FOUND", "", 1u64, 0u64),
+        ("$coded,\"data\":{\"a\":1}}", "graphql:NOT_FOUND", "", "", 1u64, 1u64),
+        ("{\"errors\":[],\"data\":{}}", "", "", "", 0u64, 0u64),
+        ("{\"errors\":null,\"data\":null}", "", "graphql_error", "", 0u64, 0u64),
+        ("{\"errors\":[{\"message\":\"m\",\"extensions\":{\"code\":\"a b\"}}]}", "graphql_error", "graphql_error", "", 1u64, 0u64),
+        ("<html>", "graphql_not_json", "graphql_not_json", "graphql_not_json", 0u64, 0u64),
+    ] {
+        for (mode, want) in [("any_error", any.clone()), ("no_data", none.clone()), ("ignore", ignore.clone())] {
+            let r = graphql_run(mode, body)?
+            std.test.assert_eq("$mode $body", (r.reason.clone(), r.failed), (want.clone(), !want.is_empty()))
+            assert r.graphql is .Some(count) && count == GraphqlCount { errors, partial }
+        }
+    }
+}
+
+test "graphql: at most 16 codes, the rest together" {
+    let c = Cell {}
+    for i in 0..20 { c.add_reason("graphql:C$i", i, 2) }
+    c.add_reason("500", 30, 1)
+    let out = c.reason_counts()
+    assert out.len() == 18 && out.lookup_str("graphql:other") == .Some(8) && out.lookup_str("500") == .Some(1)
+}
+
+/// Программа из двух шагов одной операции: что ушло и чем кончилось.
+fn persisted_run(method: str, answers: Vec<str>) -> TestRun fails { BadPlan } {
+    let step = "{\"stepId\":\"NAME\",\"operationId\":\"a\",\"successCriteria\":[],\"outputs\":{}}"
+    let body = "\"body\":{\"kind\":\"json\",\"value\":{\"query\":\"{ a(x: \\\"я&\\\") }\",\"variables\":{\"b\":\"я&=\",\"a\":1},\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"h\"}}}},"
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[${step.replace("NAME", "s")},${step.replace("NAME", "t")}]}", "", "").replace("\"body\":{\"kind\":\"json\",\"value\":{\"q\":1}},", "").replace("\"path\":\"/a\",", "\"path\":\"/a\",${body}\"graphql\":{\"errors\":\"any_error\",\"persisted\":\"automatic\"},").replace("\"method\":\"POST\"", "\"method\":\"$method\"").replace("\"method\":\"GET\"", "\"method\":\"$method\"")
+    run_main(Plan.decode(text)?) { _c, n => json_answer(200, answers[std.num.min(n, answers.len() - 1)]) }
+}
+
+test "graphql: a hash first, the text when the server asks" {
+    let unknown = "{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}"
+    let r = persisted_run("POST", [unknown, "{\"data\":{}}"])?
+    assert r.records.len() == 2 && r.calls.len() == 3 && !r.records[0].failed
+    let sent = [std.text.from_utf8_lossy(c.body.flat([])) for c in r.calls]
+    assert !sent[0].contains("query\":\"{") && sent[1].contains("query\":\"{") && !sent[2].contains("query\":\"{")
+    assert r.calls[1].after is .Some(_) && r.calls[1].aside == Purpose.Persisted
+}
+
+test "graphql: a server without stored queries gets the text to the end" {
+    let never = "{\"errors\":[{\"message\":\"x\",\"extensions\":{\"code\":\"PERSISTED_QUERY_NOT_SUPPORTED\"}}]}"
+    let r = persisted_run("POST", [never, "{\"data\":{}}"])?
+    assert r.calls.len() == 3 && std.text.from_utf8_lossy(r.calls[2].body.flat([])).contains("query\":\"{") && !std.text.from_utf8_lossy(r.calls[1].body.flat([])).contains("extensions")
+    let twice = persisted_run("POST", ["{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}"])?
+    assert twice.calls.len() == 2 && twice.records[0].reason == "graphql_error"
+}
+
+test "graphql: GET carries the request in the address" {
+    let r = persisted_run("GET", ["{\"data\":{}}"])?
+    assert !r.calls[0].has_body && r.calls[0].url.ends_with("/a?variables=%7B%22b%22%3A%22%D1%8F%26%3D%22%2C%22a%22%3A1%7D&extensions=%7B%22persistedQuery%22%3A%7B%22version%22%3A1%2C%22sha256Hash%22%3A%22h%22%7D%7D")
+}
+
+/// Два шага с `http` операции: ответы — статус, тело и cookie.
+fn persisted_dance(http_block: str, answers: Vec<(u64, str, str)>) -> TestRun fails { BadPlan } {
+    let step = "{\"stepId\":\"NAME\",\"operationId\":\"a\",\"successCriteria\":[],\"outputs\":{}$http_block}"
+    let body = "\"body\":{\"kind\":\"json\",\"value\":{\"query\":\"{ a }\",\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"h\"}}}},"
+    let text = plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[${step.replace("NAME", "s")}]}", "", "").replace("\"body\":{\"kind\":\"json\",\"value\":{\"q\":1}},", "").replace("\"path\":\"/a\",", "\"path\":\"/a\",${body}\"graphql\":{\"errors\":\"any_error\",\"persisted\":\"automatic\"},")
+    run_main(Plan.decode(text)?) { _c, n => {
+        let x = answers[std.num.min(n, answers.len() - 1)]
+        let a = json_answer(x.0, x.1)
+        if x.2 != "" { a.header.push(("Set-Cookie", x.2.clone())) }
+        a
+    } }
+}
+const HASH_UNKNOWN: str = "{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}"
+
+test "graphql: the cookie of the first answer goes with the text" {
+    let r = persisted_dance("", [(200, HASH_UNKNOWN, "route=a1; Path=/"), (200, "{\"data\":{}}", "")])?
+    std.test.assert_eq("cookies", r.calls[1].cookies, [("route", "a1")])
+}
+
+test "graphql: a token refused on the text is replaced, one refused on the hash is not asked twice" {
+    let auth = ",\"http\":{\"auth\":{\"type\":\"oauth2\",\"grant\":\"client_credentials\",\"tokenUrl\":\"https://t.example/token\",\"clientId\":\"a\"}}"
+    let late = persisted_dance(auth, [(200, HASH_UNKNOWN, ""), (401, "{}", ""), (200, "{\"data\":{}}", "")])?
+    std.test.assert_eq("late", [header_of(c, "Authorization") for c in late.calls], ["Bearer tok-1", "Bearer tok-1", "Bearer tok-2"])
+    assert late.calls[1].aside == Purpose.Persisted && late.calls[2].aside == Purpose.Auth && !late.records[0].failed
+    let early = persisted_dance(auth, [(401, "{}", ""), (200, HASH_UNKNOWN, ""), (200, "{\"data\":{}}", "")])?
+    assert early.calls.len() == 3 && early.calls[1].aside == Purpose.Auth && early.calls[2].aside == Purpose.Persisted && !early.records[0].failed
+}

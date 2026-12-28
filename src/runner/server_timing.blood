@@ -1,0 +1,73 @@
+/// Заголовок Server-Timing: имя метрики и её `dur`, мс.
+namespace loadgen
+
+/// `dur` больше часа — опечатка в единицах, а не время.
+const SERVER_TIMING_MAX_MS: f64 = 3_600_000.0
+const SERVER_TIMING_NAME: u64 = 32
+
+@derive(std.Eq, std.Show)
+pub struct ServerTiming {
+    /// Имя строчными, до 32 байт; повтор имени в ответе не учитывается.
+    pub took: Vec<(str, f64)> = [],
+    /// Метрики с кривым `dur`; без `dur` — не ошибка.
+    pub invalid: u64 = 0,
+}
+
+pub fn server_timing(headers: Vec<(str, str)>) -> ServerTiming {
+    let out = ServerTiming {}
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, "Server-Timing") { continue }
+        for item in quoted_split(h.1, ',') {
+            let parts = quoted_split(item, ';')
+            let name = std.text.ascii_lower_str(parts[0].trim())
+            if name == "" { continue }
+            name = clean_timing_name(name)
+            for i in 1..parts.len() {
+                let p = parts[i]
+                let eq = p.find("=") ?? continue
+                if !std.text.eq_ignore_ascii_case(p[0..eq].trim(), "dur") { continue }
+                // Дальше первого `dur` спецификация не смотрит.
+                if timing_ms_of(p[eq + 1..].trim()) is .Some(ms) {
+                    if !out.took.any({ x => x.0 == name }) { out.took.push((name, ms)) }
+                } else { out.invalid += 1 }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Имя идёт в сводку: знаки вне токена HTTP заменяются.
+priv fn clean_timing_name(name: str) -> str {
+    let b: [u8] = name
+    let out = ""
+    for i in 0..std.num.min(b.len(), SERVER_TIMING_NAME) {
+        let c = b[i]
+        out.push(if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' { name[i..i + 1] } else { "_" })
+    }
+    out
+}
+
+priv fn timing_ms_of(raw: str) -> Option<f64> {
+    let text = if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw[1..raw.len() - 1].trim() } else { raw }
+    if text == "" || !std.bytes.of_str(text).all({ c => (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+' }) { return .None }
+    let ms = std.num.parse_f64(text) catch { _ => return .None }
+    if ms >= 0.0 && ms <= SERVER_TIMING_MAX_MS { .Some(ms) } else { .None }
+}
+
+/// Делит по знаку вне кавычек; `\` в кавычках прячет следующий знак.
+priv fn quoted_split(text: str, sep: u8) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < b.len() {
+        if quoted && b[i] == '\\' { i += 2; continue }
+        if b[i] == '"' { quoted = !quoted }
+        if b[i] == sep && !quoted { out.push(text[from..i].clone()); from = i + 1 }
+        i += 1
+    }
+    out.push(text[from..].clone())
+    out
+}

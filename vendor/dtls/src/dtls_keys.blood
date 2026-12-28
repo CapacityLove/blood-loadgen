@@ -1,0 +1,150 @@
+/// DTLS 1.2 keys: the SHA-256 PRF (RFC 5246 §5), AES-128-GCM record protection (RFC 5288) and SRTP key export (RFC 5764 §4.2).
+namespace dtls
+
+/// SRTP keys from the handshake. The client (in the DTLS sense) encrypts with `client_*`, the server with `server_*`.
+pub struct DtlsSrtpKeys {
+    /// One of the `DTLS_SRTP_*` profiles.
+    pub profile: u16
+    /// Only the first `key_len` bytes are meaningful.
+    pub client_key: [u8; 32]
+    pub server_key: [u8; 32]
+    /// 32 for AES-256, otherwise 16.
+    pub key_len: u64
+    /// Only the first `salt_len` bytes are meaningful.
+    pub client_salt: [u8; 14]
+    pub server_salt: [u8; 14]
+    /// 12 for GCM, 14 for AES-CM.
+    pub salt_len: u64
+}
+
+/// PRF(secret, label, a || b) with SHA-256.
+priv fn dtls_prf(secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
+    let keyed = std.crypto.HmacSha256.new(secret)
+    let chain: [u8; 32] = [0; 32]
+    let first = keyed.fork()
+    first.update(label)
+    first.update(a)
+    first.update(b)
+    first.finish_into_wipe(mut chain)
+    let block: [u8; 32] = [0; 32]
+    let at: u64 = 0
+    while at < out.len {
+        let m = keyed.fork()
+        m.update(chain)
+        m.update(label)
+        m.update(a)
+        m.update(b)
+        m.finish_into_wipe(mut block)
+        let n: u64 = if out.len - at < 32 { out.len - at } else { 32 }
+        for i in 0..n { out[at + i] = block[i] }
+        at += n
+        let link = keyed.fork()
+        link.update(chain)
+        link.finish_into_wipe(mut chain)
+    }
+    keyed.wipe()
+    std.mem.volatile_zero(mut chain)
+    std.mem.volatile_zero(mut block)
+}
+
+/// Record protection in one direction: an AES-128-GCM key and the implicit part of the nonce.
+struct DtlsSeal { priv aes: std.crypto.AesGcmKey, priv salt: [u8; 4] }
+
+fn DtlsSeal.blank() -> DtlsSeal { DtlsSeal { aes: std.crypto.Wipe.wipe_blank(), salt: [0; 4] } }
+
+fn DtlsSeal.load(mut s: DtlsSeal, key: [u8], salt: [u8]) requires key.len == 16 && salt.len == 4 {
+    s.aes.init_in_place(key) ?? ()
+    let _ = std.slice.copy_bytes(mut s.salt, salt)
+}
+
+fn DtlsSeal.wipe(mut s: DtlsSeal) {
+    s.aes.wipe()
+    std.mem.volatile_zero(mut s.salt)
+}
+
+/// `stamp` is the epoch and sequence number, eight bytes from the record header.
+fn DtlsSeal.nonce(s: DtlsSeal, stamp: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i: u64 in 0..4 { n[i] = s.salt[i] }
+    for i: u64 in 0..8 { n[4 + i] = stamp[i] }
+    n
+}
+
+/// A record's additional data: epoch, sequence number, type, version and plaintext length.
+priv fn dtls_aad(stamp: [u8], kind: u8, version: [u8], plain_len: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    for i: u64 in 0..8 { a[i] = stamp[i] }
+    a[8] = kind
+    a[9] = version[0]
+    a[10] = version[1]
+    a[11] = (plain_len >> 8).to_u8()
+    a[12] = (plain_len & 0xff).to_u8()
+    a
+}
+
+/// Appends an encrypted epoch 1 record, header included. The explicit nonce is the epoch and sequence number, so it never repeats.
+fn DtlsSeal.push_record(s: DtlsSeal, seq: u64, kind: u8, plain: [u8], mut out: std.bytes.Bytes) {
+    let stamp: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut stamp, 0, (1u64 << 48) | seq)
+    out.push_byte(kind)
+    out.push_u16_be(0xfefd)
+    out.push_bytes(stamp)
+    out.push_u16_be((plain.len + DTLS_SEAL_EXTRA).to_u16())
+    out.push_bytes(stamp)
+    s.aes.seal(s.nonce(stamp), dtls_aad(stamp, kind, [0xfe, 0xfd], plain.len), plain, mut out) ?? ()
+}
+
+/// Opens a record; `head` is its 13-byte header. `false` if it is forged.
+fn DtlsSeal.open_record(s: DtlsSeal, head: [u8], body: [u8], mut out: std.bytes.Bytes) -> bool {
+    if body.len < DTLS_SEAL_EXTRA { return false }
+    let aad = dtls_aad(head[3..11], head[0], head[1..3], body.len - DTLS_SEAL_EXTRA)
+    let opened = try s.aes.open(s.nonce(body[0..8]), aad, body[8..body.len], mut out)
+    opened.is_ok()
+}
+
+/// The replay window (RFC 6347 §4.1.2.6): the highest accepted number and a bit for each of the 64 numbers ending at it.
+@derive(Copy)
+struct DtlsWindow { priv top: u64 = 0, priv bits: u64 = 0 }
+
+/// Whether the number was already accepted or is too old to tell.
+fn DtlsWindow.seen(w: DtlsWindow, seq: u64) -> bool {
+    if w.bits == 0 || seq > w.top { return false }
+    let age = w.top - seq
+    age >= 64 || (w.bits >> age) & 1 == 1
+}
+
+/// Records the number of an authenticated record.
+fn DtlsWindow.mark(mut w: DtlsWindow, seq: u64) requires !w.seen(seq) {
+    if w.bits != 0 && seq < w.top { w.bits |= 1u64 << (w.top - seq); return }
+    w.bits = if w.bits == 0 || seq - w.top >= 64 { 1 } else { w.bits << (seq - w.top) | 1 }
+    w.top = seq
+}
+
+/// SRTP keys from the master secret (RFC 5705 without a context).
+priv fn dtls_export_srtp(master: [u8; 48], client_random: [u8; 32], server_random: [u8; 32], profile: u16) -> DtlsSrtpKeys {
+    let salt_len: u64 = if profile == DTLS_SRTP_AES128_CM_SHA1_80 { 14 } else { 12 }
+    let key_len: u64 = if profile == DTLS_SRTP_AES256_GCM { 32 } else { 16 }
+    let raw: [u8; 92] = [0; 92]
+    dtls_prf(master, "EXTRACTOR-dtls_srtp", client_random, server_random, mut raw[0..2 * (key_len + salt_len)])
+    let k = DtlsSrtpKeys { profile, client_key: [0; 32], server_key: [0; 32], key_len, client_salt: [0; 14], server_salt: [0; 14], salt_len }
+    for i: u64 in 0..key_len {
+        k.client_key[i] = raw[i]
+        k.server_key[i] = raw[key_len + i]
+    }
+    for i: u64 in 0..salt_len {
+        k.client_salt[i] = raw[2 * key_len + i]
+        k.server_salt[i] = raw[2 * key_len + salt_len + i]
+    }
+    std.mem.volatile_zero(mut raw)
+    k
+}
+
+/// Both keys, then both salts: the material as RFC 5764 lays it out, ready for an SRTP library.
+pub fn DtlsSrtpKeys.material(k: DtlsSrtpKeys) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(k.client_key[0..k.key_len])
+    out.push_bytes(k.server_key[0..k.key_len])
+    out.push_bytes(k.client_salt[0..k.salt_len])
+    out.push_bytes(k.server_salt[0..k.salt_len])
+    out
+}

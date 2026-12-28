@@ -1,0 +1,424 @@
+/// Координатор глазами HTTP: запрос части → ответ, без сети и часов. Решает [[Coordinator]]; здесь вход машин, токены,
+/// задания, приём сводок и итог прогона.
+namespace loadgen
+
+const NONCE_MIN: u64 = 16
+/// Столько после закрытия прогона части ещё получают ответы: приказы доходят с опросом раз в 200 мс.
+const HOST_LINGER_MS: i64 = 1_500
+/// Столько после первой выдачи сводки ждут повтора.
+const RESULT_AGAIN_MS: i64 = 5_000
+/// setup, teardown и сдача сводки сверх длительности нагрузки.
+const HOST_MARGIN_S: u64 = 180
+
+pub struct HostConfig {
+    pub run_id: str,
+    pub plan: Val,
+    /// Возможности из `requires` плана.
+    pub able: Vec<str> = [],
+    /// Секреты, которые каждая машина приносит сама; `sent` координатор раздаёт с заданием.
+    pub needed: Vec<str> = [],
+    pub sent: Map<str, str> = Map.new(),
+    pub weights: Vec<u64>,
+    pub join_ms: i64,
+    /// Сколько ведущая может ждать готовности цели перед setup.
+    pub ready_ms: i64 = 0,
+    /// Нагрузка вместе с доработкой итераций.
+    pub load_ms: i64,
+    /// Наибольшая частота прибытий всего прогона, ит/с × 1000.
+    pub peak_milli: u64,
+    pub engine: str,
+    pub secret: str,
+    /// Случайные байты, из которых выводятся токены частей.
+    pub seed: Vec<u8>,
+    /// Машина самого координатора: часть на ней же делит с ним ядра.
+    pub boot: str = "",
+    pub plaintext: bool = false,
+    pub keep_going: bool = false,
+    /// `--stop-grace`: сколько дорабатывать после сигнала.
+    pub stop_grace_ms: i64 = STOP_GRACE_MS,
+}
+
+/// Вошедшая машина.
+priv struct HostPart {
+    name: str,
+    nonce: str,
+    token: str,
+    boot: str,
+    /// Сданная сводка и чем кончилась часть.
+    summary: Option<Val> = .None,
+    digest: str = "",
+    code: u64 = 0,
+    reason: str = "",
+    lost_at_s: Option<u64> = .None,
+}
+
+pub struct HostAnswer { pub status: u16 = 200, pub body: str }
+
+pub struct Host {
+    pub config: HostConfig,
+    pub c: Coordinator,
+    /// Строки для человека; секретов в них нет.
+    pub log: Vec<str> = [],
+    pub end: Option<Closing> = .None,
+    pub stopped: bool = false,
+    priv parts: Vec<Option<HostPart>> = [],
+    priv ended_at: i64 = 0,
+    priv tokens: u64 = 0,
+    priv led: bool = false,
+    /// Готовая сводка, пока её не заберут (`--hold-result`), и когда забрали впервые.
+    pub result: Option<str> = .None,
+    taken_at: Option<i64> = .None,
+    /// Машины, которых не взяли из-за секретов: «машина: имена».
+    priv poor: Map<str, str> = Map.new(),
+    /// Кто и почему отказался от плана до старта.
+    priv declined: str = "",
+}
+
+pub fn Host.new(move config: HostConfig, now: i64) -> Host {
+    let h = Host { c: Coordinator { created_at: now, setup_limit_ms: .Some(SETUP_LIMIT_MS + config.ready_ms), join_limit_ms: .Some(config.join_ms), keep_going: config.keep_going }, config }
+    for w in h.config.weights {
+        h.c.parts.push(Member { label: "", weight: w, last_seen: now })
+        h.parts.push(.None)
+    }
+    h
+}
+
+fn host_refusal(status: u16, code: str, message: str) -> HostAnswer { HostAnswer { status, body: "{\"error\":{\"code\":\"$code\",\"message\":${go_json(message)}}}" } }
+priv fn host_json(body: str) -> HostAnswer { HostAnswer { body: body.clone() } }
+
+pub fn Host.joined(h: Host) -> u64 { h.parts.count { p => p is .Some(_) } }
+
+/// Токен действует только для своего номера.
+pub fn Host.knows(h: Host, part: u64, token: str) -> bool {
+    part < h.parts.len() && h.parts[part] is .Some(p) && same_secret(p.token, token)
+}
+
+/// Токен `GET /result`: его выводит тот, у кого есть код прогона.
+pub fn result_token(secret: str) -> str { b64url(std.crypto.sha256(std.bytes.of_str("result:$secret"))[..]) }
+
+pub fn Host.reads_result(h: Host, token: str) -> bool { same_secret(token, result_token(h.config.secret)) }
+
+/// Сводка прогона; забравший мог не дождаться ответа, поэтому отдаётся сколько угодно раз.
+pub fn Host.hand_result(mut h: Host, now: i64) -> HostAnswer {
+    let .Some(text) = h.result.clone() else { return host_refusal(409, "run_not_finished", "the run is not over yet") }
+    if text == "" { return host_refusal(410, "no_result", "the run left no summary") }
+    if h.taken_at is .None { h.taken_at = .Some(now) }
+    host_json(text)
+}
+
+/// Ждать больше некого: забрали и прошло время на повтор.
+pub fn Host.handed(h: Host, now: i64) -> bool { h.taken_at is .Some(at) && now >= at + RESULT_AGAIN_MS }
+
+// --- Вход.
+
+pub fn Host.join(mut h: Host, body: str, now: i64) -> HostAnswer {
+    let v = parse_val(body) catch { _ => return host_refusal(400, "invalid_request", "the body is not JSON") }
+    // Неверный секрет не узнаёт ничего, даже числа частей.
+    if !same_secret(row_text(v, "secret"), h.config.secret) {
+        h.log.push("refused a machine: bad_code")
+        return host_refusal(401, "bad_code", "the code is not the code of this run")
+    }
+    let nonce = row_text(v, "nonce")
+    let name = machine_name(row_text(v, "name"))
+    if name == "" || nonce.len() < NONCE_MIN || nonce.len() > 128 { return host_refusal(400, "invalid_request", "name and nonce are required") }
+    for i in 0..h.parts.len() { if h.parts[i] is .Some(p) && p.nonce == nonce { return h.welcome(i) } }
+    let refuse: Option<(u16, str, str)> = h.entry_refusal(v)
+    if refuse is .Some(r) {
+        h.log.push("refused ${name}: ${r.1}: ${r.2}")
+        return host_refusal(r.0, r.1, r.2)
+    }
+    let have = plan_names(v, "secrets")
+    let lacks = h.config.needed.filter { x => !have.contains(x) }.map { x => x.clone() }
+    if lacks.len() > 0 {
+        let names = std.text.join(lacks, ", ")
+        // Первый раз машина спрашивает, чего искать в окружении.
+        if v.field("final") is .Some(x) && x.truthy() {
+            h.poor.insert(name.clone(), names.clone())
+            h.log.push("refused $name: secrets_missing: $names")
+        }
+        let quoted_names = std.text.join(lacks.map({ x => go_json(x) }), ",")
+        return HostAnswer { status: 422, body: "{\"error\":{\"code\":\"secrets_missing\",\"message\":${go_json("this machine has no $names")},\"names\":[$quoted_names]}}" }
+    }
+    let _ = h.poor.remove(name)
+    let .Some(i) = h.parts.find_index({ p => p is .None }) else { return host_refusal(409, "full", "every part of this run is taken") }
+    let boot = row_text(v, "boot")
+    if boot != "" && boot == h.config.boot { h.log.push("warning: $name runs on the coordinator's machine: they share the processor") }
+    for p in h.parts { if p is .Some(x) && boot != "" && x.boot == boot { h.log.push("warning: $name and ${x.name} run on one machine: they share the processor") } }
+    h.tokens += 1
+    let token = b64url(std.crypto.sha256(std.bytes.of_str("${b64url(h.config.seed)}:$i:${h.tokens}"))[..])
+    let label = h.unique(name)
+    h.c.parts[i] = Member { label: label.clone(), weight: h.c.parts[i].weight, last_seen: now }
+    h.parts[i] = .Some(HostPart { name: label.clone(), nonce, token, boot })
+    let from = machine_name(row_text(v, "address"))
+    h.log.push("$label${if from == "" { "" } else { " ($from)" }} joined as part ${i + 1}, ${h.joined()} of ${h.parts.len()} parts")
+    h.welcome(i)
+}
+
+priv fn Host.entry_refusal(h: Host, v: Val) -> Option<(u16, str, str)> {
+    let engine = row_text(v, "engine")
+    if engine != h.config.engine { return .Some((409, "engine_mismatch", "this engine is ${quoted(engine)}, the coordinator is ${quoted(h.config.engine)}: the versions must be the same")) }
+    let able: Vec<str> = []
+    if v.field("capabilities") is .Some(.List { items }) { for x in items { if x.as_str() is .Some(s) { able.push(s.to_owned()) } } }
+    for r in h.config.able { if !able.contains(r) { return .Some((422, "unsupported_capability", "this engine cannot run the plan: it needs ${quoted(r)}")) } }
+    if h.c.status != .Starting || h.end is .Some(_) { return .Some((409, "already_started", "the run has already started")) }
+    if h.parts.all({ p => p is .Some(_) }) { return .Some((409, "full", "the run is for ${h.parts.len()} machines and they are all here")) }
+    .None
+}
+
+/// Имя машины попадает в журнал и отчёт: без управляющих символов и не длиннее предела.
+fn machine_name(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 0x20 && c != 0x7f && text.is_char_boundary(i) {
+            let to = i + 1
+            while to < text.len() && !text.is_char_boundary(to) { to += 1 }
+            if out.len() + to - i > PART_NAME_MAX { break }
+            out.push(text[i..to])
+        }
+    }
+    out.trim().clone()
+}
+
+/// Две машины с одним именем в отчёте не различить.
+priv fn Host.unique(h: Host, name: str) -> str {
+    let n: u64 = 1
+    let out = name.clone()
+    while h.parts.any({ p => p is .Some(x) && x.name == out }) {
+        n += 1
+        let tail = " #$n"
+        out = "${name[..name.floor_char_boundary(std.num.min(name.len(), PART_NAME_MAX - tail.len()))]}$tail"
+    }
+    out
+}
+
+priv fn Host.share(h: Host, part: u64) -> f64 {
+    let total: u64 = 0
+    for w in h.config.weights { total += w }
+    h.config.weights[part].to_f64() / total.to_f64()
+}
+
+priv fn Host.welcome(h: Host, part: u64) -> HostAnswer {
+    let .Some(p) = h.parts[part] else { return host_refusal(409, "full", "") }
+    let total = h.config.peak_milli.to_f64() / 1000.0
+    host_json("{\"run_id\":${go_json(h.config.run_id)},\"part\":$part,\"parts\":${h.parts.len()},\"joined\":${h.joined()},\"name\":${go_json(p.name)},\"token\":\"${p.token}\",\"max_seconds\":${h.max_seconds()},\"wait_s\":${(h.config.join_ms + h.config.ready_ms + SETUP_LIMIT_MS) / 1000 + 15},\"rate\":${js_number(r3(total * h.share(part)))},\"total_rate\":${js_number(r3(total))}}")
+}
+
+priv fn Host.max_seconds(h: Host) -> u64 { (h.config.load_ms / 1000).to_u64() + HOST_MARGIN_S }
+
+/// Границы долей — как у облака: `0`, `1/5`, …, `1`.
+/// Почему закрытую модель так не поделить: какой-то машине не достаётся ни одного пользователя.
+pub fn Plan.without_users(p: Plan, weights: Vec<u64>) -> Option<str> fails { BadPlan } {
+    let load = p.workflows.filter { w => w.role != "background" }
+    if load.len() == 0 || load.any({ w => w.arrivals.kind != "closed" }) || !p.leaves_idle(weights)? { return .None }
+    let users = load.fold(0u64) { n, w => n + w.max_in_flight }
+    let most = weights.len() - 1
+    while most > 1 && p.leaves_idle(weights[0..most].to_vec())? { most -= 1 }
+    .Some("$users ${if users == 1 { "user" } else { "users" }} do not reach all ${weights.len()} machines: a machine without a user has nothing to do. With these shares use at most $most")
+}
+
+priv fn Plan.leaves_idle(p: Plan, weights: Vec<u64>) -> bool fails { BadPlan } {
+    let marks = share_marks(weights)
+    for i in 0..weights.len() {
+        let s = Segment.parse("${marks[i]}:${marks[i + 1]}", std.text.join(marks, ","))?
+        if p.workflows.all({ w => w.role == "background" || s.owned_below(w.max_in_flight) == 0 }) { return true }
+    }
+    false
+}
+
+priv fn share_marks(weights: Vec<u64>) -> Vec<str> {
+    let total: u64 = 0
+    for w in weights { total += w }
+    let out: Vec<str> = ["0"]
+    let at: u64 = 0
+    for w in weights {
+        at += w
+        let g = common_factor(at, total)
+        out.push(if at == total { "1" } else { "${at / g}/${total / g}" })
+    }
+    out
+}
+priv fn common_factor(a: u64, b: u64) -> u64 { if b == 0 { a } else { common_factor(b, a % b) } }
+
+/// План со своей долей. Отдаётся сколько угодно раз: новой машины вместо этой никто не создаст.
+pub fn Host.job(h: Host, part: u64) -> HostAnswer {
+    let .Some(p) = h.parts[part] else { return host_refusal(410, "job_unavailable", "") }
+    let marks = share_marks(h.config.weights)
+    let plan = with_field(with_field(h.config.plan, "executionSegment", .Str { value: "${marks[part]}:${marks[part + 1]}" }), "executionSegmentSequence", .Str { value: std.text.join(marks, ",") })
+    host_json("{\"run_id\":${go_json(h.config.run_id)},\"plan\":${plan.json()},\"coordinator\":true,\"part\":$part,\"part_name\":${go_json(p.name)}${if h.config.sent.len() == 0 { "" } else { ",\"secrets\":${go_json(h.config.sent)}" }}}")
+}
+
+// --- Прогон.
+
+pub fn Host.hear(mut h: Host, part: u64, body: str, now: i64) -> HostAnswer {
+    let v = parse_val(body) catch { _ => return host_refusal(400, "invalid_request", "the body is not JSON") }
+    h.tell(.Part { part, message: member_message(v) }, now)
+    host_json(h.c.take_commands(part))
+}
+
+/// Сводка части; автомат узнаёт о ней один раз.
+pub fn Host.submit(mut h: Host, part: u64, body: str, code: str, reason: str, now: i64) -> HostAnswer {
+    let .Some(p) = h.parts[part] else { return host_refusal(410, "job_unavailable", "") }
+    let digest = b64url(std.crypto.sha256(std.bytes.of_str(body))[..])
+    if p.digest != "" {
+        return if p.digest == digest { host_json("{\"ok\":true}") } else { host_refusal(409, "result_conflict", "this part has already sent another summary") }
+    }
+    if h.c.status == .Starting && code != "" && code != "0" && (body == "" || reason.starts_with(EXPORT_UNAVAILABLE)) {
+        h.declined = "${p.name}: ${safe_reason(reason)}"
+        h.log.push("${p.name} refused the plan: ${safe_reason(reason)}")
+        h.tell(.Stop { grace_ms: .None }, now)
+        return host_json("{\"ok\":true}")
+    }
+    let v = parse_val(body) catch { _ => return host_refusal(400, "invalid_request", "the summary is not JSON") }
+    let next = p.clone()
+    next.digest = digest
+    next.summary = if v.field("schema") is .Some(_) { .Some(v) } else { .None }
+    next.code = std.num.parse_u64(code) ?? 1
+    next.reason = safe_reason(reason)
+    h.parts[part] = .Some(next)
+    h.tell(.Submitted { part }, now)
+    host_json("{\"ok\":true}")
+}
+
+pub fn Host.stop(mut h: Host, now: i64) {
+    h.stopped = true
+    h.log.push("stopping: every machine finishes its iterations, at most ${std.num.max(h.config.stop_grace_ms, STOP_GRACE_MS) / 1000 + 3} s")
+    h.tell(.Stop { grace_ms: if h.config.stop_grace_ms == STOP_GRACE_MS { .None } else { .Some(h.config.stop_grace_ms) } }, now)
+}
+
+/// Команда на ходу; ответ — секунда нагрузки, с которой она действует, и отказ.
+pub fn Host.control(mut h: Host, command: ControlCommand, now: i64) -> (u64, str) {
+    let .Some(t0) = h.c.t0 else { return (0, "the load has not started yet") }
+    if h.c.status != .Running { return (0, "the load is stopping") }
+    h.tell(.Control { command: command.clone() }, now)
+    for (id, at) in h.c.controls { if id == command.id { return (((at - t0) / 1000).to_u64(), "") } }
+    (0, "at most $CONTROLS_MAX commands a run")
+}
+
+/// Будильник; `true` — части услышали конец прогона, сервер больше не нужен.
+pub fn Host.tick(mut h: Host, now: i64) -> bool {
+    if h.end is .Some(_) { return now >= h.ended_at }
+    if h.c.due() is .Some(at) && now >= at { h.tell(.Alarm, now) }
+    false
+}
+
+priv fn Host.tell(mut h: Host, event: CoordinatorEvent, now: i64) {
+    if h.end is .Some(_) { let _ = h.c.step(event, now); return }
+    let effects = h.c.step(event, now)
+    if h.c.leader is .Some(l) && !h.led {
+        h.led = true
+        h.log.push("all ${h.parts.len()} parts are here; ${h.name_of(l)} runs setup and judges the stages")
+    }
+    for e in move effects {
+        match move e {
+            .AskStart { t0 } => {
+                let _ = h.c.step(.Started { t0, load_ms: h.config.load_ms }, now)
+                h.log.push("start in ${js_number((t0 - now).to_f64() / 1000.0)} s")
+            }
+            .EndPart { part, lost } => if lost {
+                let at = std.num.max(h.c.parts[part].watermark + 1, 0).to_u64()
+                h.log.push("lost ${h.name_of(part)}: no word for 10 s, its last whole second is $at; the other machines ${if h.c.status == .Running { "go on without its share" } else { "stop" }}")
+                if h.parts[part] is .Some(p) { h.parts[part] = .Some(HostPart { lost_at_s: .Some(at), ..p.clone() }) }
+            }
+            .Vacate { part } => {
+                h.log.push("${h.name_of(part)} left before the start: its place is free again")
+                h.parts[part] = .None
+            }
+            .Close { how } => if h.end is .None {
+                h.end = .Some(move how)
+                h.ended_at = now + HOST_LINGER_MS
+            }
+        }
+    }
+    if h.parts.len() != h.joined() { h.led = false }
+}
+
+priv fn Host.name_of(h: Host, part: u64) -> str { if h.parts[part] is .Some(p) { p.name.clone() } else { "part ${part + 1}" } }
+
+// --- Итог.
+
+pub struct HostEnd {
+    /// Пусто — нагрузки не было и писать нечего.
+    pub summary: str = "",
+    pub outcome: RunOutcome = .Aborted,
+    pub reason: str = "",
+    pub log: Vec<str> = [],
+    /// Прогон не начался: код 2.
+    pub refused: bool = false,
+}
+
+pub fn Host.finish(h: Host) -> HostEnd {
+    match h.end {
+        .None => HostEnd { reason: "stopped" }
+        .Some(.Unstarted { .. }) => {
+            let here: Vec<str> = []
+            for p in h.parts { if p is .Some(x) { here.push(x.name.clone()) } }
+            let missing = h.parts.len() - here.len()
+            if h.declined != "" { return HostEnd { refused: true, reason: if h.declined.contains(": $EXPORT_UNAVAILABLE: ") { EXPORT_UNAVAILABLE.clone() } else { "part_refused" }, log: ["the run has not started, no request was sent: ${h.declined}"] } }
+            let poor = ""
+            for e in sorted_map(h.poor).entries() { poor.push("; no secrets on ${e.0}: ${e.1}") }
+            let came = if here.len() == 0 { "nobody joined" } else { "${here.len()} of ${h.parts.len()} joined: ${std.text.join(here, ", ")}" }
+            HostEnd { refused: true, reason: "barrier_timeout", outcome: if h.stopped { .Stopped } else { .Aborted }, log: ["the run has not started, no request was sent: $came; $missing of ${h.parts.len()} machines are missing$poor"] }
+        }
+        .Some(.FailedSetup { summary, reason }) => {
+            let log: Vec<str> = if reason == "setup_failed" { [] } else { ["warning: setup may have created something at the target, and nobody will remove it"] }
+            let text = if summary.field("schema") is .Some(_) { summary.json() } else { roles_summary(.Some(RoleResult { ok: false }), .None) }
+            HostEnd { summary: text, reason: reason.clone(), log }
+        }
+        .Some(.Finalize) => h.merged()
+    }
+}
+
+/// Сколько частей делили машину с другой частью.
+priv fn Host.neighbours(h: Host) -> u64 {
+    h.parts.count { p => p is .Some(a) && a.boot != "" && h.parts.count({ q => q is .Some(b) && b.boot == a.boot }) > 1 }
+}
+
+priv fn Host.merged(h: Host) -> HostEnd {
+    let parts: Vec<MergePart> = []
+    let out = HostEnd { outcome: .Completed }
+    let gone: Vec<str> = []
+    for i in 0..h.parts.len() {
+        let .Some(p) = h.parts[i] else { continue }
+        let lost = p.lost_at_s
+        if lost is .None && p.summary is .None { lost = .Some(std.num.max(h.c.parts[i].watermark + 1, 0).to_u64()) }
+        if lost is .Some(_) { gone.push(p.name.clone()) }
+        parts.push(MergePart { name: p.name.clone(), share: h.share(i), summary: if lost is .Some(_) { .None } else { p.summary.clone() }, lost_at_s: lost.map { move x => x.to_f64() } })
+        if lost is .Some(_) { continue }
+        // Обрыв важнее остановки по правилам, а та — конца плана.
+        if p.code == 1 && !(out.outcome == .Aborted) { out.outcome = .Aborted; out.reason = if p.reason == PART_STOPPED { PART_STOPPED.clone() } else { "${p.name}: ${p.reason}" } }
+        if p.code == 99 && out.outcome == .Completed { out.outcome = .SelfStop; out.reason = p.reason.clone() }
+    }
+    if h.stopped && out.outcome != .Aborted { out.outcome = .Stopped; out.reason = "stopped" }
+    if h.c.short_seconds > 0 || h.c.late_frames > 0 { out.log.push("${h.c.short_seconds} s closed without the figures of every machine, ${h.c.late_frames} s of figures came late: the totals have them, the decisions on stages do not") }
+    let went_on = h.config.keep_going && h.c.drain_reason != "part_lost"
+    if gone.len() > 0 && went_on {
+        out.log.push("part_lost: ${std.text.join(gone, ", ")}: its share of the plan was not sent; stages that lack more than 5 % are not delivered")
+    } else if gone.len() > 0 {
+        out.outcome = .Aborted
+        out.reason = "part_lost"
+        out.log.push("part_lost: ${std.text.join(gone, ", ")}: the totals are the other machines' only")
+    }
+    let .Some(m) = merge_summaries(parts, 0.0, went_on) else {
+        out.log.push("no machine sent its summary")
+        out.outcome = .Aborted
+        return out
+    }
+    if m.unknown.len() > 0 { out.log.push("fields this version cannot merge are left out: ${std.text.join(m.unknown, ", ")}") }
+    let teardown = h.config.plan.field("teardown") is .Some(t) && !t.is_absent()
+    if teardown && h.c.leader is .Some(l) && h.parts[l] is .Some(p) && p.lost_at_s is .Some(_) {
+        m.summary = with_field(m.summary, "teardown", parse_val("{\"ok\":false}") ?? Val.Undefined)
+        out.log.push("warning: teardown has not run: ${p.name} was to run it")
+    }
+    let shared = h.neighbours()
+    if shared > 0 {
+        let rows: Vec<Val> = [parse_val("{\"code\":\"machines_shared\",\"count\":$shared}") ?? Val.Undefined]
+        if m.summary.field("warnings") is .Some(.List { items }) { for x in items { rows.push(x.clone()) } }
+        rows.truncate(MAX_WARNINGS)
+        m.summary = with_field(m.summary, "warnings", .List { items: rows })
+    }
+    if h.config.plaintext { m.summary = with_field(m.summary, "channel", .Str { value: "plaintext" }) }
+    out.summary = m.fit(SUMMARY_MAX_BYTES) ?? ""
+    if out.summary == "" { out.outcome = .Aborted; out.log.push("the summary does not fit $SUMMARY_MAX_BYTES bytes") }
+    out
+}

@@ -1,0 +1,57 @@
+/// Чем кончился шаг не по HTTP.
+namespace loadgen
+
+/// Причины провала; `no_response` и `timeout` — те же, что у HTTP.
+pub const WIRE_NO_RESPONSE: str = "no_response"
+pub const WIRE_TIMEOUT: str = "timeout"
+pub const WIRE_CLOSED: str = "closed_early"
+pub const WIRE_AUTH: str = "auth_failed"
+pub const WIRE_PROTOCOL: str = "protocol_error"
+pub const WIRE_TOO_LARGE: str = "message_too_large"
+pub const WIRE_POOL_WAIT: str = "pool_wait"
+pub const WIRE_ADDRESS: str = "address_not_allowed"
+
+pub struct WireResult {
+    /// Пусто — успех.
+    pub reason: str = "",
+    /// Коды протокола этого шага.
+    pub codes: Vec<str> = [],
+    /// Время частей шага (команда конвейера) и счётчики протокола по имени.
+    pub times: Vec<(str, u64)> = [],
+    pub counts: Vec<(str, u64)> = [],
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub bytes_in: u64 = 0,
+    /// Соединений открыто ради шага.
+    pub opened: u64 = 0,
+    /// Времени у шага нет: он кончился отправкой.
+    pub untimed: bool = false,
+    /// Цель ответила хоть чем-то: детектор мёртвой цели.
+    pub answered: bool = false,
+    /// Начало первой записи, первый байт ответа и конец ожидаемого ответа.
+    pub began: u64 = 0,
+    pub first: u64 = 0,
+    pub ended: u64 = 0,
+    /// Значение `$response.body`.
+    pub body: Val = Val.Undefined,
+    /// Значение `$response.messages`.
+    pub messages: Val = Val.Undefined,
+}
+
+/// Счёт шага: `more` добавляется к операции.
+pub struct WireTally {
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub opened: u64 = 0,
+    pub untimed: bool = false,
+    pub codes: Vec<str> = [],
+    pub times: Vec<(str, u64)> = [],
+    pub counts: Vec<(str, u64)> = [],
+}
+
+pub fn WireResult.tally(r: WireResult) -> WireTally {
+    WireTally { sent: r.sent, received: r.received, bytes_out: r.bytes_out, bytes_in: r.bytes_in, opened: r.opened, untimed: r.untimed, codes: r.codes.clone(), times: r.times.clone(), counts: r.counts.clone() }
+}

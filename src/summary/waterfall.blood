@@ -1,0 +1,142 @@
+/// Итерации на оси времени (`report.waterfall`): по [[TOP_ITERATIONS]] самых долгих и первых неудачных на workflow.
+namespace loadgen
+
+/// Отрезков на итерацию; дальше их не пишут.
+pub const ITERATION_BARS: u64 = 64
+const TOP_ITERATIONS: u64 = 3
+const MAX_ITERATIONS: u64 = 20
+/// Столько остаётся на первом шаге ужатия.
+const FEW_ITERATIONS: u64 = 6
+
+/// Отрезок идущей итерации: времена от её начала и фазы — в десятках мкс, фазы запроса, как в [[NetTiming]]. 48 байт.
+@derive(Copy)
+pub struct IterationBar {
+    pub start: u32,
+    pub took: u32,
+    /// Узел программы: workflow и номер; [[NOBODYS_BAR]] — ничей.
+    pub node: u32,
+    pub phases: [u32; 7] = [0; 7],
+    pub branch: u16 = 0,
+    pub status: u16 = 0,
+    pub kind: BarKind,
+}
+
+pub const NOBODYS_BAR: u32 = 0xffff_ffff
+
+/// Чем занята ветка. Первые два — запрос, остальное — почему она стоит.
+@derive(Copy, Eq)
+pub enum BarKind { Request, Retry, Pause, Backoff, Gather, Room, Login, Resources, Call, Throttle }
+
+pub fn node_word(wf: u64, node: u64) -> u32 { ((wf << 16) | (node & 0xffff)).to_u32() }
+pub fn bar_time(ns: u64) -> u32 { std.num.min(ns / 10_000, 0xffff_ffff).to_u32() }
+priv fn bar_ms(t: u32) -> f64 { r3(t.to_f64() / 100.0) }
+
+priv fn bar_phase(t: u32) -> Option<f64> { if t == 0 { .None } else { .Some(bar_ms(t)) } }
+
+/// Фазы пустые целиком — их не мерили: сессия, звонок, протокол не по HTTP.
+pub fn NetTiming.bar_phases(t: NetTiming) -> [u32; 7] {
+    [bar_time(t.blocked), bar_time(t.dns), bar_time(t.connect), bar_time(t.tls), bar_time(t.send ?? 0), bar_time(t.ttfb), bar_time(t.download)]
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IterationRow {
+    pub workflow: str,
+    pub stage: str,
+    pub at_ms: f64,
+    pub duration_ms: f64,
+    pub outcome: str,
+    pub trace_id: str,
+    pub sampled: bool,
+    pub spans: Vec<IterationSpan>,
+    @std.Json(omit_empty: true) pub truncated: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IterationSpan {
+    pub step: str,
+    pub kind: str,
+    @std.Json(omit_empty: true) pub branch: Option<u64> = .None,
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    @std.Json(omit_empty: true) pub status: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub reason: str = "",
+    @std.Json(omit_empty: true) pub phases: Option<ExemplarTiming> = .None,
+}
+
+/// `why` — причина провала запроса; у стоянки она в виде.
+pub fn IterationBar.row(b: IterationBar, step: str, why: str) -> IterationSpan {
+    let (kind, reason) = match b.kind {
+        .Request => ("request", why.clone()), .Retry => ("retry", why.clone()), .Pause => ("pause", ""), .Backoff => ("wait", "retry"), .Gather => ("wait", "gather"),
+        .Room => ("wait", "room"), .Login => ("wait", "login"), .Resources => ("request", "resources"), .Call => ("request", "call"), .Throttle => ("wait", "request_cap"),
+    }
+    let phases = ExemplarTiming { blocked: bar_phase(b.phases[0]), dns: bar_phase(b.phases[1]), connect: bar_phase(b.phases[2]), tls: bar_phase(b.phases[3]), send: bar_phase(b.phases[4]), wait: bar_phase(b.phases[5]), receive: bar_phase(b.phases[6]) }
+    IterationSpan {
+        step: step.clone(), kind, branch: if b.branch == 0 { .None } else { .Some(b.branch.to_u64()) }, start_ms: bar_ms(b.start), duration_ms: bar_ms(b.took),
+        status: if b.status == 0 { .None } else { .Some(b.status.to_u64()) }, reason, phases: if b.phases.any({ x => x > 0 }) { .Some(phases) } else { .None },
+    }
+}
+
+/// Выборка одного workflow: долгие по убыванию, неудачные по порядку.
+pub struct TopIterations { pub slow: Vec<IterationRow> = [], pub failed: Vec<IterationRow> = [] }
+
+/// Нужна ли итерация выборке. До полосок дело доходит только у нужной.
+pub fn Collector.wants_iteration(c: Collector, workflow: str, stage: u64, failed: bool, took: u64) -> bool {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return false }
+    if failed && c.tops[i].failed.len() < TOP_ITERATIONS { return true }
+    c.cfg.stages[stage].measure && (c.tops[i].slow.len() < TOP_ITERATIONS || r3(ns_to_ms(took)) > c.tops[i].slow[TOP_ITERATIONS - 1].duration_ms)
+}
+
+pub fn Collector.keep_iteration(mut c: Collector, workflow: str, stage: u64, failed: bool, move row: IterationRow) {
+    let .Some(i) = c.workflow_at.lookup(workflow) else { return }
+    row.stage = c.cfg.stages[stage].id.clone()
+    if failed && c.tops[i].failed.len() < TOP_ITERATIONS { c.tops[i].failed.push(row) } else { c.tops[i].slow.push(row); c.tops[i].trim() }
+}
+
+priv fn TopIterations.trim(mut t: TopIterations) {
+    t.slow.sort_by { (a: IterationRow, b: IterationRow) -> Ordering => if a.duration_ms > b.duration_ms { .Less } else if a.duration_ms < b.duration_ms { .Greater } else { .Equal } }
+    t.slow.truncate(TOP_ITERATIONS)
+    t.failed.sort_by { (a: IterationRow, b: IterationRow) -> Ordering => if a.at_ms < b.at_ms { .Less } else if a.at_ms > b.at_ms { .Greater } else { .Equal } }
+    t.failed.truncate(TOP_ITERATIONS)
+}
+
+fn TopIterations.merge(mut t: TopIterations, move o: TopIterations) {
+    for x in move o.slow { t.slow.push(x) }
+    for x in move o.failed { t.failed.push(x) }
+    t.trim()
+}
+
+/// По порядку важности — предел отрезает хвост: первая долгая и первая неудачная каждого workflow, потом вторые.
+fn Collector.iteration_rows(c: Collector, limit: u64) -> Vec<IterationRow> {
+    let out: Vec<IterationRow> = []
+    for k in 0..TOP_ITERATIONS {
+        for t in c.tops {
+            if k < t.slow.len() { out.push(t.slow[k].clone()) }
+            if k < t.failed.len() { out.push(t.failed[k].clone()) }
+        }
+    }
+    out.truncate(limit)
+    out
+}
+
+/// То же у готовых сводок частей: неудачные — первые по времени, долгие — из остальных.
+fn merged_iterations(move rows: Vec<Val>) -> Option<Val> {
+    let groups: Vec<(Vec<Val>, Vec<Val>)> = []
+    for g in grouped_by(move rows, { r => row_text(r, "workflow") }) {
+        let failed = g.filter { x => row_text(x, "outcome") != "completed" }
+        let slow = g.filter { x => row_text(x, "outcome") == "completed" }
+        sort_down(mut failed, { x => 0.0 - num_or0(x, "at_ms") })
+        for k in TOP_ITERATIONS..failed.len() { slow.push(failed[k].clone()) }
+        failed.truncate(TOP_ITERATIONS)
+        sort_down(mut slow, { x => num_or0(x, "duration_ms") })
+        groups.push((slow, failed))
+    }
+    let out: Vec<Val> = []
+    for k in 0..TOP_ITERATIONS {
+        for g in groups {
+            if k < g.0.len() { out.push(g.0[k].clone()) }
+            if k < g.1.len() { out.push(g.1[k].clone()) }
+        }
+    }
+    out.truncate(MAX_ITERATIONS)
+    list_or_none(move out)
+}

@@ -1,0 +1,206 @@
+/// Итоги долгих сессий шага: WebSocket и поток SSE/NDJSON. Как сессия закончилась, задаёт одно значение `end`.
+namespace loadgen
+
+/// Всё прошло (WebSocket) или сервер закрыл поток (SSE).
+pub const END_DONE: str = "done"
+/// Ответ не пришёл вовремя или поток упёрся в срок клиента.
+pub const END_TIMEOUT: str = "timeout"
+/// Сервер закрыл WebSocket (или поток с командами) раньше сценария.
+pub const END_CLOSED_EARLY: str = "closed_early"
+/// Нет апгрейда до 101 (о причине говорит статус) или адрес команды запрещён.
+pub const END_REFUSED: str = "refused"
+/// Лента дошла до своего hold.
+pub const END_HELD: str = "held"
+/// Ошибка чтения потока.
+pub const END_BROKEN: str = "broken"
+/// Сервер прислал событие ошибки.
+pub const END_ERROR: str = "error"
+/// Прогон остановлен при открытой сессии: не вина цели.
+pub const END_ABORTED: str = "aborted"
+/// Не дождался остальных мест комнаты у барьера.
+pub const END_ROOM_WAIT: str = "room_wait"
+/// Комнату отменил провал другого участника; ставит драйвер вместо `aborted`.
+pub const END_CANCELLED: str = "cancelled"
+/// Провалилось медиа сессии; автоматы его не дают (медиа не переносится).
+pub const END_MEDIA: str = "media"
+/// Сообщение сценария не ложится в схему protobuf: цели оно не ушло.
+pub const END_ENCODE: str = "encode_failed"
+
+/// Pong не пришёл в срок, а план велел рвать.
+pub const END_PONG: str = "pong_timeout"
+
+/// Цель не читает: очередь отправки дошла до предела.
+pub const END_BACKLOG: str = "send_backlog"
+
+/// Сжатие сокета: сервер ответил на предложение тем, чего мы не читаем; сжатое сообщение не распаковалось.
+pub const END_EXTENSION: str = "bad_extension"
+pub const END_COMPRESSION: str = "bad_compression"
+
+/// Попытки переподключиться кончились.
+pub const END_RECONNECT: str = "reconnect_exhausted"
+
+/// Сессии между шагами: её оборвали, а шаг её ждал; её не открывали или уже закрыли; такая уже открыта.
+pub const END_SESSION_CLOSED: str = "session_closed"
+pub const END_NOT_OPEN: str = "session_not_open"
+pub const END_ALREADY_OPEN: str = "session_already_open"
+
+/// Socket.IO: сервер отказал во входе в пространство имён; говорит на старом протоколе.
+pub const END_CONNECT_ERROR: str = "connect_error"
+pub const END_VERSION: str = "unsupported_version"
+
+/// Сообщение ряда сбора не прошло своих проверок.
+pub const END_CHECK: str = "check"
+
+/// Причина провала для отчёта по `end`; "" — хорошо.
+pub fn session_failure(end: str) -> str {
+    match end {
+        "error" | "broken" => "stream_error"
+        "mcp_tool_error" | "mcp_error" | "mcp_input_required" | "mcp_version" | "connect_error" | "unsupported_version" | "check" | "timeout" | "pong_timeout" | "closed_early" | "room_wait" | "media" | "encode_failed" | "send_backlog" | "bad_extension" | "bad_compression" | "reconnect_exhausted" | "session_closed" | "session_not_open" | "session_already_open" => end.clone()
+        _ => ""
+    }
+}
+
+/// Ход с именем за сессию: отправлено с ожиданием ответа, время ответов (нс), без ответа в срок.
+pub struct Move {
+    pub sent: u64 = 0,
+    pub unanswered: u64 = 0,
+    pub replies: Vec<u64> = [],
+}
+
+/// Что от сессии видит этот итог: всю, её открытие, шаг на открытой или её конец без шага.
+@derive(Copy, Eq)
+pub enum SessionPart { Whole, Opened, Used, Ended }
+
+/// Сессии между шагами: открыто, оборвалось без ждущего, закрыто концом итерации; просмотр назад — нашёл и вытеснил.
+@derive(Copy, Eq)
+pub struct NamedSessions { pub opened: u64 = 0, pub dropped_idle: u64 = 0, pub forgotten: u64 = 0, pub hits: u64 = 0, pub evicted: u64 = 0 }
+
+pub fn NamedSessions.plus(a: NamedSessions, b: NamedSessions) -> NamedSessions {
+    NamedSessions { opened: a.opened + b.opened, dropped_idle: a.dropped_idle + b.dropped_idle, forgotten: a.forgotten + b.forgotten, hits: a.hits + b.hits, evicted: a.evicted + b.evicted }
+}
+
+/// Сжатие сокета: сессий с ним и без него, байты сообщений до сжатия и на проводе.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsPack { pub negotiated: u64 = 0, pub refused: u64 = 0, pub sent_raw: u64 = 0, pub sent_wire: u64 = 0, pub received_wire: u64 = 0, pub received_raw: u64 = 0 }
+
+pub fn WsPack.plus(a: WsPack, b: WsPack) -> WsPack {
+    WsPack { negotiated: a.negotiated + b.negotiated, refused: a.refused + b.refused, sent_raw: a.sent_raw + b.sent_raw, sent_wire: a.sent_wire + b.sent_wire, received_wire: a.received_wire + b.received_wire, received_raw: a.received_raw + b.received_raw }
+}
+
+/// Переподключения: обрывов, попыток, восстановлено, сдалась; простои и рукопожатия попыток (нс).
+@derive(std.Default)
+pub struct WsAgain { pub drops: u64 = 0, pub attempts: u64 = 0, pub restored: u64 = 0, pub gave_up: u64 = 0, pub downtime: Vec<u64> = [], pub connects: Vec<u64> = [] }
+
+/// Итог сессии WebSocket; времена в нс.
+pub struct WsResult {
+    /// 101 у дошедшей до `done`, код отказа у `refused`, иначе 0.
+    pub status: u64 = 0,
+    /// Заголовки ответа на рукопожатие в порядке прихода.
+    pub header: Vec<(str, str)> = [],
+    /// Время рукопожатия; 0 — апгрейда не было.
+    pub connect: u64 = 0,
+    pub replies: Vec<u64> = [],
+    /// Входящих сообщений (при кодеке — и бинарных).
+    pub received: u64 = 0,
+    pub session: u64 = 0,
+    pub end: str = "",
+    pub upgraded: bool = false,
+    pub undecoded: u64 = 0,
+    pub answer_skipped: u64 = 0,
+    /// Без замеров — у шага нет `sendQueueBytes`.
+    pub queue: SendQueue = SendQueue {},
+    pub answer_unanswered: u64 = 0,
+    pub tally: Map<str, u64> = Map.new(),
+    pub step: str = "",
+    pub moves: Map<str, Move> = Map.new(),
+    /// Почему не открылась (для детектора target_stop).
+    pub err: Option<str> = .None,
+    pub media_fail: str = "",
+    /// Почему сообщение не закодировалось: поле и негодное значение.
+    pub encode_fail: str = "",
+    /// Полезная нагрузка сообщений.
+    pub body_in: u64 = 0,
+    pub body_out: u64 = 0,
+    /// Двоичных сообщений среди входящих.
+    pub binary: u64 = 0,
+    /// Мягкие ожидания.
+    pub marks: Vec<CheckMark> = [],
+    /// Как закрылась: `r1011` — код прислал собеседник, `s1000` — закрыли мы, `r1006` — обрыв без кадра.
+    pub closed: str = "",
+    /// Коды обрывов, после которых сессия переподключалась.
+    pub lost: Vec<str> = [],
+    pub pack: WsPack = WsPack {},
+    pub again: WsAgain = WsAgain {},
+    /// Что сервер написал в кадре закрытия.
+    pub said: str = "",
+    /// Сервер ответил не на том подпротоколе: слова для отчёта.
+    pub mismatch: str = "",
+    /// Переменные сессии к концу шага: их читают выходы.
+    pub captured: Map<str, Val> = Map.new(),
+    /// Время туда-обратно по ping и сколько их осталось без ответа.
+    pub pings: Vec<u64> = [],
+    pub ping_lost: u64 = 0,
+    /// Срок pong: столько стоит потерянный ping в пределе.
+    pub ping_bound: u64 = 0,
+    pub repeats: Repeats = Repeats {},
+    pub part: SessionPart = SessionPart.Whole,
+    pub named: NamedSessions = NamedSessions {},
+    pub io: SocketIoCount = SocketIoCount {},
+}
+
+/// Итог потока SSE/NDJSON; времена в нс от отправки запроса.
+pub struct StreamResult {
+    pub first_event: u64 = 0,
+    pub has_first: bool = false,
+    /// Событий с выводом.
+    pub events: u64 = 0,
+    /// Выходных токенов по словам самого потока; сообщил ли — `has_output_tokens`.
+    pub tokens: u64 = 0,
+    pub end: str = "",
+    pub captured: Map<str, Val> = Map.new(),
+    pub tally: Map<str, u64> = Map.new(),
+    pub expect_failed: bool = false,
+    pub reconnects: u64 = 0,
+    pub reconnect_failed: u64 = 0,
+    pub proto_major: u64 = 0,
+    pub buffered: bool = false,
+    pub hold_ms: u64 = 0,
+    pub requested_transport: str = "",
+    pub replies: Vec<u64> = [],
+    pub reply_unanswered: u64 = 0,
+    pub has_reply_spec: bool = false,
+    pub step: str = "",
+    pub moves: Map<str, Move> = Map.new(),
+    pub command_status: u64 = 0,
+    pub command_transport_err: bool = false,
+    /// Нормализованный итог потока (`$stream.*`, assert); `Undefined` — поток не открылся.
+    pub final: Val = Val.Undefined,
+    pub tool_calls: u64 = 0,
+    pub input_tokens: u64 = 0,
+    pub has_input_tokens: bool = false,
+    pub has_output_tokens: bool = false,
+    pub first_text: u64 = 0,
+    pub has_first_text: bool = false,
+    pub first_tool: u64 = 0,
+    pub has_first_tool: bool = false,
+    pub assert_failed: bool = false,
+    pub limit_exceeded: bool = false,
+    /// Паузы между событиями с выводом.
+    pub itl: Histogram = Histogram {},
+    pub itl_gaps: u64 = 0,
+    pub has_tpot: bool = false,
+    pub tpot: u64 = 0,
+    pub no_tpot: bool = false,
+    pub skip_timing: bool = false,
+    pub finish: str = "",
+    pub has_pricing: bool = false,
+    pub has_cost: bool = false,
+    pub cost_micros: u64 = 0,
+    pub no_cost: bool = false,
+    /// Весь вход и весь выход вместе с кешем и рассуждениями, у всех провайдеров одинаково.
+    pub total_input: Option<u64> = .None,
+    pub total_output: Option<u64> = .None,
+    pub detail: TokenDetail = TokenDetail {},
+    pub part: SessionPart = SessionPart.Whole,
+    pub named: NamedSessions = NamedSessions {},
+}

@@ -1,0 +1,23 @@
+namespace loadgen
+
+fn balanced_target(weights: Vec<u64>, stride: u64) -> BalancedTarget { BalancedTarget { id: "t", spots: [], order: spot_order(weights), stride } }
+fn spot_picks(b: BalancedTarget, n: u64, places: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(places, 0)
+    for i in 0..n { out[b.pick(i)] += 1 }
+    out
+}
+
+test "адреса цели: чередование с весами" {
+    assert spot_order([1, 1]) == [0, 1] && spot_order([500, 500]) == [0, 1]
+    assert spot_order([5, 1, 1]) == [0, 0, 1, 0, 2, 0, 0]
+    assert spot_picks(balanced_target([1, 1], 0), 1000, 2) == [500, 500]
+    assert spot_picks(balanced_target([3, 1], 0), 1000, 2) == [750, 250]
+}
+
+test "адреса цели: две цели выбирают независимо" {
+    let a = balanced_target([1, 1], 0)
+    let b = balanced_target([1, 1], 2)
+    let pairs = Vec.filled<u64>(4, 0)
+    for i in 0..1000 { pairs[a.pick(i) * 2 + b.pick(i)] += 1 }
+    assert pairs == [250, 250, 250, 250]
+}

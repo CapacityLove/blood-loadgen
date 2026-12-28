@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Testing on a larger data volume — CapacityLab</title>
+    <meta name="description" content="A load test on a fresh or small database measures your system at its fastest. That result is an upper bound. Before a major release or growth milestone, run a…" />
+    <link rel="canonical" href="https://capacitylab.dev/docs/data-volume/" />
+    <link rel="alternate" type="text/markdown" href="/docs/data-volume.md" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="CapacityLab" />
+    <meta property="og:title" content="Testing on a larger data volume" />
+    <meta property="og:description" content="A load test on a fresh or small database measures your system at its fastest. That result is an upper bound. Before a major release or growth milestone, run a…" />
+    <meta property="og:url" content="https://capacitylab.dev/docs/data-volume/" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Testing on a larger data volume",
+        "description": "A load test on a fresh or small database measures your system at its fastest. That result is an upper bound. Before a major release or growth milestone, run a…",
+        "url": "https://capacitylab.dev/docs/data-volume/",
+        "mainEntityOfPage": "https://capacitylab.dev/docs/data-volume/",
+        "inLanguage": "en",
+        "publisher": {
+          "@type": "Organization",
+          "name": "CapacityLab",
+          "url": "https://capacitylab.dev/"
+        }
+      }
+    </script>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <p class="name"><a href="/">CapacityLab</a></p>
+      <nav aria-label="Site">
+        <a href="/blog/">Blog</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/docs/" aria-current="page">Docs</a>
+        <a href="/enterprise/">Enterprise</a>
+      </nav>
+      <a class="sign-in" href="https://app.capacitylab.dev/account">Sign in</a>
+    </header>
+
+    <main class="doc">
+      <p><a href="/docs/">← All guides</a> · <a href="/docs/data-volume.md">Plain Markdown (for AI agents)</a></p>
+      <h1>Testing on a larger data volume</h1>
+<p>A load test on a fresh or small database measures your system at its fastest. That result is an upper bound. Before a major release or growth milestone, run a second pass against the <strong>dataset size your system will hold months from now</strong>, not just what sits on staging today.</p>
+<h2 id="why-data-volume-changes-capacity-without-any-code-change">Why data volume changes capacity without any code change</h2>
+<ul>
+<li><strong>Working set spills out of RAM.</strong> While tables and indexes fit inside Postgres <code>shared_buffers</code> and the OS page cache, reads never touch disk. Once the active set exceeds RAM, I/O latency jumps and locks stay held longer.</li>
+<li><strong>Query plans switch.</strong> The planner may pick different join strategies or sequential scans as row counts grow; missing indexes that look harmless at 10,000 rows become fatal at 1,000,000 rows.</li>
+<li><strong>Caches hold a smaller share of hot keys.</strong> Hit ratios fall, pushing more reads back to the database.</li>
+<li><strong>Offset pagination, counts and aggregations degrade linearly.</strong> Feeds, order histories, inventory counts and reports walk far more rows.</li>
+</ul>
+<p>See <a href="/docs/cache-layers/">cache-layers.md</a> for what an external HTTP test can and cannot see inside the database.</p>
+<h2 id="ownership-and-safety-rules">Ownership and safety rules</h2>
+<ul>
+<li><strong>You own the data.</strong> CapacityLab does not create, store, snapshot or restore your database. To the load generator, a grown dataset is simply the state of the target.</li>
+<li><strong>Never grow synthetic data on production.</strong> Synthetic rows pollute real users, analytics, billing and backups. Use staging or a dedicated isolated copy that shares no database, queue or third-party account with production. See <a href="/docs/test-environments/">test-environments.md</a>.</li>
+<li><strong>Protect privacy.</strong> If you copy production data into staging, anonymize or mask personal data before it leaves production — or generate purely synthetic history instead. Never put personal data or real credentials into workload CSV/JSON files.</li>
+</ul>
+<h2 id="step-by-step-workflow">Step-by-step workflow</h2>
+<ol>
+<li><strong>Run your baseline pass first</strong> on the current dataset and record its metrics (rate, p50/p95/p99, errors, throughput).</li>
+<li><strong>Measure how much data each business operation creates.</strong> Compare table sizes and row counts before and after the run (for example via <code>pg_total_relation_size</code> or <code>information_schema</code>). Divide growth by the number of completed operations to get rows and bytes per operation.</li>
+<li><strong>Build a simple growth target.</strong> Multiply expected production throughput by rows per operation and your horizon (for example 6 or 12 months), then add today's volume. Pick one or two target volumes (for example <code>10x today</code> and <code>12-month horizon</code>).</li>
+<li><strong>Seed through real write paths where possible.</strong> Prefer application APIs, background jobs or a deterministic seed script that builds the same indexes, foreign keys, counters and search documents as production. Do not rely on a load generator as a bulk loader.</li>
+<li><strong>Snapshot the seeded database</strong> (for example <code>CREATE DATABASE ... TEMPLATE</code>, <code>pg_dump</code>/<code>pg_restore</code>, or a managed volume snapshot) so you can restore the exact same starting state in seconds before every comparable run.</li>
+<li><strong>Make the workload read across history.</strong> If your test only reads records created during the current run, it stays on the hot tail of the index. Include anonymized or synthetic IDs sampled across the full historical range.</li>
+<li><strong>Restore, warm up, and re-run the exact same workload.</strong> Restore the snapshot, flush caches consistently, run a brief warm-up so cold-start boot noise does not pollute the measurement, and execute the identical scenario.</li>
+</ol>
+<h2 id="comparing-across-volumes">Comparing across volumes</h2>
+<p>Keep runs from different dataset sizes clearly separated (for example by naming or tagging runs with the dataset snapshot, such as <code>dataset=15k-orders</code> vs <code>dataset=200k-orders</code>).</p>
+<ul>
+<li>Compare <strong>release A vs release B</strong> only on the <strong>same dataset snapshot</strong>.</li>
+<li>Compare <strong>volume A vs volume B</strong> only on the <strong>same release, hardware, workload and stub profile</strong> — so the delta reflects data growth alone, not a code change.</li>
+</ul>
+<p>A worked example: <a href="/blog/shop-cache-gate/">cases/shop-cache-gate.md</a> runs the same release, machines and <code>LOAD/</code> on a 304-product seed and a 50,000-product database: 60 visits/s within the SLO against 5.</p>
+      <p class="doc-next"><a class="button" href="/#request-key">Request a free trial key</a></p>
+    </main>
+
+    <footer>
+      <nav aria-label="More">
+        <a href="/">Home</a>
+        <a href="/blog/">Blog</a>
+        <a href="/docs/">Guides</a>
+        <a href="/docs/data-volume.md">Markdown version</a>
+        <a href="/llms.txt">For AI agents: llms.txt</a>
+      </nav>
+    </footer>
+  </body>
+</html>

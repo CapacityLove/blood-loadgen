@@ -1,0 +1,583 @@
+namespace loadgen
+
+const T_SECRET: str = "s3cr3t-api-key"
+const T_WALL: u64 = 1_700_000_000_000_000_000
+const T_MS: u64 = 1_000_000
+
+priv fn otlp_new(endpoint: str, ratio: f64) -> OtlpExporter {
+    OtlpExporter.new(OtlpConfig { endpoint: endpoint.clone(), headers: [("api-key", T_SECRET)], export_ratio: ratio, propagate_sampled: 1.0, run_id: "run-1", events: false }, T_WALL)
+}
+
+priv fn otlp_request_of(trace: u8, ms: u64, status: u64, failed: bool) -> OtlpRequest {
+    let id: [u8; 16] = [0; 16]
+    id[0] = trace
+    id[15] = trace
+    let span: [u8; 8] = [0; 8]
+    span[7] = trace
+    let d = ms * T_MS
+    OtlpRequest {
+        method: "GET", host: "shop.example", template: "/items/{id}", workflow: "browse", step: "get_item", stage: "s1",
+        status, failed, error_type: "503", start: T_WALL, duration: d, intended: d, dns: T_MS, connect: 2 * T_MS, tls: 3 * T_MS, ttfb: d / 2, trace: id, span,
+    }
+}
+
+/// Содержимое полей по пути номеров.
+priv fn at_path(body: [u8], path: [u32]) -> Vec<Vec<u8>> fails { proto.Error } {
+    if path.len() == 0 { return [body.to_vec()] }
+    let out: Vec<Vec<u8>> = []
+    let opts = proto.Options {}
+    let r = proto.Reader.new(body, opts)?
+    while r.next(body)? is .Some(f) {
+        if f.number() != path[0] { continue }
+        for x in at_path(f.payload(body), path[1..path.len()])? { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Точки метрики `name` во всех телах.
+priv fn points_of(bodies: Vec<Vec<u8>>, name: str, kind: u32) -> Vec<Vec<u8>> fails { proto.Error } {
+    let out: Vec<Vec<u8>> = []
+    for b in bodies {
+        for m in at_path(b, [1, 2, 2])? {
+            if std.text.from_utf8_lossy(at_path(m, [1])?[0]) != name { continue }
+            for x in at_path(m, [kind, 1])? { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+priv fn bytes_have(b: [u8], text: str) -> bool { std.text.from_utf8_lossy(b).contains(text) }
+
+/// Приёмник с задержкой ответа; `None` в `reply` — молчит.
+priv struct Receiver {
+    code: Option<u64> = .Some(200),
+    delay: u64 = 0,
+    /// Молчат только трассы.
+    mute_traces: bool = false,
+    /// Код ответа трассам, если он свой; 0 — общий.
+    traces_code: u64 = 0,
+    metrics: Vec<Vec<u8>> = [],
+    traces: Vec<Vec<u8>> = [],
+    due: Vec<(u64, u64)> = [],
+    calls: u64 = 0,
+    odd: Vec<(u64, u64)> = [],
+    logs: Vec<str> = [],
+    headers_ok: bool = true,
+}
+
+/// Крутит экспорт до `until` или до итога.
+priv fn Receiver.run(mut r: Receiver, mut e: OtlpExporter, from: u64, until: u64) -> u64 {
+    let now = from
+    loop {
+        e.advance(now, T_WALL + now)
+        for a in e.take_actions() {
+            match a {
+                .Log { text } => r.logs.push(text.clone())
+                .Forget { id } => r.due.retain({ d => d.0 != id })
+                .Send { call } => {
+                    r.calls += 1
+                    if call.headers[0].1 != T_SECRET { r.headers_ok = false }
+                    let traces = call.url.ends_with("/v1/traces")
+                    if r.code is .None || (traces && r.mute_traces) { r.due.push((call.id, now + call.timeout_ns + (1 << 60))); continue }
+                    if traces && r.traces_code > 0 { r.odd.push((call.id, r.traces_code)) }
+                    r.due.push((call.id, now + r.delay))
+                    if (if traces && r.traces_code > 0 { r.traces_code } else { r.code ?? 0 }) == 200 { if traces { r.traces.push(call.payload.clone()) } else { r.metrics.push(call.payload.clone()) } }
+                }
+            }
+        }
+        if r.due.len() > 0 {
+            let at = r.due[0]
+            let silent = at.1 >= 1 << 60
+            let when = if silent { at.1 - (1 << 60) } else { at.1 }
+            if when <= now {
+                r.due.drop_front(1)
+                let code = r.code ?? 200
+                for o in r.odd { if o.0 == at.0 { code = o.1 } }
+                e.answer(at.0, if silent { .Failed { kind: .Timeout, detail: "deadline" } } else { .Status { code, protobuf: true, body: [] } }, now, T_WALL + now)
+                continue
+            }
+        }
+        if e.closed() is .Some(_) { return now }
+        let next = until
+        if e.wake() is .Some(w) { next = std.num.min(next, std.num.max(w, now + 1)) }
+        for d in r.due { next = std.num.min(next, if d.1 >= 1 << 60 { d.1 - (1 << 60) } else { d.1 }) }
+        if now >= until { return now }
+        now = std.num.max(next, now)
+    }
+}
+
+/// Завершает экспорт и возвращает итог с моментом.
+priv fn Receiver.close(mut r: Receiver, mut e: OtlpExporter, now: u64, budget: u64) -> (Otlp, u64) {
+    e.close(budget, now, T_WALL + now)
+    let end = r.run(mut e, now, now + budget + 1)
+    (e.closed() ?? Otlp { exported: OtlpCounts {}, dropped: OtlpCounts {}, last_error: "NOT CLOSED" }, end)
+}
+
+priv fn self_second(mut e: OtlpExporter) { e.second(Health { cpu_pct: 10.0, rss_mb: 50.0, sched_p99_ms: 0.1 }, 1) }
+
+test "telemetry: passes of a group are two histograms per outcome" {
+    let e = otlp_new("https://otlp.example/", 0.0)
+    let r = Receiver {}
+    e.group("buy", "checkout/pay", .Completed, 1400 * T_MS, .Some(400 * T_MS))
+    e.group("buy", "checkout/pay", .Completed, 1500 * T_MS, .Some(500 * T_MS))
+    e.group("buy", "checkout/pay", .Failed, 90 * T_MS, .None)
+    let (stats, _) = r.close(mut e, 0, 5 * SECOND_NS)
+    assert stats.last_error == "" && stats.exported.points == 3
+    let whole = points_of(r.metrics, "capacitylab.group.duration", 10)?
+    assert whole.len() == 2 && at_path(whole[0], [4])?[0][0] == 2 && points_of(r.metrics, "capacitylab.group.response", 10)?.len() == 1
+}
+
+test "telemetry: metrics, tail spans and marks are exported" {
+    let e = otlp_new("https://otlp.example/", 0.0)
+    let r = Receiver {}
+    for i in 0..50u64 { e.record(otlp_request_of(0xf0, 10 + i, 200, false)) }
+    e.set_slow(500 * T_MS)
+    e.record(otlp_request_of(0xf1, 900, 200, false))
+    e.record(otlp_request_of(0xf2, 20, 503, true))
+    e.tick("s1", T_MS, 0)
+    self_second(mut e)
+    let rng = Pcg.new(1, 2)
+    e.finish(OtlpMark { name: "capacitylab run", start: T_WALL, end: T_WALL + SECOND_NS },
+        [OtlpMark { name: "stage s1", start: T_WALL, end: T_WALL + SECOND_NS, attrs: [OtlpAttr.str("capacitylab.stage", "s1")], error: "slo_stop: p99" }], mut rng)
+    let (stats, _) = r.close(mut e, 0, 5 * SECOND_NS)
+    assert stats.last_error == "" && stats.dropped.points == 0 && stats.dropped.spans == 0
+    // request 2, intended 1, dns, connection, dispatch, iterations, 4 самоконтроля.
+    assert stats.exported.spans == 4 && stats.exported.points == 11 && stats.exported.seconds == 1 && r.headers_ok
+
+    let points = points_of(r.metrics, "http.client.request.duration", 10)?
+    assert points.len() == 2
+    // count — fixed64: 51 успешный и одна ошибка; exemplar — медленный запрос, а не последний.
+    assert at_path(points[0], [4])?[0][0] == 51 && at_path(points[1], [4])?[0][0] == 1
+    assert at_path(points[0], [11, 5])?[0][0] == 0xf1
+    for name in ["capacitylab.request.intended_duration", "dns.lookup.duration", "http.client.connection.duration", "capacitylab.dispatch.delay"] {
+        std.test.assert_msg(points_of(r.metrics, name, 10)?.len() == 1, name)
+    }
+    assert points_of(r.metrics, "capacitylab.slot.wait", 10)?.len() == 0
+    assert points_of(r.metrics, "capacitylab.iterations", 7)?.len() == 1 && points_of(r.metrics, "capacitylab.in_flight", 5)?.len() == 1
+
+    let spans = at_path(r.traces[0], [1, 2, 2])?
+    assert spans.len() == 4
+    assert at_path(spans[1], [2])?[0][7] == 0xf2 && at_path(spans[1], [11])?.len() == 4 && bytes_have(at_path(spans[1], [15, 2])?[0], "503")
+    let run_id = at_path(spans[3], [2])?[0].clone()
+    assert at_path(spans[2], [4])?[0] == run_id && at_path(spans[2], [1])? == at_path(spans[3], [1])?
+    assert bytes_have(spans[3], "capacitylab run") && bytes_have(spans[2], "slo_stop: p99")
+}
+
+test "telemetry: a failing receiver counts drops and hides secrets" {
+    for c in [(401u64, "HTTP 401 Unauthorized"), (503u64, "HTTP 503 Service Unavailable"), (307u64, "HTTP 307 Temporary Redirect")] {
+        let e = otlp_new("https://otlp.example", 0.0)
+        let r = Receiver { code: .Some(c.0) }
+        e.record(otlp_request_of(1, 10, 500, true))
+        let at = r.run(mut e, 0, 1200 * T_MS)
+        let (stats, _) = r.close(mut e, at, 5 * SECOND_NS)
+        std.test.assert_msg(stats.last_error.contains(c.1), stats.last_error)
+        assert stats.dropped.points == 4 && stats.dropped.spans == 1 && stats.dropped.seconds == 1 && stats.exported.spans == 0
+        assert r.logs.len() == 1 && !r.logs[0].contains(T_SECRET)
+    }
+    for c in [(OtlpFailure.Refused, "connection refused"), (OtlpFailure.Tls, "TLS"), (OtlpFailure.Dns, "DNS")] {
+        let text = answer_error(OtlpAnswer.Failed { kind: c.0, detail: "x" }, "traces", "u", 10 * SECOND_NS, false)
+        std.test.assert_msg(text == "otlp: traces: ${c.1}: traces export: x", text)
+    }
+}
+
+test "telemetry: the last error is printable, redacted and bounded" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    e.note("HTTP 400 Bad Request: \u{8}\u{3}\u{12}\u{f}invalid\u{0} key \u{fffd}$T_SECRET\u{1a}\r\n", true)
+    assert e.last_error == "HTTP 400 Bad Request: invalid key [redacted]"
+    let long = ""
+    for _ in 0..200u64 { long.push("я") }
+    e.note(long, true)
+    assert e.last_error.len == 300
+    e.note("later", false)
+    assert e.last_error.len == 300
+    assert e.take_actions().len() == 1
+}
+
+test "telemetry: a partial success is an error" {
+    let part = proto.Writer.new()
+    part.int64(1, 3)
+    part.string(2, "too old")
+    let w = proto.Writer.new()
+    w.message(1, part.view_of())
+    let raw = w.finish()
+    let got = answer_error(OtlpAnswer.Status { code: 200, protobuf: true, body: raw.clone() }, "metrics", "u", 10 * SECOND_NS, false)
+    std.test.assert_msg(got == "otlp: metrics: failed to upload metrics: OTLP partial success: too old (3 metric data points rejected)", got)
+    assert answer_error(OtlpAnswer.Status { code: 200, protobuf: true, body: [] }, "metrics", "u", 10 * SECOND_NS, false) == ""
+    assert partly_taken(OtlpAnswer.Status { code: 200, protobuf: true, body: raw.clone() }) == .Some(3)
+    assert partly_taken(OtlpAnswer.Status { code: 200, protobuf: true, body: [] }) is .None && partly_taken(OtlpAnswer.Status { code: 503, protobuf: true, body: raw.clone() }) is .None
+    assert partly_taken(OtlpAnswer.Status { code: 200, protobuf: true, body: [0xff] }) is .None
+}
+
+test "telemetry: only https without credentials, query or fragment" {
+    for url in ["http://otlp.example", "https://user:pw@otlp.example", "", "otlp.example:4318", "https://", "https:///x",
+        "https://otlp.example/?", "https://otlp.example/?a=1", "https://otlp.example/#x", "https://otlp.example/#"] {
+        let e = otlp_new(url, 1.0)
+        let r = Receiver {}
+        e.record(otlp_request_of(1, 1, 500, true))
+        let (stats, _) = r.close(mut e, 0, SECOND_NS)
+        std.test.assert_msg(stats.last_error.contains("https://") && r.calls == 0, url)
+    }
+}
+
+test "telemetry: the ratio is decided by the trace" {
+    let (low, high) = (otlp_request_of(1, 1, 200, false).trace, otlp_request_of(0xfe, 1, 200, false).trace)
+    assert trace_below(low, 0.01) && !trace_below(high, 0.5) && trace_below(high, 1.0) && !trace_below(low, 0.0)
+}
+
+test "telemetry: intended time is one series per step, exemplars only of exported spans" {
+    let e = otlp_new("https://otlp.example", 0.5)
+    let r = Receiver {}
+    e.record(otlp_request_of(1, 10, 200, false))
+    e.record(otlp_request_of(0xf0, 100, 200, false))
+    e.record(otlp_request_of(0xf0, 20, 404, true))
+    e.record(otlp_request_of(0xf0, 30, 503, true))
+    let _ = r.close(mut e, 0, SECOND_NS)
+    let intended = points_of(r.metrics, "capacitylab.request.intended_duration", 10)?
+    let durations = points_of(r.metrics, "http.client.request.duration", 10)?
+    assert intended.len() == 1 && at_path(intended[0], [4])?[0][0] == 4 && durations.len() == 3
+    let ids = at_path(durations[0], [11, 5])?
+    assert ids.len() == 1 && ids[0][0] == 1
+}
+
+test "telemetry: error spans and series are capped" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver {}
+    for _ in 0..2500u64 { e.record(otlp_request_of(0xf0, 1, 503, true)) }
+    let (stats, end) = r.close(mut e, 0, SECOND_NS)
+    assert stats.exported.spans == OTLP_ERROR_SPANS && stats.dropped.spans == 1500 && r.traces.len() == 2
+    e.record(otlp_request_of(0xf0, 1, 503, true))
+    let (again, _) = r.close(mut e, end, SECOND_NS)
+    assert again == stats
+
+    let many = otlp_new("https://otlp.example", 0.0)
+    for i in 0..OTLP_SERIES_MAX + 5 { many.record(otlp_request_of(0xf0, 1, 1 + i, false)) }
+    let (capped, _) = r.close(mut many, 0, SECOND_NS)
+    assert capped.dropped.points == 5 && capped.exported.points == OTLP_SERIES_MAX + 3
+}
+
+test "telemetry: a slow receiver still gets the last second" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { delay: 1500 * T_MS }
+    let now: u64 = 0
+    for _ in 0..40u64 {
+        e.record(otlp_request_of(0xf0, 1, 200, false))
+        self_second(mut e)
+        now = r.run(mut e, now, now + 100 * T_MS)
+    }
+    let (stats, _) = r.close(mut e, now, 8 * SECOND_NS)
+    assert stats.last_error == "" && stats.dropped.points == 0 && stats.dropped.seconds == 0 && stats.exported.seconds == 4
+    let count: u64 = 0
+    for p in points_of(r.metrics, "http.client.request.duration", 10)? { count += at_path(p, [4])?[0][0].to_u64() }
+    assert count == 40
+}
+
+test "telemetry: a silent receiver loses every second, not every attempt" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { code: .None }
+    let now: u64 = 0
+    for _ in 0..30u64 {
+        self_second(mut e)
+        now = r.run(mut e, now, now + SECOND_NS)
+    }
+    let (stats, end) = r.close(mut e, now, 300 * T_MS)
+    assert stats.exported.seconds == 0 && stats.dropped.seconds == 30 && stats.dropped.points == 120 && r.calls < 10
+    assert end - now <= 300 * T_MS
+    std.test.assert_msg(stats.last_error.contains("timeout (no answer within 5s)"), stats.last_error)
+}
+
+test "telemetry: a full queue drops the oldest window and keeps the last" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { delay: 100 * SECOND_NS }
+    let now: u64 = 0
+    for _ in 0..2 * OTLP_PENDING {
+        self_second(mut e)
+        now = r.run(mut e, now, now + SECOND_NS)
+    }
+    let last = otlp_request_of(0xf0, 1, 200, false)
+    last.template = "/last"
+    e.record(last)
+    r.delay = 0
+    r.due = [(1, now)]
+    let (stats, _) = r.close(mut e, now, 3 * SECOND_NS)
+    assert stats.last_error == "" && stats.dropped.seconds > 0 && stats.dropped.seconds + stats.exported.seconds == 2 * OTLP_PENDING + 1
+    assert bytes_have(r.metrics[r.metrics.len() - 1], "/last")
+}
+
+test "telemetry: hung traces do not eat the metrics budget" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { mute_traces: true }
+    e.record(otlp_request_of(1, 10, 500, true))
+    let (stats, end) = r.close(mut e, 0, 400 * T_MS)
+    assert end == 200 * T_MS && stats.exported.spans == 0 && stats.dropped.spans == 1 && stats.exported.points == 4
+    assert stats.last_error == "otlp: traces: the end-of-run budget ran out before the last spans were sent"
+    e.answer(2, OtlpAnswer.Status { code: 200, protobuf: true, body: [] }, end, T_WALL)
+    assert e.closed() == .Some(stats)
+}
+
+/// Число поля `field` точки: порядок байтов — младшие вперёд.
+priv fn point_word(p: Vec<u8>, field: u32) -> u64 fails { proto.Error } {
+    let v = at_path(p, [field])?
+    let n: u64 = 0
+    if v.len() > 0 { for i in 0..v[0].len() { n |= v[0][i].to_u64() << (8 * i) } }
+    n
+}
+
+/// Счёт, начало окна и флаг каждой точки гистограммы: (start, count, flags).
+priv fn hist_facts(points: Vec<Vec<u8>>) -> Vec<(u64, u64, u64)> fails { proto.Error } {
+    let out: Vec<(u64, u64, u64)> = []
+    for p in points { out.push((point_word(p, 2)?, point_word(p, 4)?, point_word(p, 10)?)) }
+    out
+}
+
+test "telemetry: cumulative series carry the sum since the start and end with a point without a value" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", cumulative: true, headers: [("api-key", T_SECRET)] }, T_WALL)
+    let r = Receiver {}
+    let now = r.run(mut e, 0, SECOND_NS / 2)
+    e.record(otlp_request_of(1, 10, 200, false))
+    now = r.run(mut e, now, 3 * SECOND_NS + 1)
+    for i in 0..200u64 { e.record(otlp_request_of(1, 1 + i * i, 200, false)) }
+    let (stats, _) = r.close(mut e, now, 5 * SECOND_NS)
+    let facts = hist_facts(points_of(r.metrics, "http.client.request.duration", 10)?)?
+    // Неизменный ряд каждую секунду не повторяется: точки — с первым запросом, с остальными и прощальная.
+    assert facts == [(T_WALL, 1, 0), (T_WALL, 201, 0), (T_WALL, 0, 1)]
+    assert stats.temporality == "cumulative" && stats.series_dropped is .None
+    let scale = at_path(points_of(r.metrics, "http.client.request.duration", 10)?[1], [6])?
+    assert scale[0][0] < 14
+}
+
+test "telemetry: a run that ends right on a window gives no series two points of one millisecond" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", cumulative: true, headers: [("api-key", T_SECRET)] }, T_WALL)
+    let r = Receiver {}
+    let now = r.run(mut e, 0, SECOND_NS / 2)
+    e.record(otlp_request_of(1, 10, 200, false))
+    // Окно второй секунды снято, и тут же приходят последний ответ и конец прогона.
+    now = r.run(mut e, now, SECOND_NS + 1)
+    e.record(otlp_request_of(1, 20, 200, false))
+    let (_, _) = r.close(mut e, now, 5 * SECOND_NS)
+    let times: Vec<u64> = []
+    for p in points_of(r.metrics, "http.client.request.duration", 10)? { times.push(point_word(p, 3)? / 1_000_000) }
+    assert times.len() == 3 && times[0] < times[1] && times[1] < times[2]
+}
+
+test "telemetry: series over the cumulative limit are counted, not started" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", cumulative: true, threads: 2, headers: [("api-key", T_SECRET)] }, T_WALL)
+    let r = Receiver {}
+    for i in 0..1500u64 { e.record(otlp_request_of(1, 10, 1000 + i, false)) }
+    let (stats, _) = r.close(mut e, 0, 5 * SECOND_NS)
+    assert stats.series_dropped == .Some(500) && stats.dropped.points == 0
+}
+
+test "telemetry: the interval ends on its multiple of unix time and counts seconds" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", interval: 15, headers: [("api-key", T_SECRET)] }, T_WALL + 7 * SECOND_NS)
+    let r = Receiver {}
+    let now = 7 * SECOND_NS
+    for _ in 0..65u64 {
+        e.record(otlp_request_of(1, 10, 200, false))
+        now = r.run(mut e, now, now + SECOND_NS)
+    }
+    let (stats, _) = r.close(mut e, now, 5 * SECOND_NS)
+    let ends: Vec<u64> = []
+    for p in points_of(r.metrics, "http.client.request.duration", 10)? { let n: u64 = 0; let b = at_path(p, [3])?; for i in 0..8u64 { n |= b[0][i].to_u64() << (8 * i) }; ends.push((n - T_WALL / (60 * SECOND_NS) * 60 * SECOND_NS) / SECOND_NS) }
+    // T_WALL — двадцатая секунда минуты: 27, 30, 45, 60, 75, 90 и конец.
+    assert ends == [30, 45, 60, 75, 90, 92]
+    assert stats.exported.seconds == 65 && stats.dropped.seconds == 0
+}
+
+test "telemetry: twenty silent seconds at a ten-second interval lose one window at most" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", interval: 10, headers: [("api-key", T_SECRET)] }, T_WALL)
+    let r = Receiver {}
+    let now: u64 = 0
+    for i in 0..60u64 {
+        // T_WALL кратно десяти: приёмник молчит с 15-й секунды по 35-ю.
+        r.code = if i >= 15 && i < 35 { .None } else { .Some(200) }
+        e.record(otlp_request_of(1, 10, 200, false))
+        now = r.run(mut e, now, now + SECOND_NS)
+    }
+    let (stats, _) = r.close(mut e, now, 5 * SECOND_NS)
+    std.test.assert_msg(stats.dropped.seconds == 10 && stats.exported.seconds == 50, "отброшено ${stats.dropped.seconds}, ушло ${stats.exported.seconds}")
+}
+
+test "telemetry: rules choose metrics and steps, totals drop the step" {
+    let e = OtlpExporter.new(OtlpConfig {
+        endpoint: "https://otlp.example/", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "run-1", headers: [("api-key", T_SECRET)], service: "shop-load",
+        attrs: [OtlpAttr.str("team", "checkout")], select: OtlpSelect { metrics: OtlpRules { exclude: ["*.intended_duration", "dns.*"] }, steps: OtlpRules { exclude: ["wait-ready"] }, totals: true, prefix: "shop." },
+    }, T_WALL)
+    let r = Receiver {}
+    for i in 0..10u64 { let q = otlp_request_of(1, 10, 200, false); q.step = "s$i"; q.template = "/$i"; e.record(q) }
+    let q = otlp_request_of(1, 10, 200, false)
+    q.step = "wait-ready"
+    e.record(q)
+    e.metric(MetricSpec { name: "orders", kind: "counter", unit: "" }, "browse", "s1", "st", [], 2.0)
+    let _x = r.close(mut e, 0, 5 * SECOND_NS)
+    let facts = hist_facts(points_of(r.metrics, "http.client.request.duration", 10)?)?
+    assert facts.len() == 1 && facts[0].1 == 10
+    assert points_of(r.metrics, "capacitylab.request.intended_duration", 10)?.len() == 0 && points_of(r.metrics, "dns.lookup.duration", 10)?.len() == 0
+    assert points_of(r.metrics, "shop.orders", 7)?.len() == 1
+    let resource = at_path(r.metrics[0], [1, 1])?[0]
+    assert bytes_have(resource, "shop-load") && bytes_have(resource, "team") && bytes_have(resource, "checkout")
+}
+
+test "telemetry: run tags split at the first equals sign" {
+    let t = Telemetry { otlp: TelemetryOtlp { endpoint: "", headers: [] }, traces: TelemetryTraces { export_ratio: 0.0, propagate_sampled: 1.0 }, tags: ["branch=release:v1=x", "nightly", "smoke"] }
+    let got = t.resource().map { a => "${a.key}=${a.value.text()}" }
+    assert got == ["capacitylab.tag.branch=release:v1=x", "capacitylab.run.tags=nightly,smoke"]
+}
+
+priv fn checked_receiver(mut e: OtlpExporter, mut r: Receiver) -> u64 {
+    e.check(0)
+    let now: u64 = 0
+    while e.checking() && now < 10 * SECOND_NS { now = r.run(mut e, now, now + 100 * T_MS) }
+    now
+}
+
+test "telemetry: a refused key turns the export off after one request" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { code: .Some(401) }
+    let now = checked_receiver(mut e, mut r)
+    assert r.calls == 2 && e.verdict().check == OtlpCheck { metrics: "refused (HTTP 401)", traces: "refused (HTTP 401)" }
+    std.test.assert_eq("log", std.text.join(r.logs, "|"), "engine: OTLP receiver otlp.example: metrics refused (HTTP 401), traces refused (HTTP 401) — the run goes on without the export")
+    for _ in 0..5u64 {
+        e.record(otlp_request_of(1, 10, 500, true))
+        self_second(mut e)
+        now = r.run(mut e, now, now + SECOND_NS)
+    }
+    let (stats, _) = r.close(mut e, now, SECOND_NS)
+    assert r.calls == 2 && stats.dropped == OtlpCounts {} && stats.last_error.contains("HTTP 401") && e.off_at == .Some(0) && e.refusal() is .None
+}
+
+test "telemetry: a receiver of metrics only gets no traces" {
+    for code in [404u64, 405, 501] {
+        let e = otlp_new("https://otlp.example:4318/otlp", 1.0)
+        let r = Receiver { traces_code: code }
+        let now = checked_receiver(mut e, mut r)
+        std.test.assert_eq("log", std.text.join(r.logs, "|"), "engine: OTLP receiver otlp.example:4318: metrics ok, traces refused (HTTP $code) — the run goes on without traces")
+        e.record(otlp_request_of(1, 10, 200, false))
+        let (stats, _) = r.close(mut e, now, SECOND_NS)
+        assert stats.dropped.spans == 0 && stats.exported.points > 0 && stats.last_error == "" && e.off_at is .None
+    }
+    // Без метрик 404 на трассы — неверный адрес, а не приёмник одних метрик.
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example", headers: [("api-key", T_SECRET)], export_ratio: 1.0, propagate_sampled: 1.0, run_id: "r", metrics: false, events: false }, T_WALL)
+    let r = Receiver { traces_code: 404 }
+    let now = checked_receiver(mut e, mut r)
+    e.record(otlp_request_of(1, 10, 200, false))
+    let (stats, _) = r.close(mut e, now, SECOND_NS)
+    assert r.calls == 2 && stats.dropped.spans == 1 && e.verdict().check.metrics == ""
+}
+
+test "telemetry: 400 to an empty request proves the address" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { code: .Some(400) }
+    let _ = checked_receiver(mut e, mut r)
+    assert e.verdict().check.metrics == "ok (HTTP 400 to an empty request)" && r.logs.len() == 0 && e.off_at is .None
+}
+
+test "telemetry: the check of a silent receiver takes five seconds and keeps the export on" {
+    let e = otlp_new("https://otlp.example", 0.0)
+    let r = Receiver { code: .None }
+    let now = checked_receiver(mut e, mut r)
+    std.test.assert_msg(now >= 5 * SECOND_NS && now <= 5 * SECOND_NS + 200 * T_MS, "$now")
+    assert e.verdict().check.traces == "failed (timeout: no answer within 5 s)" && r.logs.len() == 1
+    r.code = .Some(200)
+    e.record(otlp_request_of(1, 10, 500, true))
+    let (stats, _) = r.close(mut e, now, SECOND_NS)
+    assert stats.exported.points == 4 && stats.exported.spans == 1
+}
+
+test "telemetry: a required receiver is refused at the start and lost on the way" {
+    let c = OtlpConfig { endpoint: "https://otlp.example", headers: [("api-key", T_SECRET)], export_ratio: 0.0, propagate_sampled: 1.0, run_id: "r", max_loss: 30 }
+    let bad = OtlpExporter.new(c.clone(), T_WALL)
+    let r = Receiver { code: .Some(503) }
+    let _ = checked_receiver(mut bad, mut r)
+    assert bad.refusal() == .Some("export_unavailable: OTLP receiver otlp.example: metrics refused (HTTP 503), traces refused (HTTP 503)")
+    let odd = OtlpExporter.new(OtlpConfig { endpoint: "http://x", ..c.clone() }, T_WALL)
+    odd.check(0)
+    assert !odd.checking() && odd.refusal() is .Some(why) && why.contains("https://")
+
+    let e = OtlpExporter.new(c.clone(), T_WALL)
+    let good = Receiver {}
+    let now = checked_receiver(mut e, mut good)
+    assert e.refusal() is .None
+    let died: u64 = 0
+    let lost: u64 = 0
+    for k in 0..60u64 {
+        if k == 10 { good.code = .Some(503); died = now }
+        self_second(mut e)
+        now = good.run(mut e, now, now + SECOND_NS)
+        if lost == 0 && e.lost(now) is .Some(why) {
+            lost = now - died
+            std.test.assert_msg(why.starts_with("export_lost: metrics: no successful export for 30 s: "), why)
+        }
+    }
+    std.test.assert_msg(lost >= 29 * SECOND_NS && lost <= 32 * SECOND_NS, "$lost")
+
+    // Одна неудача среди удач потерей не считается, а отказ ключа по ходу — считается.
+    let again = OtlpExporter.new(c.clone(), T_WALL)
+    let flaky = Receiver {}
+    now = 0
+    for k in 0..80u64 {
+        flaky.code = .Some(if k > 45 { 403 } else if k % 20 == 7 { 503 } else { 200 })
+        self_second(mut again)
+        now = flaky.run(mut again, now, now + SECOND_NS)
+        std.test.assert_msg((again.lost(now) is .Some(_)) == (k >= 76), "$k")
+    }
+    assert again.off_at is .Some(at) && at / SECOND_NS >= 46 && at / SECOND_NS <= 48
+}
+
+test "keep: a trace goes whole or not at all, the buffer has an end" {
+    let (k, t) = (SpanKeep {}, HeldTrace {})
+    for i in 0..3u64 { assert k.hold(mut t, if i == 1 { 1 } else { 3 }, [i.to_u8(); 10].to_vec()) }
+    assert k.take(mut t, 0).len() == 3 && k.spans == 2 && k.take(mut t, 1).len() == 2 && k.spans == 0 && k.bytes == 0
+    for i in 0..70u64 { assert k.hold(mut t, 1, [1u8; 10].to_vec()) == (i < 64) }
+    let body: Vec<u8> = [1u8; 500].to_vec()
+    let held: Vec<HeldTrace> = []
+    let fits = true
+    while fits { let x = HeldTrace {}; for _ in 0..5 { fits = k.hold(mut x, 1, body) }; held.push(move x) }
+    assert k.bytes <= 5 * 1024 * 1024 && k.spans > 8_000
+    for x in mut held { k.forget(mut x) }
+    k.forget(mut t)
+    assert k.spans == 0 && k.bytes == 0
+}
+
+test "keep: limits take the place of the floating p99" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "r", limits: TraceLimits { total: 500 * T_MS, connect: 5 * T_MS } }, T_WALL)
+    e.set_slow(T_MS)
+    let slow = otlp_request_of(1, 600, 200, false)
+    let far = OtlpRequest { connect: 6 * T_MS, ..otlp_request_of(1, 10, 200, false) }
+    let fates: Vec<SpanFate> = [e.judge(otlp_request_of(1, 500, 200, false), false), e.judge(otlp_request_of(1, 1, 200, false), true), e.judge(slow, false), e.judge(far, false), e.judge(otlp_request_of(1, 1, 500, true), false)]
+    std.test.assert_eq("fates", fates, [.Wait, .Now, .Hot, .Hot, .Hot])
+    let failed: u64 = 0
+    for _ in 0..1500u64 { if e.judge(otlp_request_of(1, 1, 500, true), false) == .Hot { failed += 1 } }
+    assert failed == 999 && e.report().dropped.spans == 501 && e.report().kept_traces == .Some(0)
+}
+
+priv fn otlp_moment(name: str, at: u64) -> OtlpEvent { OtlpEvent { event: name.clone(), at, text: "${at / SECOND_NS}" } }
+
+test "telemetry: events wait in a short queue, quick stages join, a refusal ends them quietly" {
+    let e = OtlpExporter.new(OtlpConfig { endpoint: "https://otlp.example", export_ratio: 0.0, propagate_sampled: 1.0, run_id: "r", metrics: false, traces: false }, T_WALL)
+    for i in 0..5u64 { e.tell(otlp_moment("stage_started", T_WALL + i * SECOND_NS / 4)) }
+    assert e.logs.len() == 1
+    for i in 0..100u64 { e.tell(otlp_moment("run_started", T_WALL + i * SECOND_NS)) }
+    assert e.logs.len() == 64
+    e.advance(0, T_WALL)
+    assert e.logs.len() == 0 && e.take_actions().len() == 1
+    // Временный отказ возвращает записи в очередь, 404 выключает журнал без строки.
+    e.answer(1, .Status { code: 503, protobuf: false, body: [] }, 0, T_WALL)
+    assert e.logs.len() == 64 && e.wake() == .Some(SECOND_NS)
+    e.advance(SECOND_NS, T_WALL)
+    e.take_actions()
+    e.answer(2, .Status { code: 404, protobuf: false, body: [] }, SECOND_NS, T_WALL)
+    assert e.logs.len() == 0 && e.verdict().check.logs == "refused (HTTP 404)" && e.take_actions().len() == 0 && e.report().dropped == OtlpCounts {}
+}
+
+test "grafana: one retry, and an end before the answer to the start" {
+    let g = GrafanaNote {}
+    g.begin(1000, "a \"run\"", ["x"])
+    g.finish(5000, "done")
+    assert std.mem.take(mut g.calls)[0].body == "{\"time\":1000,\"tags\":[\"x\"],\"text\":\"a \\\"run\\\"\"}"
+    assert g.answer(0, "", "timeout") is .None && std.mem.take(mut g.calls)[0].method == "POST"
+    assert g.answer(200, "{\"id\":7}", "") is .None
+    let end = std.mem.take(mut g.calls)
+    assert end[0].method == "PATCH" && end[0].path == "/api/annotations/7" && !g.done()
+    assert g.answer(500, "", "") is .None && g.calls.len() == 1
+    assert g.answer(500, "", "") is .Some(why) && why.contains("stays a point") && g.done()
+}

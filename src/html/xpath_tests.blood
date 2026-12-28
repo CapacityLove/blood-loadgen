@@ -1,0 +1,80 @@
+/// XPath по XML и HTML против libxml2 (oracle/html/xpath.py), отказы разбора и строгость XML.
+namespace loadgen
+
+test "xpath: expressions give what libxml2 gives" {
+    provide { std.sys.Host } {
+        let corpus = parse_val(std.sys.Fs.read_text("testdata/golden/xpath.json")?)?
+        let docs = corpus.field("docs") ?? Val.Undefined
+        let html = parse_val(std.sys.Fs.read_text("testdata/golden/css.json")?)?.field("pages") ?? Val.Undefined
+        let wrong: Vec<str> = []
+        let ran: u64 = 0
+        let spaces = corpus.field("namespaces") ?? Val.Undefined
+        let pages: Vec<(str, HtmlPage)> = []
+        for c in items_of(corpus, "cases") {
+            let name = field_str(c, "page")
+            if pages.len() == 0 || pages[pages.len() - 1].0 != name {
+                pages.push((name.clone(), if name.ends_with(".xml") { HtmlPage.parse_xml(field_str(docs, name))? } else { HtmlPage.parse(field_str(html, name)) ?? { continue } }))
+            }
+            let kind = if name.ends_with(".xml") { ",\"namespaces\":${spaces.json()}" } else { "" }
+            let pick = XPathPick.of(parse_val("{\"selector\":${Val.str(field_str(c, "selector")).json()}$kind}")?, "x")?
+            let got = Val.List { items: pick.values(pages[pages.len() - 1].1)? }
+            let want = c.field("want") ?? Val.Undefined
+            ran += 1
+            if got.json() != want.json() { wrong.push("$name ${field_str(c, "selector")}\n  ${got.json()}\n  ${want.json()}") }
+        }
+        assert ran == 1750
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "xpath: refused expressions name the character" {
+    let cases: Vec<(str, u64)> = [
+        ("", 1), ("//", 3), ("//a[", 5), ("//a[1", 6), ("//a/ancestor::b", 5), ("x:a", 1), ("//a[@x:b]", 6), ("substring('a',1)", 1), ("//a[last(1)]", 5),
+        ("(//a)[1]", 6), ("//a | 'x'", 1), ("'x", 1), ("//a b", 5), ("count(1)", 1), ("//a + 1", 5), ("//a/comment()", 5), ("$$v", 1), ("//@", 4), ("1.2.3", 1), ("я | //я:б", 7), ("//a[1 = ]", 9),
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let at: u64 = 0
+        let _ = XpExpr.parse(c.0, [("o", "urn:o")]) catch { BadSelector { at: where_, .. } => { at = where_; XpExpr.Number { value: 0.0 } } }
+        if at != c.1 { wrong.push("${c.0}: $at, not ${c.1}") }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "xml: broken documents and DTD are refused" {
+    let cases: Vec<(str, str)> = [
+        ("<a/>", ""), ("\u{feff}<?xml version='1.0'?>\n<a> </a>\n<!-- x -->", ""), ("<a b='1' c=\"2\"/>", ""), ("<a>&#65;&lt;</a>", ""), ("<a xmlns=''/>", ""),
+        ("", "Broken"), ("x", "Broken"), ("<a>", "Broken"), ("<a></b>", "Broken"), ("<a/><b/>", "Broken"), ("<a/>x", "Broken"), ("<a b=1/>", "Broken"), ("<a b='1'c='2'/>", "Broken"),
+        ("<a b='1' b='2'/>", "Broken"), ("<a b='<'/>", "Broken"), ("<a>&nbsp;</a>", "Broken"), ("<a>& b</a>", "Broken"), ("<a>]]></a>", "Broken"), ("<a>&#0;</a>", "Broken"), ("<o:a/>", "Broken"),
+        ("<a xmlns:x='u' xmlns:y='u' x:b='' y:b=''/>", "Broken"), ("<a><!-- -- --></a>", "Broken"), ("<a><![CDATA[x</a>", "Broken"), ("<A></a>", "Broken"), ("<a", "Broken"), (" <?xml version='1.0'?><a/>", "Broken"), ("<a>\u{1}</a>", "Broken"),
+        ("<!DOCTYPE a [<!ENTITY x 'y'>]><a>&x;</a>", "Doctype"), ("<?xml version='1.0'?><!DOCTYPE r SYSTEM \"file:///etc/passwd\"><r/>", "Doctype"),
+        ("<!DOCTYPE lolz [<!ENTITY lol 'lol'><!ENTITY lol1 '&lol;&lol;&lol;'>]><lolz>&lol1;</lolz>", "Doctype"),
+        ("<a>".repeat(600), "Large"),
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let got = ""
+        let _ = HtmlPage.parse_xml(c.0) catch { XmlRefusal.Broken => { got = "Broken"; HtmlPage { text: "" } }, XmlRefusal.Doctype => { got = "Doctype"; HtmlPage { text: "" } }, XmlRefusal.Large => { got = "Large"; HtmlPage { text: "" } } }
+        if got != c.1 { wrong.push("${c.0}: $got, not ${c.1}") }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "xpath: what is taken and how the body is read" {
+    let xml = "<r xmlns:o='urn:o'><o:a k='1'> x  <b>y</b></o:a></r>"
+    assert xpath_taken(xml, "//o:a", ",\"namespaces\":{\"o\":\"urn:o\"},\"take\":\"xml\"") == "[\"<o:a k='1'> x  <b>y</b></o:a>\"]"
+    assert xpath_taken(xml, "//o:a", ",\"namespaces\":{\"o\":\"urn:o\"},\"take\":\"attribute:k\"") == "[\"1\"]"
+    assert xpath_taken(xml, "//b", ",\"parse\":\"xml\"") == "[\"y\"]"
+    assert xpath_taken(xml, "//b", ",\"take\":\"value\"") == "x: take is text, xml or attribute:<name>"
+    assert xpath_taken(xml, "//o:b", ",\"take\":\"text\"") == "x: XPath selector \"//o:b\", character 3: the prefix o is not in namespaces"
+    assert xpath_taken("<P Title='A &amp; \"'>x<BR>y", "//p[@title]", ",\"take\":\"xml\"") == "[\"<p title=\\\"A &amp; &quot;\\\">x<br>y</p>\"]"
+    assert looks_xml("text/xml; charset=utf-8", "") && looks_xml("application/soap+xml", "") && !looks_xml("text/html", "<?xml version='1.0'?>") && looks_xml("", " <?xml version='1.0'?>") && !looks_xml("", "<a/>")
+}
+
+priv fn xpath_taken(text: str, selector: str, more: str) -> str {
+    let v = parse_val("{\"selector\":${Val.str(selector).json()}$more}") catch { _ => return "json" }
+    let pick = XPathPick.of(v, "x") catch { BadPlan { detail } => return detail }
+    let page = page_of(text, pick.parse == .Xml) catch { Fault { code, .. } => return code }
+    let found = pick.values(page) catch { Fault { code, .. } => return code }
+    Val.List { items: found }.json()
+}

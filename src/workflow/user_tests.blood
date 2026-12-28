@@ -1,0 +1,106 @@
+/// Память пользователя: что переживает итерацию, когда меняется и чего не теряет.
+namespace loadgen
+
+const USER_BLOCK: str = "\"arrivals\":{\"kind\":\"closed\"},\"user\":{\"keep\":[\"cookies\"],\"values\":{\"token\":null,\"n\":0}}"
+fn user_step(id: str, op: str, more: str) -> str { "{\"stepId\":\"$id\",\"operationId\":\"$op\",\"parameters\":[{\"in\":\"header\",\"name\":\"X\",\"value\":\"{~user.id}/{~user.iteration}/{~user.n}\"}],\"replacements\":[],\"successCriteria\":[],$more}" }
+fn user_plan(steps: Vec<str>, block: str) -> Plan fails { BadPlan } { Plan.decode(plan_text("{\"id\":\"main\",\"name\":\"main\",\"steps\":[${std.text.join(steps, ",")}]}", "", "").replace("\"arrivals\":{\"kind\":\"once\"}", block))? }
+
+struct UserRun { heads: Vec<str> = [], cookies: Vec<u64> = [], ends: Vec<IterationOutcome> = [], reasons: Vec<str> = [], renewed: u64 = 0 }
+
+/// Итерации одного человека подряд; ответ на каждый запрос даёт `reply` по сквозному номеру.
+fn drive_user(p: Plan, times: u64, reply: |u64| -> HttpAnswer) -> UserRun fails { BadPlan } {
+    let e = Engine.load(p, EngineOptions { load_run_id: "run" })?
+    let .Some(prog) = e.scenario("main") else { fail BadPlan { detail: "no workflow main" } }
+    let run = UserRun {}
+    let memory: Vec<UserState> = []
+    let n: u64 = 0
+    for k in 0..times {
+        let start = plain_start()
+        start.user = .Some((7, k))
+        start.memory = std.mem.take(mut memory)
+        let out: Vec<FlowAction> = []
+        let f = Flow.start(e, prog, move start, TEST_NOW, mut out)
+        while out.len() > 0 {
+            let evs: Vec<FlowEvent> = []
+            let acts = std.mem.take(mut out)
+            for a in move acts {
+                match move a {
+                    .Send { id, call: held } => {
+                        let call = held.take()
+                        run.heads.push(header_of(call, "X"))
+                        run.cookies.push(call.cookies.len())
+                        evs.push(.Answer { id, answer: Box.new(reply(n)) })
+                        n += 1
+                    }
+                    .Sleep { id, .. } => evs.push(.Woke { id })
+                    .Record { record } => run.reasons.push(record.view().reason.clone())
+                    .RenewConnections => { run.renewed += 1 }
+                    .Done { outcome } => run.ends.push(move outcome)
+                    _ => {}
+                }
+            }
+            for ev in move evs { f.resume(e, prog, move ev, TEST_NOW, mut out) }
+        }
+        memory = f.take_user(prog)
+    }
+    run
+}
+
+fn cookie_answer(status: u64, body: str) -> HttpAnswer {
+    let a = json_answer(status, body)
+    a.header.push(("Set-Cookie", "c=1; Path=/"))
+    a
+}
+
+test "user state: values and cookies live between iterations" {
+    let set = "\"outputs\":{\"n\":\"~response.body#/n\"},\"effects\":[{\"do\":\"user\",\"set\":{\"n\":\"~steps.x.outputs.n\"}}]"
+    let r = drive_user(user_plan([user_step("x", "a", set)], USER_BLOCK)?, 3) { n => cookie_answer(200, "{\"n\":${n + 5}}") }?
+    assert r.heads == ["7/0/0", "7/1/5", "7/2/6"] && r.cookies == [0, 1, 1]
+    let bare = drive_user(user_plan([user_step("x", "a", "\"outputs\":{}")], "\"arrivals\":{\"kind\":\"closed\"},\"user\":{\"values\":{\"n\":0}}")?, 2) { _n => cookie_answer(200, "{}") }?
+    assert bare.cookies == [0, 0]
+}
+
+test "user state: effects follow the outcome and run once after the last attempt" {
+    let act = "\"outputs\":{},\"client\":{\"retry\":{\"maxAttempts\":3,\"on\":[\"5xx\"],\"backoff\":\"fixed\",\"delayMs\":0,\"maxDelayMs\":0,\"jitter\":\"none\",\"respectRetryAfter\":false}},\"effects\":[{\"do\":\"user\",\"on\":\"always\",\"set\":{\"n\":{\"seen\":\"~response.body#/n\"}}},{\"do\":\"user\",\"on\":\"failure\",\"reset\":[\"n\"]}]"
+    let p = user_plan([user_step("x", "a", act).replace("{~user.n}", "{~user.n#/seen}")], "\"arrivals\":{\"kind\":\"closed\"},\"user\":{\"values\":{\"n\":{\"seen\":\"-\"}}}")?
+    // 500, 500, 200 — действие одно, со значением третьего ответа.
+    let r = drive_user(p, 2) { n => json_answer(if n < 2 { 500 } else { 200 }, "{\"n\":$n}") }?
+    assert r.heads == ["7/0/-", "7/0/-", "7/0/-", "7/1/2"]
+    let bad = drive_user(p, 2) { n => json_answer(if n < 3 { 500 } else { 200 }, "{\"n\":$n}") }?
+    assert bad.heads[3] == "7/1/-"
+}
+
+test "user state: too much state fails the step and keeps the old value" {
+    let long = "a".repeat(65_600)
+    let big = "\"outputs\":{},\"effects\":[{\"do\":\"user\",\"set\":{\"n\":\"~response.body#/n\"}}]"
+    let r = drive_user(user_plan([user_step("x", "a", big)], USER_BLOCK)?, 2) { n => json_answer(200, if n == 0 { "{\"n\":\"$long\"}" } else { "{\"n\":1}" }) }?
+    assert r.reasons == ["user_state_too_large", ""] && r.heads[1] == "7/1/0" && r.ends[0].outcome == "failed"
+}
+
+test "user state: reset all forgets the cookies and the connections" {
+    let r = drive_user(user_plan([user_step("x", "a", "\"outputs\":{},\"effects\":[{\"do\":\"user\",\"on\":\"failure\",\"reset\":true}]")], USER_BLOCK)?, 3) { n => cookie_answer(if n == 1 { 401 } else { 200 }, "{}") }?
+    assert r.cookies == [0, 1, 0] && r.renewed == 1
+}
+
+test "user state: nodes act after the last retry and in every pass" {
+    let set = "\"outputs\":{\"n\":\"~response.body#/n\"},\"effects\":[{\"do\":\"user\",\"set\":{\"n\":\"~steps.x.outputs.n\"}},{\"do\":\"user\",\"on\":\"failure\",\"set\":{\"n\":\"bad\"}}]"
+    let again = "\"maxVisits\":4,\"onFailure\":[{\"kind\":\"retry\",\"name\":\"again\",\"target\":{\"kind\":\"self\"},\"criteria\":[],\"retryLimit\":3,\"retryAfterSeconds\":0}]"
+    let p = shop_plan([node("x", "a", "null", "${x_header("{~user.n}")},$set", again), node("y", "b", "null", x_header("{~user.n}"), "")])?
+    p.workflows[0].arrivals.kind = "closed"
+    p.workflows[0].user = .Some(PlanUser { keep: [], values: parse_val("{\"n\":0}") catch { _ => Val.Undefined }, returning: 1.0 })
+    let r = drive_user(p, 1) { n => json_answer(if n < 2 { 500 } else { 200 }, "{\"n\":$n}") }?
+    assert r.heads == ["0", "0", "0", "2"]
+    let looped = shop_plan([node("x", "a", "null", "${x_header("{~user.n}")},$set", "\"maxVisits\":1,\"repetition\":{\"kind\":\"times\",\"times\":3,\"maxItems\":3}")])?
+    looped.workflows[0].arrivals.kind = "closed"
+    looped.workflows[0].user = .Some(PlanUser { keep: [], values: parse_val("{\"n\":0}") catch { _ => Val.Undefined }, returning: 1.0 })
+    assert drive_user(looped, 1) { n => json_answer(200, "{\"n\":${n + 1}}") }?.heads == ["0", "1", "2"]
+}
+
+test "user state: wrong blocks are refused at load" {
+    let step = user_step("x", "a", "\"outputs\":{}")
+    assert load_error(user_plan([step.clone()], "\"arrivals\":{\"kind\":\"open\"}")?).contains("only in the closed model")
+    assert load_error(user_plan([step.clone()], USER_BLOCK.replace("closed", "open"))?).contains("keeps state")
+    assert load_error(user_plan([step.clone()], "\"arrivals\":{\"kind\":\"closed\"}")?).contains("no value \"n\"")
+    assert load_error(user_plan([step.clone()], USER_BLOCK.replace("\"n\":0", "\"n\":0,\"id\":1"))?).contains("taken")
+    assert load_error(user_plan([step.clone()], "$USER_BLOCK,\"connections\":\"per-iteration\"".replace("[\"cookies\"]", "[\"connections\"]"))?).contains("contradicts")
+}

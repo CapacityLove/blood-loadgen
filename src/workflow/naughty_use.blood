@@ -1,0 +1,26 @@
+/// Вход `naughty`: какие строки брать и какие из них ушли в запрос.
+namespace loadgen
+
+fn naughty_of(at_where: str, def: Val) -> Vec<u64> fails { BadPlan } {
+    let wanted: Vec<str> = []
+    if def.field("sets") is .Some(.List { items }) { for s in items { wanted.push(s.js_string()) } }
+    for s in wanted { if !NAUGHTY_SETS.any({ x => x.0 == s }) { fail BadPlan { detail: "$at_where: unknown set ${quoted(s)}" } } }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for (name, n) in NAUGHTY_SETS {
+        if wanted.len() == 0 || wanted.contains(name) { for i in at..at + n { out.push(i) } }
+        at += n
+    }
+    out
+}
+
+/// Прочитанный запросом вход: его имя и номер строки с единицы.
+fn Flow.note_naughty(mut f: Flow, e: Engine, p: Program, frame: u64, slot: u64) {
+    let w = p.wfs[f.frames[frame].wf]
+    if !(w.inputs[slot] is .Some(g) && g.kind is .Naughty { .. }) { return }
+    let .Some(at) = f.input_frame(frame, slot) else { return }
+    let text = f.frames[at].ins[slot].as_str() ?? return
+    let name = w.input_names[slot]
+    if f.naughty.any({ x => x.0 == name }) { return }
+    if e.naughty.find_index({ s => s == text }) is .Some(i) { f.naughty.push((name.clone(), i + 1)) }
+}

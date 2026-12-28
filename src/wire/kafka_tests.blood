@@ -1,0 +1,45 @@
+namespace loadgen
+
+test "kafka: a batch reads back and a flipped byte is noticed" {
+    let packed: Vec<u8> = []
+    let one = KafkaRecord { key: .Some(std.bytes.of_str("k")), value: .Some(std.bytes.of_str("значение")), headers: [("h", std.bytes.of_str("1")), ("h", [])], at_ms: 1_700_000_000_000 }
+    packed.push_bytes(one.packed(0, 0))
+    packed.push_bytes(KafkaRecord { at_ms: 1_700_000_000_300 }.packed(1, 300))
+    let bytes = kafka_batch(packed, 2, 1_700_000_000_000, 1_700_000_000_300)
+    let back = kafka_records(bytes, 0)
+    std.test.assert_eq("записей", back.records.len(), 2)
+    assert back.next == 2 && back.code == ""
+    assert back.records[0].headers.len() == 2 && back.records[0].headers[0].0 == "h" && (back.records[0].value ?? []) == std.bytes.of_str("значение")
+    assert back.records[1].key is .None && back.records[1].value is .None && back.records[1].at_ms == 1_700_000_000_300 && back.records[1].offset == 1
+    // Смещение посреди пачки: записи раньше него уже прочитаны.
+    std.test.assert_eq("с середины", kafka_records(bytes, 1).records.len(), 1)
+    // Хвост, обрезанный пределом ответа.
+    std.test.assert_eq("обрезок", kafka_records(bytes[0..bytes.len() - 1].to_vec(), 0).records.len(), 0)
+    bytes[70] = bytes[70] ^ 1
+    std.test.assert_eq("порча", kafka_records(bytes, 0).code, "corrupt_message")
+}
+
+test "kafka: a batch that lies about its size is an error, not a crash or an endless wait" {
+    let bytes = kafka_batch(KafkaRecord { value: .Some([1]) }.packed(0, 0), 1, 0, 0)
+    let two = bytes.clone()
+    two.push_bytes(bytes)
+    std.test.assert_eq("две пачки", kafka_records(two, 0).records.len(), 2)
+    for size in [0u8, 5, 48] {
+        let lying = bytes.clone()
+        for i in 0..4 { lying[8 + i] = if i == 3 { size } else { 0 } }
+        std.test.assert_eq("длина $size", kafka_records(lying, 0).code, "corrupt_message")
+    }
+    // Сообщение старого формата короче заголовка пачки.
+    let old: Vec<u8> = []
+    old.push_u64_be(0)
+    old.push_u32_be(15)
+    old.push_u32_be(0)
+    old.push_bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    std.test.assert_eq("старый формат", kafka_records(old, 0).code, "unsupported_message_format")
+}
+
+// Значения — org.apache.kafka.common.utils.Utils.murmur2 (UtilsTest).
+test "kafka: keys land in the partitions of the official client" {
+    let known: Vec<(str, i64)> = [("21", -973932308), ("foobar", -790332482), ("a-little-bit-long-string", -985981536), ("a-little-bit-longer-string", -1486304829), ("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8", -58897971), ("abc", 479470107)]
+    for x in known { std.test.assert_eq(x.0, kafka_murmur2(std.bytes.of_str(x.0)), (x.1 & 0xffff_ffff).to_u32()) }
+}

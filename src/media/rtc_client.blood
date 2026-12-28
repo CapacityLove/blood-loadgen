@@ -1,0 +1,327 @@
+/// Подключение одного участника: сигналинг, соединения WebRTC и события для звонка. Общая часть LiveKit и SmallWebRTC;
+/// сами протоколы — в `rtc_livekit.blood` и `rtc_small.blood`.
+namespace loadgen
+
+const LK_TIMEOUT: u64 = 20 * SECOND
+const SMALL_TIMEOUT: u64 = 25 * SECOND
+const RTC_HTTP_TIMEOUT: u64 = 10 * SECOND
+const RTC_HTTP_LIMIT: u64 = 65_536
+
+/// Чьи сокеты и запросы и чего ждут звонки одного потока.
+pub struct RtcIo {
+    /// Сертификат DTLS потока; пусто, пока звонков не было.
+    pub identity: Vec<dtls.DtlsIdentity> = [],
+    /// Адреса этой машины.
+    pub ips: Vec<std.sys.IpAddr> = [],
+    /// Запрос сети → слот звонка; UDP-сокет → слот звонка.
+    pub nets: Map<u64, u64> = Map.new(),
+    pub socks: Map<u64, u64> = Map.new(),
+    /// Имена серверов ICE, которых ждут звонки.
+    pub names: Vec<(str, u64)> = [],
+}
+
+pub enum RtcEvent {
+    Connected
+    /// Подключиться не вышло.
+    Refused { why: str }
+    /// Разрыв после подключения.
+    Lost
+    /// Звук собеседника кончился.
+    Ended
+    Published { id: str }
+    Unpublished { id: str }
+    Subscribed { id: str }
+    Unsubscribed { id: str }
+    Muted { id: str, muted: bool }
+    Video { id: str }
+}
+
+@derive(Copy, Eq)
+pub enum RtcPhase { Servers, Joining, Publishing, Connecting, Live, Over }
+
+/// Что публикует участник и что принимает.
+pub struct RtcPlan {
+    pub microphone: bool = false,
+    pub camera: bool = false,
+    pub auto: bool = false,
+    pub relay_only: bool = false,
+}
+
+/// Соединение и кандидаты, пришедшие раньше удалённого описания.
+pub struct RtcPeer { pub target: LkTarget, pub peer: Peer, pub remote: bool = false, pub pending: Vec<str> = [], pub local: bool = false }
+
+/// Сосед LiveKit и его треки.
+struct LkKnown { sid: str, tracks: Vec<str> }
+
+pub struct RtcClient {
+    pub transport: VoiceTransport,
+    pub slot: u64,
+    pub lease: u32,
+    pub plan: RtcPlan,
+    pub phase: RtcPhase,
+    pub deadline: u64,
+    pub events: std.VecDeque<RtcEvent> = std.VecDeque.new(),
+    pub peers: Vec<RtcPeer> = [],
+    pub servers: Vec<VoiceIceServer> = [],
+    pub bytes_out: u64 = 0,
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub rng: std.rand.Rng,
+    socket: Vec<SignalSocket> = [],
+    socket_net: Option<u64> = .None,
+    http_net: Option<u64> = .None,
+    /// SmallWebRTC: откуда серверы ICE.
+    ice: Option<VoiceIce> = .None,
+    ice_url: str = "",
+    ice_hops: u64 = 0,
+    ice_until: u64 = 0,
+    pc_id: str = "",
+    /// LiveKit.
+    self_sid: str = "",
+    subscriber_primary: bool = false,
+    ping_every: u64 = 0,
+    ping_at: u64 = std.u64.MAX,
+    wanted: Vec<PeerTrackKind> = [],
+    asked: u64 = 0,
+    known: Vec<LkKnown> = [],
+    muted: Vec<str> = [],
+    offered: Vec<str> = [],
+}
+
+pub fn RtcClient.new(transport: VoiceTransport, slot: u64, lease: u32, move plan: RtcPlan, now: u64) -> RtcClient needs { std.sys.Random } {
+    let seed: u64 = 0
+    for b in std.sys.Random.bytes(8) ?? [1, 2, 3, 4, 5, 6, 7, 8] { seed = seed << 8 | b.to_u64() }
+    let phase: RtcPhase = if transport == .LiveKit { .Joining } else { .Servers }
+    RtcClient { transport, slot, lease, plan, phase, deadline: now + (if transport == .LiveKit { LK_TIMEOUT } else { SMALL_TIMEOUT }), rng: std.rand.seeded(seed) }
+}
+
+pub fn RtcClient.is_live(c: RtcClient) -> bool { c.phase == .Live }
+
+/// Время ответа выбранной пары, мс; 0 — неизвестно.
+pub fn RtcClient.rtt_ms(c: RtcClient) -> f64 {
+    for w in c.peers { if w.peer.rtt_ms() > 0.0 { return w.peer.rtt_ms() } }
+    0.0
+}
+
+/// Открывает сокет сигналинга.
+fn RtcClient.dial(mut c: RtcClient, mut net: Net, mut io: RtcIo, url: str, headers: Vec<(str, str)>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let address = "https://${url[6..]}"
+    let parsed: Option<http.Url> = try { .Some(http.parse_url(address)?) } catch { _ => .None }
+    let .Some(u) = parsed else { c.refuse(FAIL_CONNECT); return }
+    let .Some(s) = SignalSocket.start(authority_of(u.host, u.port, true), u.target, headers, c.rng.next()) else { c.refuse(FAIL_CONNECT); return }
+    let body = NetBody.of(std.mem.take(mut s.tx))
+    let id = net.send(c.lease, NetCall { method: "GET", url: address, body, raw: true, sink: .Stream }, now)
+    io.nets.insert(id, c.slot)
+    c.socket = [s]
+    c.socket_net = .Some(id)
+}
+
+/// Подключиться не вышло: дальше только `close`.
+fn RtcClient.refuse(mut c: RtcClient, why: str) {
+    if c.phase == .Over { return }
+    c.phase = .Over
+    c.events.push_back(.Refused { why: why.clone() })
+}
+
+/// Причина отказа звонка: своя нехватка файлов, портов или памяти цели не засчитывается.
+fn call_fault(error: Option<NetError>, why: str) -> str { if error is .Some(e) && e.code.side() == "generator" { e.code.name() } else { why.clone() } }
+
+/// Разрыв: до подключения — отказ с причиной `why`.
+fn RtcClient.lose(mut c: RtcClient, why: str) {
+    if c.phase == .Live {
+        c.phase = .Over
+        c.events.push_back(.Lost)
+    } else { c.refuse(why) }
+}
+
+/// Заводит соединение и добавляет серверы ICE; имена, которых ещё нет, спрашивает у драйвера.
+fn RtcClient.add_peer(mut c: RtcClient, mut net: Net, mut io: RtcIo, target: LkTarget, offers: bool, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let p = Peer.new(PeerConfig { offers, video: c.plan.camera, relay_only: c.plan.relay_only, lease: c.lease, slot: c.slot }, mut net, mut io, now)
+    // Ни одного сокета: звонить не с чего, и ждать срока ICE незачем.
+    if p.socks.len() == 0 && io.ips.len() > 0 && net.udp_fault.side() == "generator" { c.refuse(net.udp_fault.name()) }
+    for s in c.servers { for raw in s.urls { p.want_server(mut net, mut io, raw, s.username, s.credential, now) } }
+    c.peers.push(RtcPeer { target, peer: move p })
+    c.peers.len() - 1
+}
+
+/// Имя сервера ICE разрешилось; пустой список — нет.
+pub fn RtcClient.resolved(mut c: RtcClient, mut net: Net, mut io: RtcIo, answer: DnsAnswer, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    for i in 0..c.peers.len() { c.peers[i].peer.resolved(net, answer, now) }
+    c.settle(mut net, mut io, now)
+}
+
+fn RtcClient.candidate(mut c: RtcClient, i: u64, line: str, now: u64) {
+    if i >= c.peers.len() || line.is_empty() { return }
+    if c.peers[i].remote { c.peers[i].peer.candidate(line, now) } else { c.peers[i].pending.push(line.clone()) }
+}
+
+/// Удалённое описание принято: отложенные кандидаты идут в дело.
+fn RtcClient.remote_ready(mut c: RtcClient, i: u64, now: u64) {
+    c.peers[i].remote = true
+    for line in std.mem.take(mut c.peers[i].pending) { c.peers[i].peer.candidate(line, now) }
+}
+
+/// Датаграмма сокета звонка. Пакет RTP остаётся в `peers[i].peer`, его номер — в ответе.
+pub fn RtcClient.datagram(mut c: RtcClient, mut net: Net, mut io: RtcIo, sock: u64, from: std.sys.SocketAddr, bytes: [u8], at: u64) -> Option<(u64, PeerPacket)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    for i in 0..c.peers.len() {
+        if !c.peers[i].peer.owns(sock) { continue }
+        let got = c.peers[i].peer.datagram(sock, from, bytes, at)
+        if got is .Some(p) { return .Some((i, p)) }
+        c.settle(mut net, mut io, at)
+        return .None
+    }
+    .None
+}
+
+/// Событие сети: сигналинг, серверы ICE или поток TURN.
+pub fn RtcClient.net_event(mut c: RtcClient, mut net: Net, mut io: RtcIo, id: u64, move e: NetEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if c.http_net == .Some(id) {
+        if move e is .Done { reply, .. } {
+            c.http_net = .None
+            c.small_servers(mut net, mut io, reply, now)
+        }
+    } else if c.socket_net == .Some(id) {
+        match move e {
+            .Data { bytes, .. } => c.signalled(mut net, mut io, bytes.view_of(), now)
+            .End { error, .. } => {
+                c.socket_net = .None
+                c.lose(call_fault(error, FAIL_CONNECT))
+            }
+            _ => {}
+        }
+    } else {
+        for i in 0..c.peers.len() { if c.peers[i].peer.stream_event(id, e, now) { break } }
+    }
+    c.settle(mut net, mut io, now)
+}
+
+/// Следующий пакет RTP из потока TURN или TCP-пары.
+pub fn RtcClient.next_packet(mut c: RtcClient, now: u64) -> Option<(u64, PeerPacket)> needs { std.sys.Random } {
+    for i in 0..c.peers.len() { if c.peers[i].peer.next_packet(now) is .Some(p) { return .Some((i, p)) } }
+    .None
+}
+
+priv fn RtcClient.signalled(mut c: RtcClient, mut net: Net, mut io: RtcIo, bytes: [u8], now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if c.socket.len() == 0 { return }
+    c.socket[0].feed(bytes)
+    while c.phase != .Over {
+        match c.socket[0].next() {
+            .More => return
+            .Opened => if c.transport == .SmallWebRtc { c.small_offer(mut net, mut io, now) }
+            .Message { data } => if c.transport == .LiveKit { c.lk_message(mut net, mut io, data, now) } else { c.small_message(data, now) }
+            .Closed { status } => c.lose(if c.transport == .LiveKit && (status == 401 || status == 403) { FAIL_TOKEN } else { FAIL_CONNECT })
+        }
+    }
+}
+
+pub fn RtcClient.wake_at(c: RtcClient) -> u64 {
+    if c.phase == .Over { return std.u64.MAX }
+    let at = c.ping_at
+    if c.phase != .Live { at = std.num.min(at, c.deadline) }
+    for w in c.peers { at = std.num.min(at, w.peer.wake_at()) }
+    at
+}
+
+pub fn RtcClient.wake(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if c.phase == .Over { return }
+    if c.phase != .Live && now >= c.deadline {
+        // Как в Go: не дождались сокета или входа — connect, самого соединения — ice.
+        c.refuse(if c.phase == .Connecting { FAIL_ICE } else { FAIL_CONNECT })
+        return
+    }
+    if now >= c.ping_at {
+        c.ping_at = now + c.ping_every
+        c.socket[0].binary(lk_ping((std.sys.Clock.wall().ns / 1_000_000).to_u64()))
+    }
+    for i in 0..c.peers.len() { c.peers[i].peer.wake(mut net, now) }
+    c.settle(mut net, mut io, now)
+}
+
+/// Отправляет накопленное и сверяет состояние соединений.
+fn RtcClient.settle(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for i in 0..c.peers.len() {
+        c.peers[i].peer.flush(mut net, mut io, now)
+        // До своего описания кандидаты копятся: собеседник их ещё не ждёт.
+        if !c.peers[i].local || c.socket.len() == 0 { continue }
+        for line in c.peers[i].peer.take_candidates() {
+            if c.transport == .LiveKit { c.socket[0].binary(lk_trickle_request("{\"candidate\":${Val.str(line).json()},\"sdpMid\":\"0\",\"sdpMLineIndex\":0}", c.peers[i].target)) }
+            else { c.small_candidate(line) }
+        }
+    }
+    c.check(now)
+    if c.socket.len() > 0 && c.socket[0].tx.len() > 0 && c.socket_net is .Some(id) {
+        let tx = std.mem.take(mut c.socket[0].tx)
+        let _ = net.write(id, tx, false, now)
+    }
+}
+
+/// Соединение, которого ждёт подключение: публикатор, а без него — подписчик.
+priv fn RtcClient.check(mut c: RtcClient, now: u64) {
+    if c.phase == .Connecting {
+        let main: u64 = if c.transport == .LiveKit && c.wanted.len() > 0 { 1 } else { 0 }
+        if c.transport == .LiveKit && c.wanted.len() == 0 && !c.subscriber_primary { c.go_live(); return }
+        match c.peers[main].peer.state() {
+            .Connected => c.go_live()
+            .Failed | .Closed => c.refuse(FAIL_ICE)
+            _ => {}
+        }
+    }
+    if c.phase != .Live { return }
+    for i in 0..c.peers.len() {
+        let st = c.peers[i].peer.state()
+        // Pipecat кончает звонок уже на тишине, LiveKit ждёт окончательного провала.
+        if st is .Failed | .Closed || (st is .Disconnected && c.transport == .SmallWebRtc) { c.lose(FAIL_DISCONNECTED); return }
+        if c.peers[i].peer.take_ended() { c.events.push_back(.Ended) }
+    }
+}
+
+priv fn RtcClient.go_live(mut c: RtcClient) {
+    c.phase = .Live
+    c.events.push_back(.Connected)
+}
+
+/// Кадр Opus в опубликованный микрофон.
+pub fn RtcClient.send_audio(mut c: RtcClient, mut net: Net, frame: [u8], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i: u64 = if c.transport == .LiveKit { 1 } else { 0 }
+    if i < c.peers.len() && c.peers[i].peer.send_audio(mut net, frame, now) { c.bytes_out += frame.len + 12 }
+}
+
+/// Кадр VP8 камеры; `ticks` — его длительность в отсчётах 90 кГц.
+pub fn RtcClient.send_video(mut c: RtcClient, mut net: Net, frame: [u8], ticks: u32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if c.peers.len() > 1 && c.peers[1].peer.send_video(mut net, frame, ticks, now) { c.bytes_out += frame.len + (frame.len / 1200 + 1) * 13 }
+}
+
+/// Прощается и закрывает всё своё.
+pub fn RtcClient.close(mut c: RtcClient, mut net: Net, mut io: RtcIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    c.phase = .Over
+    if c.socket_net is .Some(id) {
+        if c.socket[0].open {
+            if c.transport == .LiveKit { c.socket[0].binary(lk_leave()) }
+            c.socket[0].bye()
+            let _ = net.write(id, c.socket[0].tx, false, now)
+        }
+        net.cancel(id, now)
+        let _ = io.nets.remove(id)
+    }
+    if c.http_net is .Some(id) {
+        net.cancel(id, now)
+        let _ = io.nets.remove(id)
+    }
+    c.socket_net = .None
+    c.http_net = .None
+    for i in 0..c.peers.len() { c.peers[i].peer.close(mut net, mut io, now) }
+    let slot = c.slot
+    io.names.retain({ n => n.1 != slot })
+}

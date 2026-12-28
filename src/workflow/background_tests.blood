@@ -1,0 +1,69 @@
+/// Спутник итерации: проходы по часам рядом с основными шагами.
+namespace loadgen
+
+fn side_node(fields: str, inner: Vec<str>, controls: str = "") -> str {
+    "{\"kind\":\"background\",\"stepId\":\"news\",\"steps\":[${std.text.join(inner, ",")}],$fields,\"controls\":${node_controls("null", controls)}}"
+}
+fn side_stop() -> str { "{\"kind\":\"stop-background\",\"stepId\":\"bye\",\"target\":\"news\",\"controls\":${node_controls("null", "")}}" }
+fn wait_ms(id: str, ms: u64, controls: str = "") -> str { wait_node(id, "{\"minMs\":$ms,\"maxMs\":$ms}", controls) }
+fn poll(controls: str = "") -> str { node("poll", "c", "null", out_of("n"), controls) }
+const EVERY_5: str = "\"everyMs\":5000,\"afterMs\":1000"
+/// Опрос отвечает через `ms`, остальное — сразу; тело — номер запроса.
+fn drive_side(steps: Vec<str>, ms: u64, bad: Vec<u64>) -> TimedRun fails { BadPlan } {
+    drive_timed(shop_plan(steps)?) { c, n => (if c.operation == "c" { ms } else { 1 }, json_answer(if bad.contains(n) { 500 } else { 200 }, "{\"n\":$n}")) }?
+}
+fn polls(r: TimedRun) -> Vec<u64> { [c.at for c in r.calls if c.op == "c"] }
+
+test "flow background: passes go by the clock beside the main steps" {
+    let r = drive_side([side_node(EVERY_5, [poll()]), wait_ms("think", 22_000), node("x", "a", "[\"think\"]", x_header("{~steps.poll.outputs.n}/{~steps.poll.outcome}"), "")], 10, [])?
+    assert polls(r) == [1000, 6000, 11000, 16000, 21000] && r.outcome.outcome == "completed" && r.took == 22_001 && r.outcome.ended is .None
+    assert r.counted == ["news passes 5"] && r.heads[5] == "4/ok"
+    let capped = drive_side([side_node("$EVERY_5,\"maxTimes\":2", [poll()]), wait_ms("think", 22_000)], 10, [])?
+    assert polls(capped) == [1000, 6000]
+    let stopped = drive_side([side_node(EVERY_5, [poll()]), wait_ms("think", 12_000), side_stop(), wait_ms("more", 12_000)], 10, [])?
+    assert polls(stopped) == [1000, 6000, 11000] && stopped.took == 24_000
+}
+
+test "flow background: a slow pass skips its next starts" {
+    let r = drive_side([side_node(EVERY_5, [poll()]), wait_ms("think", 22_000)], 7000, [])?
+    assert polls(r) == [1000, 11000, 21000] && r.counted == ["news passes 3", "news missed 2"]
+    // Основные шаги кончились на 22-й секунде; ответ пришёл бы на 28-й, но ждут не дольше пяти секунд.
+    assert r.took == 27_000 && r.outcome.ended == .Some(TEST_NOW + 22_000_000_000)
+    let quick = drive_side([side_node(EVERY_5, [poll()]), wait_ms("think", 22_000)], 4000, [])?
+    assert quick.took == 25_000 && quick.outcome.ended == .Some(TEST_NOW + 22_000_000_000) && quick.outcome.outcome == "completed"
+}
+
+test "flow background: only a failure that counts touches the iteration" {
+    let aside = drive_side([side_node(EVERY_5, [poll()]), wait_ms("think", 12_000)], 10, [0])?
+    assert aside.outcome.outcome == "completed" && polls(aside).len() == 3
+    let counted = drive_side([side_node(EVERY_5, [poll()], "\"onError\":\"continue\",\"affectsOutcome\":true"), wait_ms("think", 12_000)], 10, [0])?
+    assert counted.outcome.outcome == "failed" && counted.outcome.breaking_step == leaf_id("main", "poll") && polls(counted).len() == 3
+    let ends = drive_side([side_node(EVERY_5, [poll()], "\"affectsOutcome\":true"), wait_ms("think", 12_000), node("x", "a", "null", "", "")], 10, [1])?
+    assert ends.outcome.outcome == "failed" && ends.outcome.breaking_step == leaf_id("main", "poll") && polls(ends).len() == 2 && ends.took == 6010
+}
+
+test "flow background: it lives as long as its block and starts anew with it" {
+    let block = block_node("page", [side_node("\"everyMs\":1000,\"afterMs\":0", [poll(), wait_ms("rest", 100), node("y", "b", "null", x_header("{~steps.x.outputs.n}"), "")]), wait_ms("think", 2050)], "null", "")
+    let r = drive_side([node("x", "a", "null", out_of("n"), ""), block, wait_ms("idle", 5000)], 10, [])?
+    // Третий проход застал конец блока в паузе: второго запроса нет.
+    assert polls(r) == [1, 1001, 2001] && ops_timed(r) == ["a", "c", "b", "c", "b", "c"] && r.heads[2] == "0" && r.outcome.outcome == "completed"
+    let looped = block_node("page", [side_node("\"everyMs\":1000,\"afterMs\":500", [poll()]), wait_ms("think", 1000)], "null", "\"maxVisits\":1,\"repetition\":{\"kind\":\"times\",\"times\":3,\"maxItems\":3}")
+    assert polls(drive_side([looped], 10, [])?) == [500, 1500, 2500]
+}
+
+test "flow background: a stop leaves no poll behind" {
+    let p = shop_plan([side_node(EVERY_5, [poll()]), wait_ms("think", 22_000)])?
+    let e = Engine.load(p, EngineOptions { load_run_id: "run" })?
+    let .Some(prog) = e.scenario("main") else { return }
+    let out: Vec<FlowAction> = []
+    let f = Flow.start(e, prog, plain_start(), TEST_NOW, mut out)
+    out = []
+    f.resume(e, prog, .Cancel, TEST_NOW + 500_000_000, mut out)
+    assert f.is_done() && !out.any({ a => a is .Send { .. } })
+}
+
+test "flow background: what the plan may not ask" {
+    assert load_error(shop_plan([side_node("\"everyMs\":50", [poll()])])?).contains("everyMs is 100")
+    assert load_error(shop_plan([side_node(EVERY_5, [poll()], GO_ON.replace("continue", "leave"))])?).contains("onError end or continue")
+    assert load_error(shop_plan([side_stop()])?).contains("no background")
+}

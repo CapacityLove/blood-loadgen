@@ -1,0 +1,372 @@
+/// Поток gRPC: серверный, клиентский и двусторонний — один автомат. Серверный — это одно сообщение и закрытая половина.
+namespace loadgen
+
+/// От чего считать время сообщения.
+@derive(Copy, Eq)
+pub enum MessageFrom { Start, Sent, Received }
+
+pub struct GrpcStreamSpec {
+    /// Сценарий, ответы, захват и счётчики — в форме сокета.
+    pub talk: WsSpec,
+    pub call: GrpcSpec,
+    /// Своего списка сообщений нет: тело шага — единственное.
+    pub single: bool = false,
+    schema: ProtobufSchema,
+    request: str,
+    response: str,
+    /// Закрыть самим; 0 — ждать статуса.
+    hold: u64 = 0,
+    until: Vec<Condition> = [],
+    pub errors: Vec<Vec<Condition>> = [],
+    pub expects: Vec<Vec<Condition>> = [],
+    asserts: Vec<StreamAssert> = [],
+    from: MessageFrom = MessageFrom.Received,
+    /// Сообщения кто-то читает; иначе они только считаются.
+    reads: bool = false,
+}
+
+/// Очередь отправки потока, если шаг её не назвал.
+const GRPC_SEND_QUEUE: u64 = 1_048_576
+
+/// `grpc` шага с потоковым методом.
+pub fn GrpcStreamSpec.parse(v: Val, call: GrpcSpec, want: PlanProtobuf, schema: ProtobufSchema) -> GrpcStreamSpec fails { BadPlan } {
+    let one = v.clone()
+    if v.field("messages") is .None && v is .Obj { value } {
+        let o = value.clone()
+        let item = Obj.new()
+        item.set("timeoutMs", Val.num(1.0))
+        o.set("messages", Val.List { items: [Val.object(move item)] })
+        one = Val.object(move o)
+    }
+    let talk = (WsSpec.parse(one) catch { BadPlan { detail } => fail BadPlan { detail: detail.replace("websocket", "grpc") } }) ?? fail BadPlan { detail: "grpc: not an object" }
+    let s = GrpcStreamSpec { talk: move talk, call: call.clone(), schema: schema.clone(), request: want.request.clone(), response: want.response.clone(), single: v.field("messages") is .None, hold: field_ms(v, "holdMs") }
+    if s.talk.messages.any(|m| m.raw is .Some(_)) { fail BadPlan { detail: "grpc: sendBytes is for a WebSocket" } }
+    if s.talk.send_queue == 0 { s.talk.send_queue = GRPC_SEND_QUEUE }
+    s.until = match_field(v, "until")?
+    s.errors = match_lists(v, "error")?
+    s.expects = match_lists(v, "expect")?
+    if v.field("assert") is .Some(x) { s.asserts = parse_stream_asserts(x)? }
+    s.from = match field_str(v, "messageTime") {
+        "start" => .Start
+        "sent" => .Sent
+        "received" | "" => .Received
+        other => fail BadPlan { detail: "grpc: messageTime is start, sent or received, not \"$other\"" }
+    }
+    s.reads = call.kind == "client" || !s.talk.captures.is_empty() || !s.talk.tallies.is_empty() || !s.talk.answers.is_empty() || !s.until.is_empty() || !s.errors.is_empty()
+        || !s.expects.is_empty() || !s.asserts.is_empty() || s.talk.messages.any(|m| !m.reply.is_empty() || !m.expect.is_empty())
+    s
+}
+
+/// Список правил поля: каждое — условие или список условий, которые все должны выполняться.
+priv fn match_lists(v: Val, key: str) -> Vec<Vec<Condition>> fails { BadPlan } {
+    let out: Vec<Vec<Condition>> = []
+    let .Some(x) = v.field(key) else { return out }
+    let .Some(items) = x.as_list() else { fail BadPlan { detail: "grpc: $key is not a list" } }
+    for m in items { out.push(match_of(m)?) }
+    out
+}
+
+/// Значения уровня итерации, которые поток читает готовыми.
+pub fn GrpcStreamSpec.references(s: GrpcStreamSpec) -> Vec<str> {
+    let out = s.talk.references()
+    for c in s.until { c.each_value() { v => walk_references(v, mut out) } }
+    for m in s.errors { for c in m { c.each_value() { v => walk_references(v, mut out) } } }
+    for m in s.expects { for c in m { c.each_value() { v => walk_references(v, mut out) } } }
+    out
+}
+
+/// Итог потока; времена в нс.
+pub struct GrpcStreamResult {
+    pub step: str = "",
+    /// `done`, `held`, `status`, `closed_early`, `timeout`, `broken`, `check`, `error`, `aborted`, `send_backlog`, `encode_failed`.
+    pub end: str = "",
+    /// Статус HTTP и заголовки ответа; 0 — ответа не было.
+    pub status: u64 = 0,
+    pub header: Vec<(str, str)> = [],
+    pub trailers: Vec<(str, str)> = [],
+    /// Чем кончился вызов; `None` — оборвалось соединение.
+    pub grpc: Option<GrpcEnd> = .None,
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub undecoded: u64 = 0,
+    pub first: Option<u64> = .None,
+    pub times: Histogram = Histogram {},
+    pub gaps: Histogram = Histogram {},
+    pub took: u64 = 0,
+    pub tally: Map<str, u64> = Map.new(),
+    pub talk: Talk = Talk {},
+    pub captured: Map<str, Val> = Map.new(),
+    /// Ответ клиентского потока.
+    pub reply: Val = Val.Undefined,
+    pub queue: SendQueue = SendQueue {},
+    pub encode_fail: str = "",
+}
+
+pub struct GrpcSession {
+    result: GrpcStreamResult,
+    observe: bool,
+    state: SessionState,
+    rng: std.rand.Rng,
+    started: u64,
+    deadline: u64,
+    script: Script,
+    /// Начало сообщения, которое ещё не пришло целиком.
+    rest: Vec<u8> = [],
+    count: GrpcBytes = GrpcBytes {},
+    last_in: u64 = 0,
+    last_out: u64 = 0,
+    seen: Vec<bool> = [],
+    last: Val = Val.Undefined,
+    shut: bool = false,
+    over: bool = false,
+}
+
+/// Начинает вызов: сообщения уходят, не дожидаясь заголовков ответа, — сервер может молчать до первого из них.
+pub fn GrpcSession.start(spec: GrpcStreamSpec, move env: WsEnv, move call: NetCall, timeout: u64, seed: u64, now: u64, mut out: Vec<SessionAct>) -> GrpcSession {
+    let script = Script.start(env.seat, env.reply_bound, env.observe, std.text.from_utf8_lossy(call.body.flat([])))
+    let s = GrpcSession { result: GrpcStreamResult { step: spec.talk.step.clone() }, observe: env.observe, state: SessionState { values: std.mem.take(mut env.values), tape: std.mem.take(mut env.tape) },
+        rng: std.rand.seeded(seed), started: now, deadline: now + timeout, script: move script }
+    for _ in spec.expects { s.seen.push(false) }
+    call.body = NetBody {}
+    call.open_body = true
+    call.sink = .Stream
+    call.h2_only = true
+    call.grpc = true
+    call.timeout_ns = timeout
+    call.queue_limit = spec.talk.send_queue
+    out.push(.Open { call })
+    s.script.start_beat(spec.talk.heartbeat_every, now)
+    s.enter(spec, now, mut out)
+    s
+}
+
+pub fn GrpcSession.finished(s: GrpcSession) -> bool { s.over }
+
+priv fn GrpcSession.held_at(s: GrpcSession, spec: GrpcStreamSpec) -> u64 { if spec.hold > 0 { s.started + spec.hold } else { std.u64.MAX } }
+
+pub fn GrpcSession.wake_at(s: GrpcSession, spec: GrpcStreamSpec) -> Option<u64> {
+    if s.over { return .None }
+    .Some(std.num.min<u64>(std.num.min<u64>(s.deadline, s.held_at(spec)), s.script.wake_at()))
+}
+
+pub fn GrpcSession.opened(mut s: GrpcSession, status: u64, move headers: Vec<(str, str)>, mut out: Vec<SessionAct>) {
+    if s.over { return }
+    s.result.status = status
+    s.result.header = move headers
+    if s.observe { out.push(.Opened) }
+}
+
+/// Байты ответа: границы кадров DATA с границами сообщений не совпадают.
+pub fn GrpcSession.receive(mut s: GrpcSession, spec: GrpcStreamSpec, bytes: [u8], now: u64, mut out: Vec<SessionAct>) {
+    if s.over || !grpc_speaks(s.result.header) { return }
+    s.rest.push_bytes(bytes)
+    let reading = GrpcReading.of(s.result.header, spec.call.max_receive)
+    let at: u64 = 0
+    while !s.over {
+        let from = at
+        let got: Result<Option<Vec<u8>>, GrpcEnd> = try { .Ok(reading.next(s.rest, mut at, spec.reads || s.state.taped())?) } catch { e => .Err(e) }
+        match move got {
+            .Ok(.Some(message)) => {
+                s.count.received += at - from - GRPC_PREFIX
+                s.count.received_unpacked += message.len()
+                s.message(spec, message, now, mut out)
+            }
+            .Ok(.None) => break
+            .Err(why) => s.finish(spec, "status", .Some(why), now, mut out)
+        }
+    }
+    if at > 0 && !s.over { s.rest = s.rest[at..].to_vec() }
+}
+
+priv fn GrpcSession.message(mut s: GrpcSession, spec: GrpcStreamSpec, data: [u8], now: u64, mut out: Vec<SessionAct>) {
+    s.result.received += 1
+    if s.observe { out.push(.Received) }
+    if s.result.first is .None { s.result.first = .Some(now - s.started) }
+    if s.last_in > 0 { s.result.gaps.record_ns(now - s.last_in) }
+    let from = match spec.from { .Start => s.started, .Sent => s.last_out, .Received => s.last_in }
+    if from > 0 || spec.from == .Start { s.result.times.record_ns(now - from) }
+    s.last_in = now
+    if !spec.reads {
+        if s.state.tape.len() > 0 { s.state.tape_in(false, data, if s.state.taped() && (try spec.schema.decode(spec.response, data)) is .Ok(v) { v.clone() } else { Val.Undefined }) }
+        return
+    }
+    let doc = spec.schema.decode(spec.response, data) catch { ProtobufError { .. } => {
+        s.state.tape_in(false, data)
+        s.result.undecoded += 1
+        return
+    } }
+    if s.state.tape.len() > 0 { s.state.tape_in(false, data, doc) }
+    if spec.call.kind == "client" { s.result.reply = doc.clone() }
+    if !spec.asserts.is_empty() { s.last = doc.clone() }
+    let f = Frame { docs: [move doc], decoded: true, raw: data.to_vec() }
+    for c in spec.talk.captures { s.state.capture(c, f) }
+    for t in spec.talk.tallies { if s.state.matches(t.when, f) { count_tally(mut s.result.tally, t.name) } }
+    for i in 0..spec.expects.len() { if !s.seen[i] && s.state.matches(spec.expects[i], f) { s.seen[i] = true } }
+    if s.state.tape.len() > 0 { s.judge(spec, f) }
+    for m in spec.errors { if s.state.matches(m, f) { return s.finish(spec, END_ERROR, .Some(grpc_fault(GRPC_OK, "", "stream_error")), now, mut out) } }
+    if s.state.matches(spec.until, f) { return s.held(spec, now, mut out) }
+    for say in s.script.hear(spec.talk.answers, s.state, f, mut s.rng, now, mut out) {
+        let ok = s.script.may_answer() && draw_randoms(say.value, mut s.rng) is .Some(v) && s.write(spec, v, now, mut out)
+        s.script.said(spec.talk.answers, say.answer, ok, now, mut out)
+    }
+    let heard = s.script.heard
+    while true {
+        if s.script.matched(spec.talk.messages, s.state, f, now, mut out) { return s.enter(spec, now, mut out) }
+        if heard || !s.script.gave_way(spec.talk.messages) { return }
+        s.enter(spec, now, mut out)
+        if s.over || s.script.expects(spec.talk.messages) is .None { return }
+    }
+}
+
+/// Переписка: чему подошло сообщение.
+priv fn GrpcSession.judge(mut s: GrpcSession, spec: GrpcStreamSpec, f: Frame) {
+    if spec.errors.any(|m| s.state.matches(m, f)) { s.state.tape_mark("error", .None); return }
+    if s.state.matches(spec.until, f) { s.state.tape_mark("until", .None); return }
+    s.state.judge(s.script, spec.talk.messages, spec.talk.answers, f)
+}
+
+/// Ведёт сценарий до первого ожидания; пройден весь — закрывает свою половину и ждёт статуса.
+priv fn GrpcSession.enter(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    while true {
+        match s.script.next(spec.talk.messages, mut s.state, mut s.rng, now, mut out) {
+            .Send { value } => {
+                if !s.write(spec, value, now, mut out) {
+                    s.script.give_up()
+                    return s.finish(spec, END_ENCODE, .Some(grpc_fault(GRPC_INTERNAL, "", "encode_failed")), now, mut out)
+                }
+                if !s.script.sent(spec.talk.messages, now, mut out) { return }
+            }
+            // Двоичных кадров у gRPC нет: разбор плана их не пропустит.
+            .Raw { .. } => return
+            .HalfClose => s.shut_half(mut out)
+            .Wait => return
+            .Cancel => return s.held(spec, now, mut out)
+            .End { why } => {
+                if why == END_ENCODE { s.result.encode_fail = NO_VALUE.clone() }
+                return s.finish(spec, why, .Some(grpc_fault(GRPC_INTERNAL, "", why)), now, mut out)
+            }
+            .Done => {
+                s.shut_half(mut out)
+                s.script.rest()
+                return
+            }
+        }
+    }
+}
+
+priv fn GrpcSession.shut_half(mut s: GrpcSession, mut out: Vec<SessionAct>) {
+    if s.shut { return }
+    s.shut = true
+    out.push(.Write { bytes: [], end: true })
+}
+
+/// false — не закодировалось или больше предела; причина — в `encode_fail`.
+priv fn GrpcSession.write(mut s: GrpcSession, spec: GrpcStreamSpec, v: Val, now: u64, mut out: Vec<SessionAct>) -> bool {
+    if s.shut { return false }
+    let bytes = spec.schema.encode(spec.request, v) catch { e => {
+        s.result.encode_fail = e.detail
+        return false
+    } }
+    let frame = grpc_frame(bytes, spec.call.gzip)
+    if frame.len() - GRPC_PREFIX > spec.call.max_send {
+        s.result.encode_fail = "the message is ${frame.len() - GRPC_PREFIX} bytes, the limit is ${spec.call.max_send}"
+        return false
+    }
+    s.count.sent += frame.len() - GRPC_PREFIX
+    s.result.sent += 1
+    if s.state.tape.len() > 0 { s.state.tape_shown(v); s.state.tape_out(false, bytes) }
+    s.last_out = now
+    out.push(.Write { bytes: move frame, end: false })
+    true
+}
+
+/// Время пришло; лишний вызов безвреден.
+pub fn GrpcSession.wake(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.over { return }
+    if now >= s.held_at(spec) { return s.held(spec, now, mut out) }
+    if now >= s.deadline { return s.late(spec, now, mut out) }
+    while s.script.ripe(now) is .Some(say) {
+        let ok = s.script.may_answer() && draw_randoms(say.value, mut s.rng) is .Some(v) && s.write(spec, v, now, mut out)
+        s.script.said(spec.talk.answers, say.answer, ok, now, mut out)
+    }
+    if s.script.beats(spec.talk.heartbeat_every, now) && s.state.render(spec.talk.heartbeat_value, Frame {}) is .Some(v) && draw_randoms(v, mut s.rng) is .Some(drawn) {
+        s.state.tape_hush(true)
+        let _ = s.write(spec, drawn, now, mut out)
+        s.state.tape_hush(false)
+    }
+    match s.script.timed_out(spec.talk.messages, now) {
+        .Stay => {}
+        .Go => s.enter(spec, now, mut out)
+        .End { why } => s.finish(spec, why, .Some(grpc_fault(GRPC_DEADLINE, "no message in time", why)), now, mut out)
+    }
+}
+
+priv fn GrpcSession.late(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.finish(spec, END_TIMEOUT, .Some(grpc_fault(GRPC_DEADLINE, "no status before the deadline")), now, mut out)
+}
+
+/// Закрываем сами: это успех.
+priv fn GrpcSession.held(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.finish(spec, END_HELD, .Some(grpc_fault(GRPC_OK, "")), now, mut out)
+}
+
+/// Чтение кончилось: статусом в трейлерах или обрывом.
+pub fn GrpcSession.closed(mut s: GrpcSession, spec: GrpcStreamSpec, error: bool, move trailers: Vec<(str, str)>, now: u64, mut out: Vec<SessionAct>) {
+    if s.over { return }
+    if error || s.result.status == 0 {
+        // Сервер сбрасывает поток по своему сроку, а сеть — по нашему: и то и другое кончается сроком вызова.
+        if now >= s.deadline { return s.late(spec, now, mut out) }
+        return s.finish(spec, END_BROKEN, .None, now, mut out)
+    }
+    s.result.trailers = move trailers
+    let end = grpc_end(s.result.status, s.result.header, s.result.trailers)
+    if end.code != GRPC_OK || !end.reason.is_empty() { return s.finish(spec, "status", .Some(end), now, mut out) }
+    if s.rest.len() > 0 { return s.finish(spec, "status", .Some(grpc_fault(GRPC_INTERNAL, "the message is cut")), now, mut out) }
+    if spec.call.kind == "client" && s.result.received != 1 { return s.finish(spec, "status", .Some(grpc_fault(GRPC_INTERNAL, "OK with ${s.result.received} messages")), now, mut out) }
+    if spec.hold > 0 || !s.script.over(spec.talk.messages) { return s.finish(spec, END_CLOSED_EARLY, .Some(GrpcEnd { reason: END_CLOSED_EARLY.clone(), ..end }), now, mut out) }
+    s.finish(spec, END_DONE, .Some(end), now, mut out)
+}
+
+pub fn GrpcSession.barrier_opened(mut s: GrpcSession, spec: GrpcStreamSpec, name: str, now: u64, mut out: Vec<SessionAct>) {
+    if !s.over && s.script.passed(spec.talk.messages, name) { s.enter(spec, now, mut out) }
+}
+
+/// Очередь отправки полна: цель не читает.
+pub fn GrpcSession.backlog(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if !s.over { s.finish(spec, END_BACKLOG, .Some(grpc_fault(GRPC_EXHAUSTED, "the target does not read", END_BACKLOG)), now, mut out) }
+}
+
+pub fn GrpcSession.cancel(mut s: GrpcSession, spec: GrpcStreamSpec, now: u64, mut out: Vec<SessionAct>) {
+    if !s.over { s.finish(spec, END_ABORTED, .None, now, mut out) }
+}
+
+priv fn GrpcSession.finish(mut s: GrpcSession, spec: GrpcStreamSpec, why: str, move end: Option<GrpcEnd>, now: u64, mut out: Vec<SessionAct>) {
+    s.over = true
+    let ours = why == END_ABORTED || why == END_ENCODE
+    if s.state.tape.len() > 0 {
+        if why == END_TIMEOUT { s.state.tape_late(s.script.miss(spec.talk.messages, s.state, Frame {})) }
+        let heads = if s.result.trailers.is_empty() { s.result.header } else { s.result.trailers }
+        if end is .Some(e) { s.state.tape_end("in", "status", grpc_code_name(e.code), e.message, heads) } else { s.state.tape_end("in", "status", why, "", []) }
+    }
+    s.script.close(spec.talk.messages, spec.talk.answers, !ours, now, mut out)
+    let why = why.clone()
+    if why == END_DONE || why == END_HELD {
+        let last = Obj.new()
+        last.set("count", Val.num(s.result.received.to_f64()))
+        last.set("last", std.mem.replace<Val>(mut s.last, Val.Null))
+        last.set("status", Val.str("OK"))
+        let doc = Val.object(move last)
+        if s.seen.any(|x| !x) || spec.asserts.any(|a| !a.holds(doc)) {
+            why = "check"
+            end = .Some(grpc_fault(GRPC_OK, "", "check"))
+        }
+    }
+    let bytes = s.count
+    s.result.grpc = if move end is .Some(e) { .Some(GrpcEnd { sent: bytes.sent, received: bytes.received, unpacked: bytes.received_unpacked, ..e }) } else { .None }
+    s.result.talk = std.mem.take(mut s.script.talk)
+    s.result.captured = std.mem.take(mut s.state.vars)
+    s.result.end = move why
+    s.result.took = now - s.started
+    s.rest = []
+    out.push(.Close)
+}

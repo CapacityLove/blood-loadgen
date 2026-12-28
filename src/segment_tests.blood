@@ -1,0 +1,89 @@
+/// Деление тиков и номеров между частями и потоками: перебор против прямого подсчёта.
+namespace loadgen
+
+/// Все потоки всех частей с этими весами; `threads` — потоки машин по кругу.
+priv fn split_of(weights: Vec<u64>, threads: Vec<u64>) -> Vec<Segment> fails { BadPlan } {
+    let sum = weights.fold(0) { n, w => n + w }
+    let out: Vec<Segment> = []
+    // Общий знаменатель части берут из последовательности.
+    let sequence = "0"
+    let from: u64 = 0
+    for w in weights { from += w; sequence.push(",$from/$sum") }
+    from = 0
+    for i in 0..weights.len() {
+        let s = Segment.parse("$from/$sum:${from + weights[i]}/$sum", sequence)?
+        let n = threads[i % threads.len()]
+        for shard in 0..n { out.push(Segment { shard, shards: n, ..s }) }
+        from += weights[i]
+    }
+    out
+}
+
+test "segment: every tick has one owner and every number one user" {
+    let weights: Vec<Vec<u64>> = [[1, 1], [60, 40], [60, 30, 10], [47, 53], [1, 99], [13, 29, 58], Vec.filled(20, 1), [1]]
+    let threads: Vec<Vec<u64>> = [[1], [4], [1, 2, 3, 4, 5, 6, 7, 8], [8, 3]]
+    for w in weights {
+        for t in threads {
+            let parts = split_of(w, t)?
+            let counts: Vec<u64> = Vec.filled(parts.len(), 0)
+            for k in 0..10_000u64 {
+                let owners: u64 = 0
+                for i in 0..parts.len() {
+                    if k % 97 == 0 { assert parts[i].owned_below(k) == counts[i] }
+                    if parts[i].owns(k) { owners += 1; counts[i] += 1 }
+                }
+                assert owners == 1
+            }
+            let seen: Map<u64, bool> = Map.new()
+            for i in 0..parts.len() { for c in 0..200u64 {
+                let k = parts[i].nth(c)
+                assert parts[i].owns(k) && parts[i].owned_below(k) == c
+            } }
+            for s in parts { for c in 0..1000u64 { seen.insert(s.global(c), true) } }
+            assert seen.len() == parts.len() * 1000
+        }
+    }
+}
+
+test "segment: ticks of a part are spread evenly" {
+    let a = Segment.parse("0:47/100", "0,47/100,1")?
+    let b = Segment.parse("47/100:1", "0,47/100,1")?
+    assert a.m == 61 && b.m == 61 && a.most(20) == 11 && b.most(20) == 12
+    let silent: u64 = 0
+    let worst: u64 = 0
+    for k in 0..10_000u64 {
+        silent = if a.owns(k) { 0 } else { silent + 1 }
+        worst = std.num.max(worst, silent)
+    }
+    assert worst == 2
+    for l in [1u64, 2, 3, 4, 6] { assert Segment.parse("0:1/$l", "")?.m == 1 }
+    // Наибольшее окно — прямым перебором.
+    for s in split_of([13, 29, 58], [1])? {
+        for n in [1u64, 7, 20, 99, 100, 130] {
+            let top: u64 = 0
+            for from in 0..100u64 {
+                let own: u64 = 0
+                for k in from..from + n { if s.owns(k) { own += 1 } }
+                top = std.num.max(top, own)
+            }
+            assert s.most(n) == top
+        }
+    }
+    assert minute_ticks("0:47/100")? == 2820 && minute_ticks("47/100:1")? == 3180
+}
+
+/// Старты части за минуту при 100 ит/с на виртуальных часах.
+priv fn minute_ticks(segment: str) -> u64 fails { BadPlan } {
+    let plan = ToyPlan { phases: [Phase { id: "p", starts_after_s: 0, duration_s: 60, start_rate_milli: 100_000, rate_milli: 100_000 }], segment: segment.clone() }
+    simulate(plan, Target {})?[0].sent
+}
+
+test "segment: ten closed users are numbered from zero" {
+    let seen: Vec<u64> = []
+    for first in 0..4u64 {
+        let m = ClosedModel.new(ClosedConfig { users: 10, interval: 1000, think_min: 0, think_max: 0, ramp_up: 0, drain: 0, own: Segment { shard: first, shards: 4 }, end: SECOND_NS }, [Phase { id: "p", starts_after_s: 0, duration_s: 1, start_rate_milli: 1000, rate_milli: 1000 }], "s", 0)
+        while m.step(SECOND_NS / 2) is .Some(s) { assert s.iter == 0; seen.push(s.who) }
+    }
+    seen.sort()
+    assert seen == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+}

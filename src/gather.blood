@@ -1,0 +1,134 @@
+/// Точка сбора: приходы копятся, пока не наберётся партия или не выйдет срок первого, и партия идёт дальше разом. Ведёт
+/// главный поток; момент начала он назначает вперёд, поэтому разброс не зависит от обмена между потоками.
+namespace loadgen
+
+/// За столько приказ прочтёт каждый поток: пока в плане есть точка сбора, они спят не дольше `ROOM_POLL_MAX`.
+pub const GATHER_LEAD: u64 = 20_000_000
+pub const MAX_GATHERS: u64 = 8
+
+/// `users` 0 — все живые пользователи; `workflow` и `step` — место в плане.
+pub struct GatherPoint { pub workflow: str, pub step: str, pub users: u64, pub timeout: u64, pub scenario: u64 = 0 }
+
+/// Ждущая итерация потока `shard`; `id` — её ожидание.
+@derive(Copy, std.Eq, std.Show)
+pub struct GatherSeat { pub shard: u64, pub iter: u64, pub id: u64, pub at: u64 }
+
+pub enum GatherNews {
+    Came { point: u64, seat: GatherSeat }
+    /// Итерация оборвана: места в партиях за ней нет.
+    Left { shard: u64, iter: u64 }
+    Alive { scenario: u64, shard: u64, users: u64 }
+    /// Когда продолжили первый и последний участники партии в одном потоке.
+    Went { point: u64, batch: u64, first: u64, last: u64 }
+}
+
+pub struct GatherBatch { pub point: u64, pub batch: u64, pub at: u64, pub seats: Vec<GatherSeat> }
+
+/// Итог точки. `spread_ms` — от первого до последнего продолжения в худшей партии.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GatherRow { pub workflow: str, pub step: str, pub full: u64, pub partial: u64, pub size_min: u64, pub size_max: u64, pub wait_ms: Triple, pub spread_ms: f64 }
+
+priv struct GatherState {
+    seats: Vec<GatherSeat> = [],
+    /// Расписание кончилось: никто никого не ждёт.
+    opened: bool = false,
+    /// Последняя партия ушла: кто пришёл позже, в счёт не идёт.
+    flushed: bool = false,
+    batches: u64 = 0,
+    full: u64 = 0,
+    partial: u64 = 0,
+    size_min: u64 = 0,
+    size_max: u64 = 0,
+    waits: Histogram = Histogram {},
+    went: Map<u64, (u64, u64)> = Map.new(),
+}
+
+pub struct GatherDesk {
+    points: Vec<GatherPoint>,
+    state: Vec<GatherState>,
+    lead: u64,
+    /// Живых пользователей сценария по потокам: `(сценарий, поток)`.
+    alive: Vec<(u64, u64, u64)> = [],
+    threads: u64,
+}
+
+pub fn GatherDesk.new(move points: Vec<GatherPoint>, threads: u64) -> GatherDesk {
+    let state = Vec.from_fn(points.len()) { _i => GatherState {} }
+    GatherDesk { points, state, lead: if threads > 1 { GATHER_LEAD } else { 0 }, threads }
+}
+
+pub fn GatherDesk.hear(mut g: GatherDesk, n: GatherNews) {
+    match n {
+        .Came { point, seat } => g.state[point].seats.push(seat)
+        .Left { shard, iter } => for s in mut g.state { s.seats.retain(|x| x.shard != shard || x.iter != iter) }
+        .Alive { scenario, shard, users } => {
+            g.alive.retain(|x| x.0 != scenario || x.1 != shard)
+            g.alive.push((scenario, shard, users))
+        }
+        .Went { point, batch, first, last } => if batch > 0 {
+            let (a, b) = g.state[point].went.get(batch) ?? (first, last)
+            g.state[point].went.insert(batch, (std.num.min(a, first), std.num.max(b, last)))
+        }
+    }
+}
+
+/// Дальше через точку проходят не дожидаясь.
+pub fn GatherDesk.open_up(mut g: GatherDesk, point: u64) { g.state[point].opened = true }
+
+/// Сколько ждут; `None` — потоки ещё не сказали, сколько у них людей.
+priv fn GatherDesk.wanted(g: GatherDesk, point: u64) -> Option<u64> {
+    if g.points[point].users > 0 { return .Some(g.points[point].users) }
+    let told = g.alive.filter { x => x.0 == g.points[point].scenario }
+    if told.len() < g.threads { return .None }
+    .Some(std.num.max(told.fold(0) { n, x => n + x.2 }, 1))
+}
+
+pub fn GatherDesk.next_due(g: GatherDesk) -> Option<u64> {
+    let due: Option<u64> = .None
+    for i in 0..g.points.len() {
+        if g.state[i].seats.len() == 0 { continue }
+        let at = g.state[i].seats[0].at + g.points[i].timeout
+        due = .Some(std.num.min(due ?? at, at))
+    }
+    due
+}
+
+/// Партии, которым пора: набранные, просроченные и последняя неполная.
+pub fn GatherDesk.release(mut g: GatherDesk, now: u64) -> Vec<GatherBatch> {
+    let out: Vec<GatherBatch> = []
+    for i in 0..g.points.len() {
+        while g.state[i].seats.len() > 0 {
+            let have = g.state[i].seats.len()
+            let want = g.wanted(i)
+            let full = if want is .Some(n) { have >= n } else { false }
+            if !full && !g.state[i].opened && now < g.state[i].seats[0].at + g.points[i].timeout { break }
+            let size = if full { want ?? have } else { have }
+            out.push(g.let_go(i, size, full, now))
+        }
+        if g.state[i].opened { g.state[i].flushed = true }
+    }
+    out
+}
+
+priv fn GatherDesk.let_go(mut g: GatherDesk, point: u64, size: u64, full: bool, now: u64) -> GatherBatch {
+    let at = now + g.lead
+    let rest = g.state[point].seats[size..].to_vec()
+    let seats = std.mem.replace<Vec<GatherSeat>>(mut g.state[point].seats, move rest)
+    seats.truncate(size)
+    if g.state[point].flushed { return GatherBatch { point, batch: 0, at: now, seats } }
+    for x in seats { g.state[point].waits.record_ns(at.saturating_sub(x.at)) }
+    g.state[point].batches += 1
+    if full { g.state[point].full += 1 } else { g.state[point].partial += 1 }
+    g.state[point].size_min = if g.state[point].batches == 1 { size } else { std.num.min(g.state[point].size_min, size) }
+    g.state[point].size_max = std.num.max(g.state[point].size_max, size)
+    GatherBatch { point, batch: g.state[point].batches, at, seats }
+}
+
+pub fn GatherDesk.rows(g: GatherDesk) -> Vec<GatherRow> {
+    Vec.from_fn(g.points.len()) { i =>
+        let s = g.state[i]
+        let spread: u64 = 0
+        for x in s.went.values() { spread = std.num.max(spread, x.1 - x.0) }
+        GatherRow { workflow: g.points[i].workflow.clone(), step: g.points[i].step.clone(), full: s.full, partial: s.partial, size_min: s.size_min, size_max: s.size_max, wait_ms: s.waits.triple(), spread_ms: r3(spread.to_f64() / 1e6) }
+    }
+}

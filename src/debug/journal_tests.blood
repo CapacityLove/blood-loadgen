@@ -1,0 +1,14 @@
+namespace loadgen
+
+priv fn conn_of(move tls: Option<(str, i64)>) -> str {
+    let r = Redactor.new([], [])
+    let t = CallTrace { id: 1, call: 1, step: "s", operation: "op", method: "GET", url: "https://a.test/", template: "/", wire: .Some(NetWire { call: 1, sent: [], remote: "10.0.0.1:443", h2: true, tls }) }
+    Val.object(request_fields(mut r, t, "", CallVerdict { outcome: "ok" }, false, 0)).json()
+}
+
+test "журнал: conn называет версию TLS и конец срока сертификата" {
+    assert conn_of(.Some(("1.3", 4_733_510_400))).contains("\"remote\":\"10.0.0.1:443\",\"tls\":\"1.3\",\"cert_until_s\":4733510400}")
+    let unread = conn_of(.Some(("1.2", 0)))
+    assert unread.contains("\"tls\":\"1.2\"}") && !unread.contains("cert_until_s")
+    assert !conn_of(.None).contains("\"tls\":\"")
+}

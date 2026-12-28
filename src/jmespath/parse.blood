@@ -1,0 +1,367 @@
+/// JMESPath по спецификации jmespath.org, без расширений: разбор в дерево. Сверяется набором jmespath.test.
+namespace loadgen
+
+const JMES_MAX_CHARS: u64 = 1024
+const JMES_MAX_DEPTH: u64 = 64
+
+/// Символ, с 1, и причина отказа.
+@derive(Eq, std.Show)
+pub struct BadJmes { pub at: u64, pub why: str }
+
+@derive(Copy, Eq)
+priv enum JmesTok { End, Name, Quoted, Literal, Number, Current, Ref, Comma, Colon, RBracket, RParen, RBrace, Pipe, Or, And, Eq, Ne, Lt, Le, Gt, Ge, Flatten, Star, Filter, Dot, Not, LBrace, LBracket, LParen }
+
+priv struct JmesToken { kind: JmesTok, at: u64, text: str = "", value: Val = Val.Null }
+
+/// Узел дерева; части — номера в [[Jmes]].
+enum JmesNode {
+    Current
+    Field { name: str }
+    Index { index: i64 }
+    Slice { start: Option<i64>, end: Option<i64>, step: i64 }
+    Literal { value: Val }
+    Sub { left: u64, right: u64 }
+    /// `[*]`, срез и `[]`: правая часть — у каждого элемента списка слева.
+    Each { left: u64, right: u64 }
+    /// `*`: то же у значений объекта.
+    EachValue { left: u64, right: u64 }
+    Filter { left: u64, cond: u64, right: u64 }
+    Flatten { left: u64 }
+    Compare { op: PathOp, left: u64, right: u64 }
+    Logic { and: bool, left: u64, right: u64 }
+    Not { of: u64 }
+    Pack { parts: Vec<u64> }
+    PackObj { keys: Vec<str>, parts: Vec<u64> }
+    Call { name: str, args: Vec<u64> }
+    /// `&выражение`: только у функций, которые его ждут.
+    Ref { of: u64 }
+}
+
+/// Разобранное выражение.
+pub struct Jmes { nodes: Vec<JmesNode>, root: u64 }
+
+priv struct JmesParser { tokens: Vec<JmesToken>, at: u64, depth: u64, nodes: Vec<JmesNode> }
+
+/// Функции спецификации: сколько аргументов — от и до (0 — сколько угодно), номер аргумента-выражения с 1.
+priv fn jmes_signature(name: str) -> Option<(u64, u64, u64)> {
+    match name {
+        "abs" | "avg" | "ceil" | "floor" | "keys" | "length" | "max" | "min" | "reverse" | "sort" | "sum" | "to_array" | "to_string" | "to_number" | "type" | "values" => .Some((1, 1, 0))
+        "contains" | "ends_with" | "join" | "starts_with" => .Some((2, 2, 0))
+        "max_by" | "min_by" | "sort_by" => .Some((2, 2, 2))
+        "map" => .Some((2, 2, 1))
+        "merge" | "not_null" => .Some((1, 0, 0))
+        _ => .None
+    }
+}
+
+priv fn JmesTok.power(t: JmesTok) -> u64 {
+    match t {
+        .Pipe => 1
+        .Or => 2
+        .And => 3
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => 5
+        .Flatten => 9
+        .Star => 20
+        .Filter => 21
+        .Dot => 40
+        .Not => 45
+        .LBrace => 50
+        .LBracket => 55
+        .LParen => 60
+        _ => 0
+    }
+}
+
+pub fn Jmes.compile(text: str) -> Jmes fails { BadJmes } {
+    if char_count(text) > JMES_MAX_CHARS { fail BadJmes { at: JMES_MAX_CHARS, why: "a JMESPath takes at most $JMES_MAX_CHARS characters" } }
+    let p = JmesParser { tokens: jmes_tokens(text) catch { e => fail BadJmes { at: char_count(text[0..e.at]) + 1, why: e.why } }, at: 0, depth: 0, nodes: [] }
+    let root = p.whole() catch { e => fail BadJmes { at: char_count(text[0..e.at]) + 1, why: e.why } }
+    let JmesParser { nodes, .. } = move p
+    Jmes { nodes: move nodes, root }
+}
+
+priv fn jmes_word(c: u8, first: bool) -> bool { std.text.is_ascii_alpha(c) || c == '_' || (!first && std.text.is_ascii_digit(c)) }
+
+/// Места — байты текста.
+priv fn jmes_tokens(s: str) -> Vec<JmesToken> fails { BadJmes } {
+    let out: Vec<JmesToken> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let at = i
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1; continue }
+        if jmes_word(c, true) {
+            while i < s.len() && jmes_word(s.byte(i), false) { i += 1 }
+            out.push(JmesToken { kind: .Name, at, text: s[at..i].clone() })
+            continue
+        }
+        if std.text.is_ascii_digit(c) || c == '-' {
+            i += 1
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            if i - at > 10 || s[at..i] == "-" { fail BadJmes { at, why: "a number of at most 9 digits is expected" } }
+            out.push(JmesToken { kind: .Number, at, text: s[at..i].clone() })
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            i += 1
+            while i < s.len() && s.byte(i) != c { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= s.len() { fail BadJmes { at, why: "the quote is not closed" } }
+            i += 1
+            out.push(jmes_quoted(s, at, i)?)
+            continue
+        }
+        let pair = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let two: Option<JmesTok> = if c == '[' && pair == ']' { .Some(.Flatten) } else if c == '[' && pair == '?' { .Some(.Filter) } else if c == '|' && pair == '|' { .Some(.Or) } else if c == '&' && pair == '&' { .Some(.And) }
+            else if c == '=' && pair == '=' { .Some(.Eq) } else if c == '!' && pair == '=' { .Some(.Ne) } else if c == '<' && pair == '=' { .Some(.Le) } else if c == '>' && pair == '=' { .Some(.Ge) } else { .None }
+        if two is .Some(kind) { out.push(JmesToken { kind, at }); i += 2; continue }
+        let kind: JmesTok = match c {
+            '.' => .Dot
+            '*' => .Star
+            ',' => .Comma
+            ':' => .Colon
+            '@' => .Current
+            '&' => .Ref
+            '|' => .Pipe
+            '!' => .Not
+            '<' => .Lt
+            '>' => .Gt
+            '[' => .LBracket
+            ']' => .RBracket
+            '{' => .LBrace
+            '}' => .RBrace
+            '(' => .LParen
+            ')' => .RParen
+            _ => fail BadJmes { at, why: "unexpected character" }
+        }
+        out.push(JmesToken { kind, at })
+        i += 1
+    }
+    out.push(JmesToken { kind: .End, at: s.len() })
+    out
+}
+
+/// Имя `"…"`, текст `'…'` или JSON в обратных кавычках.
+priv fn jmes_quoted(s: str, at: u64, end: u64) -> JmesToken fails { BadJmes } {
+    let inside = s[at + 1..end - 1].clone()
+    match s.byte(at) {
+        '"' => {
+            let v = parse_val(s[at..end].clone()) catch { _ => fail BadJmes { at, why: "a name in quotes is written as a JSON string" } }
+            JmesToken { kind: .Quoted, at, text: (v.as_str() ?? "").to_owned() }
+        }
+        '\'' => JmesToken { kind: .Literal, at, value: Val.str(inside.replace("\\'", "'")) }
+        _ => {
+            let text = inside.replace("\\`", "`")
+            let v = parse_val(text) catch { _ => fail BadJmes { at, why: "a literal in backticks is JSON; a text is written in single quotes" } }
+            JmesToken { kind: .Literal, at, value: move v }
+        }
+    }
+}
+
+priv fn JmesParser.kind(p: JmesParser, ahead: u64) -> JmesTok { if p.at + ahead < p.tokens.len() { p.tokens[p.at + ahead].kind } else { .End } }
+priv fn JmesParser.bad(p: JmesParser, why: str) -> BadJmes { BadJmes { at: p.tokens[std.num.min(p.at, p.tokens.len() - 1)].at, why: if p.kind(0) == .End { "the expression is not finished" } else { why.clone() } } }
+priv fn JmesParser.take(mut p: JmesParser, kind: JmesTok, name: str) fails { BadJmes } {
+    if p.kind(0) != kind { fail p.bad("$name is expected") }
+    p.at += 1
+}
+priv fn JmesParser.add(mut p: JmesParser, move n: JmesNode) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len() - 1
+}
+
+priv fn JmesParser.whole(mut p: JmesParser) -> u64 fails { BadJmes } {
+    let root = p.expr(0)?
+    if p.kind(0) != .End { fail p.bad("unexpected character") }
+    root
+}
+
+priv fn JmesParser.expr(mut p: JmesParser, power: u64) -> u64 fails { BadJmes } {
+    p.depth += 1
+    if p.depth > JMES_MAX_DEPTH { fail p.bad("the expression is nested too deep") }
+    let left = p.first()?
+    while power < p.kind(0).power() { left = p.next(left)? }
+    p.depth -= 1
+    left
+}
+
+priv fn JmesParser.first(mut p: JmesParser) -> u64 fails { BadJmes } {
+    let kind = p.kind(0)
+    let at = p.at
+    let refused = p.bad("a name, a literal, @ or a bracket is expected")
+    p.at += 1
+    match kind {
+        .Literal => p.add(.Literal { value: p.tokens[at].value.clone() })
+        .Name => if p.kind(0) == .LParen { p.call(at)? } else { p.add(.Field { name: p.tokens[at].text.clone() }) }
+        .Quoted => {
+            if p.kind(0) == .LParen { fail p.bad("a function name has no quotes") }
+            p.add(.Field { name: p.tokens[at].text.clone() })
+        }
+        .Not => { let of = p.expr(45)?; p.add(.Not { of }) }
+        .Star => {
+            let left = p.add(.Current)
+            let right = if p.kind(0) == .RBracket { p.add(.Current) } else { p.rest(20)? }
+            p.add(.EachValue { left, right })
+        }
+        .Filter => { let left = p.add(.Current); p.filter(left)? }
+        .LBrace => p.pack_obj()?
+        .Flatten => {
+            let here = p.add(.Current)
+            let left = p.add(.Flatten { left: here })
+            let right = p.rest(9)?
+            p.add(.Each { left, right })
+        }
+        .LBracket => {
+            if p.kind(0) == .Number || p.kind(0) == .Colon { let left = p.add(.Current); return p.index(left)? }
+            if p.kind(0) == .Star && p.kind(1) == .RBracket {
+                p.at += 2
+                let left = p.add(.Current)
+                let right = p.rest(20)?
+                return p.add(.Each { left, right })
+            }
+            p.pack()?
+        }
+        .Current => p.add(.Current)
+        .LParen => {
+            let inside = p.expr(0)?
+            p.take(.RParen, ")")?
+            inside
+        }
+        _ => { p.at = at; fail refused }
+    }
+}
+
+priv fn JmesParser.next(mut p: JmesParser, left: u64) -> u64 fails { BadJmes } {
+    let kind = p.kind(0)
+    let refused = p.bad("unexpected character")
+    p.at += 1
+    match kind {
+        .Dot => {
+            if p.kind(0) == .Star {
+                p.at += 1
+                let right = p.rest(40)?
+                return p.add(.EachValue { left, right })
+            }
+            let right = p.after_dot(40)?
+            p.add(.Sub { left, right })
+        }
+        .Pipe => { let right = p.expr(1)?; p.add(.Sub { left, right }) }
+        .Or => { let right = p.expr(2)?; p.add(.Logic { and: false, left, right }) }
+        .And => { let right = p.expr(3)?; p.add(.Logic { and: true, left, right }) }
+        .Filter => p.filter(left)?
+        .Flatten => {
+            let flat = p.add(.Flatten { left })
+            let right = p.rest(9)?
+            p.add(.Each { left: flat, right })
+        }
+        .LBracket => {
+            if p.kind(0) == .Number || p.kind(0) == .Colon { return p.index(left)? }
+            p.take(.Star, "a number, : or *")?
+            p.take(.RBracket, "]")?
+            let right = p.rest(20)?
+            p.add(.Each { left, right })
+        }
+        _ => {
+            let op: PathOp = match kind { .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, .Ge => .Ge, _ => { p.at -= 1; fail refused } }
+            let right = p.expr(5)?
+            p.add(.Compare { op, left, right })
+        }
+    }
+}
+
+/// Правая часть проекции: то, что ещё относится к каждому элементу.
+priv fn JmesParser.rest(mut p: JmesParser, power: u64) -> u64 fails { BadJmes } {
+    let kind = p.kind(0)
+    if kind.power() < 10 { return p.add(.Current) }
+    if kind == .LBracket || kind == .Filter { return p.expr(power)? }
+    p.take(.Dot, "a dot or a bracket")?
+    p.after_dot(power)?
+}
+
+priv fn JmesParser.after_dot(mut p: JmesParser, power: u64) -> u64 fails { BadJmes } {
+    match p.kind(0) {
+        .Name | .Quoted | .Star => p.expr(power)?
+        .LBracket => { p.at += 1; p.pack()? }
+        .LBrace => { p.at += 1; p.pack_obj()? }
+        _ => fail p.bad("a name, *, [ or { is expected after a dot")
+    }
+}
+
+priv fn JmesParser.filter(mut p: JmesParser, left: u64) -> u64 fails { BadJmes } {
+    let cond = p.expr(0)?
+    p.take(.RBracket, "]")?
+    let right = if p.kind(0) == .Flatten { p.add(.Current) } else { p.rest(21)? }
+    p.add(.Filter { left, cond, right })
+}
+
+/// Номер или срез после `[`.
+priv fn JmesParser.index(mut p: JmesParser, left: u64) -> u64 fails { BadJmes } {
+    let parts: Vec<Option<i64>> = [.None, .None, .None]
+    let at: u64 = 0
+    while p.kind(0) != .RBracket {
+        if p.kind(0) == .Colon {
+            at += 1
+            if at > 2 { fail p.bad("] is expected") }
+        } else if p.kind(0) == .Number && parts[at] is .None { parts[at] = try std.num.parse_i64(p.tokens[p.at].text) } else { fail p.bad("a number, : or ] is expected") }
+        p.at += 1
+    }
+    p.at += 1
+    if at == 0 {
+        let right = p.add(.Index { index: parts[0] ?? 0 })
+        return p.add(.Sub { left, right })
+    }
+    if parts[2] == .Some(0) { p.at -= 1; fail p.bad("the step of a slice is not 0") }
+    let cut = p.add(.Slice { start: parts[0], end: parts[1], step: parts[2] ?? 1 })
+    let from = p.add(.Sub { left, right: cut })
+    let right = p.rest(20)?
+    p.add(.Each { left: from, right })
+}
+
+priv fn JmesParser.pack(mut p: JmesParser) -> u64 fails { BadJmes } {
+    let parts: Vec<u64> = []
+    while true {
+        parts.push(p.expr(0)?)
+        if p.kind(0) == .RBracket { break }
+        p.take(.Comma, ", or ]")?
+    }
+    p.at += 1
+    p.add(.Pack { parts: move parts })
+}
+
+priv fn JmesParser.pack_obj(mut p: JmesParser) -> u64 fails { BadJmes } {
+    let keys: Vec<str> = []
+    let parts: Vec<u64> = []
+    while true {
+        if p.kind(0) != .Name && p.kind(0) != .Quoted { fail p.bad("a name is expected") }
+        keys.push(p.tokens[p.at].text.clone())
+        p.at += 1
+        p.take(.Colon, ":")?
+        parts.push(p.expr(0)?)
+        if p.kind(0) == .RBrace { break }
+        p.take(.Comma, ", or }")?
+    }
+    p.at += 1
+    p.add(.PackObj { keys: move keys, parts: move parts })
+}
+
+/// Имя и число аргументов проверяются сразу: на ответ они не смотрят.
+priv fn JmesParser.call(mut p: JmesParser, name_at: u64) -> u64 fails { BadJmes } {
+    let name = p.tokens[name_at].text.clone()
+    let spot = p.tokens[name_at].at
+    let known = jmes_signature(name) ?? fail BadJmes { at: spot, why: "JMESPath has no function $name" }
+    p.at += 1
+    let args: Vec<u64> = []
+    while p.kind(0) != .RParen {
+        let wants = args.len() + 1 == known.2
+        if (p.kind(0) == .Ref) != wants { fail p.bad(if wants { "argument ${args.len() + 1} of $name is an expression: &name" } else { "$name takes no expression here" }) }
+        if wants {
+            p.at += 1
+            let of = p.expr(0)?
+            args.push(p.add(.Ref { of }))
+        } else { args.push(p.expr(0)?) }
+        if p.kind(0) == .RParen { break }
+        p.take(.Comma, ", or )")?
+        if p.kind(0) == .RParen { fail p.bad("an argument is expected") }
+    }
+    p.at += 1
+    if args.len() < known.0 || (known.1 > 0 && args.len() > known.1) { fail BadJmes { at: spot, why: "$name takes ${known.0} argument${if known.0 == 1 { "" } else { "s" }}${if known.1 == 0 { " or more" } else { "" }}" } }
+    p.add(.Call { name, args: move args })
+}

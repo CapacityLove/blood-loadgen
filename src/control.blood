@@ -1,0 +1,141 @@
+/// Управление нагрузкой на ходу. Команда режет расписание в миг `at_s` и переписывает остаток; конец нагрузки прежний,
+/// раньше его приближает только `next`. Чистый автомат: у всех потоков и машин ответ один. Сроки — целые секунды от
+/// начала нагрузки.
+namespace loadgen
+
+pub const CONTROLS_MAX: u64 = 100
+/// Дольше прогон на паузе не стоит.
+pub const PAUSE_MAX_S: u64 = 600
+pub const PAUSED_TOO_LONG: str = "paused_too_long"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ControlDo { Rate, Pause, Resume, Hold, Next }
+
+pub fn ControlDo.of(name: str) -> Option<ControlDo> {
+    match name { "rate" => .Some(.Rate), "pause" => .Some(.Pause), "resume" => .Some(.Resume), "hold" => .Some(.Hold), "next" => .Some(.Next), _ => .None }
+}
+
+pub fn ControlDo.name(d: ControlDo) -> str { match d { .Rate => "rate", .Pause => "pause", .Resume => "resume", .Hold => "hold", .Next => "next" } }
+
+/// `rate` — как у человека: итераций в секунду или людей; `amount` — то же в единицах расписания: тысячные или люди.
+/// `over_s` — за сколько к ним прийти; `at_s` просящего — не раньше этой секунды.
+@derive(std.Eq, std.Show)
+pub struct ControlCommand { pub id: str = "", pub what: ControlDo, pub rate: f64 = 0.0, pub amount: u64 = 0, pub over_s: u64 = 0, pub at_s: u64 = 0 }
+
+/// Команда из JSON `{do, rate?, over?, id?}`; `None` — такой нет.
+pub fn ControlCommand.of_val(v: Val) -> Option<ControlCommand> {
+    let what = ControlDo.of(row_text(v, "do")) ?? return .None
+    .Some(ControlCommand { id: row_text(v, "id"), what, rate: std.f64.max(num_or0(v, "rate"), 0.0), over_s: std.f64.max(num_or0(v, "over"), 0.0).to_u64(), at_s: std.f64.max(num_or0(v, "at"), 0.0).to_u64() })
+}
+
+/// Отрезок остатка; `begun` — его начало уже прошло.
+priv struct SteerPart { phase: Phase, begun: bool }
+
+priv fn steer_part(from: u64, to: u64, dur: u64, id: str) -> SteerPart { SteerPart { phase: Phase { id: id.clone(), duration_s: dur, start_rate_milli: from, rate_milli: to }, begun: false } }
+
+/// Доля сценария в частоте прогона: пик до него, его собственный и общий.
+@derive(Copy)
+pub struct SteerShare { pub before: u64 = 0, pub own: u64 = 0, pub all: u64 = 0 }
+
+/// Расписание одного сценария. У закрытой модели частоты фаз — люди.
+pub struct Steering {
+    /// Всё расписание как оно идёт: пройденное, срезанное и новое.
+    pub live: Vec<Phase>,
+    end: u64,
+    share: SteerShare,
+    background: bool,
+    /// Остаток плана, от которого увела команда.
+    aside: Vec<SteerPart> = [],
+    on_plan: bool = true,
+    /// Что шло до паузы.
+    paused: Option<Vec<SteerPart>> = .None,
+}
+
+pub fn Steering.new(phases: Vec<Phase>, share: SteerShare, background: bool) -> Steering {
+    Steering { live: phases.clone(), end: schedule_end_s(phases), share, background }
+}
+
+pub fn schedule_end_s(phases: Vec<Phase>) -> u64 { phases.fold(0) { n, p => std.num.max(n, p.starts_after_s + p.duration_s) } }
+
+/// Частота через `x` секунд от начала фазы.
+priv fn Phase.level(p: Phase, x: u64) -> u64 {
+    if x >= p.duration_s { return p.rate_milli }
+    if p.rate_milli >= p.start_rate_milli { p.start_rate_milli + (p.rate_milli - p.start_rate_milli) * x / p.duration_s } else { p.start_rate_milli - (p.start_rate_milli - p.rate_milli) * x / p.duration_s }
+}
+
+/// Остаток расписания с секунды `at`.
+priv fn Steering.rest(s: Steering, at: u64) -> Vec<SteerPart> {
+    let out: Vec<SteerPart> = []
+    for p in s.live {
+        let end = p.starts_after_s + p.duration_s
+        if end <= at { continue }
+        if p.starts_after_s >= at { out.push(SteerPart { phase: p.clone(), begun: false }); continue }
+        out.push(SteerPart { phase: Phase { duration_s: end - at, start_rate_milli: p.level(at - p.starts_after_s), ..p.clone() }, begun: true })
+    }
+    out
+}
+
+/// Режет расписание в `at` и ставит следом `parts`; начатый отрезок продолжается ступенью `id`.
+priv fn Steering.place(mut s: Steering, at: u64, id: str, parts: Vec<SteerPart>) {
+    let live: Vec<Phase> = []
+    for p in s.live {
+        if p.starts_after_s >= at { continue }
+        let end = p.starts_after_s + p.duration_s
+        live.push(if end <= at { p.clone() } else { Phase { duration_s: at - p.starts_after_s, rate_milli: p.level(at - p.starts_after_s), ..p.clone() } })
+    }
+    let t = at
+    for x in parts {
+        if t >= s.end { break }
+        let dur = std.num.min(x.phase.duration_s, s.end - t)
+        let p = Phase { starts_after_s: t, duration_s: dur, rate_milli: x.phase.level(dur), ..x.phase.clone() }
+        if x.begun { p.id = id.clone(); p.shape = ""; p.measure = true }
+        live.push(p)
+        t += dur
+    }
+    s.live = move live
+}
+
+/// Исполняет команду номер `n`; `false` — расписание прежнее.
+pub fn Steering.steer(mut s: Steering, c: ControlCommand, n: u64) -> bool {
+    let at = c.at_s
+    let id = "manual-$n"
+    let stands = s.paused is .Some(_)
+    let now = std.mem.replace<Option<Vec<SteerPart>>>(mut s.paused, .None) ?? s.rest(at)
+    let left = s.end.saturating_sub(at)
+    let current = if now.len() > 0 { now[0].phase.start_rate_milli } else { 0 }
+    let what = c.what
+    // Фон своей частоты не меняет: с паузы он выходит вместе с нагрузкой.
+    if s.background && what != .Pause { what = .Resume }
+    match what {
+        .Pause => {
+            s.paused = .Some(move now)
+            if stands { return false }
+            s.place(at, id, [steer_part(0, 0, left, id)])
+        }
+        .Resume => {
+            if stands { s.place(at, id, now); return true }
+            if s.on_plan { return false }
+            s.on_plan = true
+            s.place(at, id, std.mem.take(mut s.aside))
+        }
+        .Rate | .Hold => {
+            if s.on_plan { s.aside = move now }
+            s.on_plan = false
+            let to = if what == .Hold { current } else { c.amount * (s.share.before + s.share.own) / s.share.all - c.amount * s.share.before / s.share.all }
+            let over = if what == .Hold { 0 } else { std.num.min(c.over_s, left) }
+            let parts: Vec<SteerPart> = []
+            if over > 0 { parts.push(steer_part(if stands { 0 } else { current }, to, over, "$id-ramp")) }
+            parts.push(steer_part(to, to, left, id))
+            s.place(at, id, parts)
+        }
+        .Next => {
+            let plan = if s.on_plan { move now } else { std.mem.take(mut s.aside) }
+            s.on_plan = true
+            if plan.len() > 0 && plan[0].begun { plan.drop_front(1) }
+            s.place(at, id, plan)
+        }
+    }
+    true
+}
+
+pub fn Steering.end_s(s: Steering) -> u64 { s.end }

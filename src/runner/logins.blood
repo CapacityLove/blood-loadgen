@@ -1,0 +1,202 @@
+/// Токены OAuth потока: берёт, обновляет заранее, раздаёт ждущим. Автомат без сети: событие и время дают действия.
+namespace loadgen
+
+/// Срок одного запроса токена и первого токена прогона.
+const LOGIN_LIMIT: u64 = 10_000_000_000
+const LOGIN_NEVER: u64 = 0xffff_ffff_ffff_ffff
+const LOGIN_NOBODY: u64 = 0xffff_ffff_ffff_ffff
+const LOGIN_BODY: u64 = 65_536
+
+struct LoginSlot {
+    key: str,
+    spec: u64,
+    /// Итерация, чей это токен; [[LOGIN_NOBODY]] — всего потока.
+    owner: u64,
+    values: Vec<str>,
+    token: str = "",
+    refresh: str = "",
+    until: u64 = 0,
+    renew: u64 = 0,
+    asking: bool = false,
+    refreshing: bool = false,
+    fails: u64 = 0,
+    retry_at: u64 = 0,
+    why: str = "",
+    waiting: Vec<(u64, u64)> = [],
+    left: bool = false,
+}
+
+pub enum LoginAct {
+    /// Запрос токена для ячейки.
+    Send { slot: u64, url: str, headers: Vec<(str, str)>, body: str }
+    /// Ответ ждавшей итерации; `text` нет — причина в `why`.
+    Tell { iter: u64, id: u64, text: Option<str>, why: str }
+}
+
+pub struct LoginDesk {
+    slots: Vec<LoginSlot> = [],
+    free: Vec<u64> = [],
+    by_key: Map<str, u64> = Map.new(),
+    /// Ячейки итерации: с ней они и уходят.
+    owned: Map<u64, Vec<u64>> = Map.new(),
+    /// Запросы сети: ячейка и время отправки.
+    pub calls: Map<u64, (u64, u64)> = Map.new(),
+    pub rng: Pcg,
+}
+
+pub fn LoginDesk.new(seed: u64) -> LoginDesk { LoginDesk { rng: Pcg.new(seed, 0x6c6f_6769_6e00) } }
+
+/// Шаг просит токен; `bad` — токен, который цель отвергла.
+pub fn LoginDesk.ask(mut d: LoginDesk, specs: Vec<OauthSpec>, spec: u64, values: Vec<str>, bad: str, iter: u64, id: u64, now: u64, wall_ms: i64) -> Vec<LoginAct> {
+    let out: Vec<LoginAct> = []
+    let own = if specs[spec].shared { LOGIN_NOBODY } else { iter }
+    let key = if specs[spec].shared { specs[spec].ident.clone() } else { "$iter ${specs[spec].key(values)}" }
+    let k = d.by_key.get_cloned(key) ?? d.slot(LoginSlot { key: key.clone(), spec, owner: own, values: values.clone(), refresh: values[LOGIN_REFRESH].clone() })
+    if !bad.is_empty() && d.slots[k].token == bad { d.slots[k].token = "" }
+    if !d.slots[k].token.is_empty() && now < d.slots[k].until {
+        if iter != LOGIN_NOBODY { out.push(.Tell { iter, id, text: .Some(d.slots[k].token.clone()), why: "" }) }
+        if now >= d.slots[k].renew && now >= d.slots[k].retry_at && !d.slots[k].asking { d.start(specs, k, wall_ms, mut out) }
+        return out
+    }
+    if !d.slots[k].asking && now < d.slots[k].retry_at {
+        out.push(.Tell { iter, id, text: .None, why: d.slots[k].why.clone() })
+        return out
+    }
+    if iter != LOGIN_NOBODY { d.slots[k].waiting.push((iter, id)) }
+    if !d.slots[k].asking { d.start(specs, k, wall_ms, mut out) }
+    out
+}
+
+priv fn LoginDesk.slot(mut d: LoginDesk, move s: LoginSlot) -> u64 {
+    let key = s.key.clone()
+    let owner = s.owner
+    let k = d.free.pop() ?? d.slots.len()
+    if k == d.slots.len() { d.slots.push(move s) } else { d.slots[k] = move s }
+    d.by_key.insert(key, k)
+    if owner != LOGIN_NOBODY {
+        let mine = d.owned.remove(owner) ?? []
+        mine.push(k)
+        d.owned.insert(owner, move mine)
+    }
+    k
+}
+
+priv fn LoginDesk.start(mut d: LoginDesk, specs: Vec<OauthSpec>, k: u64, wall_ms: i64, mut out: Vec<LoginAct>) {
+    let spec = specs[d.slots[k].spec]
+    // Токен клиента просят заново: refresh_token ему не нужен (RFC 6749 §4.4.3).
+    let refresh = if spec.grant == "client_credentials" { "" } else { d.slots[k].refresh.clone() }
+    let jti = "${std.text.fmt_hex_u64(d.rng.next_u64(), 16)}${std.text.fmt_hex_u64(d.rng.next_u64(), 16)}"
+    let made = spec.request(d.slots[k].values, refresh, wall_ms, jti)
+    d.slots[k].asking = true
+    d.slots[k].refreshing = !refresh.is_empty()
+    if move made is .Some(x) { out.push(.Send { slot: k, url: spec.url.clone(), headers: x.0.clone(), body: x.1.clone() }) }
+    else { d.failed(k, "client assertion was not signed", 0, mut out) }
+}
+
+/// Ответ сервера входа; `status` 0 — его нет, причина в `lost`.
+pub fn LoginDesk.answered(mut d: LoginDesk, specs: Vec<OauthSpec>, k: u64, status: u64, body: str, lost: str, now: u64, wall_ms: i64) -> Vec<LoginAct> {
+    let out: Vec<LoginAct> = []
+    let a = if status > 0 { OauthAnswer.read(status, body) } else { OauthAnswer { why: lost.clone() } }
+    if d.slots[k].left { d.drop_slot(k); return out }
+    if a.token.is_empty() {
+        if d.slots[k].refreshing && a.error == "invalid_grant" && specs[d.slots[k].spec].grant == "password" {
+            d.slots[k].refresh = ""
+            d.start(specs, k, wall_ms, mut out)
+            return out
+        }
+        d.failed(k, a.why, now, mut out)
+        return out
+    }
+    let life = a.life_ns
+    // Обновлять за 30 с или десятую долю срока, но не раньше его половины; сдвиг разводит потоки и машины.
+    let lead = std.num.min(std.num.max(30 * SECOND_NS, life / 10), life / 2)
+    let shift = (d.rng.float64() * std.num.min((life - lead) / 10, lead / 2).to_f64()).to_u64()
+    d.slots[k].token = a.token.clone()
+    if !a.refresh.is_empty() { d.slots[k].refresh = a.refresh.clone() }
+    d.slots[k].until = if life == 0 { LOGIN_NEVER } else { now + life }
+    d.slots[k].renew = if life == 0 { LOGIN_NEVER } else { now + life - lead + shift }
+    d.slots[k].asking = false
+    d.slots[k].fails = 0
+    d.slots[k].retry_at = 0
+    for w in std.mem.take(mut d.slots[k].waiting) { out.push(.Tell { iter: w.0, id: w.1, text: .Some(a.token.clone()), why: "" }) }
+    out
+}
+
+/// Повтор — через 1, 2, 4 с; старый токен, пока жив, раздаётся дальше.
+priv fn LoginDesk.failed(mut d: LoginDesk, k: u64, why: str, now: u64, mut out: Vec<LoginAct>) {
+    d.slots[k].asking = false
+    d.slots[k].why = why.clone()
+    d.slots[k].fails += 1
+    d.slots[k].retry_at = now + (SECOND_NS << std.num.min(d.slots[k].fails - 1, 2))
+    for w in std.mem.take(mut d.slots[k].waiting) { out.push(.Tell { iter: w.0, id: w.1, text: .None, why: why.clone() }) }
+}
+
+priv fn LoginDesk.drop_slot(mut d: LoginDesk, k: u64) {
+    let _ = d.by_key.remove(d.slots[k].key)
+    d.slots[k] = LoginSlot { key: "", spec: 0, owner: LOGIN_NOBODY, values: [] }
+    d.free.push(k)
+}
+
+/// Итерация кончилась; ячейка с запросом в пути уйдёт с его ответом.
+pub fn LoginDesk.leave(mut d: LoginDesk, iter: u64) {
+    for k in d.owned.remove(iter) ?? [] {
+        d.slots[k].waiting = []
+        if d.slots[k].asking { d.slots[k].left = true } else { d.drop_slot(k) }
+    }
+}
+
+/// Чего ещё нет до старта: `None` — всё есть; пустая причина — ответа пока ждут.
+pub fn LoginDesk.pending(d: LoginDesk, specs: Vec<OauthSpec>) -> Option<str> {
+    let out: Option<str> = .None
+    for s in d.slots {
+        if s.owner != LOGIN_NOBODY || s.key.is_empty() || !s.token.is_empty() { continue }
+        if !s.asking { return .Some("sign-in at ${specs[s.spec].host} failed: ${s.why}") }
+        out = .Some("")
+    }
+    out
+}
+
+fn Runner.login_acts(mut r: Runner, move acts: Vec<LoginAct>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for a in move acts {
+        match move a {
+            .Send { slot, url, headers, body } => {
+                if r.throttle.len() > 0 && (try http.parse_url(url)) is .Ok(u) { r.throttle[0].debit(r.throttle[0].mask("", u.host), now) }
+                let net = r.net.send(r.login_lease, NetCall { method: "POST", url, headers, body: NetBody.text(body), sink: .Keep, body_limit: LOGIN_BODY, timeout_ns: LOGIN_LIMIT }, now)
+                r.logins.calls.insert(net, (slot, now))
+            }
+            .Tell { iter, id, text, why } => r.todo.push_back(.Flow { iter, ev: .Token { id, text, why } })
+        }
+    }
+}
+
+fn Runner.login_ask(mut r: Runner, info: RunInfo, iter: u64, id: u64, ident: str, values: Vec<str>, bad: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for k in 0..info.engine.logins.len() {
+        if info.engine.logins[k].ident != ident { continue }
+        let acts = r.logins.ask(info.engine.logins, k, values, bad, iter, id, now, (r.wall(now) / 1_000_000).to_i64())
+        r.login_acts(move acts, now)
+        return
+    }
+}
+
+/// Ответ сервера входа; ложь — событие не его.
+fn Runner.login_event(mut r: Runner, info: RunInfo, e: NetEvent, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.logins.calls.len() == 0 { return false }
+    let .Done { call, reply, at } = e else { return false }
+    let (slot, sent) = r.logins.calls.remove(call) ?? return false
+    let spec = info.engine.logins[r.logins.slots[slot].spec]
+    let lost = if reply.error is .Some(x) { x.code.name() } else { "no answer" }
+    let body = std.text.from_utf8_lossy(reply.body.view_of())
+    let status = reply.status.to_u64()
+    let reason = if status == 0 { lost.clone() } else if OauthAnswer.read(status, body).token.is_empty() { "$status" } else { "" }
+    r.col.record_login("oauth2:${spec.host}", at - sent, reply.bytes_in, reason)
+    let acts = r.logins.answered(info.engine.logins, slot, status, body, lost, now, (r.wall(now) / 1_000_000).to_i64())
+    r.login_acts(move acts, now)
+    true
+}
+
+/// Первый токен каждого общего входа поток просит до старта.
+fn Runner.login_first(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for s in info.engine.logins {
+        if s.shared { r.login_ask(info, LOGIN_NOBODY, 0, s.ident, [x.fixed_text() for x in s.fields], "", now) }
+    }
+}

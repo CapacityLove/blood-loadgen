@@ -1,0 +1,497 @@
+/// Описание сессии WebSocket (`websocket` шага плана).
+namespace loadgen
+
+/// Элемент сценария: отправить (и ждать ответ `reply`), ждать `expect`, держать `hold` или дождаться комнаты у `barrier`.
+pub struct WsScriptItem {
+    pub name: str = "",
+    pub reply: Vec<Condition> = [],
+    pub expect: Vec<Condition> = [],
+    pub barrier: str = "",
+    pub timeout: u64 = 0,
+    pub hold: u64 = 0,
+    /// Только у потока gRPC: закрыть свою половину; оборвать вызов.
+    pub half_close: bool = false,
+    pub cancel: bool = false,
+    /// Мягкое ожидание: провал — только счётчик `name`, номер его строки у операции.
+    pub warn: bool = false,
+    pub slot: u64 = 0,
+    /// Готовый двоичный кадр вместо значения; из файла плана `file` его читает компиляция.
+    pub raw: Option<Vec<u8>> = .None,
+    pub file: str = "",
+    /// Места, которые его выполняют; `None` — все.
+    pub seats: Option<Vec<i64>> = .None,
+    /// `hold` длится случайное время от `hold` до этого; 0 — ровно `hold`.
+    pub hold_max: u64 = 0,
+    /// Сообщение, которое вычисляют при каждой отправке: `$repeat.index`, `$session.*`, `{"$random": …}`.
+    pub value: Val = Val.Undefined,
+    /// Границы повтора: его правила и номер конца; номер начала.
+    pub repeat: Option<Turns> = .None,
+    pub repeats: Option<u64> = .None,
+    /// Socket.IO: ждать подтверждения; `reply` тогда проверяет его аргументы.
+    pub ack: bool = false,
+    /// Сбор: ряды сообщений, которых ждут вперемешку.
+    pub collect: Vec<Row> = [],
+}
+
+/// Повтор элементов сценария до `end`: столько кругов, столько времени или пока не придёт `until`.
+pub struct Turns {
+    pub count: u64 = 0,
+    pub span: u64 = 0,
+    pub until: Vec<Condition> = [],
+    /// Кругов не больше; 0 — без предела.
+    pub most: u64 = 0,
+    /// От начала круга до начала следующего.
+    pub every_min: u64 = 0,
+    pub every_max: u64 = 0,
+    pub end: u64 = 0,
+}
+
+/// Ответ на подходящее сообщение сервера: готовый текст `send` или шаблон `value` с задержкой и замером ответа `reply`.
+pub struct WsAnswer {
+    pub name: str = "",
+    pub when: Vec<Condition> = [],
+    pub send: str = "",
+    /// `null` или `Undefined` — шаблона нет, уходит `send`.
+    pub value: Val = Val.Undefined,
+    pub after_min: u64 = 0,
+    pub after_max: u64 = 0,
+    pub reply: Vec<Condition> = [],
+    pub reply_timeout: u64 = 0,
+    pub ack: bool = false,
+}
+
+pub struct WsSpec {
+    /// stepId шага: ходы по имени в сводке называют свой шаг.
+    pub step: str = "",
+    /// Литералы или ссылки уровня итерации.
+    pub subprotocol: Vec<str> = [],
+    pub codec: Option<ProtobufSchema> = .None,
+    pub heartbeat_every: u64 = 0,
+    pub heartbeat_send: str = "",
+    pub heartbeat_value: Val = Val.Undefined,
+    pub captures: Vec<Capture> = [],
+    pub tallies: Vec<Tally> = [],
+    pub answers: Vec<WsAnswer> = [],
+    pub messages: Vec<WsScriptItem> = [],
+    /// Участник LiveKit на время сессии: открывается первым сообщением `media_when`.
+    pub media: Option<MediaSpec> = .None,
+    pub media_when: Vec<Condition> = [],
+    /// Кто-то смотрит в JSON сообщений; без этого текст не разбирается.
+    pub reads_json: bool = false,
+    /// Предел очереди отправки в байтах; 0 — без предела и без строки `send_queue` в сводке.
+    pub send_queue: u64 = 0,
+    /// Имя сессии, которая живёт между шагами; пусто — сессия на один шаг.
+    pub named: str = "",
+    /// Просмотр назад: сколько сообщений и как долго (нс) хранить; 0 — его нет.
+    pub back_messages: u64 = 0,
+    pub back_age: u64 = 0,
+    /// Свои ping: период, срок pong и рвать ли сессию без него; период 0 — ping не шлют.
+    pub ping_every: u64 = 0,
+    pub ping_timeout: u64 = 0,
+    pub ping_close: bool = false,
+    /// Обычное закрытие с нашей стороны: код, причина и сколько ждать встречного кадра.
+    pub close_code: u16 = 1000,
+    pub close_reason: str = "",
+    pub close_wait: u64 = 0,
+    /// Коды сервера, с которыми сессия удалась.
+    pub close_expect: Vec<u16> = [],
+    /// Предлагать сжатие; сообщения короче `compress_min` уходят как есть.
+    pub compress: bool = false,
+    pub compress_min: u64 = 256,
+    pub again: Option<Reconnect> = .None,
+    /// Сообщения после каждого открытия, первого тоже.
+    pub hellos: Vec<WsScriptItem> = [],
+    /// Любое из этих правил кончает сессию ошибкой сервера.
+    pub errors: Vec<Vec<Condition>> = [],
+    /// Socket.IO поверх сокета.
+    pub io: Option<IoSpec> = .None,
+    /// Сервер обязан выбрать один из предложенных подпротоколов.
+    pub strict_protocol: bool = false,
+}
+
+/// Переподключение после обрыва: попыток подряд, паузы между ними и при чём пробовать.
+pub struct Reconnect { pub most: u64, pub delay: u64, pub backoff: f64, pub longest: u64, pub jitter: f64, pub broken: bool = false, pub codes: Vec<u16> = [] }
+
+/// Пауза перед попыткой `n` (с единицы); `draw` — случайное из [0, 1).
+pub fn Reconnect.pause(r: Reconnect, n: u64, draw: f64) -> u64 {
+    let wait = r.delay.to_f64()
+    for _ in 1..n { wait = std.num.min<f64>(wait * r.backoff, r.longest.to_f64()) }
+    (std.num.min<f64>(wait, r.longest.to_f64()) * (1.0 - r.jitter * draw)).to_u64()
+}
+
+const MAX_ROUNDS: f64 = 100_000.0
+const MAX_REPEAT_MS: f64 = 3_600_000.0
+const MAX_REPEATED: u64 = 32
+
+const MAX_HELLOS: u64 = 16
+const MAX_ERRORS: u64 = 8
+
+const MIN_SEND_QUEUE: u64 = 65_536
+const MAX_SEND_QUEUE: u64 = 16_777_216
+
+/// Ping без ответа одновременно.
+pub const MAX_PINGS: u64 = 16
+const MIN_PING_MS: f64 = 1000.0
+const MAX_PING_MS: f64 = 600_000.0
+const MAX_CLOSE_REASON: u64 = 123
+const MAX_CLOSE_WAIT_MS: f64 = 30_000.0
+const MAX_CLOSE_EXPECT: u64 = 16
+
+pub const MAX_ANSWERS_SENT: u64 = 1000
+/// Имён ходов на шаг.
+pub const MAX_MOVES: u64 = 16
+pub const MS: u64 = 1_000_000
+pub const SECOND: u64 = 1_000_000_000
+
+pub fn field_str(v: Val, key: str) -> str {
+    if v.field(key) is .Some(x) && x.as_str() is .Some(s) { s.to_owned() } else { "" }
+}
+
+/// Миллисекунды поля в наносекундах; нет, не число или меньше нуля — 0.
+pub fn field_ms(v: Val, key: str) -> u64 {
+    if v.field(key) is .Some(x) && x.as_num() is .Some(n) { (n * 1e6).to_u64() } else { 0 }
+}
+
+priv fn field_true(v: Val, key: str) -> bool { v.field(key) is .Some(.Bool { value }) && value }
+
+/// Список поля; `None` — поля нет или это не список.
+priv fn field_list(v: Val, key: str) -> Option<[Val]> { (v.field(key) ?? return .None).as_list() }
+
+pub fn valid_move_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 || s.byte(0) < 'a' || s.byte(0) > 'z' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+/// Правило поля; поля нет — пустое.
+priv fn match_field(v: Val, key: str) -> Vec<Condition> fails { BadPlan } {
+    if v.field(key) is .Some(x) { match_of(x)? } else { [] }
+}
+
+fn send_queue_bytes(v: Val) -> u64 fails { BadPlan } {
+    if v.as_num() is .Some(n) && n >= MIN_SEND_QUEUE.to_f64() && n <= MAX_SEND_QUEUE.to_f64() && n == n.floor() { return n.to_u64() }
+    fail BadPlan { detail: "sendQueueBytes must be an integer from $MIN_SEND_QUEUE to $MAX_SEND_QUEUE" }
+}
+
+/// Правила шага именованной сессии. Настройки соединения — только у открытия.
+priv fn WsSpec.name(mut s: WsSpec, v: Val, n: PlanSession) fails { BadPlan } {
+    if s.media is .Some(_) || s.messages.any({ m => !m.barrier.is_empty() || m.seats is .Some(_) }) { fail BadPlan { detail: "websocket: a session between steps has no media, barriers or seats" } }
+    if s.again is .Some(_) || !s.hellos.is_empty() { fail BadPlan { detail: "websocket: a session between steps does not reconnect" } }
+    if n.op == "open" {
+        s.named = n.name.clone()
+        s.back_messages = n.messages
+        s.back_age = n.age
+        return
+    }
+    if s.messages.len() == 0 { fail BadPlan { detail: "websocket: no messages" } }
+    for key in SESSION_ONLY { if v.field(key) is .Some(_) { fail BadPlan { detail: "websocket: $key belongs to the step that opens the session" } } }
+}
+
+const SESSION_ONLY: [str; 12] = ["subprotocol", "codec", "heartbeat", "answers", "sendQueueBytes", "ping", "close", "compression", "compressMinBytes", "error", "strictSubprotocol", "socketio"]
+
+/// Целое поле в границах; нет поля — `none`.
+priv fn whole_field(v: Val, key: str, low: f64, high: f64, none: f64) -> f64 fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return none }
+    if x.as_num() is .Some(n) && n >= low && n <= high && n == n.floor() { return n }
+    fail BadPlan { detail: "websocket: $key must be an integer from ${js_number(low)} to ${js_number(high)}" }
+}
+
+priv fn WsSpec.parse_ping(mut s: WsSpec, v: Val) fails { BadPlan } {
+    plan_struct(v, "ping", ["everyMs", "timeoutMs", "close"])?
+    let every = whole_field(v, "everyMs", MIN_PING_MS, MAX_PING_MS, 0.0)?
+    if every == 0.0 { fail BadPlan { detail: "websocket: ping needs everyMs" } }
+    s.ping_every = every.to_u64() * MS
+    s.ping_timeout = whole_field(v, "timeoutMs", 1.0, MAX_PING_MS, every)?.to_u64() * MS
+    if s.ping_timeout > s.ping_every * MAX_PINGS { fail BadPlan { detail: "websocket: at most $MAX_PINGS pings wait at once: ping timeoutMs is longer than that many everyMs" } }
+    s.ping_close = field_true(v, "close")
+}
+
+priv fn WsSpec.parse_close(mut s: WsSpec, v: Val) fails { BadPlan } {
+    plan_struct(v, "close", ["code", "reason", "timeoutMs", "expect"])?
+    s.close_code = whole_field(v, "code", 1000.0, 4999.0, 1000.0)?.to_u16()
+    if s.close_code != 1000 && s.close_code < 3000 { fail BadPlan { detail: "websocket: close code is 1000 or 3000 to 4999" } }
+    s.close_reason = field_str(v, "reason")
+    if s.close_reason.len() > MAX_CLOSE_REASON { fail BadPlan { detail: "websocket: close reason is ${s.close_reason.len()} bytes, at most $MAX_CLOSE_REASON" } }
+    s.close_wait = whole_field(v, "timeoutMs", 0.0, MAX_CLOSE_WAIT_MS, 0.0)?.to_u64() * MS
+    let codes = field_list(v, "expect") ?? return
+    if codes.len() > MAX_CLOSE_EXPECT { fail BadPlan { detail: "websocket: close expects at most $MAX_CLOSE_EXPECT codes" } }
+    for x in codes {
+        let n = x.as_num() ?? 0.0
+        if n < 1000.0 || n > 4999.0 || n != n.floor() { fail BadPlan { detail: "websocket: close expect is a list of codes 1000 to 4999" } }
+        s.close_expect.push(n.to_u16())
+    }
+}
+
+/// Поле-число в границах; нет поля — `none`.
+priv fn range_field(v: Val, key: str, low: f64, high: f64, none: f64) -> f64 fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return none }
+    if x.as_num() is .Some(n) && n >= low && n <= high { return n }
+    fail BadPlan { detail: "websocket: $key must be from ${js_number(low)} to ${js_number(high)}" }
+}
+
+priv fn WsSpec.parse_reconnect(mut s: WsSpec, v: Val) fails { BadPlan } {
+    plan_struct(v, "reconnect", ["maxAttempts", "delayMs", "backoff", "maxDelayMs", "jitter", "on"])?
+    let r = Reconnect { most: whole_field(v, "maxAttempts", 1.0, 20.0, 10.0)?.to_u64(), delay: whole_field(v, "delayMs", 1.0, 60_000.0, 1000.0)?.to_u64() * MS, backoff: range_field(v, "backoff", 1.0, 10.0, 2.0)?,
+        longest: whole_field(v, "maxDelayMs", 1.0, 300_000.0, 30_000.0)?.to_u64() * MS, jitter: range_field(v, "jitter", 0.0, 1.0, 0.5)? }
+    let on = field_list(v, "on")
+    if on is .None { r.broken = true }
+    if on is .Some(items) {
+        if items.len() == 0 || items.len() > MAX_CLOSE_EXPECT { fail BadPlan { detail: "websocket: reconnect.on names 1 to $MAX_CLOSE_EXPECT reasons" } }
+        for x in items {
+            if x.as_str() is .Some(t) && t == "broken" { r.broken = true; continue }
+            let n = x.as_num() ?? 0.0
+            if n < 1000.0 || n > 4999.0 || n != n.floor() { fail BadPlan { detail: "websocket: reconnect.on is broken or codes 1000 to 4999" } }
+            r.codes.push(n.to_u16())
+        }
+    }
+    s.again = .Some(move r)
+}
+
+/// `websocket` шага; `None` — шаг не WebSocket.
+pub fn WsSpec.parse(v: Val, schemas: Val = Val.Undefined, named: Option<PlanSession> = .None) -> Option<WsSpec> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    if !(v is .Obj { .. }) { fail BadPlan { detail: "websocket: not an object" } }
+    let s = WsSpec {}
+    if v.field("media") is .Some(m) {
+        if !(m is .Obj { .. }) { fail BadPlan { detail: "websocket: media is not an object" } }
+        s.media_when = match_of(m.field("when") ?? Val.Undefined)?
+        s.media = .Some(MediaSpec.parse(m.field("livekit") ?? Val.Undefined)?)
+    }
+    if v.field("subprotocol") is .Some(p) {
+        if p.as_str() is .Some(text) { s.subprotocol.push(text.to_owned()) }
+        if p.as_list() is .Some(items) { for x in items { s.subprotocol.push(if x.as_str() is .Some(t) { t.to_owned() } else { "" }) } }
+    }
+    if v.field("codec") is .Some(c) {
+        let schema = ProtobufSchema.parse(c.field("protobuf") ?? Val.Undefined, schemas) catch { ProtobufError { detail } => fail BadPlan { detail } }
+        s.codec = .Some(move schema)
+    }
+    if v.field("heartbeat") is .Some(hb) {
+        if !(hb is .Obj { .. }) { fail BadPlan { detail: "websocket: heartbeat is not an object" } }
+        s.heartbeat_every = field_ms(hb, "everyMs")
+        s.heartbeat_send = field_str(hb, "send")
+        if hb.field("value") is .Some(x) { s.heartbeat_value = x.to_owned() }
+    }
+    if v.field("sendQueueBytes") is .Some(x) { s.send_queue = send_queue_bytes(x)? }
+    if v.field("ping") is .Some(x) { s.parse_ping(x)? }
+    if v.field("close") is .Some(x) { s.parse_close(x)? }
+    if v.field("compression") is .Some(x) {
+        if (x.as_str() ?? "") != "deflate" { fail BadPlan { detail: "websocket: compression is deflate" } }
+        s.compress = true
+        s.compress_min = whole_field(v, "compressMinBytes", 0.0, 65_536.0, 256.0)?.to_u64()
+    }
+    if v.field("reconnect") is .Some(x) {
+        if s.media is .Some(_) { fail BadPlan { detail: "websocket: a session with media does not reconnect" } }
+        s.parse_reconnect(x)?
+    }
+    if v.field("onConnected") is .Some(x) {
+        let .Some(items) = x.as_list() else { fail BadPlan { detail: "websocket: onConnected is a list" } }
+        if items.len() == 0 || items.len() > MAX_HELLOS { fail BadPlan { detail: "websocket: onConnected holds 1 to $MAX_HELLOS messages" } }
+        s.hellos = script_items(items)?
+        if s.hellos.any({ m => m.hold > 0 || m.warn || !m.barrier.is_empty() || m.seats is .Some(_) || m.half_close || m.cancel || m.repeat is .Some(_) || m.repeats is .Some(_) || !m.collect.is_empty() }) { fail BadPlan { detail: "websocket: onConnected holds only send and expect" } }
+    }
+    if v.field("socketio") is .Some(x) {
+        plan_struct(x, "socketio", ["namespace", "transport", "auth"])?
+        let io = IoSpec { polling: field_str(x, "transport") == "polling", auth: field_true(x, "auth") }
+        if x.field("namespace") is .Some(n) { io.space = (n.as_str() ?? "").to_owned() }
+        if !io.space.starts_with("/") || io.space.contains(",") { fail BadPlan { detail: "websocket: a socketio namespace starts with / and has no comma" } }
+        if s.codec is .Some(_) { fail BadPlan { detail: "websocket: socketio has no protobuf codec" } }
+        s.io = .Some(move io)
+    }
+    s.strict_protocol = field_true(v, "strictSubprotocol")
+    if v.field("error") is .Some(x) {
+        let rules = x.as_list() ?? fail BadPlan { detail: "websocket: error is a list" }
+        if rules.len() == 0 || rules.len() > MAX_ERRORS { fail BadPlan { detail: "websocket: error holds 1 to $MAX_ERRORS conditions" } }
+        for rule in rules { s.errors.push(match_of(rule)?) }
+    }
+    s.parse_state(v)?
+    s.parse_answers(v)?
+    s.parse_messages(v, named is .Some(_))?
+    if s.again is .Some(_) && s.messages.any({ m => !m.collect.is_empty() }) { fail BadPlan { detail: "websocket: a session with collect does not reconnect" } }
+    if named is .Some(n) { s.name(v, n)? }
+    s.check_moves()?
+    s.reads_json = s.wants_json()
+    .Some(move s)
+}
+
+priv fn WsSpec.parse_state(mut s: WsSpec, v: Val) fails { BadPlan } {
+    if field_list(v, "capture") is .Some(items) {
+        for x in items {
+            if !(x is .Obj { .. }) { fail BadPlan { detail: "websocket: capture is not an object" } }
+            let c = Capture { when: match_field(x, "when")?, on_first: field_str(x, "on") == "first" }
+            let .Obj { value: rules } = x.field("set") ?? Val.Undefined else { fail BadPlan { detail: "websocket: capture.set is not an object" } }
+            for i in 0..rules.len() {
+                c.set.push((rules.keys[i].clone(), if rules.vals[i].as_str() is .Some(p) { p.to_owned() } else { "" }))
+            }
+            s.captures.push(move c)
+        }
+    }
+    if v.field("tally") is .Some(t) {
+        let .Obj { value: rules } = t else { fail BadPlan { detail: "websocket: tally is not an object" } }
+        for i in 0..rules.len() { s.tallies.push(Tally { name: rules.keys[i].clone(), when: match_of(rules.vals[i])? }) }
+    }
+}
+
+priv fn WsSpec.parse_answers(mut s: WsSpec, v: Val) fails { BadPlan } {
+    let .Some(items) = field_list(v, "answers") else { return }
+    for x in items {
+        if !(x is .Obj { .. }) { fail BadPlan { detail: "websocket: answer is not an object" } }
+        let a = WsAnswer { name: field_str(x, "name"), when: match_of(x.field("when") ?? Val.Undefined)?, send: field_str(x, "send") }
+        if x.field("value") is .Some(value) { a.value = value.to_owned() }
+        if x.field("after") is .Some(after) {
+            if !(after is .Obj { .. }) { fail BadPlan { detail: "websocket: answer.after is not an object" } }
+            a.after_min = field_ms(after, "minMs")
+            a.after_max = field_ms(after, "maxMs")
+        }
+        if x.field("reply") is .Some(reply) {
+            if !(reply is .Obj { .. }) { fail BadPlan { detail: "websocket: answer.reply is not an object" } }
+            a.reply = match_field(reply, "match")?
+            a.reply_timeout = field_ms(reply, "timeoutMs")
+        }
+        a.ack = field_true(x, "ack")
+        s.answers.push(move a)
+    }
+}
+
+priv fn turns_of(v: Val) -> Turns fails { BadPlan } {
+    plan_struct(v, "repeatStart", ["count", "forMs", "until", "max", "everyMs"])?
+    let r = Turns { count: whole_field(v, "count", 1.0, MAX_ROUNDS, 0.0)?.to_u64(), span: whole_field(v, "forMs", 1.0, MAX_REPEAT_MS, 0.0)?.to_u64() * MS,
+        until: match_field(v, "until")?, most: whole_field(v, "max", 1.0, MAX_ROUNDS, 0.0)?.to_u64() }
+    if (if r.count > 0 { 1u64 } else { 0u64 }) + (if r.span > 0 { 1u64 } else { 0u64 }) + (if r.until.is_empty() { 0u64 } else { 1u64 }) != 1 { fail BadPlan { detail: "websocket: repeat needs exactly one of count, forMs and until" } }
+    if field_list(v, "everyMs") is .Some(every) {
+        let low = if every.len() == 2 { every[0].as_num() ?? -1.0 } else { -1.0 }
+        let high = if every.len() == 2 { every[1].as_num() ?? -1.0 } else { -1.0 }
+        if !(low >= 0.0 && high >= low && high <= MAX_REPEAT_MS) { fail BadPlan { detail: "websocket: repeat everyMs is [min, max]" } }
+        r.every_min = low.to_u64() * MS
+        r.every_max = high.to_u64() * MS
+    }
+    if r.most == 0 && r.count == 0 && (r.span == 0 || r.every_min == 0) { fail BadPlan { detail: "websocket: repeat needs max" } }
+    r
+}
+
+/// Метки повтора парные, без вложенных, а внутри нет барьеров; начало и конец узнают номера друг друга.
+priv fn WsSpec.pair_repeats(mut s: WsSpec) fails { BadPlan } {
+    let open: Option<u64> = .None
+    for i in 0..s.messages.len() {
+        if s.messages[i].repeat is .Some(_) {
+            if open is .Some(_) { fail BadPlan { detail: "websocket: repeat inside repeat" } }
+            open = .Some(i)
+            continue
+        }
+        let .Some(from) = open else {
+            if s.messages[i].repeats is .Some(_) { fail BadPlan { detail: "websocket: repeatEnd without repeatStart" } }
+            continue
+        }
+        if !s.messages[i].barrier.is_empty() || s.messages[i].half_close || s.messages[i].cancel { fail BadPlan { detail: "websocket: no barrier, halfClose or cancel inside repeat" } }
+        if s.messages[i].repeats is .None { continue }
+        if i == from + 1 || i - from - 1 > MAX_REPEATED { fail BadPlan { detail: "websocket: repeat holds 1 to $MAX_REPEATED messages" } }
+        s.messages[i].repeats = .Some(from)
+        with_some(mut s.messages[from].repeat) { mut r => r.end = i }
+        open = .None
+    }
+    if open is .Some(_) { fail BadPlan { detail: "websocket: repeatStart without repeatEnd" } }
+}
+
+priv fn WsSpec.parse_messages(mut s: WsSpec, v: Val, may_be_silent: bool) fails { BadPlan } {
+    if may_be_silent && v.field("messages") is .None { return }
+    let .Some(items) = field_list(v, "messages") else { fail BadPlan { detail: "websocket: no messages" } }
+    if items.len() == 0 { fail BadPlan { detail: "websocket: no messages" } }
+    s.messages = script_items(items)?
+    s.pair_repeats()?
+}
+
+priv fn script_items(items: [Val]) -> Vec<WsScriptItem> fails { BadPlan } {
+    let out: Vec<WsScriptItem> = []
+    for x in items {
+        if !(x is .Obj { .. }) { fail BadPlan { detail: "websocket: message is not an object" } }
+        let m = WsScriptItem { name: field_str(x, "name"), reply: match_field(x, "reply")?, expect: match_field(x, "expect")?,
+            barrier: field_str(x, "barrier"), timeout: field_ms(x, "timeoutMs"), hold: field_ms(x, "holdMs"), half_close: field_true(x, "halfClose"), cancel: field_true(x, "cancel") }
+        m.hold_max = field_ms(x, "holdMaxMs")
+        m.ack = field_true(x, "ack")
+        if x.field("value") is .Some(value) { m.value = value.to_owned() }
+        if x.field("repeatStart") is .Some(r) { m.repeat = .Some(turns_of(r)?) }
+        if field_true(x, "repeatEnd") { m.repeats = .Some(0) }
+        if x.field("severity") is .Some(_) { m.warn = field_str(x, "severity") == "warn" }
+        if x.field("collect") is .Some(rows) { m.collect = rows_of(rows)? }
+        if x.field("sendBytes") is .Some(b) {
+            plan_struct(b, "sendBytes", ["base64", "file"])?
+            m.file = field_str(b, "file")
+            m.raw = .Some(std.enc.base64_decode_vec(field_str(b, "base64"), .Standard) catch { _ => fail BadPlan { detail: "websocket: sendBytes is not base64" } })
+        }
+        if x.field("seats") is .Some(seats) {
+            let list: Vec<i64> = []
+            if seats.as_list() is .Some(all) { for n in all { list.push((n.as_num() ?? 0.0).to_i64()) } }
+            m.seats = .Some(move list)
+        }
+        if m.hold == 0 && m.timeout == 0 && !m.half_close && !m.cancel && m.repeat is .None && m.repeats is .None && m.collect.is_empty() { fail BadPlan { detail: "websocket: message needs holdMs or timeoutMs" } }
+        out.push(move m)
+    }
+    out
+}
+
+/// Имена ходов: по шаблону, только с reply, не больше MAX_MOVES разных на шаг.
+priv fn WsSpec.check_moves(s: WsSpec) fails { BadPlan } {
+    let names: Set<str> = Set.new()
+    for a in s.answers { check_move(mut names, a.name, !a.reply.is_empty() || a.ack)? }
+    for m in s.hellos { check_move(mut names, m.name, !m.reply.is_empty() || m.ack)? }
+    let soft: Set<str> = Set.new()
+    for m in s.messages {
+        if !m.warn { check_move(mut names, m.name, !m.reply.is_empty() || m.ack)?; continue }
+        if m.expect.is_empty() || !valid_move_name(m.name) { fail BadPlan { detail: "websocket: severity: warn belongs to an expect with a name" } }
+        let _ = soft.insert(m.name.clone())
+    }
+    if soft.len() > MAX_MOVES { fail BadPlan { detail: "websocket: ${soft.len()} soft expectations, at most $MAX_MOVES a step" } }
+    if names.len() > MAX_MOVES { fail BadPlan { detail: "engine_feature: websocket: ${names.len()} move names, at most $MAX_MOVES a step" } }
+}
+
+priv fn check_move(mut names: Set<str>, name: str, reply: bool) fails { BadPlan } {
+    if name.is_empty() { return }
+    if !valid_move_name(name) || !reply {
+        fail BadPlan { detail: "engine_feature: websocket: move name \"$name\" needs [a-z][a-z0-9_]{0,31} and a reply" }
+    }
+    let _ = names.insert(name.clone())
+}
+
+/// Все правила спецификации в порядке, в котором Go обходит ссылки.
+priv fn WsSpec.each_match(s: WsSpec, f: (Vec<Condition>) -> ()) {
+    for c in s.captures { f(c.when) }
+    for t in s.tallies { f(t.when) }
+    for a in s.answers { f(a.when); f(a.reply) }
+    for m in s.messages { f(m.reply); f(m.expect); if m.repeat is .Some(r) { f(r.until) }; for r in m.collect { f(r.want); f(r.checks); f(r.stops) } }
+    for m in s.hellos { f(m.reply); f(m.expect) }
+    f(s.media_when)
+    for e in s.errors { f(e) }
+}
+
+priv fn WsSpec.wants_json(s: WsSpec) -> bool {
+    let found = !s.captures.is_empty()
+    for a in s.answers { found = found || !a.value.is_absent() }
+    s.each_match() { m => for c in m { found = found || c.reads_json() } }
+    found
+}
+
+priv fn push_reference(mut out: Vec<str>, s: str) { if iteration_ref(s) && !out.contains(s) { out.push(s.clone()) } }
+
+priv fn walk_references(v: Val, mut out: Vec<str>) {
+    match v {
+        .Str { value } => push_reference(mut out, value)
+        .List { items } => for x in items { walk_references(x, mut out) }
+        .Obj { value } => for x in value.vals { walk_references(x, mut out) }
+        _ => {}
+    }
+}
+
+/// Значения уровня итерации, которые сессия читает готовыми: их вычисляют до её открытия.
+pub fn WsSpec.references(s: WsSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.subprotocol { push_reference(mut out, e) }
+    for a in s.answers { walk_references(a.value, mut out) }
+    s.each_match() { m => for c in m { c.each_value() { v => walk_references(v, mut out) } } }
+    walk_references(s.heartbeat_value, mut out)
+    for m in s.messages { walk_references(m.value, mut out) }
+    for m in s.hellos { walk_references(m.value, mut out) }
+    if s.media is .Some(m) { for part in m.token_path { push_reference(mut out, part) } }
+    out
+}

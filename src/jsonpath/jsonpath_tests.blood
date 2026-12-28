@@ -1,0 +1,63 @@
+namespace loadgen
+
+/// Эталонный файл движка на Go: `testdata/` берётся из LOADGEN_TESTDATA.
+fn go_testdata(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${std.sys.Env.var("LOADGEN_TESTDATA") ?? ".oracle/edge/generator/engine/testdata"}/$name")?
+}
+
+test "jsonpath: RFC 9535 compliance suite" {
+    provide { std.sys.Host } {
+        let doc = parse_val(go_testdata("rfc9535-cts/cts.json")?)?
+        let .Some(.List { items: cases }) = doc.field("tests") else { assert false; return }
+        let passed: u64 = 0
+        for c in cases {
+            let name = text_of(c, "name")
+            let compiled = try JsonPath.compile(text_of(c, "selector"))
+            if c.field("invalid_selector") is .Some(.Bool { value }) && value {
+                if compiled is .Err(_) { passed += 1 } else { std.sys.Stdio.eprintln("$name: must be invalid") }
+                continue
+            }
+            let .Ok(q) = compiled else { std.sys.Stdio.eprintln("$name: must compile"); continue }
+            let .Some(input) = c.field("document") else { continue }
+            let got = Val.List { items: q.select(input)? }
+            let ok = false
+            if c.field("result") is .Some(want) { ok = got.equal(want) }
+            if c.field("results") is .Some(.List { items: wants }) { for w in wants { ok = ok || got.equal(w) } }
+            if ok { passed += 1 } else { std.sys.Stdio.eprintln("$name: got ${got.json()}") }
+        }
+        std.sys.Stdio.eprintln("cts: $passed of ${cases.len()}")
+        assert passed == 753 && cases.len() == 753
+    }
+}
+
+fn text_of(v: Val, key: str) -> str { if v.field(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+test "jsonpath: limits, singular and patterns that are not I-Regexp" {
+    assert JsonPath.compile("$$.a['b'][0]")?.singular
+    for text in ["$$.*", "$$..a", "$$[ 'a' ]", "$$['a','b']", "$$[0:1]"] { assert !JsonPath.compile(text)?.singular }
+    let q = JsonPath.compile("$$[?match(@, '(?=x)')]")?
+    assert q.invalid_regexps.len() > 0 && q.invalid_regexps[0] == "(?=x)"
+    assert q.select(parse_val("[\"x\"]")?)?.len() == 0
+    assert (try JsonPath.compile("$$${std.text.repeat(".a", 4096)}")) is .Err(_)
+    assert (try JsonPath.compile("$$${std.text.repeat("[?@", 65)}")) is .Err(_)
+    let deep = parse_val("${std.text.repeat("[", 66)}${std.text.repeat("]", 66)}")?
+    assert (try JsonPath.compile("$$..a")?.select(deep)) is .Err(_)
+    let wide = parse_val("[${std.text.repeat("1,", 4096)}1]")?
+    assert (try JsonPath.compile("$$[*]")?.select(wide)) is .Err(_)
+    assert JsonPath.compile("$$[1:]")?.select(wide)?.len() == 4096
+}
+
+/// (шаблон, текст, ответ Go): `y`/`n` — совпал ли, `-` — `regexp.Compile` отказал.
+test "re2: same answers as Go" {
+    let cases: Vec<(str, str, str)> = [("^\\d{4}$$", "2025", "y"), ("^\\d$$", "٣", "n"), ("^\\D$$", "٣", "y"), ("^\\w+$$", "жук", "n"),
+        ("\\bcat\\b", "жcat", "y"), ("\\s", "\u{a0}", "n"), ("^[\\w.-]+$$", "a.b-c_d", "y"), ("^[^\\s@]+@[^\\s@]+$$", "a@b", "y"),
+        ("(?=x)", "", "-"), ("(?!x)", "", "-"), ("(?<=x)y", "", "-"), ("(a)\\1", "", "-"), ("a*+", "", "-"), ("a**", "", "-"),
+        ("*a", "", "-"), ("a{1001}", "", "-"), ("\\u0041", "", "-"), ("(", "", "-"), ("[a", "", "-"), ("a{", "a{", "y"),
+        ("a{,2}", "a{,2}", "y"), ("^\\x{41}\\x42\\103$$", "ABC", "y"), ("\\Qa.b\\E", "a.b", "y"), ("\\Qa.b\\E", "axb", "n"),
+        ("^[[:alpha:]]+$$", "ab", "y"), ("[[]", "[", "y"), ("[]a]", "]", "y"), ("(?i)^STRASSE$$", "strasse", "y"),
+        ("(?P<y>\\d+)-(?<m>\\d+)", "20-1", "y"), ("a|", "z", "y"), ("[a&&b]", "&", "y"), ("\\<", "<", "y"), ("^\\p{Lu}\\pL$$", "Жж", "y")]
+    for c in cases {
+        let got = if re2_compile(c.0) is .Some(re) { if regex.is_match(re, c.1) { "y" } else { "n" } } else { "-" }
+        assert "${c.0} $got" == "${c.0} ${c.2}"
+    }
+}

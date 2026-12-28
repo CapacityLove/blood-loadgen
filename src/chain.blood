@@ -1,0 +1,85 @@
+/// Сценарии друг за другом: кого ждут, кончился ли он во всех потоках, когда начать следующий. Ведёт главный поток.
+namespace loadgen
+
+/// За столько приказ о начале прочтёт каждый поток: пока есть ждущие, они спят не дольше `ROOM_POLL_MAX`.
+pub const CHAIN_LEAD: u64 = 20_000_000
+
+pub const NOT_AFTER_TIMEOUT: str = "after_timeout"
+pub const NOT_AFTER_DROPPED: str = "after_dropped"
+pub const NOT_STOPPED: str = "stopped"
+
+pub struct ChainLink {
+    /// Номер предшественника; `None` — начинается вместе с нагрузкой.
+    pub on: Option<u64> = .None,
+    pub max_wait: u64 = 0,
+    /// Длина своего расписания и сколько до него готовятся сеансы.
+    pub length: u64 = 0,
+    pub lead: u64 = 0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ChainAct { Begin { sc: u64, at: u64 }, Drop { sc: u64 } }
+
+pub struct ScenarioChain {
+    links: Vec<ChainLink>,
+    start: Vec<Option<u64>>,
+    /// Потоков, в которых сценарий ещё не кончился.
+    left: Vec<u64>,
+    /// Почему сценарий не начнётся.
+    gone: Vec<str>,
+}
+
+pub fn ScenarioChain.new(move links: Vec<ChainLink>, threads: u64, start: u64) -> ScenarioChain {
+    let n = links.len()
+    let begun = links.map { l => if l.on is .None { Option<u64>.Some(start) } else { Option<u64>.None } }
+    ScenarioChain { links, start: begun, left: Vec.filled(n, threads), gone: Vec.filled(n, "") }
+}
+
+fn ScenarioChain.waits(c: ScenarioChain, sc: u64) -> bool { c.start[sc] is .None && c.gone[sc] == "" }
+
+/// Сценарий кончился в одном из потоков: в последнем — пора ждавшим его.
+pub fn ScenarioChain.over(mut c: ScenarioChain, sc: u64, now: u64) -> Vec<ChainAct> {
+    c.left[sc] = c.left[sc].saturating_sub(1)
+    if c.left[sc] > 0 { return [] }
+    let out: Vec<ChainAct> = []
+    for i in 0..c.links.len() {
+        if c.links[i].on != .Some(sc) || !c.waits(i) { continue }
+        let at = now + CHAIN_LEAD + c.links[i].lead
+        c.start[i] = .Some(at)
+        out.push(.Begin { sc: i, at })
+    }
+    out
+}
+
+/// Чьё терпение вышло: счёт — от конца расписания предшественника.
+pub fn ScenarioChain.expire(mut c: ScenarioChain, now: u64) -> Vec<ChainAct> {
+    let out: Vec<ChainAct> = []
+    for i in 0..c.links.len() {
+        let .Some(on) = c.links[i].on else { continue }
+        if !c.waits(i) || c.left[on] == 0 { continue }
+        if c.start[on] is .Some(t) && now >= t + c.links[on].length + c.links[i].max_wait { c.drop(i, NOT_AFTER_TIMEOUT, mut out) }
+    }
+    out
+}
+
+/// Сценарий не начнётся, а с ним и все, кто ждал его.
+pub fn ScenarioChain.drop(mut c: ScenarioChain, sc: u64, why: str, mut out: Vec<ChainAct>) {
+    if c.waits(sc) {
+        c.gone[sc] = why.clone()
+        out.push(.Drop { sc })
+    }
+    for i in 0..c.links.len() { if c.links[i].on == .Some(sc) && c.waits(i) { c.drop(i, NOT_AFTER_DROPPED, mut out) } }
+}
+
+/// Нагрузку остановили: ждущие уже не начнутся.
+pub fn ScenarioChain.stop(mut c: ScenarioChain) { for i in 0..c.links.len() { if c.waits(i) { c.gone[i] = NOT_STOPPED.clone() } } }
+
+/// Когда начался или почему нет каждый, кто ждал.
+pub fn ScenarioChain.rows(c: ScenarioChain, names: Vec<str>, run_start: u64) -> Vec<ChainRow> {
+    let out: Vec<ChainRow> = []
+    for i in 0..c.links.len() {
+        if c.links[i].on is .None { continue }
+        out.push(ChainRow { workflow: names[i].clone(), started_at_s: if c.start[i] is .Some(t) { .Some(r3(t.saturating_sub(run_start).to_f64() / 1e9)) } else { .None }, not_started: c.gone[i].clone() })
+    }
+    out
+}

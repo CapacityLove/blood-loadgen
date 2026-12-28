@@ -1,0 +1,196 @@
+/// Циклы: сколько проходов, когда они начинаются и чем кончаются.
+namespace loadgen
+
+/// Один запрос у стенда времени: операция, номер шага и момент начала от старта итерации, мс.
+@derive(std.Eq, std.Show)
+struct TimedCall { op: str, at: u64 }
+struct TimedRun { groups: Vec<(str, GroupEnd, u64, Option<u64>)> = [], calls: Vec<TimedCall> = [], heads: Vec<str> = [], counted: Vec<str> = [], outcome: IterationOutcome = IterationOutcome { outcome: "stuck" }, took: u64 = 0, peak: u64 = 0 }
+
+/// Драйвер с часами: события идут по времени, ответ на запрос приходит через столько миллисекунд, сколько вернёт `reply`.
+fn drive_timed(p: Plan, reply: |HttpCall, u64| -> (u64, HttpAnswer)) -> TimedRun fails { BadPlan } {
+    let e = Engine.load(p, EngineOptions { load_run_id: "run" })?
+    let .Some(prog) = e.scenario("main") else { fail BadPlan { detail: "no workflow main" } }
+    let run = TimedRun {}
+    let now = TEST_NOW
+    let out: Vec<FlowAction> = []
+    let due: Vec<(u64, u64, FlowEvent)> = []
+    let seq: u64 = 0
+    let busy: u64 = 0
+    let f = Flow.start(e, prog, plain_start(), now, mut out)
+    while true {
+        out.reverse()
+        while move out.try_pop() is .Some(a) {
+            seq += 1
+            match move a {
+                .Send { id, call: held } => {
+                    let call = held.take()
+                    let (ms, answer) = reply(call, run.calls.len())
+                    run.calls.push(TimedCall { op: call.operation.clone(), at: (now - TEST_NOW) / 1_000_000 })
+                    run.heads.push(header_of(call, "X"))
+                    busy += 1
+                    run.peak = std.num.max(run.peak, busy)
+                    due.push((now + ms * 1_000_000, seq, .Answer { id, answer: Box.new(move answer) }))
+                }
+                .Sleep { id, until } => due.push((until, seq, .Woke { id }))
+                .NodeCount { step, what, n, .. } => run.counted.push("$step ${what.name()} $n")
+                .Group { path, end, took, response } => run.groups.push((path, end, took / 1_000_000, if response is .Some(n) { .Some(n / 1_000_000) } else { .None }))
+                .Done { outcome } => {
+                    run.outcome = move outcome
+                    run.took = (now - TEST_NOW) / 1_000_000
+                    return run
+                }
+                _ => {}
+            }
+        }
+        if due.len() == 0 { return run }
+        let first: u64 = 0
+        for i in 1..due.len() { if due[i].0 < due[first].0 || (due[i].0 == due[first].0 && due[i].1 < due[first].1) { first = i } }
+        let (at, _n, ev) = due.try_remove(first) ?? return run
+        now = std.num.max(now, at)
+        if ev is .Answer { .. } { busy -= 1 }
+        f.resume(e, prog, move ev, now, mut out)
+    }
+    run
+}
+
+fn times_of(r: TimedRun) -> Vec<u64> { [c.at for c in r.calls] }
+fn repeat_of(fields: str) -> str { "\"maxVisits\":1,\"repetition\":{$fields}" }
+fn same_ms(n: u64, body: str) -> (u64, HttpAnswer) { (n, json_answer(200, body)) }
+fn x_header(value: str) -> str { header_from("X", value) }
+
+const DONE: str = "\"condition\":[{\"kind\":\"simple\",\"left\":\"~steps.x.outputs.state\",\"op\":\"==\",\"right\":\"done\"}]"
+fn poll_plan(fields: str, body: Vec<str>) -> Plan fails { BadPlan } { shop_plan([block_node("wait", body, "null", repeat_of(fields)), node("receipt", "g", "null", "", "")])? }
+fn poll_step() -> str { node("x", "a", "null", out_of("state"), "") }
+
+test "flow loop: until polls with a pace between the starts" {
+    let p = poll_plan("\"kind\":\"while\",\"test\":\"after\",\"maxItems\":30,\"maxSeconds\":60,\"paceMinMs\":2000,\"paceMaxMs\":2000,$DONE", [poll_step()])?
+    let r = drive_timed(p) { _c, n => same_ms(300, if n >= 3 { "{\"state\":\"done\"}" } else { "{\"state\":\"wait\"}" }) }?
+    assert r.outcome.outcome == "completed" && times_of(r) == [0, 2000, 4000, 6000, 6300]
+    assert r.counted == ["wait passes 4"]
+    // Проход длиннее промежутка: следующий начинается сразу.
+    let slow = drive_timed(p) { _c, n => same_ms(2500, if n >= 2 { "{\"state\":\"done\"}" } else { "{\"state\":\"wait\"}" }) }?
+    assert times_of(slow) == [0, 2500, 5000, 7500] && slow.counted == ["wait passes 3", "wait pace_missed 2"]
+}
+
+fn limited(mode: str) -> Plan fails { BadPlan } { poll_plan("\"kind\":\"while\",\"test\":\"after\",\"maxItems\":5,\"onLimit\":\"$mode\",$DONE", [poll_step()])? }
+
+test "flow loop: a limit fails the iteration or ends the loop" {
+    let bad = drive_timed(limited("fail")?) { _c, _n => same_ms(1, "{\"state\":\"wait\"}") }?
+    assert bad.calls.len() == 5 && bad.outcome.outcome == "failed" && bad.outcome.code == "loop_limit" && bad.outcome.breaking_step == "wait"
+    assert bad.counted == ["wait passes 5", "wait limit 1"]
+    let on = drive_timed(limited("continue")?) { _c, _n => same_ms(1, "{\"state\":\"wait\"}") }?
+    assert on.calls.len() == 6 && on.outcome.outcome == "completed" && on.counted == ["wait passes 5", "wait limit 1"]
+    // Срок: проход, который начался бы после него, не начинается, и до него не досыпают.
+    let timed = drive_timed(poll_plan("\"kind\":\"while\",\"test\":\"after\",\"maxItems\":100,\"maxSeconds\":5,\"paceMinMs\":2000,\"paceMaxMs\":2000,$DONE", [poll_step()])?) { _c, _n => same_ms(10, "{\"state\":\"wait\"}") }?
+    assert times_of(timed) == [0, 2000, 4000] && timed.took == 4010 && timed.outcome.code == "loop_limit"
+}
+
+test "flow loop: while checks before a pass" {
+    let more = "\"condition\":[{\"kind\":\"simple\",\"left\":\"~inputs.n\",\"op\":\"<\",\"right\":3}]"
+    let r = drive_timed(poll_plan("\"kind\":\"while\",\"test\":\"before\",\"maxItems\":9,\"indexInput\":\"n\",$more", [node("x", "a", "null", x_header("{~inputs.n}"), "")])?) { _c, _n => same_ms(1, "{}") }?
+    assert r.outcome.outcome == "completed" && r.heads == ["0", "1", "2", ""]
+    let exact = drive_timed(poll_plan("\"kind\":\"while\",\"test\":\"before\",\"maxItems\":3,\"indexInput\":\"n\",$more", [node("x", "a", "null", "", "")])?) { _c, _n => same_ms(1, "{}") }?
+    assert exact.outcome.outcome == "completed" && exact.counted == ["wait passes 3"]
+    // Неопределённое значение в условии — отказ, а не ложь.
+    let blind = drive_timed(poll_plan("\"kind\":\"while\",\"test\":\"before\",\"maxItems\":3,$DONE", [poll_step()])?) { _c, _n => same_ms(1, "{}") }?
+    assert blind.calls.len() == 0 && blind.outcome.code == "condition_failed"
+}
+
+fn run_times(fields: str) -> TimedRun fails { BadPlan } {
+    drive_timed(roomy(poll_plan("\"kind\":\"times\",\"maxItems\":600,$fields", [node("x", "a", "null", "", "\"maxVisits\":1")])?)) { _c, _n => same_ms(1, "{}") }?
+}
+
+/// План с пределами, до которых длинный цикл не доходит.
+fn roomy(move p: Plan) -> Plan {
+    for i in 0..p.workflows.len() {
+        for s in mut p.workflows[i].program.steps { s.max_executions = 1000 }
+        if p.workflows[i].program.program is .Some(s) { p.workflows[i].program.program = .Some(Structured { limits: Limits { max_requests: 1000, max_transitions: 2000, ..s.limits }, ..s.clone() }) }
+    }
+    p
+}
+
+test "flow loop: times counts passes" {
+    assert run_times("\"times\":0")?.calls.len() == 1 && run_times("\"times\":0")?.outcome.outcome == "completed"
+    assert run_times("\"times\":500")?.calls.len() == 501
+    for bad in ["-1", "1.5", "601", "\"many\""] { assert run_times("\"timesFrom\":[$bad]".replace("[", "").replace("]", ""))?.outcome.code == "loop_count_invalid" }
+    assert run_times("\"timesFrom\":\"4\"")?.calls.len() == 5
+}
+
+test "flow loop: nested loops see both indexes and break leaves the named one" {
+    let body = node("x", "a", "null", x_header("{~inputs.a}-{~inputs.b}"), "")
+    let inner = block_node("in", [body], "null", repeat_of("\"kind\":\"times\",\"maxItems\":4,\"times\":4,\"indexInput\":\"b\""))
+    let r = drive_timed(poll_plan("\"kind\":\"times\",\"maxItems\":3,\"times\":3,\"indexInput\":\"a\"", [inner])?) { _c, _n => same_ms(1, "{}") }?
+    let want: Vec<str> = []
+    for a in 0..3 { for b in 0..4 { want.push("$a-$b") } }
+    want.push("")
+    assert r.heads == want
+    for (kind, to, want) in [("break", "wait", 6u64), ("break", "in", 10), ("continue", "wait", 10), ("continue", "in", 12)] {
+        let act = "\"onFailure\":[{\"kind\":\"$kind\",\"name\":\"off\",\"target\":{\"kind\":\"step\",\"stepId\":\"$to\"},\"criteria\":[]}]"
+        let step = node("x", "a", "null", "", act)
+        let inside = block_node("in", [move step, node("y", "b", "null", "", "")], "null", repeat_of("\"kind\":\"times\",\"maxItems\":2,\"times\":2"))
+        let got = drive_timed(poll_plan("\"kind\":\"times\",\"maxItems\":3,\"times\":3", [move inside])?) { _c, n => (1u64, json_answer(if n == 4 { 500 } else { 200 }, "{}")) }?
+        assert got.outcome.outcome == "completed"
+        assert got.calls.len() == want
+    }
+}
+
+test "flow loop: collect keeps every pass" {
+    let steps: Vec<str> = [block_node("wait", [node("x", "a", "null", out_of("id"), "")], "null", repeat_of("\"kind\":\"times\",\"maxItems\":3,\"times\":3,\"collect\":[\"id\"]")), node("pay", "c", "null", "\"replacements\":[{\"target\":\"/x\",\"value\":\"~steps.wait.outputs.id\"},{\"target\":\"/y\",\"value\":\"~steps.x.outputs.id\"}]", "")]
+    let r = run_main(shop_plan(steps)?) { _c, n => json_answer(200, "{\"id\":$n}") }
+    assert std.text.from_utf8_lossy(r.calls[3].body.flat([])) == "{\"x\":[0,1,2],\"y\":2}"
+    // Цикл из одного запроса собирает свой же выход.
+    let own = run_main(shop_plan([node("x", "a", "null", out_of("id"), repeat_of("\"kind\":\"times\",\"maxItems\":2,\"times\":2,\"collect\":[\"id\"]")), node("pay", "c", "null", "\"replacements\":[{\"target\":\"/x\",\"value\":\"~steps.x.outputs.id\"}]", "")])?) { _c, n => json_answer(200, "{\"id\":$n}") }
+    assert std.text.from_utf8_lossy(own.calls[2].body.flat([])) == "{\"x\":[0,1],\"y\":\"\"}"
+    assert load_error(shop_plan([block_node("wait", [node("x", "a", "null", out_of("id"), ""), node("y", "b", "null", out_of("id"), "")], "null", repeat_of("\"kind\":\"times\",\"maxItems\":2,\"times\":2,\"collect\":[\"id\"]"))])?).contains("2 steps inside declare this output")
+}
+
+test "flow loop: during plays the last pass out unless it is cut" {
+    let body: Vec<str> = [node("x", "a", "null", "", ""), node("y", "b", "null", "", "")]
+    let whole = drive_timed(poll_plan("\"kind\":\"during\",\"maxItems\":10000,\"seconds\":3", body)?) { _c, _n => same_ms(650, "{}") }?
+    assert whole.outcome.outcome == "completed" && whole.calls.len() == 7 && times_of(whole)[6] == 3900 && whole.counted == ["wait passes 3"]
+    let cut = drive_timed(poll_plan("\"kind\":\"during\",\"maxItems\":10000,\"seconds\":3,\"cut\":true", body)?) { _c, _n => same_ms(650, "{}") }?
+    assert cut.outcome.outcome == "completed" && cut.calls.len() == 6 && times_of(cut)[5] == 3250
+    let paused = drive_timed(poll_plan("\"kind\":\"during\",\"maxItems\":10000,\"seconds\":3,\"cut\":true", [node("x", "a", "null", "", "\"afterSeconds\":10")])?) { _c, _n => same_ms(100, "{}") }?
+    assert paused.outcome.outcome == "completed" && times_of(paused) == [0, 3000]
+}
+
+test "flow loop: a failed pass ends the loop and its actions see the whole loop" {
+    let again = "${repeat_of("\"kind\":\"times\",\"maxItems\":3,\"times\":3")},\"onFailure\":[{\"kind\":\"retry\",\"name\":\"again\",\"target\":{\"kind\":\"self\"},\"criteria\":[],\"retryLimit\":1,\"retryAfterSeconds\":0}]"
+    let r = drive_timed(shop_plan([block_node("wait", [node("x", "a", "null", "", "")], "null", again.replace("\"maxVisits\":1", "\"maxVisits\":2"))])?) { _c, n => (1u64, json_answer(if n == 1 { 500 } else { 200 }, "{}")) }?
+    assert r.outcome.outcome == "completed" && r.calls.len() == 5
+    let bad = drive_timed(poll_plan("\"kind\":\"times\",\"maxItems\":3,\"times\":3", [node("x", "a", "null", "", "")])?) { _c, n => (1u64, json_answer(if n == 1 { 500 } else { 200 }, "{}")) }?
+    assert bad.outcome.outcome == "failed" && bad.outcome.breaking_step == leaf_id("main", "x") && bad.calls.len() == 2 && bad.outcome.code == ""
+}
+
+test "flow loop: foreach inside a block and break of a foreach" {
+    let stop = "\"onFailure\":[{\"kind\":\"break\",\"name\":\"off\",\"target\":{\"kind\":\"step\",\"stepId\":\"each\"},\"criteria\":[]}]"
+    let each = block_node("each", [node("x", "a", "null", x_header("{~inputs.n}"), stop)], "null", repeat_of("\"kind\":\"foreach\",\"from\":[5,6,7],\"input\":\"n\",\"maxItems\":3"))
+    let r = drive_timed(shop_plan([block_node("one", [each], "null", ""), node("receipt", "g", "null", "", "")])?) { _c, n => (1u64, json_answer(if n == 1 { 500 } else { 200 }, "{}")) }?
+    assert r.outcome.outcome == "completed" && r.heads == ["5", "6", ""]
+    assert load_error(shop_plan([block_node("one", [node("x", "a", "null", "", stop)], "null", "")])?).contains("is not a loop around this step")
+}
+
+fn stop_action(more: str, name: str = "no_money") -> str { "\"onFailure\":[{\"kind\":\"stop\",\"name\":\"$name\",\"stop\":{$more},\"criteria\":[]}]" }
+
+test "flow stop: the action names its place and reason, the iteration ends" {
+    let asked = "\"mode\":\"graceful\",\"after\":5,\"verdict\":\"inconclusive\",\"reason\":\"balance: {~response.body#/message}\""
+    let r = run_main(shop_plan([node("pay", "a", "null", "", stop_action(asked)), node("receipt", "b", "null", "", "")])?) { _c, _n => json_answer(402, "{\"message\":\"empty\\nnow\"}") }
+    assert r.stops == ["main/pay/no_money graceful 5 true balance: emptynow"] && r.calls.len() == 1 && r.outcome.outcome == "failed"
+    // Причина не читается — остаётся имя действия.
+    let blind = run_main(shop_plan([node("pay", "a", "null", "", stop_action("\"mode\":\"mark\",\"after\":1,\"verdict\":\"fail\",\"reason\":\"~response.body#/none\""))])?) { _c, _n => json_answer(402, "{}") }
+    assert blind.stops == ["main/pay/no_money mark 1 false no_money"]
+}
+
+test "flow stop: mode user sends this user away and stops nothing" {
+    let r = run_main(shop_plan([node("pay", "a", "null", "", stop_action("\"mode\":\"user\",\"after\":1,\"verdict\":\"fail\",\"reason\":\"x\""))])?) { _c, _n => json_answer(402, "{}") }
+    assert r.stops.is_empty() && r.outcome.user_leaves
+}
+
+test "flow stop: the reason hides secrets" {
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("key", "s3cret-value")
+    let e = Engine.load(shop_plan([node("pay", "a", "null", "", stop_action("\"mode\":\"now\",\"after\":1,\"verdict\":\"fail\",\"reason\":\"~response.body#/message\""))])?, EngineOptions { load_run_id: "run", secrets: move secrets })?
+    let .Some(p) = e.scenario("main") else { fail BadPlan { detail: "no workflow main" } }
+    let r = drive_flow(e, p, plain_start(), 0, false) { _c, _n => json_answer(402, "{\"message\":\"no s3cret-value\"}") }
+    assert r.stops.len() == 1 && !r.stops[0].contains("s3cret")
+}

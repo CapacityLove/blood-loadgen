@@ -1,0 +1,153 @@
+/// Ресурсы страницы: запросы, которых шаг не просил, и страница, которая их ждёт.
+namespace loadgen
+
+/// Ресурсы одной страницы в полёте.
+pub struct PageRun {
+    id: u64,
+    step: u64,
+    /// Запрос сети, миг отправки, адрес и строка учёта.
+    open: Vec<(u64, u64, str, str)> = [],
+    failed: u64 = 0,
+    bytes: u64 = 0,
+    /// Сняты пределом байт.
+    dropped: u64 = 0,
+    /// Ресурсы, которые держит потолок.
+    waiting: u64 = 0,
+    /// Чем были запросы для кеша и ответы для него; без кеша пусто.
+    asks: Vec<(u64, CacheAsk)> = [],
+    answers: Vec<PageAnswer> = [],
+    /// Для журнала; без него пусто.
+    told: Option<TraceFact> = .None,
+}
+
+/// Просит у сети все ресурсы сразу: сколько соединений им дать, решает аренда.
+fn Runner.start_page(mut r: Runner, info: RunInfo, i: u64, id: u64, move load: PageLoad, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let me = iter_ref(r.iters[i].gen, i)
+    if r.iters[i].cancelled {
+        r.todo.push_back(.Flow { iter: me, ev: .Unsent { id } })
+        return
+    }
+    let sc = r.iters[i].scenario
+    let step = info.step_index.get_cloned(load.operation) ?? NO_STAGE
+    let counted = r.iters[i].stage != NO_STAGE
+    if r.iters[i].stage != NO_STAGE { r.col.record_page(load.foreign.len(), load.filtered, load.over) }
+    let run = PageRun { id, step }
+    if r.journal.len() > 0 { run.told = .Some(.Resources { step: load.step.clone(), requests: load.items.len(), failed: 0, bytes: 0, filtered: load.filtered, over: load.over, foreign: load.foreign.clone() }) }
+    for x in load.items {
+        let u = http.parse_url(x.url) catch { _ => continue }
+        let headers = load.header.clone()
+        for h in x.header { headers.push(h.clone()) }
+        if x.cookies.len() > 0 { headers.push(("Cookie", std.text.join([ "${c.0}=${c.1}" for c in x.cookies ], "; "))) }
+        if load.http.compression.on() { headers.push(("Accept-Encoding", load.http.compression.header())) }
+        let version = info.engine.version_at(u.host, u.port, .Auto)
+        let mode = if version == .One { NetMode.Http1 } else { net_mode(if sc == NO_STAGE { "" } else { info.scenarios[sc].connections }) }
+        let call = NetCall { method: "GET", url: x.url.clone(), headers, counted, mode, body_limit: PAGE_BYTES_MAX, timeout_ns: load.timeout, limits: load.http.limits, shape: load.shape, h2_only: version == .Two, proxy: load.proxy.clone(), certificate: load.certificate }
+        let mask = r.cap_mask(info, i, u.host)
+        if mask > 0 && !r.throttle[0].take(mask, now) {
+            if r.hold_back(i, mask, now) is .Some(t) {
+                r.held.insert(t, HeldCall { iter: me, work: .Resource { id, call: move call, addr: "${u.host}:${u.port}", name: x.name.clone(), ask: x.ask.clone() } })
+                run.waiting += 1
+            } else {
+                run.failed += 1
+                if counted && step != NO_STAGE { r.col.record_resource(step, x.name, 0, 0, FaultCode.Throttled.name()) }
+            }
+            continue
+        }
+        let net = r.net.send(r.iters[i].lease, move call, now)
+        let slot = net & 0xffff_ffff
+        while r.owners.len() <= slot { r.owners.push(CallOwner {}) }
+        r.owners[slot] = CallOwner { net, iter: me, call: id, page: true }
+        if x.ask is .Some(ask) { run.asks.push((net, ask.clone())) }
+        run.open.push((net, now, "${u.host}:${u.port}", x.name.clone()))
+    }
+    if run.open.len() + run.waiting > 0 {
+        r.iters[i].pages.push(move run)
+        return
+    }
+    r.page_over(i, move run, now)
+}
+
+/// Ресурс ответил; с последним ответом страница готова.
+fn Runner.page_event(mut r: Runner, i: u64, id: u64, net: u64, reply: NetReply, at: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let k: u64 = 0
+    while k < r.iters[i].pages.len() && r.iters[i].pages[k].id != id { k += 1 }
+    if k == r.iters[i].pages.len() { return }
+    let n: u64 = 0
+    while n < r.iters[i].pages[k].open.len() && r.iters[i].pages[k].open[n].0 != net { n += 1 }
+    if n == r.iters[i].pages[k].open.len() { return }
+    let (_, sent, addr, name) = take_at(mut r.iters[i].pages[k].open, n)
+    let status = reply.status.to_u64()
+    let reason = if reply.error is .Some(x) && !reply.truncated && (status == 0 || status < 400) { x.code.name() } else if status == 0 || status >= 400 { "$status" } else { "" }
+    if r.iters[i].role == "" || r.iters[i].scenario != NO_STAGE { r.observe(addr, if status > 0 { .Answered } else { stop_result(reply.error) }, sent, at) }
+    let step = r.iters[i].pages[k].step
+    let counted = r.iters[i].stage != NO_STAGE && step != NO_STAGE
+    if counted { r.col.record_resource(step, name, at - sent, reply.bytes_in, reason) }
+    if reason == "" && r.iters[i].pages[k].asks.len() > 0 {
+        let n: u64 = 0
+        while n < r.iters[i].pages[k].asks.len() && r.iters[i].pages[k].asks[n].0 != net { n += 1 }
+        if n < r.iters[i].pages[k].asks.len() {
+            let (_, ask) = take_at(mut r.iters[i].pages[k].asks, n)
+            r.iters[i].pages[k].answers.push(PageAnswer { ask: move ask, status, header: reply.headers.clone(), length: if reply.unpacked is .Some(u) { u.bytes ?? reply.bytes_in } else { reply.bytes_in } })
+        }
+    }
+    if reason != "" { r.iters[i].pages[k].failed += 1 }
+    r.iters[i].pages[k].bytes += reply.bytes_in
+    if r.iters[i].pages[k].bytes >= PAGE_BYTES_MAX {
+        let left = std.mem.take(mut r.iters[i].pages[k].open)
+        if r.iters[i].stage != NO_STAGE { r.col.record_page(0, 0, left.len()) }
+        for x in left { r.net.cancel(x.0, at) }
+        r.iters[i].pages[k].dropped += left.len() + r.drop_resources(i, id)
+        r.iters[i].pages[k].waiting = 0
+    }
+    if r.iters[i].pages[k].open.len() + r.iters[i].pages[k].waiting > 0 { return }
+    let run = take_at(mut r.iters[i].pages, k)
+    r.page_over(i, move run, at)
+}
+
+priv fn Runner.page_over(mut r: Runner, i: u64, move run: PageRun, now: u64) {
+    if run.told is .Some(.Resources { step, requests, filtered, over, foreign, .. }) {
+        r.trace_fact(i, .Resources { step, requests, failed: run.failed, bytes: run.bytes, filtered, over: over + run.dropped, foreign }, now)
+    }
+    r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Page { id: run.id, failed: run.failed, answers: move run.answers } })
+}
+
+/// Обрывает ресурсы всех страниц итерации; номера страниц, которые их ждали.
+fn Runner.drop_pages(mut r: Runner, i: u64, now: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let out: Vec<u64> = []
+    for p in std.mem.take(mut r.iters[i].pages) {
+        for x in p.open { r.net.cancel(x.0, now) }
+        let _ = r.drop_resources(i, p.id)
+        out.push(p.id)
+    }
+    out
+}
+
+/// Ресурс дождался потолка.
+fn Runner.resource_goes(mut r: Runner, i: u64, id: u64, move call: NetCall, addr: str, name: str, ask: Option<CacheAsk>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let k: u64 = 0
+    while k < r.iters[i].pages.len() && r.iters[i].pages[k].id != id { k += 1 }
+    if k == r.iters[i].pages.len() { return }
+    let net = r.net.send(r.iters[i].lease, move call, now)
+    let slot = net & 0xffff_ffff
+    while r.owners.len() <= slot { r.owners.push(CallOwner {}) }
+    r.owners[slot] = CallOwner { net, iter: iter_ref(r.iters[i].gen, i), call: id, page: true }
+    if ask is .Some(a) { r.iters[i].pages[k].asks.push((net, a.clone())) }
+    r.iters[i].pages[k].open.push((net, now, addr.clone(), name.clone()))
+    r.iters[i].pages[k].waiting -= 1
+}
+
+/// Ресурсы страницы `id` больше не ждут потолка; сколько их было.
+priv fn Runner.drop_resources(mut r: Runner, i: u64, id: u64) -> u64 {
+    let gone: Vec<u64> = []
+    for t in r.iters[i].held { if r.held.get_view(t) is .Some(h) && h.work is .Resource { id: page, .. } && page == id { gone.push(t) } }
+    for t in gone {
+        r.throttle[0].forget(t)
+        let _ = r.held.remove(t)
+        r.iters[i].held.retain({ x => x != t })
+    }
+    gone.len()
+}

@@ -1,0 +1,772 @@
+/// План нагрузки `capacitylab.load-plan/1` (shared/load-plan.ts). Значения выражений, тела и строки данных
+/// остаются `Val` с порядком ключей; нет поля — `Undefined`.
+namespace loadgen
+
+pub const PLAN_SCHEMA: str = "capacitylab.load-plan/1"
+
+/// План отклонён; текст идёт оператору, значения секретов в нём заменены.
+@derive(std.Eq, std.Show)
+pub struct BadPlan { pub detail: str }
+
+pub struct Plan {
+    pub schema: str,
+    pub compiler_version: str,
+    pub load_plan_digest: str,
+    /// Во сколько раз компилятор изменил паузы; 1 — как написаны.
+    pub pause_factor: f64,
+    /// Потеряна одна из машин прогона: остальные продолжают.
+    pub keep_going: bool = false,
+    /// `start {mode: command}`: столько секунд готовые машины ждут команду; 0 — старт сразу.
+    pub start_wait_s: u64 = 0,
+    /// Зерно случайности прогона; пусто — id прогона.
+    pub seed: str,
+    /// Имя сценария: читает сервис.
+    pub title: str,
+    /// Параметры прогона: только для показа в сводке.
+    pub variables: Map<str, str> = Map.new(),
+    /// Имя окружения (`--env`): тоже только для показа.
+    pub environment: str = "",
+    /// Нагрузка задана в запросах: сколько их в секунду просил автор, в среднем за расписание. Только для сводки.
+    pub request_rate: Option<f64> = .None,
+    pub request_caps: Vec<RequestCap> = [],
+    /// Пробные возможности, на которые согласился автор: в сводку.
+    pub preview: Vec<str> = [],
+    pub targets: Map<str, str>,
+    /// `targetPools`: все адреса цели, первый — её `targets`.
+    pub balance: Map<str, Vec<SpotPlan>> = Map.new(),
+    /// Очереди и карты, общие для сценариев машины.
+    pub stores: Vec<PlanStore> = [],
+    /// Сквозные доставки: ключ, получатель и срок каждой.
+    pub deliveries: Vec<(str, Val)> = [],
+    /// Файлы из полученных значений.
+    pub captures: Vec<PlanCapture> = [],
+    /// Файл сырых запросов.
+    pub samples: Option<PlanSamples> = .None,
+    /// Цели, которые не меряют: свои сервисы сценария.
+    pub helpers: Vec<PlanHelper> = [],
+    /// Настройки целей не по HTTP, по имени цели; секреты — `{secret: ИМЯ}`.
+    pub endpoints: Map<str, Val>,
+    pub operations: Vec<Operation>,
+    /// Имена таблиц; строки — в [[DataTables]].
+    pub data: Vec<str>,
+    pub secret_tables: Vec<SecretTable> = [],
+    /// Схемы ответов: имя → схема.
+    pub schemas: Val,
+    pub files: Map<str, File>,
+    pub input_secret_environment: Map<str, str>,
+    pub required_secret_env: Vec<str>,
+    pub secrets: Vec<Secret>,
+    pub correlation: Correlation,
+    pub setup: Option<RoleWorkflow>,
+    pub teardown: Option<RoleWorkflow>,
+    /// Несколько подготовок и уборок; вместе с `setup` и `teardown` не бывают.
+    pub setups: Vec<RoleWorkflow>,
+    pub teardowns: Vec<RoleWorkflow>,
+    pub workflows: Vec<Workflow>,
+    pub insecure_skip_tls_verify: bool,
+    /// Хосты сверх `targets`, куда можно перейти.
+    pub allow_hosts: Vec<str>,
+    /// Обрыв готового соединения — повод отправить запрос заново, а не ошибка: `pool.staleRetry`.
+    pub stale_retry: bool,
+    /// Остальное из `pool`; у цели свои значения поверх общих.
+    pub pool: PoolRules,
+    pub target_pools: Map<str, PoolRules>,
+    pub http2: H2Tuning = H2Tuning {},
+    /// С какого адреса имени начинает новое соединение: `dns.select`.
+    pub dns_select: DnsSelect,
+    /// Версии, шифры, группы и возобновление TLS к целям.
+    pub tls: TlsWish,
+    /// `dns.ttl` в наносекундах.
+    pub dns_ttl: u64,
+    /// Имена целей спрашивают у них, а не у системы.
+    pub dns_servers: Vec<std.sys.SocketAddr> = [],
+    /// `ttlMs: record`: срок называет запись.
+    pub dns_by_record: bool = false,
+    /// `dns.warmup.connections`.
+    pub dns_warmup: u64,
+    /// Имена разрешаются до старта, а сводка несёт `dns`: в плане есть `ttlMs` или `warmup`.
+    pub dns_early: bool,
+    pub labels: Vec<PlanLabel> = [],
+    pub metrics: Vec<PlanMetric> = [],
+    /// `overload`: сколько секунд подряд терпеть нехватку самого генератора; 0 — не следить.
+    pub overload_after: u64,
+    /// Остановиться, а не только предупредить.
+    pub overload_stops: bool,
+    /// `dns.family`; `.None` — в плане её нет.
+    pub dns_family: Option<DnsFamily>,
+    pub hosts: Vec<HostRule>,
+    pub proxies: Vec<PlanDetour> = [],
+    /// Прокси всех целей: `id` из `proxies`; пусто — напрямую.
+    pub proxy: str = "",
+    /// `targetOptions.<цель>.proxy`: `id` или `none`.
+    pub target_proxies: Map<str, str> = Map.new(),
+    /// `targetOptions` по имени цели.
+    pub target_tls: Map<str, TargetTls>,
+    pub target_versions: Map<str, HttpVersion>,
+    /// Доля этой части прогона («0:1/3» и «0,1/3,2/3,1»); пусто — весь план.
+    pub execution_segment: str,
+    pub execution_segment_sequence: str,
+    /// Условия остановки по SLO как есть.
+    pub stop_conditions: Val,
+    pub adaptive_hold: Option<AdaptiveHold>,
+    /// Каких служб ждать до setup.
+    pub ready: Vec<PlanReady> = [],
+    pub search: Option<Search>,
+    /// Свои имена полей и заголовков, что скрываются в любом выводе.
+    pub redact: Vec<str>,
+    /// Схемы protobuf по именам; шаги ссылаются на них.
+    pub protobuf: Val = Val.Undefined,
+    pub telemetry: Option<Telemetry>,
+    /// Приёмники сверх первого.
+    pub telemetry_more: Vec<Telemetry> = [],
+    /// Живой экспорт отдаёт каждую итерацию отдельным span.
+    pub trace_iterations: bool = false,
+    /// Журнал отладки: прогон одного прохода.
+    pub debug: Option<DebugPlan>,
+    /// Файл подробностей рядом со сводкой.
+    pub detail: bool = false,
+}
+
+/// Файл LOAD/ в плане (base64).
+/// `content` — base64 голосового клипа; у остальных он пуст: байты берут из плана один раз на процесс ([[body_files]]). `at` — номер в плане.
+pub struct File { pub format: str, pub filename: str, pub content_type: str, pub content: str, pub at: u64, pub size: u64 }
+
+/// Размер файла по его base64 с дополнением.
+fn base64_size(text: str) -> u64 { text.len() / 4 * 3 - if text.ends_with("==") { 2 } else if text.ends_with("=") { 1 } else { 0 } }
+
+/// Приёмники OTLP плана по порядку.
+pub fn Plan.receivers(p: Plan) -> Vec<Telemetry> {
+    let .Some(first) = p.telemetry else { return [] }
+    let out: Vec<Telemetry> = [first.clone()]
+    for t in p.telemetry_more { out.push(t.clone()) }
+    out
+}
+
+pub struct Telemetry {
+    /// Имя в сводке; у единственного приёмника пусто.
+    pub name: str = "",
+    pub otlp: TelemetryOtlp,
+    pub traces: TelemetryTraces,
+    /// `service.name`; пусто — имя генератора.
+    pub service: str = "",
+    pub attributes: Map<str, str> = Map.new(),
+    /// Метки прогона: `имя=значение` или одно имя.
+    pub tags: Vec<str> = [],
+    pub metrics: bool = true,
+    pub only: OtlpRules = OtlpRules {},
+    pub steps: OtlpRules = OtlpRules {},
+    /// `detail: totals`.
+    pub totals: bool = false,
+    pub prefix: str = "",
+    /// Писать в ряды номер машины прогона.
+    pub by_part: bool = false,
+    /// Экспорт обязателен: столько секунд без единой удачной отправки прогон терпит; 0 — не обязателен.
+    pub max_loss: u64 = 0,
+    pub events: TelemetryEvents = TelemetryEvents {},
+}
+/// Куда идут события прогона: в журнал приёмника, если `on`, и отметкой в Grafana по адресу `url` (`token` — слот).
+pub struct TelemetryEvents { pub on: bool = true, pub asked: bool = false, pub url: str = "", pub token: str = "" }
+pub struct TelemetryOtlp {
+    pub endpoint: str,
+    pub headers: Vec<TelemetryHeader>,
+    pub cumulative: bool = false,
+    /// Секунд между отправками метрик.
+    pub interval: u64 = 1,
+    /// Слоты секретов с PEM: корни приёмника, сертификат генератора для него и ключ; пусто — нет.
+    pub ca: str = "",
+    pub cert: str = "",
+    pub key: str = "",
+    /// `allowPrivateAddress`; нет поля — решает правило прогона.
+    pub private: Option<bool> = .None,
+    pub aws: Option<TelemetryAws> = .None,
+}
+/// Подпись AWS отправок приёмнику; `id`, `secret` и `token` — слоты.
+pub struct TelemetryAws { pub service: str, pub zone: str, pub id: str, pub secret: str, pub token: str = "" }
+pub struct TelemetryHeader { pub name: str, pub env: str }
+@derive(Copy)
+pub struct TelemetryTraces { pub export_ratio: f64, pub propagate_sampled: f64, pub enabled: bool = true, pub limits: TraceLimits = TraceLimits {} }
+
+/// Поиск ёмкости: частоты в тысячных it/s, у `unit: rooms` — комнаты × 1000.
+pub struct Search {
+    pub from_milli: u64,
+    pub to_milli: u64,
+    pub precision: f64,
+    pub unit: str,
+    pub units: Option<UnitNames>,
+    pub room_start_every_ms: u64,
+}
+pub struct UnitNames { pub one: str, pub many: str }
+@derive(Copy)
+pub struct AdaptiveHold { pub min_seconds: u64 }
+
+pub struct Correlation { pub profile: str, pub trace_context: str, pub load_run_id_header: str }
+
+/// HTTP-операция цели.
+pub struct Operation {
+    pub id: str,
+    pub deployment_id: str,
+    /// Подпись в отчёте: читает сервис.
+    pub name: str,
+    /// Признак рукопожатия: читает допуск.
+    pub websocket: bool,
+    pub method: str,
+    pub path: str,
+    pub headers: Val,
+    pub body: Option<Body>,
+    pub expected_statuses: Vec<u64>,
+    pub response_checks: Vec<Check>,
+    pub business_refusals: Vec<Refusal>,
+    pub max_response_bytes: u64,
+    /// Пусто — HTTP; у остальных `method` — глагол, а `path` — подпись для отчёта.
+    pub protocol: str,
+    /// Какие ошибки GraphQL — провал: `any_error`, `no_data`, `ignore`; пусто — это не GraphQL.
+    pub graphql: str = "",
+    /// Сохранённые запросы GraphQL: сперва хеш, текст — по просьбе сервера.
+    pub persisted: bool = false,
+    /// Чем Fault бывает у SOAP: `fail` — провал, `expect` — ждали его; пусто — это не SOAP.
+    pub soap: str = "",
+    /// Облачный сервис, чей это запрос, или пусто.
+    pub cloud: str = "",
+}
+/// Тело: json, text, urlencoded, multipart или binary (`{file}` — файл плана, `{base64}` — байты).
+pub struct Body { pub kind: str, pub value: Val }
+/// Проверка ответа. Поля после `pointer` бывают только у `steps[].checks`.
+pub struct Check {
+    pub kind: str,
+    pub expected: Val,
+    pub pointer: str,
+    pub name: str = "",
+    /// `not`: меняет местами «равно» и «не равно».
+    pub negate: bool = false,
+    /// `severity: warn`: считается, но запрос не проваливает.
+    pub warn: bool = false,
+    /// Хватит одной; у группы свои только имя и `warn`.
+    pub any: Vec<Check> = [],
+    /// Ложь — проверка пропускается.
+    pub when: Option<Criterion> = .None,
+    /// `text_matches`: шаблон RE2, флаги, весь ли текст; `on` — источник, пусто — тело.
+    pub pattern: str = "",
+    pub flags: str = "",
+    pub full: bool = false,
+    pub on: str = "",
+    /// `duration`: предел в мс, до первого байта или до конца ответа.
+    pub max_ms: u64 = 0,
+    pub first_byte: bool = false,
+    /// `body_size`: пределы в байтах; по проводу или после распаковки.
+    pub size_min: Option<u64> = .None,
+    pub size_max: Option<u64> = .None,
+    pub size_equals: Option<u64> = .None,
+    pub size_received: bool = false,
+    /// `json_schema`: имя в `schemas` плана либо схемы по статусу и типу; доля проверяемых ответов.
+    pub schema: str = "",
+    pub responses: Vec<SchemaCase> = [],
+    pub sample: f64 = 1.0,
+    /// `xml`: `None` — только разбор; иначе селектор с `namespaces`, а `expected` нет — узел просто есть.
+    pub xpath: Option<Val> = .None,
+    /// `bytes`: что искать и где; места нет — где угодно.
+    pub hex: str = "",
+    pub offset: Option<u64> = .None,
+    /// `hash`: `sha256`, `sha1` или `md5`; от байтов до распаковки.
+    pub algorithm: str = "",
+    pub wire: bool = false,
+}
+pub struct Refusal { pub id: str, pub statuses: Vec<u64>, pub match_: Option<Check> }
+
+/// Куда операция кладёт секрет.
+pub struct Secret { pub operation_id: str, pub name: str, pub env: str, pub placement: Placement }
+pub struct Placement { pub kind: str, pub pointer: str, pub name: str, pub prefix: str }
+
+/// Как приходят итерации: open, closed или once.
+pub struct Arrivals {
+    pub kind: str,
+    pub intervals: str,
+    pub max_rate_milli: u64,
+    pub think_min_ms: u64,
+    pub think_max_ms: u64,
+    pub think_shape: PlanShape,
+    pub ramp_up_seconds: u64,
+    pub hold_seconds: u64,
+    /// Закрытая модель: через сколько после начала нагрузки приходят люди.
+    pub start_after_s: u64 = 0,
+    /// Промежуток между началами итераций одного человека, 0 — без него.
+    pub pace_min_ms: u64 = 0,
+    pub pace_max_ms: u64 = 0,
+    /// Открытая модель: тик без свободного слота пропускается, а не ждёт.
+    pub skip_busy: bool = false,
+    pub stages: Vec<PlanUsers> = [],
+    pub ramp_down_grace_s: u64 = 0,
+    /// `iterations`: на всех или на каждого пользователя; 0 — не задано.
+    pub total: u64 = 0,
+    pub per_user: u64 = 0,
+    pub max_duration_s: u64 = 0,
+}
+
+/// Население ступени закрытой модели.
+@derive(Copy, Eq, Show)
+pub struct PlanUsers { pub start_users: u64, pub users: u64 }
+
+/// Сценарий смеси или фона.
+pub struct Workflow {
+    pub id: str,
+    pub deployment_id: str,
+    pub operation_id: str,
+    pub role: str,
+    pub program: PlanProgram,
+    pub phases: Vec<Phase>,
+    pub arrivals: Arrivals,
+    pub max_in_flight: u64,
+    pub drain_seconds: u64,
+    /// Обрыв итераций через столько после конца расписания; `None` — их ждут.
+    pub hard_drain_seconds: Option<u64> = .None,
+    /// `shared` (по умолчанию), `per-iteration` или `per-request`.
+    pub connections: str,
+    pub sockets: PlanSockets = PlanSockets {},
+    /// Потолка в плане больше нет: всегда 0.
+    pub room: Option<Room>,
+    pub user: Option<PlanUser>,
+    /// `{initial: [...]}`: cookie, с которыми начинается итерация.
+    pub cookies: Val = Val.Undefined,
+    /// Шаги до первой и после последней итерации пользователя.
+    /// Кеш браузера: `conditional`, `browser` или пусто.
+    pub cache: str = "",
+    pub browser: Option<PlanBrowser> = .None,
+    pub user_setup: Option<PlanProgram> = .None,
+    pub user_teardown: Option<PlanProgram> = .None,
+    pub user_options: PlanUserOptions = PlanUserOptions {},
+    /// Начинается, когда кончится другой сценарий; фазы — от своего начала.
+    pub after: Option<PlanAfter> = .None,
+}
+pub struct PlanBrowser { pub headers: bool, pub cors: Option<PlanCors> }
+pub struct PlanCors { pub origin: str, pub credentials: str }
+pub struct PlanAfter { pub workflow: str, pub max_wait_s: u64 }
+
+/// Как сценарий открывает и закрывает свои соединения.
+pub struct PlanSockets {
+    /// `close: reset`: своё закрытие — RST.
+    pub reset: bool = false,
+    /// Соединений HTTP/1.1 с одним хостом у одной итерации или пользователя; 0 — без предела.
+    pub per_host: u64 = 0,
+    pub proxy: Option<PlanProxy> = .None,
+    /// `$inputs.<строка таблицы секретов>` со столбцами `cert` и `key`; пусто — общий сертификат прогона.
+    pub certificate: str = "",
+}
+/// Заголовок PROXY версии 1 или 2; `source` — адрес или `$inputs.<имя>`.
+pub struct PlanProxy { pub version: u64, pub source: str }
+
+pub struct PlanUserOptions {
+    pub timeout_s: u64 = 60,
+    pub retry_times: u64 = 3,
+    pub retry_delay_ms: u64 = 5000,
+    pub renew_statuses: Vec<u64> = [],
+    /// Сеансов открытой модели и за сколько секунд до начала они готовятся; 0 — пула нет.
+    pub pool: u64 = 0,
+    pub pool_over_s: u64 = 0,
+}
+
+/// Память пользователя закрытой модели: что переживает итерацию.
+pub struct PlanUser { pub keep: Vec<str>, pub values: Val, pub returning: f64 }
+
+/// Метка плана: порядок имён — порядок значений в сводке; `values` — известные значения.
+pub struct PlanLabel { pub name: str, pub values: Vec<str> }
+/// Своя метрика: `kind` — counter, gauge, rate или histogram.
+pub struct PlanMetric { pub name: str, pub kind: str, pub unit: str }
+/// Запись шага в свою метрику.
+pub struct PlanRecord {
+    pub metric: str,
+    pub value: Val,
+    pub labels: Val,
+    pub always: bool,
+    /// Сравнение `value` с литералом; пусто — само значение.
+    pub op: str,
+    pub right: Val,
+}
+
+/// Действие шага над состоянием; поля чужого вида пусты.
+pub struct PlanEffect {
+    pub do_: str, pub on: str, pub set: Val, pub reset: Vec<str>, pub reset_all: bool,
+    /// `put`: значение, прибавка или удаление; `as_` — выход шага с новым числом.
+    pub store: str = "", pub key: Val = Val.Undefined, pub value: Val = Val.Undefined, pub add: Val = Val.Undefined, pub delete: bool = false, pub as_: str = "",
+    /// `save`: файл и его поля.
+    pub file: str = "", pub fields: Val = Val.Undefined,
+    /// `deliver`: имя доставки, ключ — в `key`; `await` — итерация ждёт, пока она дойдёт.
+    pub delivery: str = "",
+}
+
+/// Проба готовности gRPC: `base` — адрес цели, пустая `service` — весь сервер.
+pub struct PlanReady { pub target: str, pub base: str, pub service: str, pub timeout_ms: u64 }
+
+/// `concurrency` — запросов разом на машину.
+pub struct PlanHelper { pub name: str, pub concurrency: u64 }
+
+/// Файл блока `captures`.
+pub struct PlanCapture { pub name: str, pub csv: bool, pub rows: u64, pub bytes: u64 }
+
+/// Очередь или карта; посев — таблица `seed_data` либо выход setup.
+pub struct PlanStore {
+    pub name: str, pub kind: str, pub capacity: u64, pub on_full: str, pub ttl_ms: u64,
+    pub seed_data: str = "", pub seed_step: str = "", pub seed_output: str = "", pub seed_key: str = "",
+}
+
+/// Итерация — комната из `size` участников.
+@derive(Copy)
+pub struct Room { pub size: u64 }
+
+/// setup или teardown.
+pub struct RoleWorkflow {
+    pub id: str,
+    pub deployment_id: str,
+    pub program: PlanProgram,
+    /// Поля строк списка: сценарии, для которых она нужна (пусто — для всех), и подготовки, которых она ждёт.
+    pub serves: Vec<str> = [],
+    pub required: bool = true,
+    pub timeout_seconds: u64 = 60,
+    pub depends_on: Vec<str> = [],
+}
+
+/// Бизнес-операция: входы и шаги по порядку, у структурной — ещё `program`.
+pub struct PlanProgram {
+    pub id: str,
+    pub name: str,
+    pub inputs: Val,
+    pub input_schema: Val,
+    pub steps: Vec<PlanStep>,
+    pub program: Option<Structured>,
+    pub output_limits: Option<OutputLimits> = .None,
+}
+/// Пределы одного выхода и всех выходов, байт JSON.
+@derive(Copy)
+pub struct OutputLimits { pub one: u64, pub all: u64 }
+
+/// Сессия между шагами: `op` — open, use или close; просмотр назад — сообщений и нс, 0 — его нет.
+pub struct PlanSession { pub name: str, pub op: str, pub messages: u64 = 0, pub age: u64 = 0 }
+
+/// Шаг-запрос.
+pub struct PlanStep {
+    pub step_id: str,
+    pub operation_id: str,
+    pub max_executions: u64,
+    pub parameters: Vec<Parameter>,
+    pub replacements: Vec<Replacement>,
+    pub success_criteria: Vec<Criterion>,
+    /// Проверки шага; если они есть, `response_checks` операции пуст.
+    pub checks: Vec<Check>,
+    pub outputs: Val,
+    pub timeout_milliseconds: Option<u64>,
+    pub stream: str,
+    pub stream_hold_ms: u64,
+    pub stream_config: Val,
+    pub websocket: Val,
+    /// Шаг MCP: версия протокола, заголовки параметров, срок; само сообщение — тело операции.
+    pub mcp: Val = Val.Undefined,
+    pub voice: Val,
+    /// Шаг не по HTTP: `kind` и постоянные настройки протокола.
+    pub wire: Val,
+    pub seats: Vec<u64>,
+    pub client: Option<Client>,
+    /// `full`, `basic`, `off` или пусто: насколько подробно шаг учитывается.
+    pub measure: str,
+    /// Читать Server-Timing ответов.
+    pub server_timing: bool = false,
+    /// `http.auth` как в плане.
+    pub auth: Val = Val.Undefined,
+    /// `http.sign` как в плане.
+    pub sign: Val = Val.Undefined,
+    /// Адрес запроса целиком вместо пути операции: выражение.
+    pub url: Val = Val.Undefined,
+    /// Свойства частей multipart по номеру части.
+    pub parts: Val = Val.Undefined,
+    /// `http.cookies` как в плане.
+    pub cookies: Val = Val.Undefined,
+    /// Запрос формы и ссылки со страницы: `{from, selector, …}`.
+    pub form: Val = Val.Undefined,
+    pub follow: Val = Val.Undefined,
+    /// Ресурсы страницы: `{include, exclude, failStep, names}`.
+    pub resources: Val = Val.Undefined,
+    /// `bypass`, `clear` или пусто.
+    pub cache: str = "",
+    /// `off` или `{propagation, baggage, hosts}`.
+    pub trace: Val = Val.Undefined,
+    pub capture: Option<FailureCapture> = .None,
+    /// Откуда брать текст ошибки ответа.
+    pub error_text: Option<ErrorTextSpec> = .None,
+    pub protobuf: Option<PlanProtobuf> = .None,
+    /// Правила раскодирования ответа как в плане.
+    pub decode: Val = Val.Undefined,
+    pub grpc: Option<PlanGrpc> = .None,
+    pub session: Option<PlanSession> = .None,
+    /// Сообщение шага: шаблон.
+    pub log: str = "",
+    pub http: StepHttp,
+    pub effects: Vec<PlanEffect>,
+    /// Имя → выражение.
+    pub labels: Val = Val.Undefined,
+    pub metadata: Val = Val.Undefined,
+    pub record: Vec<PlanRecord> = [],
+}
+
+/// Тело запроса и ответа — сообщения схемы плана; пустое имя — обычное тело.
+pub struct PlanProtobuf { pub schema: str, pub request: str, pub response: str }
+
+/// Вызов gRPC. Имена кодов — как в `google.rpc.Code`.
+pub struct PlanGrpc {
+    /// Весь блок у потокового метода: его читает `GrpcStreamSpec.parse`.
+    pub whole: Val,
+    pub message: PlanProtobuf,
+    /// unary, server, client или bidi.
+    pub kind: str,
+    pub deadline_ms: u64,
+    pub ok: Vec<str>,
+    pub refusals: Vec<(str, Vec<str>)>,
+    pub authority: str = "",
+    /// 0 — предел по умолчанию.
+    pub max_receive: u64 = 0,
+    pub max_send: u64 = 0,
+    pub gzip: bool = false,
+    /// Сообщения без схемы: json, text или bytes; пусто — protobuf.
+    pub codec: str = "",
+}
+
+/// Настройки HTTP-клиента шага.
+pub struct StepHttp {
+    pub limits: PhaseLimits = PhaseLimits {},
+    pub redirects: Redirects = Redirects {}, pub compression: Compression = Compression {}, pub pack: BodyPack = BodyPack.Plain, pub charset: Charset = Charset.Header,
+    /// `httpVersion` цели шага: в плане стоит у цели.
+    pub version: HttpVersion = HttpVersion.Auto,
+    /// Когда клиент обрывает запрос и какую долю запросов.
+    pub abort: AbortRule = AbortRule {},
+    /// Сколько тело ждёт ответа 100; 0 — уходит сразу за заголовком.
+    pub expect: u64 = 0,
+    /// Медленные сети клиента и их веса; пусто — обычная.
+    pub network: Vec<NetworkShare> = [],
+    /// Имя виртуального хоста: уходит в `Host` и `:authority`, по нему же cookie и свой источник.
+    pub host: str = "",
+}
+pub struct NetworkShare { pub name: str, pub weight: f64, pub shape: NetShape }
+
+/// От начала отправки, нс; `max` 0 — не обрывать.
+@derive(Copy)
+pub struct AbortRule { pub min: u64 = 0, pub max: u64 = 0, pub share: f64 = 1.0 }
+
+/// Чем сжать тело запроса.
+@derive(Copy, Eq)
+pub enum BodyPack { Plain, Gzip, Deflate, Zstd }
+
+/// `accept` — номера в [[ENCODINGS]] + 1 в порядке автора; без них тело не просят сжатым и не распаковывают.
+@derive(Copy)
+pub struct Compression { pub accept: [u8; 4] = [0; 4], pub lenient: bool = false }
+pub const ENCODINGS: [str; 4] = ["gzip", "deflate", "br", "zstd"]
+
+pub fn Compression.on(c: Compression) -> bool { c.accept[0] != 0 }
+/// `Accept-Encoding` запроса.
+pub fn Compression.header(c: Compression) -> str {
+    let out = ""
+    for k in c.accept {
+        if k == 0 { break }
+        if !out.is_empty() { out.push(", ") }
+        out.push(ENCODINGS[k.to_u64() - 1])
+    }
+    out
+}
+/// `max` 0 — по переходам не ходить.
+@derive(Copy)
+pub struct Redirects {
+    pub max: u64 = 0,
+    /// POST остаётся POST и при 301, 302.
+    pub keep_method: bool = false,
+    /// Можно с https на http.
+    pub downgrade: bool = false,
+}
+
+/// Клиентское поведение шага: паузы до и после, повторы.
+pub struct Client { pub pause: Option<ClientPause>, pub retry: Option<ClientRetry> }
+pub struct ClientPause {
+    pub before_min_ms: i64,
+    pub before_max_ms: i64,
+    pub after_min_ms: i64,
+    pub after_max_ms: i64,
+    pub before_shape: PlanShape,
+    pub after_shape: PlanShape,
+}
+/// Форма паузы между её границами; пустой `kind` — равномерная. У `value` длину называет выражение `from`.
+pub struct PlanShape { pub kind: str, pub a: f64, pub b: f64, pub from: Val, pub unit: str, pub default_ms: Option<u64>, pub factor: f64 }
+/// Пауза шага без запроса.
+pub struct PlanPause { pub min_ms: u64, pub max_ms: u64, pub shape: PlanShape }
+pub struct ClientRetry {
+    pub max_attempts: i64,
+    /// `None` — поля нет: действует набор по умолчанию.
+    pub on: Option<Vec<str>>,
+    pub backoff: str,
+    pub delay_ms: i64,
+    pub max_delay_ms: i64,
+    pub jitter: str,
+    pub respect_retry_after: bool,
+}
+
+/// Значение в путь, запрос, заголовок или cookie.
+pub struct Parameter { pub in_: str, pub name: str, pub value: Val, pub query: QueryStyle }
+/// Как параметр адреса становится парами `имя=значение`.
+@derive(Copy, std.Eq, std.Show)
+pub struct QueryStyle {
+    /// Что стоит между значениями списка в одной паре.
+    pub join: QueryJoin,
+    /// У каждого значения списка своя пара.
+    pub explode: bool = true,
+    /// Нет значения — нет и параметра.
+    pub optional: bool = false,
+    pub allow_reserved: bool = false,
+}
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryJoin { Comma, Space, Pipe }
+/// Значение в тело по указателю.
+/// `mode` — "" или replace, add, remove; `when_empty` — убирать, только если значения нет или оно `null`.
+pub struct Replacement { pub target: str, pub value: Val, pub mode: str = "", pub when_empty: bool = false }
+
+/// Критерий успеха: простое сравнение, jsonpath или выражение (токены в ОПН).
+pub struct Criterion {
+    pub kind: str,
+    /// Строка; объект-селектор здесь всегда приходит строкой плана.
+    pub left: str,
+    pub op: str,
+    pub right: Val,
+    pub context: str,
+    pub condition: str,
+    pub tokens: Vec<Token>,
+}
+pub struct Token { pub kind: str, pub value: Val, pub expression: str, pub op: str }
+
+/// Структурная программа: workflow, вход и общие бюджеты.
+pub struct Structured { pub entry: str, pub workflows: Map<str, StructuredWorkflow>, pub limits: Limits }
+/// Бюджеты одной корневой итерации.
+@derive(Copy)
+pub struct Limits {
+    pub max_requests: u64,
+    pub max_transitions: u64,
+    pub max_depth: u64,
+    pub max_concurrency: u64,
+    pub max_duration_seconds: f64,
+    pub max_value_bytes: u64,
+    pub max_data_bytes: u64,
+}
+pub struct StructuredWorkflow { pub inputs: Val, pub input_schema: Val, pub steps: Vec<Node>, pub outputs: Val }
+
+/// Шаг структурного workflow: request, call, wait, block со своим списком шагов или choose — в `steps` по блоку на ветку.
+pub struct Node {
+    pub kind: str,
+    pub step_id: str,
+    pub request: Option<PlanStep>,
+    pub workflow_id: str,
+    pub arguments: Val,
+    pub outputs: Val,
+    pub seconds: f64,
+    pub pause: Option<PlanPause>,
+    pub success_criteria: Vec<Criterion>,
+    pub controls: Controls,
+    pub steps: Vec<Node>,
+    /// Вес каждой ветки choose.
+    pub weights: Vec<u64>,
+    pub pick: str,
+    /// Чья очередь у `pick: cycle` и `rotate`: "" или run — номер итерации, user — номер прохода пользователя.
+    pub scope: str,
+    /// Спутник: промежуток между началами проходов, пауза до первого и предел проходов (0 — нет).
+    pub every_ms: u64,
+    pub after_ms: u64,
+    pub max_times: u64,
+    /// Спутник, который кончает `stop-background`.
+    pub target: str,
+    pub effects: Vec<PlanEffect>,
+    /// Свои значения шага: имя → выражение, по порядку.
+    pub set: Val = Val.Undefined,
+    /// Пауза играет роль запроса: доля провалов; выходы — в `outputs`.
+    pub simulate: Option<f64>,
+    /// Точка сбора: сколько ждать (0 — всех) и не дольше чего.
+    pub users: u64 = 0,
+    pub timeout_ms: u64 = 0,
+}
+pub struct Controls {
+    pub max_visits: u64,
+    pub schedule: NodeSchedule,
+    pub repetition: Repetition,
+    pub before_seconds: f64,
+    pub after_seconds: f64,
+    /// Блок вне цикла длится не меньше; 0 — сколько идёт.
+    pub pace_min_ms: u64 = 0,
+    pub pace_max_ms: u64 = 0,
+    pub on_success: Vec<Action>,
+    pub on_failure: Vec<Action>,
+    /// Условия, без которых узел пропускается; `when_each` — проверять и перед каждым шагом внутри блока.
+    pub when: Vec<Criterion>,
+    pub when_each: bool,
+    /// Что делать с провалом, который не взяло ни одно действие: end, continue, leave или end-user.
+    pub on_error: str,
+    /// Провал шага, после которого итерация пошла дальше, всё равно делает её проваленной.
+    pub affects_outcome: bool,
+    /// Повтор блока: `times` 0 — без него.
+    pub block_retry: BlockRetry,
+    /// Группа, время которой меряет сводка; пусто — без неё.
+    pub group: str,
+    /// Исход группы решают эти условия, а не её шаги: удача или провал.
+    pub success_when: Vec<Criterion>,
+    pub fail_when: Vec<Criterion>,
+    /// Шаги блока — в случайном порядке.
+    pub shuffle: bool,
+    pub limit: Option<NodeLimit>,
+    pub every: Option<NodeEvery>,
+}
+/// Право на проход: итерациям с номером меньше `total` — всего прогона или своего пользователя.
+@derive(Copy)
+pub struct NodeLimit { pub total: u64, pub user: bool, pub end: bool }
+/// Проход не чаще раза в `ms`; `jitter` — доля, на которую срок сдвигается случайно.
+@derive(Copy)
+pub struct NodeEvery { pub ms: u64, pub user: bool, pub jitter: f64 }
+pub struct BlockRetry { pub times: u64, pub delay_ms: u64, pub reset: bool, pub on: Vec<str> }
+pub struct NodeSchedule { pub kind: str, pub steps: Vec<str> }
+/// Повторение узла: once, foreach, times, while или during; поля чужого вида пусты.
+pub struct Repetition {
+    pub kind: str,
+    pub from: Val,
+    /// Вход с элементом foreach.
+    pub input: str,
+    pub max_items: u64,
+    pub times: u64,
+    /// Число проходов выражением; `Undefined` — числом `times`.
+    pub times_from: Val,
+    pub collect: Vec<str>,
+    pub condition: Vec<Criterion>,
+    /// before или after.
+    pub test_at: str,
+    pub max_seconds: f64,
+    /// fail или continue.
+    pub on_limit: str,
+    pub seconds: f64,
+    pub cut: bool,
+    /// Вход с номером прохода; "" — не нужен.
+    pub index_input: str,
+    pub pace_min_ms: u64,
+    pub pace_max_ms: u64,
+    /// foreach: сколько проходов сразу, полуинтервал списка и что делать с проваленным элементом.
+    pub concurrency: u64,
+    pub offset: u64,
+    pub end: Option<u64>,
+    pub on_item_error: str,
+}
+
+/// Действие после шага: end, goto, retry, break или continue.
+pub struct Action {
+    pub kind: str,
+    pub name: str,
+    pub target: ActionTarget,
+    pub criteria: Vec<Criterion>,
+    pub retry_limit: u64,
+    pub retry_after_seconds: f64,
+    /// Только у `stop`.
+    pub stop: Option<PlanStop>,
+}
+/// Остановка прогона из сценария: mode — graceful, now, mark или user; `after` считает срабатывания по всему прогону.
+pub struct PlanStop { pub mode: str, pub after: u64, pub verdict: str, pub reason: Val }
+/// Куда ведёт действие: self, step или workflow.
+pub struct ActionTarget { pub kind: str, pub step_id: str, pub workflow_id: str, pub arguments: Val }
+
+pub fn Node.id(n: Node) -> view str {
+    if n.kind == "request" && n.request is .Some(r) { return r.step_id }
+    n.step_id
+}

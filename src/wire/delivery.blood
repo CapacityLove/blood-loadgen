@@ -1,0 +1,231 @@
+/// Сквозная доставка: дошло ли отправленное шагом до получателя и за сколько. Получателя слушает главный поток, он же держит
+/// книгу ключей всей машины; шаги остальных потоков шлют ему письма почтой хранилищ. Оба времени — по часам одной машины.
+namespace loadgen
+
+pub const DELIVERIES_MAX: u64 = 8
+const DELIVERY_NS: u64 = 60_000_000_000
+const DELIVERY_MAX_NS: u64 = 600_000_000_000
+/// Пришедшие раньше записи об отправке: столько и столько времени.
+const DELIVERY_EARLY: u64 = 10_000
+const DELIVERY_EARLY_NS: u64 = 60_000_000_000
+/// Столько конченых ключей помнят, чтобы узнать повтор и опоздание.
+const DELIVERY_KEPT: u64 = 500_000
+const DELIVERY_KEY_MAX: u64 = 256
+/// Подписка получателя должна встать за это время.
+const DELIVERY_READY_NS: u64 = 10_000_000_000
+/// Получатель потерял соединение: столько до новой попытки.
+const DELIVERY_AGAIN_NS: u64 = 1_000_000_000
+
+pub const DELIVERY_LOST: str = "delivery_lost"
+pub const DELIVERY_TWICE: str = "duplicate_key"
+
+/// Где в сообщении ключ.
+pub enum DeliveryKey { Pointer { path: str }, Header { name: str }, Property { name: str }, MessageKey }
+
+pub struct DeliverySpec { pub name: str, pub key: DeliveryKey, pub endpoint: u64, pub topic: str, pub qos: u8, pub v5: bool, pub timeout: u64 }
+
+pub fn DeliverySpec.parse(name: str, v: Val, endpoints: Vec<WireEndpoint>) -> DeliverySpec fails { BadPlan } {
+    let target = field_str(v, "target")
+    let at = endpoints.find_index(|e| e.id == target) ?? fail bad_delivery(name, "no endpoint ${quoted(target)}")
+    let kind = endpoints[at].kind
+    if kind != .Mqtt && kind != .Kafka { fail bad_delivery(name, "the receiver speaks mqtt or kafka") }
+    let topic = field_str(v, "topic")
+    if topic == "" { fail bad_delivery(name, "no topic") }
+    let from = v.field("key") ?? fail bad_delivery(name, "no key")
+    let key: DeliveryKey = if from.field("pointer") is .Some(p) { .Pointer { path: p.js_string() } }
+        else if from.field("header") is .Some(h) { .Header { name: h.js_string() } }
+        else if from.field("property") is .Some(p) { .Property { name: p.js_string() } }
+        else if from.field("messageKey") is .Some(_) { .MessageKey } else { fail bad_delivery(name, "key is pointer, header, property or messageKey") }
+    if key is .Pointer { path } && !pointer_valid(path) { fail bad_delivery(name, "not a JSON pointer: ${quoted(path)}") }
+    if kind == .Mqtt && key is .Header { .. } | .MessageKey || kind == .Kafka && key is .Property { .. } { fail bad_delivery(name, "header and messageKey belong to kafka, property to mqtt") }
+    let timeout = wire_ms(v, "timeoutMs", DELIVERY_NS)
+    if timeout == 0 || timeout > DELIVERY_MAX_NS { fail bad_delivery(name, "timeoutMs is 1 to 600000") }
+    let qos = plan_count(v, "qos")?
+    let version = plan_count(v, "version")?
+    if qos > 2 { fail bad_delivery(name, "qos is 0, 1 or 2") }
+    if key is .Property { .. } && version != 5 { fail bad_delivery(name, "properties exist in MQTT 5") }
+    DeliverySpec { name: name.clone(), key, endpoint: at, topic, qos: qos.to_u8(), v5: version == 5, timeout }
+}
+
+priv fn bad_delivery(name: str, why: str) -> BadPlan { BadPlan { detail: "plan: delivery ${quoted(name)}: $why" } }
+
+/// Ключ строкой; пусто — его в сообщении нет.
+pub fn delivery_key(v: Val) -> str {
+    if v.is_absent() || v.is_container() { return "" }
+    let key = v.js_string()
+    if key.len() > DELIVERY_KEY_MAX { "" } else { key }
+}
+
+priv fn body_key(body: [u8], path: str) -> str {
+    let doc = parse_val_bytes(body) catch { _ => return "" }
+    if resolve_pointer(doc, path) is .Some(v) { delivery_key(v) } else { "" }
+}
+
+pub fn DeliverySpec.key_of_mqtt(s: DeliverySpec, payload: [u8], props: Val) -> str {
+    match s.key {
+        .Pointer { path } => body_key(payload, path)
+        .Property { name } => {
+            if props.field("userProperties") is .Some(own) && own.field(name) is .Some(v) { return delivery_key(v) }
+            if props.field(name) is .Some(v) { delivery_key(v) } else { "" }
+        }
+        _ => ""
+    }
+}
+
+pub fn DeliverySpec.key_of_kafka(s: DeliverySpec, x: KafkaRecord) -> str {
+    match s.key {
+        .Pointer { path } => body_key(x.value ?? [], path)
+        .MessageKey => if x.key is .Some(k) { delivery_key(wire_value(k)) } else { "" }
+        .Header { name } => {
+            // Повторный заголовок: в счёт идёт последний, как у клиентов Kafka.
+            let out = ""
+            for h in x.headers { if h.0 == name { out = delivery_key(wire_value(h.1)) } }
+            out
+        }
+        _ => ""
+    }
+}
+
+priv struct DeliveryOpen { began: u64, until: u64, stage: u64, shard: u64, ticket: u64 }
+
+@derive(std.Default)
+pub struct DeliveryCount {
+    pub sent: u64 = 0, pub delivered: u64 = 0, pub lost: u64 = 0, pub late: u64 = 0, pub duplicates: u64 = 0, pub foreign: u64 = 0, pub evicted: u64 = 0,
+    /// Отправки с ключом, который ещё в пути: в `sent` их нет.
+    pub twice: u64 = 0,
+    /// Прогон оборван раньше срока: дошли бы или нет — неизвестно.
+    pub pending: u64 = 0,
+    pub took: Histogram = Histogram {},
+}
+
+/// Исход одной доставки: условиям SLO.
+@derive(Copy)
+pub struct DeliveryMark { pub delivery: u64, pub stage: u64, pub took: u64, pub lost: bool }
+
+/// Ответ шагу, который ждёт доставки; `why` пусто — дошло.
+pub struct DeliveryNews { pub shard: u64, pub ticket: u64, pub why: str }
+
+/// Книга одной доставки.
+pub struct DeliveryBook {
+    pub spec: DeliverySpec,
+    open: Map<str, DeliveryOpen> = Map.new(),
+    /// Сроки в порядке записи: они почти по порядку, а точный срок сверяется с самой записью.
+    due: std.VecDeque<(u64, str)> = std.VecDeque.new(),
+    /// Конченые ключи: дошёл или потерян и который это конец по счёту.
+    closed: Map<str, (bool, u64)> = Map.new(),
+    /// Концы по порядку. Ключ, отправленный снова, стоит здесь дважды: старое место новую запись не трогает.
+    closed_order: std.VecDeque<(u64, str)> = std.VecDeque.new(),
+    ends: u64 = 0,
+    early: Map<str, Vec<u64>> = Map.new(),
+    early_order: std.VecDeque<(u64, str)> = std.VecDeque.new(),
+    early_live: u64 = 0,
+    marks: Vec<(u64, u64, bool)> = [],
+    news: Vec<DeliveryNews> = [],
+    pub n: DeliveryCount = DeliveryCount {},
+}
+
+pub fn DeliveryBook.new(spec: DeliverySpec) -> DeliveryBook { DeliveryBook { spec: spec.clone() } }
+
+pub fn DeliveryBook.waiting(b: DeliveryBook) -> u64 { b.open.len() }
+pub fn DeliveryBook.next_due(b: DeliveryBook) -> Option<u64> { if b.due.front() is .Some(x) { .Some(x.0) } else { .None } }
+
+priv fn DeliveryBook.finish(mut b: DeliveryBook, key: str, o: DeliveryOpen, took: Option<u64>) {
+    let arrived = took is .Some(_)
+    if took is .Some(ns) {
+        b.n.delivered += 1
+        b.n.took.record_ns(ns)
+    } else { b.n.lost += 1 }
+    b.marks.push((o.stage, took ?? 0, !arrived))
+    if o.ticket > 0 { b.news.push(DeliveryNews { shard: o.shard, ticket: o.ticket, why: if arrived { "" } else { DELIVERY_LOST.clone() } }) }
+    b.ends += 1
+    b.closed.insert(key.clone(), (arrived, b.ends))
+    b.closed_order.push_back((b.ends, key.clone()))
+    while b.closed_order.len() > DELIVERY_KEPT {
+        if b.closed_order.pop_front() is .Some(old) && b.closed.lookup_str(old.1) is .Some(x) && x.1 == old.0 { let _ = b.closed.remove(old.1) }
+    }
+}
+
+/// Шаг отправил ключ в момент `began`; `ticket` не 0 — итерация ждёт исхода.
+pub fn DeliveryBook.sent(mut b: DeliveryBook, key: str, began: u64, stage: u64, shard: u64, ticket: u64, now: u64) {
+    if b.open.contains(key) {
+        b.n.twice += 1
+        if ticket > 0 { b.news.push(DeliveryNews { shard, ticket, why: DELIVERY_TWICE.clone() }) }
+        return
+    }
+    let _ = b.closed.remove(key)
+    b.n.sent += 1
+    let o = DeliveryOpen { began, until: began + b.spec.timeout, stage, shard, ticket }
+    if b.early.remove(key) is .Some(times) {
+        b.early_live -= times.len()
+        b.n.duplicates += times.len() - 1
+        if times[0] <= o.until { b.finish(key, o, .Some(times[0].saturating_sub(began))) } else {
+            b.n.late += 1
+            b.finish(key, o, .None)
+        }
+        return
+    }
+    if now >= o.until { b.finish(key, o, .None); return }
+    b.due.push_back((o.until, key.clone()))
+    b.open.insert(key.clone(), o)
+}
+
+/// Получатель принял сообщение с ключом `key`; без ключа оно чужое.
+pub fn DeliveryBook.arrived(mut b: DeliveryBook, key: str, now: u64) {
+    if key == "" { b.n.foreign += 1; return }
+    if b.open.remove(key) is .Some(o) {
+        if now <= o.until { b.finish(key, o, .Some(now.saturating_sub(o.began))); return }
+        b.finish(key, o, .None)
+    }
+    if b.closed.lookup_str(key) is .Some(end) {
+        let (whole, at) = end
+        if whole { b.n.duplicates += 1 } else {
+            b.n.late += 1
+            b.closed.insert(key.clone(), (true, at))
+        }
+        return
+    }
+    let times = b.early.remove(key) ?? []
+    times.push(now)
+    b.early.insert(key.clone(), move times)
+    b.early_order.push_back((now, key.clone()))
+    b.early_live += 1
+    b.forget(now)
+}
+
+/// Самые старые из ранних уходят: по сроку — чужие, по месту — вытесненные.
+priv fn DeliveryBook.forget(mut b: DeliveryBook, now: u64) {
+    while b.early_order.front() is .Some(x) {
+        let old = x.0 + DELIVERY_EARLY_NS < now
+        if !old && b.early_live <= DELIVERY_EARLY { return }
+        let .Some(y) = b.early_order.pop_front() else { return }
+        // Запись уже забрал шаг.
+        let times = b.early.remove(y.1) ?? continue
+        if times[0] != y.0 { b.early.insert(y.1.clone(), move times); continue }
+        let _ = times.try_remove(0)
+        b.early_live -= 1
+        if old { b.n.foreign += 1 } else { b.n.evicted += 1 }
+        if times.len() > 0 { b.early.insert(y.1.clone(), move times) }
+    }
+}
+
+pub fn DeliveryBook.tick(mut b: DeliveryBook, now: u64) {
+    while b.due.front() is .Some(x) && x.0 <= now {
+        let .Some(y) = b.due.pop_front() else { return }
+        if !(b.open.lookup_str(y.1) is .Some(o)) || o.until > now { continue }
+        if b.open.remove(y.1) is .Some(gone) { b.finish(y.1, gone, .None) }
+    }
+    b.forget(now)
+}
+
+/// Конец прогона: ранние так и остались ничьими, а срок оставшихся не вышел.
+pub fn DeliveryBook.close(mut b: DeliveryBook) {
+    b.n.foreign += b.early_live
+    b.early_live = 0
+    b.n.pending += b.open.len()
+}
+
+pub fn DeliveryBook.take_marks(mut b: DeliveryBook) -> Vec<(u64, u64, bool)> { std.mem.take(mut b.marks) }
+pub fn DeliveryBook.take_news(mut b: DeliveryBook) -> Vec<DeliveryNews> { std.mem.take(mut b.news) }
+
+/// Строка сводки до округления. `alone` — машина одна: чужих ключей у неё быть не должно.
+pub struct DeliveryUse { pub name: str, pub alone: bool, pub n: DeliveryCount }

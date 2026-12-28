@@ -1,0 +1,21 @@
+/// Медленная сеть клиента: скорость вниз и вверх у соединения и время оборота. Сама сеть — в `net.blood`.
+namespace loadgen
+
+/// Байт в секунду и нс; `down` 0 — сеть обычная.
+@derive(Copy, std.Eq, std.Show)
+pub struct NetShape { pub down: u64 = 0, pub up: u64 = 0, pub rtt: u64 = 0 }
+
+pub fn NetShape.on(s: NetShape) -> bool { s.down > 0 }
+
+const SHAPE_TURN_NS: u64 = 20_000_000
+/// На столько ведро догоняет опоздавший таймер.
+const SHAPE_CREDIT_NS: u64 = 40_000_000
+
+/// Порция: то, что проходит за 20 мс, но не меньше килобайта.
+fn shape_part(rate: u64) -> u64 { std.num.max(rate / 50, 1024) }
+
+/// Когда линия освободится, если к `free` добавить `bytes` в момент `now`.
+fn shape_next(free: u64, rate: u64, bytes: u64, now: u64) -> u64 {
+    let from = if now.saturating_sub(free) < SHAPE_CREDIT_NS { free } else { now }
+    from + bytes * 1_000_000_000 / rate
+}

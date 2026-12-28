@@ -1,0 +1,66 @@
+/// `--profile-self FILE`: куда уходит время потоков генератора. Часы читаются на границах частей прохода, а без флага — ни разу.
+namespace loadgen
+
+pub const PART_IDLE: u64 = 0
+pub const PART_NET: u64 = 1
+pub const PART_TLS: u64 = 2
+/// Ответ у сценария: извлечения, условия, проверки.
+pub const PART_PARSE: u64 = 3
+pub const PART_FLOW: u64 = 4
+pub const PART_RECORD: u64 = 5
+/// Телеметрия, журналы, снимки.
+pub const PART_EXPORT: u64 = 6
+const PART_NAMES: Vec<str> = ["idle", "net", "tls", "parse", "flow", "record", "export"]
+
+pub struct LoopProfile {
+    /// Куда писать; пусто — выключен.
+    path: str = "",
+    thread: u64 = 0,
+    priv part: u64 = 0,
+    priv at: u64 = 0,
+    priv busy: Vec<u64> = [],
+    priv longest: u64 = 0,
+    priv longest_part: u64 = 0,
+    priv write_at: u64 = 0,
+}
+
+pub fn LoopProfile.new(path: str, thread: u64, now: u64) -> LoopProfile { if path == "" { LoopProfile {} } else { LoopProfile { path: path.clone(), thread, at: now, busy: [0, 0, 0, 0, 0, 0, 0], write_at: now + SECOND_NS } } }
+
+/// Дальше время идёт на счёт `part`; отдаёт прежнюю часть, чтобы к ней вернуться.
+pub fn LoopProfile.enter(mut p: LoopProfile, part: u64) -> u64 needs { std.sys.Clock } {
+    if p.busy.len() == 0 { return PART_IDLE }
+    p.enter_at(part, std.sys.Clock.now())
+}
+
+pub fn LoopProfile.enter_at(mut p: LoopProfile, part: u64, now: u64) -> u64 {
+    let was = p.part
+    let took = now.saturating_sub(p.at)
+    p.busy[was] += took
+    if was != PART_IDLE && took > p.longest { p.longest = took; p.longest_part = was }
+    p.at = now
+    p.part = part
+    was
+}
+
+/// Строка за прошедшую секунду; `None` — секунда не кончилась. `t` — секунд от начала нагрузки.
+pub fn LoopProfile.line(mut p: LoopProfile, now: u64, start: u64, conns: u64, queue: u64, last: bool = false) -> Option<str> {
+    if p.busy.len() == 0 || (now < p.write_at && !last) { return .None }
+    let _ = p.enter_at(p.part, now)
+    let busy = Obj.new()
+    for k in 1..PART_NAMES.len() { busy.set(PART_NAMES[k], Val.num(ns_to_ms(p.busy[k]))) }
+    let long = Obj.new()
+    long.set("ms", Val.num(ns_to_ms(p.longest)))
+    long.set("part", Val.str(PART_NAMES[p.longest_part]))
+    let out = Obj.new()
+    out.set("t", Val.num(if start == 0 || now < start { 0.0 } else { r3(ns_to_s(now - start)) }))
+    out.set("thread", Val.num(p.thread.to_f64()))
+    out.set("busy_ms", Val.Obj { value: move busy })
+    out.set("longest", Val.Obj { value: move long })
+    out.set("conns", Val.num(conns.to_f64()))
+    out.set("queue", Val.num(queue.to_f64()))
+    for k in 0..p.busy.len() { p.busy[k] = 0 }
+    p.longest = 0
+    p.longest_part = PART_IDLE
+    p.write_at = now + SECOND_NS
+    .Some("${Val.Obj { value: move out }.json()}\n")
+}

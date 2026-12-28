@@ -1,0 +1,65 @@
+/// Отладка редких веток: какие ветки `choose` берёт каждый проход. В план это не входит.
+namespace loadgen
+
+/// Проходов `--all-branches` на workflow.
+const FORCED_PASSES_MAX: u64 = 64
+/// Вызовы workflow без конца план не пропускает; здесь — предел обхода.
+const FORCED_DEPTH_MAX: u64 = 64
+
+/// Узел `node` списка `wf` берёт ветку `branch`.
+@derive(Copy)
+pub struct ForcedChoice { wf: u64, node: u64, branch: u64 }
+
+/// Проходы программы. Без `all` принуждены только названные ветки и те, внутри которых они стоят.
+pub fn Program.forced_passes(p: Program, wanted: Vec<str>, all: bool) -> Vec<Vec<ForcedChoice>> {
+    let out = p.list_passes(p.entry, wanted, all, 0)
+    out.truncate(FORCED_PASSES_MAX)
+    out
+}
+
+/// Узлы одного списка независимы: их варианты идут рядом, а не перебором сочетаний.
+priv fn Program.list_passes(p: Program, wf: u64, wanted: Vec<str>, all: bool, depth: u64) -> Vec<Vec<ForcedChoice>> {
+    let out: Vec<Vec<ForcedChoice>> = []
+    if depth > FORCED_DEPTH_MAX { return out }
+    for i in 0..p.wfs[wf].nodes.len() {
+        let own = p.node_passes(wf, i, wanted, all, depth)
+        for k in 0..own.len() {
+            if k == out.len() { out.push([]) }
+            for c in own[k] { out[k].push(c) }
+        }
+    }
+    out
+}
+
+priv fn Program.node_passes(p: Program, wf: u64, i: u64, wanted: Vec<str>, all: bool, depth: u64) -> Vec<Vec<ForcedChoice>> {
+    let n = p.wfs[wf].nodes[i]
+    if n.kind == .Call { return p.list_passes(n.callee, wanted, all, depth + 1) }
+    if n.kind != .Choose {
+        let out: Vec<Vec<ForcedChoice>> = []
+        for list in n.lists() { for x in p.list_passes(list, wanted, all, depth + 1) { out.push(x.clone()) } }
+        return out
+    }
+    let named = n.branches.any({ b => wanted.contains(b.name) })
+    let out: Vec<Vec<ForcedChoice>> = []
+    for b in 0..n.branches.len() {
+        if named && !wanted.contains(n.branches[b].name) { continue }
+        if !named && all && n.branches[b].weight == 0 { continue }
+        let inner = p.list_passes(n.branches[b].wf, wanted, all, depth + 1)
+        if inner.len() == 0 && (named || all) { inner.push([]) }
+        for x in inner {
+            let pass: Vec<ForcedChoice> = [ForcedChoice { wf, node: i, branch: b }]
+            for c in x { pass.push(c) }
+            out.push(move pass)
+        }
+    }
+    out
+}
+
+/// Ветка, которую должен взять этот проход; `None` — решает жребий.
+pub fn Flow.forced_branch(f: Flow, e: Engine, p: Program, wf: u64, node: u64) -> Option<u64> {
+    let at = f.start.iteration_in_instance
+    if e.forced.get_view_str(p.id) is .Some(passes) {
+        if at < passes.len() { for c in passes[at] { if c.wf == wf && c.node == node { return .Some(c.branch) } } }
+    }
+    .None
+}

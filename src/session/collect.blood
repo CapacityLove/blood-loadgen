@@ -1,0 +1,109 @@
+/// Сбор: элемент сценария ждёт сразу нескольких рядов сообщений вперемешку — так приходят события подписок GraphQL
+/// на одном соединении. У каждого ряда своё число сообщений, срок и ходы.
+namespace loadgen
+
+pub const MAX_COLLECT: u64 = 16
+const MAX_COLLECT_COUNT: f64 = 10_000.0
+const MAX_COLLECT_MS: f64 = 3_600_000.0
+
+/// Ряд сбора: `first` — ход от начала сбора до первого сообщения, `next` — между соседними.
+pub struct Row {
+    pub want: Vec<Condition> = [],
+    pub count: u64 = 1,
+    pub timeout: u64 = 0,
+    pub first: str = "",
+    pub next: str = "",
+    /// Чему должно отвечать каждое сообщение ряда.
+    pub checks: Vec<Condition> = [],
+    /// Сообщение, после которого ряд больше ничего не пришлёт.
+    pub stops: Vec<Condition> = [],
+}
+
+/// Ход ряда: сколько осталось, с какого мига идёт счёт до следующего и крайний срок.
+@derive(Copy)
+priv struct RowState { left: u64, since: Option<u64> = .None, deadline: u64 }
+
+fn rows_of(v: Val) -> Vec<Row> fails { BadPlan } {
+    let items = v.as_list() ?? fail BadPlan { detail: "websocket: collect is a list" }
+    if items.len() == 0 || items.len() > MAX_COLLECT { fail BadPlan { detail: "websocket: collect holds 1 to $MAX_COLLECT rows" } }
+    let out: Vec<Row> = []
+    for x in items {
+        plan_struct(x, "collect", ["match", "count", "timeoutMs", "first", "next", "checks", "stops"])?
+        let r = Row { want: match_field(x, "match")?, count: whole_field(x, "count", 1.0, MAX_COLLECT_COUNT, 1.0)?.to_u64(), timeout: whole_field(x, "timeoutMs", 1.0, MAX_COLLECT_MS, 0.0)?.to_u64() * MS,
+            first: field_str(x, "first"), next: field_str(x, "next"), checks: match_field(x, "checks")?, stops: match_field(x, "stops")? }
+        if r.want.is_empty() || r.timeout == 0 { fail BadPlan { detail: "websocket: a collect row needs match and timeoutMs" } }
+        for name in [r.first.clone(), r.next.clone()] { if !name.is_empty() && !valid_move_name(name) { fail BadPlan { detail: "websocket: move name \"$name\" needs [a-z][a-z0-9_]{0,31}" } } }
+        out.push(move r)
+    }
+    out
+}
+
+/// Сбор начинается: у рядов с `first` ход пошёл.
+fn Script.gather(mut c: Script, rows: Vec<Row>, now: u64, mut out: Vec<SessionAct>) {
+    c.wait = .Collect
+    c.rows = []
+    for r in rows {
+        c.rows.push(RowState { left: r.count, since: if r.first.is_empty() { .None } else { .Some(now) }, deadline: now + r.timeout })
+        if !r.first.is_empty() { c.count_sent(r.first, now, mut out) }
+    }
+    c.next_deadline()
+}
+
+fn Script.next_deadline(mut c: Script) {
+    c.timer = std.u64.MAX
+    for r in c.rows { if r.left > 0 { c.timer = std.num.min<u64>(c.timer, r.deadline) } }
+}
+
+/// Имя хода, которого ряд ждёт сейчас.
+priv fn row_move(r: Row, s: RowState) -> str { if s.left == r.count { r.first.clone() } else { r.next.clone() } }
+
+/// Сообщение, пришедшее в `at`, примеряют к рядам; `true` — все ряды собраны, элемент пройден. Чужое — `took` ложь,
+/// провал ряда — в `fault`.
+fn Script.collect(mut c: Script, rows: Vec<Row>, st: SessionState, f: Frame, at: u64, mut out: Vec<SessionAct>) -> bool {
+    for i in 0..rows.len() {
+        let s = c.rows[i]
+        if s.left == 0 { continue }
+        let r: view Row = rows[i]
+        if !st.matches(r.want, f) {
+            if r.stops.is_empty() || !st.matches(r.stops, f) { continue }
+            c.took = true
+            c.fault = END_CLOSED_EARLY.clone()
+            return false
+        }
+        c.took = true
+        if s.since is .Some(from) { c.replied(row_move(r, s), from, std.num.max<u64>(at, from), mut out) }
+        let goes_on = s.left > 1 && !r.next.is_empty()
+        c.rows[i] = RowState { left: s.left - 1, since: if goes_on { .Some(at) } else { .None }, deadline: s.deadline }
+        if !r.checks.is_empty() && !st.matches(r.checks, f) { c.fault = END_CHECK.clone(); return false }
+        if goes_on { c.count_sent(r.next, at, mut out) }
+        c.next_deadline()
+        if c.rows.any({ x => x.left > 0 }) { return false }
+        c.wait = .Hold
+        c.item += 1
+        return true
+    }
+    false
+}
+
+/// Ряды, которые так и не дождались своего: их ходы неотвечены (`target`) или брошены.
+fn Script.scatter(mut c: Script, rows: Vec<Row>, target: bool, now: u64, mut out: Vec<SessionAct>) {
+    let waits = std.mem.take(mut c.rows)
+    for i in 0..waits.len() {
+        let .Some(from) = waits[i].since else { continue }
+        let name = row_move(rows[i], waits[i])
+        if target { c.missed(name, from, mut out) } else { c.dropped(name, from, now, mut out) }
+    }
+}
+
+/// Сообщения, пришедшие до сбора: по рядам, у каждого — старшие вперёд. `true` — элемент пройден или ряд провален.
+fn Script.catch_up(mut c: Script, items: [WsScriptItem], mut back: Lookback, st: SessionState, now: u64, mut out: Vec<SessionAct>) -> bool {
+    if c.wait != .Collect || c.over(items) { return false }
+    let at = c.item
+    for i in 0..items[at].collect.len() {
+        while c.rows.len() > i && c.rows[i].left > 0 {
+            let kept = back.pull(st, items[at].collect[i].want, now) ?? back.pull(st, items[at].collect[i].stops, now) ?? break
+            if c.collect(items[at].collect, st, kept.0, kept.1, mut out) || !c.fault.is_empty() { return true }
+        }
+    }
+    false
+}

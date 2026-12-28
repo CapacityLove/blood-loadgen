@@ -1,0 +1,138 @@
+/// Что шаг говорит о своём запросе: метки, записи в свои метрики и метаданные примера. На исход шага не влияет ничего.
+namespace loadgen
+
+const METADATA_VALUE_BYTES: u64 = 256
+const METADATA_BYTES: u64 = 512
+const METADATA_MAX: u64 = 8
+const STEP_RECORDS_MAX: u64 = 8
+/// Значения нет; значение — список или объект; значение — секрет.
+pub const LABEL_NONE: str = "_none"
+const LABEL_INVALID: str = "_invalid"
+const LABEL_SECRET: str = "_secret"
+
+pub struct NamedExpr { pub name: str, pub value: Expr }
+pub struct StepRecord { pub metric: u64, pub kind: str, pub value: Expr, pub verdict: Option<(str, Val)>, pub labels: Vec<NamedExpr>, pub always: bool }
+
+/// Запись в метрику; `None` — значение не годится для её вида.
+pub struct MetricValue { pub metric: u64, pub value: Option<f64>, pub labels: Vec<(str, str)> = [] }
+
+fn observed_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 32 || !(b[0] >= 'a' && b[0] <= 'z') { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+fn compile_named(mut l: Layout, site: ExprSite, raw: Val, place: str, most: u64) -> Vec<NamedExpr> fails { BadPlan } {
+    let .Some(o) = raw.as_obj() else { return [] }
+    if o.len() > most { fail site.bad("$place: at most $most names") }
+    let out: Vec<NamedExpr> = []
+    for i in 0..o.len() {
+        if !observed_name(o.keys[i]) { fail site.bad("$place: bad name ${quoted(o.keys[i])}") }
+        out.push(NamedExpr { name: o.keys[i].clone(), value: Expr.compile(mut l, site.placed(site.step, "$place:${o.keys[i]}"), o.vals[i])? })
+    }
+    out
+}
+
+/// Имена меток — только объявленные планом.
+fn compile_labels(mut l: Layout, site: ExprSite, raw: Val, plan: Plan) -> Vec<NamedExpr> fails { BadPlan } {
+    let out = compile_named(mut l, site, raw, "labels", SLICE_NAMES)?
+    for x in out { if !plan.labels.any(|y| y.name == x.name) { fail site.bad("label ${quoted(x.name)} is not in the labels of the plan") } }
+    out
+}
+
+fn compile_records(mut l: Layout, site: ExprSite, list: Vec<PlanRecord>, plan: Plan) -> Vec<StepRecord> fails { BadPlan } {
+    if list.len() > STEP_RECORDS_MAX { fail site.bad("at most $STEP_RECORDS_MAX records") }
+    let out: Vec<StepRecord> = []
+    for x in list {
+        let metric = plan.metrics.find_index({ m => m.name == x.metric }) ?? fail site.bad("metric ${quoted(x.metric)} is not in the metrics of the plan")
+        out.push(StepRecord {
+            metric, kind: plan.metrics[metric].kind.clone(), value: Expr.compile(mut l, site.placed(site.step, "record:${x.metric}"), x.value)?,
+            verdict: if x.op.is_empty() { .None } else { .Some((x.op.clone(), x.right.clone())) }, labels: compile_labels(mut l, site, x.labels, plan)?, always: x.always,
+        })
+    }
+    out
+}
+
+fn compile_metadata(mut l: Layout, site: ExprSite, raw: Val) -> Vec<NamedExpr> fails { BadPlan } { compile_named(mut l, site, raw, "metadata", METADATA_MAX)? }
+
+/// Значения меток. Нет значения — не ошибка; выхода участника комнаты ждут, если `waits`.
+fn Flow.label_values(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<NamedExpr>, waits: bool) -> Vec<(str, str)> fails { Fault } {
+    let out: Vec<(str, str)> = []
+    for x in list {
+        let v = f.eval(e, p, frame, x.value) catch { Fault { kind, code } => {
+            if waits && kind == .Room { fail Fault { kind, code } }
+            Val.Undefined
+        } }
+        out.push((x.name.clone(), if v.is_absent() { LABEL_NONE.clone() } else if v.is_container() { LABEL_INVALID.clone() } else { f.label_text(e, p, frame, x.value, v) }))
+    }
+    out
+}
+
+priv fn Flow.label_text(f: Flow, e: Engine, p: Program, frame: u64, x: Expr, v: Val) -> str {
+    let text = if v.as_str() is .Some(s) { s.to_owned() } else { v.json() }
+    if e.redactor.expr_hides(p.secrets, p, f.frames[frame].wf, .None, x) || e.redactor.text(text) != text || f.kept.any(|k| text.contains(k)) { return LABEL_SECRET.clone() }
+    slice_value(text).0
+}
+
+/// Записи шага; ответ уже в кадре.
+fn Flow.metric_values(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<StepRecord>, ok: bool) -> Vec<MetricValue> {
+    let out: Vec<MetricValue> = []
+    for x in list {
+        if !ok && !x.always { continue }
+        let v = f.eval(e, p, frame, x.value) catch { _ => Val.Undefined }
+        let value: Option<f64> = if x.verdict is .Some(t) {
+            let held: Option<bool> = try { .Some(compare_values(v, t.0, t.1)?) } catch { _ => .None }
+            held.map { move b => if b { 1.0 } else { 0.0 } }
+        } else { metric_number(x.kind, v) }
+        out.push(MetricValue { metric: x.metric, value, labels: f.label_values(e, p, frame, x.labels, false) catch { _ => [] } })
+    }
+    out
+}
+
+fn metric_number(kind: str, v: Val) -> Option<f64> {
+    if kind == "rate" { return v.as_bool().map { move b => if b { 1.0 } else { 0.0 } } }
+    let n = if v.as_num() is .Some(x) { x } else if v.as_str() is .Some(s) && !s.is_empty() { std.num.parse_f64(s) ?? return .None } else { return .None }
+    if !std.f64.is_finite(n) || (n < 0.0 && kind != "gauge") { .None } else { .Some(n) }
+}
+
+/// Метаданные запроса, попавшего в пример или span: секреты закрыты, лишнее отброшено с конца.
+fn Flow.metadata_values(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<NamedExpr>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let left = METADATA_BYTES
+    for x in list {
+        let v = f.eval(e, p, frame, x.value) catch { _ => Val.Undefined }
+        if v.is_absent() { continue }
+        let text = e.redactor.value(e.redactor.expr_hides(p.secrets, p, f.frames[frame].wf, .None, x.value), v)
+        for s in f.kept { text = text.replace(s, redacted_label(s.len())) }
+        text = first_bytes(text, METADATA_VALUE_BYTES)
+        let size = x.name.len() + text.len()
+        if size > left { break }
+        left -= size
+        out.push((x.name.clone(), move text))
+    }
+    out
+}
+
+/// Начало текста до `most` байт по границе символа.
+fn first_bytes(s: str, most: u64) -> str {
+    let b: [u8] = s
+    let end = std.num.min(b.len(), most)
+    while end < b.len() && end > 0 && b[end] & 0xc0 == 0x80 { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Что шаг сказал о кончившемся запросе. Ожидание комнаты здесь невозможно: чужого выхода нет — значит, нет значения.
+fn Flow.observe(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest, mut answer: StepAnswer, ok: bool, noted: bool) -> (Vec<MetricValue>, Vec<(str, str)>) {
+    if (r.records.is_empty() || (!ok && !r.records.any(|x| x.always))) && !(noted && r.metadata.len() > 0) { return ([], []) }
+    let need = std.mem.replace<Option<(str, str)>>(mut f.room_need, .None)
+    let old = std.mem.replace<StepAnswer>(mut f.frames[frame].answer, std.mem.replace<StepAnswer>(mut answer, StepAnswer {}))
+    let was = f.frames[frame].answered
+    f.frames[frame].answered = true
+    let records = f.metric_values(e, p, frame, r.records, ok)
+    let metadata = if noted { f.metadata_values(e, p, frame, r.metadata) } else { [] }
+    f.frames[frame].answered = was
+    answer = std.mem.replace<StepAnswer>(mut f.frames[frame].answer, move old)
+    f.room_need = move need
+    (records, metadata)
+}

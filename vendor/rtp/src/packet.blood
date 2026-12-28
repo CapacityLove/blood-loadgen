@@ -1,0 +1,132 @@
+/// RTP packet: header parsing and writing (RFC 3550), header extensions (RFC 8285), padding.
+namespace rtp
+
+/// The input is not what it should be: too short, wrong version, or lengths that run past the packet.
+@derive(Copy)
+pub struct RtpMalformed {}
+
+/// Header extension: the id from `a=extmap` and the data.
+pub struct RtpExt { pub id: u8, pub data: Vec<u8> }
+
+/// Parsed header. Bounds are offsets into the source packet, so the packet itself is not copied.
+@derive(Copy)
+pub struct RtpHeader {
+    pub marker: bool
+    pub payload_type: u8
+    pub seq: u16
+    pub ts: u32
+    pub ssrc: u32
+    pub csrc_count: u64
+    /// Whether there is padding at the end: its length is in the last payload byte.
+    pub padded: bool
+    /// 0xBEDE for one-byte extensions, 0x100x for two-byte, 0 for none.
+    pub ext_profile: u16
+    pub ext_from: u64
+    pub ext_to: u64
+    /// The payload is `d[body_from..body_to]`.
+    pub body_from: u64
+    pub body_to: u64
+}
+
+/// Parses the header without touching padding: needed for an encrypted packet, where the padding length is not yet visible.
+pub fn rtp_parse_header(d: [u8]) -> RtpHeader fails { RtpMalformed } {
+    if d.len < 12 || d[0] >> 6 != 2 { fail RtpMalformed {} }
+    let csrc_count = (d[0] & 15).to_u64()
+    let at = 12 + 4 * csrc_count
+    let profile: u16 = 0
+    let ext_from = at
+    if d[0] & 0x10 != 0 {
+        if d.len < at + 4 { fail RtpMalformed {} }
+        profile = std.bytes.load_u16_be(d, at)
+        ext_from = at + 4
+        at = ext_from + 4 * std.bytes.load_u16_be(d, at + 2).to_u64()
+    }
+    if d.len < at { fail RtpMalformed {} }
+    RtpHeader {
+        marker: d[1] & 0x80 != 0, payload_type: d[1] & 0x7f, seq: std.bytes.load_u16_be(d, 2), ts: std.bytes.load_u32_be(d, 4),
+        ssrc: std.bytes.load_u32_be(d, 8), csrc_count, padded: d[0] & 0x20 != 0, ext_profile: profile, ext_from, ext_to: at,
+        body_from: at, body_to: d.len,
+    }
+}
+
+/// Header with the payload bounds excluding padding.
+pub fn rtp_parse(d: [u8]) -> RtpHeader fails { RtpMalformed } {
+    let h = rtp_parse_header(d)?
+    if !h.padded { return h }
+    if h.body_from == h.body_to { fail RtpMalformed {} }
+    let pad = d[d.len - 1].to_u64()
+    if pad == 0 || pad > h.body_to - h.body_from { fail RtpMalformed {} }
+    h.body_to -= pad
+    h
+}
+
+/// Payload of packet `d`, the one the header was parsed from.
+pub fn RtpHeader.payload(h: RtpHeader, d: [u8]) -> [u8] { d[h.body_from..h.body_to] }
+
+/// SSRC of the `i`-th contributing source, `i < csrc_count`.
+pub fn RtpHeader.csrc(h: RtpHeader, d: [u8], i: u64) -> u32 requires i < h.csrc_count { std.bytes.load_u32_be(d, 12 + 4 * i) }
+
+/// Data of extension `id`, or `.None`. A corrupted extension list ends the search but does not fail the packet.
+pub fn RtpHeader.extension(h: RtpHeader, d: [u8], id: u8) -> Option<[u8]> {
+    let two_byte = h.ext_profile & 0xfff0 == 0x1000
+    if !two_byte && h.ext_profile != 0xBEDE { return .None }
+    let at = h.ext_from
+    while at < h.ext_to {
+        let b = d[at]
+        at += 1
+        if b == 0 { continue }
+        let found = b
+        let size: u64 = 0
+        if two_byte {
+            if at == h.ext_to { return .None }
+            size = d[at].to_u64()
+            at += 1
+        } else {
+            found = b >> 4
+            size = (b & 15).to_u64() + 1
+            if found == 0 || found == 15 { return .None }
+        }
+        if size > h.ext_to - at { return .None }
+        if found == id { return .Some(d[at..at + size]) }
+        at += size
+    }
+    .None
+}
+
+/// Fields of a new packet.
+@derive(Copy)
+pub struct RtpFields { pub marker: bool, pub payload_type: u8, pub seq: u16, pub ts: u32, pub ssrc: u32 }
+
+/// Appends the header to `out`; the caller appends the payload after it. The extension form (one-byte or two-byte) is chosen
+/// from their ids and lengths. `padded` requires finishing the packet with [[rtp_write_padding]].
+pub fn rtp_write_header(f: RtpFields, csrc: [u32], exts: [RtpExt], padded: bool, mut out: std.bytes.Bytes) requires csrc.len <= 15 {
+    out.push_byte(0x80 | csrc.len.to_u8() | (if exts.len > 0 { 0x10 } else { 0 }) | (if padded { 0x20 } else { 0 }))
+    out.push_byte((f.payload_type & 0x7f) | (if f.marker { 0x80 } else { 0 }))
+    out.push_u16_be(f.seq)
+    out.push_u32_be(f.ts)
+    out.push_u32_be(f.ssrc)
+    for c in csrc { out.push_u32_be(c) }
+    if exts.len == 0 { return }
+    let two_byte = false
+    for e in exts { if e.id > 14 || e.data.len() == 0 || e.data.len() > 16 { two_byte = true } }
+    let at = out.len()
+    out.push_u16_be(if two_byte { 0x1000 } else { 0xBEDE })
+    out.push_u16_be(0)
+    for e in exts {
+        if two_byte {
+            out.push_byte(e.id)
+            out.push_byte(e.data.len().to_u8())
+        } else {
+            out.push_byte(e.id << 4 | (e.data.len() - 1).to_u8())
+        }
+        out.push_bytes(e.data)
+    }
+    while (out.len() - at) & 3 != 0 { out.push_byte(0) }
+    out.put_u16_be(at + 2, ((out.len() - at) / 4 - 1).to_u16())
+}
+
+/// Appends `n` bytes of padding (the last one holds the length).
+pub fn rtp_write_padding(n: u8, mut out: std.bytes.Bytes) requires n > 0 {
+    for _ in 1..n { out.push_byte(0) }
+    out.push_byte(n)
+}

@@ -1,0 +1,195 @@
+/// Память пользователя закрытой модели и действия шага: значения считаются до записи итога, меняется память разом.
+namespace loadgen
+
+/// Значения в JSON вместе с cookie одного пользователя.
+pub const USER_STATE_MAX_BYTES: u64 = 65536
+const USER_VALUES_MAX: u64 = 32
+const STEP_EFFECTS_MAX: u64 = 16
+const SAVE_FIELDS_MAX: u64 = 32
+
+/// Что переживает итерацию: блок `user` сценария.
+pub struct UserPlan {
+    pub cookies: bool,
+    pub connections: bool,
+    pub cache: bool = false,
+    pub names: Vec<str>,
+    pub initial: Vec<Val>,
+    /// Доля итераций, которые проводит прежний человек.
+    pub returning: f64,
+}
+
+pub struct UserState { pub values: Vec<Val>, pub jar: CookieJar, pub cache: BrowserCache = BrowserCache {}, tab: BrowserTab = BrowserTab {} }
+
+pub fn UserPlan.fresh(u: UserPlan) -> UserState { UserState { values: u.initial.clone(), jar: CookieJar {} } }
+
+/// Для поля `keep` сводки.
+pub fn UserPlan.kept(u: UserPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    if u.cookies { out.push("cookies") }
+    if u.connections { out.push("connections") }
+    if u.cache { out.push("cache") }
+    if u.names.len() > 0 { out.push("values") }
+    out
+}
+
+pub fn UserState.bytes(s: UserState, now_ms: i64) -> u64 {
+    let n = s.jar.size(now_ms)
+    for v in s.values { n += v.byte_len() ?? 0 }
+    n
+}
+
+fn bad_user(at_where: str, why: str) -> BadPlan { BadPlan { detail: "$at_where: user: $why" } }
+
+pub fn UserPlan.of(at_where: str, w: Workflow) -> Option<UserPlan> fails { BadPlan } {
+    let o = w.user_options.clone()
+    let sided = w.user_setup is .Some(_) || w.user_teardown is .Some(_)
+    if !sided && w.user is .None { return .None }
+    let u = w.user ?? PlanUser { keep: [], values: Val.Undefined, returning: 1.0 }
+    if w.arrivals.kind != "closed" && w.arrivals.kind != "once" && o.pool == 0 { fail bad_user(at_where, "only a user of the closed model keeps state; the open model needs userSetup with a pool") }
+    if w.role == "background" || w.room is .Some(_) { fail bad_user(at_where, "background load and rooms keep no state") }
+    if w.arrivals.kind == "closed" && o.pool > 0 { fail bad_user(at_where, "a pool belongs to the open model") }
+    if o.pool > 0 && w.user_setup is .None { fail bad_user(at_where, "a pool needs userSetup") }
+    if o.timeout_s < 1 || o.timeout_s > 300 || o.retry_times > 10 || o.retry_delay_ms > 600_000 || o.renew_statuses.len() > 8 || o.pool > 10_000 || o.pool_over_s > 3600 { fail bad_user(at_where, "userOptions are out of range") }
+    let out = UserPlan { cookies: sided || u.keep.contains("cookies"), connections: sided || u.keep.contains("connections"), cache: u.keep.contains("cache"), names: obj_keys(u.values), initial: [], returning: u.returning }
+    for k in u.keep { if k != "cookies" && k != "connections" && k != "cache" { fail bad_user(at_where, "unknown keep ${quoted(k)}") } }
+    if out.cache && w.cache.is_empty() { fail bad_user(at_where, "keep cache needs `cache` of the workflow") }
+    if out.connections && w.connections is "per-iteration" | "per-request" { fail bad_user(at_where, "keep connections contradicts connections: ${w.connections}") }
+    if !(u.returning >= 0.0 && u.returning <= 1.0) { fail bad_user(at_where, "returning is between 0 and 1") }
+    if out.names.len() > USER_VALUES_MAX { fail bad_user(at_where, "at most $USER_VALUES_MAX values") }
+    if out.names.contains("id") || out.names.contains("iteration") { fail bad_user(at_where, "id and iteration are taken") }
+    if u.values is .Obj { value } { out.initial = value.vals.clone() }
+    if out.fresh().bytes(0) > USER_STATE_MAX_BYTES { fail bad_user(at_where, "the values take more than $USER_STATE_MAX_BYTES bytes") }
+    .Some(out)
+}
+
+@derive(Copy, Eq)
+pub enum EffectOn { Success, Failure, Always }
+
+/// Действие шага после последней попытки.
+pub struct StepEffect { pub on: EffectOn, pub act: EffectAct }
+pub enum EffectAct { User { set: Vec<(u64, Expr)>, reset: Vec<u64>, all: bool }, Put { put: StorePut }, Save { file: u64, names: Vec<str>, values: Vec<Expr> }, Deliver { at: u64, key: Expr, hold: bool, step: str } }
+
+pub fn compile_effects(mut l: Layout, site: ExprSite, list: Vec<PlanEffect>) -> Vec<StepEffect> fails { BadPlan } {
+    if list.len() > STEP_EFFECTS_MAX { fail site.bad("at most $STEP_EFFECTS_MAX effects") }
+    let out: Vec<StepEffect> = []
+    let seen = site.placed(site.step, "effect")
+    seen.answer = true
+    let held = [x.delivery.clone() for x in list if x.do_ == "await"]
+    for x in list {
+        let on: EffectOn = match x.on { "" | "success" => .Success, "failure" => .Failure, "always" => .Always, other => fail site.bad("unknown effect condition ${quoted(other)}") }
+        if x.do_ == "put" { out.push(StepEffect { on, act: .Put { put: StorePut.of(mut l, seen, x)? } }); continue }
+        if x.do_ == "await" {
+            if !list.any({ y => y.do_ == "deliver" && y.delivery == x.delivery }) { fail site.bad("await names a delivery the step does not send: ${quoted(x.delivery)}") }
+            continue
+        }
+        if x.do_ == "deliver" {
+            let at = l.deliveries.index_of(x.delivery) ?? fail site.bad("no delivery ${quoted(x.delivery)}")
+            if x.key.is_absent() { fail site.bad("delivers needs a key") }
+            out.push(StepEffect { on, act: .Deliver { at, key: Expr.compile(mut l, seen, x.key)?, hold: held.contains(x.delivery), step: site.step.clone() } })
+            continue
+        }
+        if x.do_ == "save" {
+            let file = l.captures.index_of(x.file) ?? fail site.bad("no capture ${quoted(x.file)}")
+            let names = obj_keys(x.fields)
+            if names.len() == 0 || names.len() > SAVE_FIELDS_MAX { fail site.bad("save takes 1 to $SAVE_FIELDS_MAX fields") }
+            let values: Vec<Expr> = []
+            if x.fields is .Obj { value } { for v in value.vals { values.push(effect_value(mut l, seen, v)?) } }
+            out.push(StepEffect { on, act: .Save { file, names: move names, values: move values } })
+            continue
+        }
+        if x.do_ != "user" { fail site.bad("unknown effect ${quoted(x.do_)}") }
+        let set: Vec<(u64, Expr)> = []
+        if x.set is .Obj { value } { for i in 0..value.len() { set.push((l.user_slot(site, value.keys[i])?, effect_value(mut l, seen, value.vals[i])?)) } }
+        let reset: Vec<u64> = []
+        for k in x.reset { reset.push(l.user_slot(site, k)?) }
+        if !l.keeps_user { fail site.bad("effects on the user need the user block of the workflow") }
+        out.push(StepEffect { on, act: .User { set: move set, reset: move reset, all: x.reset_all } })
+    }
+    out
+}
+
+priv fn Layout.user_slot(l: Layout, site: ExprSite, name: str) -> u64 fails { BadPlan } {
+    l.user_names.index_of(name) ?? fail site.bad("the user has no value ${quoted(name)}")
+}
+
+/// Ссылки внутри списков и объектов вычисляются и у простой программы.
+fn effect_value(mut l: Layout, site: ExprSite, raw: Val) -> Expr fails { BadPlan } {
+    if is_selection(raw) { return Expr.compile(mut l, site, raw)? }
+    match raw {
+        .List { items } => .List { items: [effect_value(mut l, site, x)? for x in items] }
+        .Obj { value } => .Object { keys: value.keys.clone(), items: [effect_value(mut l, site, x)? for x in value.vals] }
+        _ => Expr.compile(mut l, site, raw)?
+    }
+}
+
+fn EffectOn.holds(o: EffectOn, ok: bool, refused: bool) -> bool { match o { .Success => ok, .Failure => !ok && !refused, .Always => true } }
+
+/// Действия по итогу шага. Отказ — причина провала шага; память тогда прежняя.
+pub fn Flow.apply_effects(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<StepEffect>, ok: bool, refused: bool) fails { Fault } {
+    if f.cancelled { return }
+    let was: Option<Vec<Val>> = .None
+    let fresh = false
+    let due = [i for i in 0..list.len() if list[i].on.holds(ok, refused)]
+    for i in due {
+        if list[i].act is .Put { put } { f.store_put(e, p, frame, put)?; continue }
+        if list[i].act is .Save { file, names, values } { f.save_row(e, p, frame, file, names, values)?; continue }
+        if list[i].act is .Deliver { at, key, hold, step } { f.deliver(e, p, frame, at, key, hold, step)?; continue }
+        let .User { set, reset, all } = list[i].act else { continue }
+        if f.user.len() == 0 { continue }
+        if was is .None { was = .Some(f.user[0].values.clone()) }
+        let ready: Vec<(u64, Val)> = []
+        for x in set {
+            let v = f.eval(e, p, frame, x.1) catch { Fault { kind, code } => {
+                if was is .Some(old) { f.user[0].values = old.clone() }
+                fail Fault { kind, code: move code }
+            } }
+            if v.is_undefined() {
+                if was is .Some(old) { f.user[0].values = old.clone() }
+                fail plain_fault("output_unavailable")
+            }
+            ready.push((x.0, move v))
+        }
+        for (slot, v) in move ready { f.user[0].values[slot] = move v }
+        let initial = p.user[0].initial
+        for slot in reset { f.user[0].values[slot] = initial[slot].clone() }
+        if all { f.user[0].values = initial.clone(); fresh = true }
+    }
+    if was is .None { return }
+    if f.user[0].bytes(f.wall_ms()) + (if p.user[0].cookies && !fresh { f.jar.size(f.wall_ms()) } else { 0 }) > USER_STATE_MAX_BYTES {
+        if was is .Some(old) { f.user[0].values = old.clone() }
+        fail plain_fault("user_state_too_large")
+    }
+    if fresh {
+        f.cache = BrowserCache {}
+        f.tab = BrowserTab {}
+        f.jar = CookieJar {}
+        f.out.push(.RenewConnections)
+    }
+}
+
+/// Строка файла: `names` — его поля по порядку. Поле не вычислилось — причина провала шага, строки нет.
+priv fn Flow.save_row(mut f: Flow, e: Engine, p: Program, frame: u64, file: u64, names: Vec<str>, values: Vec<Expr>) fails { Fault } {
+    let row = Obj.new()
+    let cells: Vec<str> = []
+    let csv = e.save_files[file].csv
+    for i in 0..names.len() {
+        let v = f.eval(e, p, frame, values[i])?
+        let size = v.byte_len() ?? fail plain_fault("output_unavailable")
+        if size > p.limits.max_value_bytes { fail plain_fault("value_rejected") }
+        if csv { cells.push(csv_value(v)) } else { row.set(names[i], move v) }
+    }
+    let text = if csv { csv_line(cells) } else { Val.object(move row).json() }
+    f.out.push(.Save { file, row: text })
+}
+
+/// Память, с которой человек уходит из итерации; пусто — сценарий её не хранит.
+pub fn Flow.take_user(mut f: Flow, p: Program) -> Vec<UserState> {
+    let out = std.mem.take(mut f.user)
+    if out.len() > 0 && p.user[0].cache { out[0].cache = std.mem.replace<BrowserCache>(mut f.cache, BrowserCache {}) }
+    if out.len() > 0 { out[0].tab = std.mem.replace<BrowserTab>(mut f.tab, BrowserTab {}) }
+    if out.len() > 0 && p.user[0].cookies {
+        out[0].jar = std.mem.replace<CookieJar>(mut f.jar, CookieJar {})
+        out[0].jar.purge(f.wall_ms())
+    }
+    out
+}

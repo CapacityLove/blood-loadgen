@@ -1,0 +1,147 @@
+/// Куда этой машине можно слать: решает её владелец, а не автор сценария. Адрес подходит, если его пропускает каждый
+/// список: файл владельца и флаги `--allow-target`, которые его только сужают.
+namespace loadgen
+
+pub const TARGET_RULES_MAX: u64 = 256
+
+@derive(std.Eq, std.Show)
+pub enum TargetRule {
+    /// `under` — «*.домен»: всё ниже домена, но не он сам. Порт 0 — любой.
+    Name { name: str, under: bool, port: u16 }
+    Network { ip: std.sys.IpAddr, bits: u32, port: u16 }
+}
+
+pub struct TargetList { pub source: str, pub rules: Vec<TargetRule> }
+
+pub struct TargetGuard {
+    pub lists: Vec<TargetList> = [],
+    /// Соединений этой машины разом; 0 — без предела.
+    pub max_connections: u64 = 0,
+    /// Итераций в секунду этой машины; 0 — без предела.
+    pub max_rps: u64 = 0,
+}
+
+/// Доля потока `i` из `n`; предел меньше числа потоков — у лишних нет ни одного соединения, поэтому потоков столько не бывает.
+pub fn TargetGuard.of_thread(g: TargetGuard, i: u64, n: u64) -> TargetGuard {
+    let own = g.clone()
+    if g.max_connections > 0 { own.max_connections = std.num.max((g.max_connections + n - 1 - i) / n, 1) }
+    own
+}
+
+pub struct BadTarget { pub detail: str }
+
+/// `имя`, `*.домен`, адрес или сеть CIDR; порт — после двоеточия, адрес IPv6 с портом — в скобках.
+pub fn TargetRule.parse(text: str) -> TargetRule fails { BadTarget } {
+    let bad = BadTarget { detail: "${quoted(text)} is not a host, *.domain, address or CIDR network with an optional :port" }
+    let rest = text.trim().clone()
+    let port_text = ""
+    if rest.starts_with("[") {
+        let close = rest.find("]") catch { _ => fail bad }
+        let tail = rest[close + 1..].clone()
+        rest = rest[1..close].clone()
+        if tail.starts_with("/") {
+            let end = tail.find(":") ?? tail.len()
+            rest.push(tail[..end])
+            tail = tail[end..].clone()
+        }
+        if tail != "" {
+            if !tail.starts_with(":") || tail.len() == 1 { fail bad }
+            port_text = tail[1..].clone()
+        }
+    } else if rest.split(":").len() == 2 {
+        let at = rest.find(":") ?? 0
+        port_text = rest[at + 1..].clone()
+        rest = rest[..at].clone()
+        if port_text == "" { fail bad }
+    }
+    let port: u64 = if port_text == "" { 0 } else { std.num.parse_u64(port_text) catch { _ => fail bad } }
+    if port > 65535 || (port_text != "" && port == 0) { fail bad }
+    let slash = rest.find("/") ?? rest.len()
+    let address: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(rest[..slash])?) } catch { _ => .None }
+    if address is .Some(ip) {
+        let most: u64 = if ip is .V4(_) { 32 } else { 128 }
+        let bits = if slash == rest.len() { most } else { std.num.parse_u64(rest[slash + 1..]) catch { _ => fail bad } }
+        if bits > most { fail bad }
+        return .Network { ip, bits: bits.to_u32(), port: port.to_u16() }
+    }
+    let name = target_name(rest)
+    let under = name.starts_with("*.")
+    if under { name = name[2..].clone() }
+    if name == "" || name.len() > 253 { fail bad }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c >= 0x80) { fail bad }
+    }
+    .Name { name, under, port: port.to_u16() }
+}
+
+/// Регистр и точка в конце имени ничего не значат.
+priv fn target_name(host: str) -> str {
+    let s = host.lower()
+    if s.ends_with(".") { s[..s.len() - 1].clone() } else { s }
+}
+
+priv fn TargetRule.names(r: TargetRule, host: str, port: u16) -> bool {
+    let .Name { name, under, port: only } = r else { return false }
+    (only == 0 || only == port) && if under { name == "" || host.len() > name.len() + 1 && host.ends_with(".$name") } else { host == name }
+}
+
+priv fn TargetRule.holds(r: TargetRule, ip: std.sys.IpAddr, port: u16) -> bool {
+    let .Network { ip: base, bits, port: only } = r else { return false }
+    if only != 0 && only != port { return false }
+    match (base, ip) {
+        (std.sys.IpAddr.V4(a), std.sys.IpAddr.V4(b)) => bits == 0 || (a.bits() ^ b.bits()) >> (32 - bits) == 0
+        (std.sys.IpAddr.V6(a), std.sys.IpAddr.V6(b)) => {
+            if bits == 0 { return true }
+            if bits <= 64 { return (a.hi ^ b.hi) >> (64 - bits) == 0 }
+            a.hi == b.hi && (a.lo ^ b.lo) >> (128 - bits) == 0
+        }
+        _ => false
+    }
+}
+
+/// Метаданные облаков раздают ключи машины: ни имя, ни сеть их не открывают.
+priv fn metadata_address(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        std.sys.IpAddr.V4(v) => in4(v.bits(), 169, 254, 0, 16)
+        std.sys.IpAddr.V6(v) => (v.hi >> 54) == 0x3fa || (v.hi == 0xfd00_0ec2_0000_0000 && v.lo == 0x254)
+    }
+}
+
+/// Адрес цели в исключениях прокси: сеть судит только о записанном числом.
+pub fn TargetRule.passes(r: TargetRule, host: str, port: u16, ip: Option<std.sys.IpAddr>) -> bool { r.names(target_name(host), port) || (ip is .Some(x) && r.holds(x, port)) }
+
+pub fn TargetGuard.on(g: TargetGuard) -> bool { g.lists.len() > 0 }
+
+/// До DNS: может ли хоть какой-то адрес этого имени подойти.
+pub fn TargetGuard.may_reach(g: TargetGuard, host: str, port: u16) -> bool { g.stop_list(host, port, .None) is .None }
+
+/// После DNS.
+pub fn TargetGuard.admits(g: TargetGuard, host: str, port: u16, ip: std.sys.IpAddr) -> bool { g.stop_list(host, port, .Some(ip)) is .None }
+
+/// Чей список не пускает; без адреса сеть любого списка — ещё не отказ. `blind` — адрес узнает только прокси: сеть тут не судья,
+/// имя должно стоять в списке само.
+pub fn TargetGuard.stop_list(g: TargetGuard, host: str, port: u16, ip: Option<std.sys.IpAddr>, blind: bool = false) -> Option<str> {
+    if g.lists.len() == 0 { return .None }
+    let name = target_name(host)
+    let forms: Vec<std.sys.IpAddr> = []
+    if ip is .Some(x) {
+        forms.push(x)
+        if x is std.sys.IpAddr.V6(v) && embedded4(v) is .Some(v4) { forms.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(v4))) }
+        if forms.any({ f => metadata_address(f) }) { return .Some("cloud metadata addresses are always closed") }
+    }
+    for l in g.lists {
+        let named = l.rules.any { r => r.names(name, port) }
+        let reached = if ip is .None { !blind && l.rules.any { r => r is .Network { port: only, .. } && (only == 0 || only == port) } } else { forms.any { f => l.rules.any({ r => r.holds(f, port) }) } }
+        if !named && !reached { return .Some(l.source.clone()) }
+    }
+    .None
+}
+
+/// Список флагов `--allow-target`; пустой — флагов не было.
+pub fn TargetGuard.narrow(mut g: TargetGuard, source: str, rules: Vec<str>) fails { BadTarget } {
+    if rules.len() > TARGET_RULES_MAX { fail BadTarget { detail: "more than $TARGET_RULES_MAX targets" } }
+    let list = TargetList { source: source.clone(), rules: [] }
+    for x in rules { list.rules.push(TargetRule.parse(x)?) }
+    g.lists.push(move list)
+}

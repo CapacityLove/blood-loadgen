@@ -1,0 +1,271 @@
+/// Офлайн-вход: `run --plan plan.json --summary summary.json`. Задание из файлов, снимки — строками stdout
+/// (`Snapshot.line`), сводка — в файл, последняя строка stdout — исход. Нагрузку между `prepare` и `finish` ведёт
+/// вызывающий.
+namespace loadgen
+
+pub const OFFLINE_RESULT_SCHEMA: str = "capacitylab.offline-result/1"
+/// Сводка записана: план выполнен, самоостановка или stop по сигналу.
+pub const OFFLINE_OK: u8 = 0
+/// Прогон оборван; сводка, если есть, всё равно записана.
+pub const OFFLINE_ABORTED: u8 = 1
+/// Неверные флаги или файлы: прогон не начинался.
+pub const OFFLINE_USAGE: u8 = 2
+
+pub struct OfflineConfig {
+    pub plan_path: str = "",
+    pub summary_path: str = "",
+    /// JSON-объект { имя: значение }; пусто — без секретов.
+    pub secrets_path: str = "",
+    /// Папка с файлом на секрет, как монтирует Kubernetes.
+    pub secrets_dir: str = "",
+    /// Папка с файлами таблиц `dataFiles`.
+    pub data_dir: str = "",
+    /// `--response-memory`: предел памяти на тела ответов, байт; 0 — половина памяти.
+    pub response_memory: u64 = 0,
+    /// Пусто — offline_<случайный>.
+    pub run_id: str = "",
+    pub proxy_env: Vec<str> = [],
+    /// `--fail-on-slo`: слово вердикта в последней строке и коды таблицы `cli.exit-codes`.
+    pub fail_on_slo: bool = false,
+    /// Журнал отладки: новый файл с правами 0600.
+    pub journal_path: str = "",
+    /// Ключи TLS соединений с целями, формат NSS; дописывается.
+    pub keylog_path: str = "",
+    /// `--profile-self`: новый файл, строка в секунду на поток.
+    pub profile_path: str = "",
+    /// Образцы провалов шагов с `capture`; пусто — `<сводка>.failures.jsonl`.
+    pub failures_path: str = "",
+    /// Папка файлов `captures` или начало их имён; пусто — рядом со сводкой.
+    pub captures_to: str = "",
+    /// Файл подробностей; пусто — рядом со сводкой, если его просит план.
+    pub detail_path: str = "",
+    /// Файл сырых запросов; `overwrite` — поверх прежнего.
+    pub samples_path: str = "",
+    pub overwrite: bool = false,
+    pub setup: SetupFlags = SetupFlags {},
+    /// Отладка редких веток: названные `шаг/ветка` или все.
+    pub branches: Vec<str> = [],
+    pub all_branches: bool = false,
+    /// Сокет, через который прогоном управляют на ходу; пусто — нельзя.
+    pub control_path: str = "",
+}
+
+/// Неверный вход: строка для лога, код выхода — [[OFFLINE_USAGE]].
+pub struct UsageError { pub detail: str }
+
+pub struct OfflineReady {
+    pub job: JobPayload,
+    /// Выходы подготовок другого прогона.
+    pub outputs: Option<Obj> = .None,
+    /// Куда писать файл подробностей; пусто — его нет.
+    pub detail: str = "",
+    /// Файл сырых запросов; пусто — его нет.
+    pub samples: str = "",
+    /// Предупреждения в лог.
+    pub warnings: Vec<str>,
+}
+
+pub fn OfflineConfig.keylog_warning(c: OfflineConfig) -> str {
+    "run: warning: ${c.keylog_path} holds the TLS keys of the connections to the targets: with a packet capture it decrypts them, delete it when done"
+}
+
+/// Читает и проверяет входы до нагрузки: прогон без места для сводки бесполезен.
+pub fn OfflineConfig.prepare(c: OfflineConfig) -> OfflineReady needs { std.sys.Fs, std.sys.Random } fails { UsageError } {
+    if c.plan_path == "" || c.summary_path == "" { fail usage("--plan and --summary are required") }
+    let text = read_input("plan", c.plan_path)?
+    let plan = parse_val_bytes(text) catch { _ => fail usage("plan: ${c.plan_path} is not JSON") }
+    let secrets: Map<str, str> = Map.new()
+    let warnings: Vec<str> = []
+    if c.secrets_path != "" || c.secrets_dir != "" {
+        let (own, notes) = machine_secrets(c.secrets_path, c.secrets_dir) catch { e => fail usage(e.detail) }
+        secrets = own
+        for w in notes { warnings.push("run: warning: $w") }
+    }
+    let outputs = c.setup.outputs(plan)?
+    let run_id = if c.run_id == "" { random_run_id() } else { c.run_id.clone() }
+    if summary_refusal(c.summary_path) is .Some(why) { fail usage(why) }
+    let traced = !plan_raw(plan, "debug").is_absent()
+    if c.journal_path != "" {
+        if !traced { fail usage("debug-journal: the plan has no debug block") }
+        // Последним: отказ по другой причине не оставит пустого файла.
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.journal_path), .CreateNew, 0o600)?
+            std.sys.Fs.close(move fd)?
+        } catch { e => fail usage("debug-journal: ${file_error("create", e)}") }
+    } else if traced { warnings.push("run: warning: the plan asks for a debug journal, but --debug-journal is not set") }
+    if c.failures_path != "" && !plan_captures(plan) { fail usage("failures: no step of the plan has capture") }
+    if c.profile_path != "" {
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.profile_path), .CreateNew, 0o600)?
+            std.sys.Fs.close(move fd)?
+        } catch { e => fail usage("profile-self: ${file_error("create", e)}") }
+    }
+    if c.keylog_path != "" {
+        if (try std.sys.Fs.stat(c.keylog_path)) is .Err(_) {
+            try {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.keylog_path), .CreateNew, 0o600)?
+                std.sys.Fs.close(move fd)?
+            } catch { e => fail usage("tls-keylog: ${file_error("create", e)}") }
+        }
+        warnings.push(c.keylog_warning())
+    }
+    if (c.all_branches || c.branches.len() > 0) && !traced { fail usage("branch: the plan has no debug block") }
+    if c.detail_path != "" { plan = with_field(plan, "detail", .Bool { value: true }) }
+    let detail = if plan_raw(plan, "detail") is .Bool { value: true } { if c.detail_path == "" { "${c.summary_path}.detail.jsonl.gz" } else { c.detail_path.clone() } } else { "" }
+    if detail != "" {
+        let why = write_private(detail, "", "detail")
+        if why != "" { fail usage(why["run: ".len..]) }
+    }
+    let samples = c.samples_path.clone()
+    let asked = plan_raw(plan, "samples")
+    if samples != "" || !asked.is_absent() {
+        if samples == "" { samples = "${c.summary_path}.samples.${if asked.field("format") is .Some(.Str { value: "csv" }) { "csv" } else { "jsonl" }}.zst" }
+        let .Some((csv, _)) = raw_kind(samples) else { fail usage("samples: $samples: the name ends in .jsonl or .csv, then .gz or .zst for compression") }
+        plan = with_field(plan, "samples", with_field(if asked.is_absent() { Val.Obj { value: Obj.new() } } else { asked.clone() }, "format", .Str { value: if csv { "csv" } else { "jsonl" } }))
+        c.claim_samples(samples)?
+    }
+    OfflineReady { outputs, detail, samples, job: JobPayload { run_id, plan: move plan, secrets: move secrets, branches: c.branches.clone(), all_branches: c.all_branches, proxy_env: c.proxy_env.clone() }, warnings: move warnings }
+}
+
+/// Файл с данными без `--overwrite` не трогают. Пустой остался от прогона, который не начался.
+priv fn OfflineConfig.claim_samples(c: OfflineConfig, path: str) needs { std.sys.Fs } fails { UsageError } {
+    for n in 1..=RAW_FILES_MAX {
+        let name = if n == 1 { path.clone() } else { raw_part(path, n) }
+        let .Ok(st) = (try std.sys.Fs.stat(name)) else { if n == 1 { continue } else { break } }
+        if st.kind != .File { continue }
+        if st.len > 0 && !c.overwrite { fail usage("samples: $name exists, --overwrite replaces it") }
+        std.sys.Fs.remove(name) catch { e => fail usage("samples: ${file_error("replace", e)}") }
+    }
+    if (try std.sys.Fs.stat(path)) is .Err(_) { new_private(path) catch { e => fail usage("samples: ${file_error("create", e)}") } }
+}
+
+/// `capture` есть у шага: ключ ищется во всех программах плана.
+priv fn plan_captures(v: Val) -> bool {
+    match v {
+        .List { items } => items.any(|x| plan_captures(x))
+        .Obj { value } => value.has("capture") && value.has("stepId") || value.vals.any(|x| plan_captures(x))
+        _ => false
+    }
+}
+
+/// Пишет образцы провалов: новый файл с правами 0600 вместо прежнего. Ответ — строка лога; пусто — записано.
+pub fn OfflineConfig.write_failures(c: OfflineConfig, text: str) -> str needs { std.sys.Fs } {
+    if text == "" { return "" }
+    write_private(if c.failures_path == "" { "${c.summary_path}.failures.jsonl" } else { c.failures_path.clone() }, text, "failures")
+}
+
+/// Новый файл с правами 0600 вместо прежнего. Ответ — строка лога; пусто — записано.
+fn write_private(path: str, text: str, what: str) -> str needs { std.sys.Fs } {
+    try {
+        let old = (try std.sys.Fs.stat(path))
+        if old is .Ok(st) && st.kind == .File { std.sys.Fs.remove(path)? }
+        // Устройство и канал не удаляются: в них пишут.
+        let there = old is .Ok(st) && st.kind != .File && st.kind != .Dir
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), if there { .Append } else { .CreateNew }, 0o600)?
+        let wrote = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text)))
+        std.sys.Fs.close(move fd)?
+        wrote?
+        ""
+    } catch { e => "run: $what: ${file_error("create", e)}" }
+}
+
+/// Файлы — поверх прежних. Ответ — чего не записали: имя и почему.
+pub fn OfflineConfig.write_captures(c: OfflineConfig, files: Vec<CaptureFile>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let bad: Vec<(str, str)> = []
+    if files.len() == 0 { return bad }
+    let folder = c.captures_to != "" && (try std.sys.Fs.stat(c.captures_to)) is .Ok(st) && st.kind == .Dir
+    let head = if c.captures_to == "" { "${c.summary_path}." } else if folder { "${c.captures_to}/" } else { c.captures_to.clone() }
+    for f in files {
+        let why = write_private("$head${f.name}.${f.format()}", f.body, "capture ${f.name}")
+        if why != "" { bad.push((f.name.clone(), move why)) }
+    }
+    bad
+}
+
+fn usage(what: str) -> UsageError { UsageError { detail: "run: $what" } }
+
+priv fn random_run_id() -> str needs { std.sys.Random } {
+    let hex: Vec<u8> = []
+    for b in std.sys.Random.bytes(6) ?? [] { hex.push_hex(b.to_u64(), 2, .Lower) }
+    "offline_${hex.to_str() ?? ""}"
+}
+
+fn read_input(what: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { UsageError } {
+    std.sys.Fs.read(path) catch { e => fail usage("$what: ${file_error("open", e)}") }
+}
+
+/// Сводку писать некуда — отказ до нагрузки, а не после неё: пробный файл рядом, как у записи через временный.
+pub fn summary_refusal(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let dir = summary_dir(path)
+    let found = try std.sys.Fs.stat(std.sys.Fs.resolve(dir) ?? dir)
+    if !(found is .Ok(st) && st.kind == .Dir) { return .Some("summary: directory $dir does not exist") }
+    let probe = "$path.${random_run_id()}"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .CreateNew, 0o600)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.remove(probe)?
+        .None
+    } catch { e => .Some("summary: ${file_error("create", e)}: give a folder this process may write to") }
+}
+
+/// Папка пути, как `filepath.Dir`.
+fn summary_dir(path: str) -> str {
+    let dir = std.path.parent(path) ?? ""
+    if dir == "" { "." } else { dir }
+}
+
+/// Ошибка файла словами Go.
+priv fn file_error(op: str, e: std.sys.IoError) -> str {
+    let why = match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file exists"
+        .NotDir => "not a directory"
+        .IsDir => return "read ${e.path}: is a directory"
+        .Invalid => "invalid argument"
+        .Other { code } => if code == 30 { "read-only file system" } else { "errno $code" }
+        _ => "input/output error"
+    }
+    "$op ${e.path}: $why"
+}
+
+/// Последняя строка stdout.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OfflineResult {
+    pub schema: str,
+    pub run_id: str,
+    pub outcome: str,
+    @std.Json(omit_empty: true) pub reason: str = "",
+    @std.Json(omit_empty: true) pub verdict: str = "",
+}
+
+pub struct OfflineEnd {
+    /// Последняя строка stdout, без перевода строки.
+    pub line: str,
+    pub code: u8,
+    /// Строка лога; пусто — писать нечего.
+    pub log: str = "",
+}
+
+/// Пишет сводку и сводит исход прогона в последнюю строку и код выхода; `conditions` судят при `fail_on_slo`.
+pub fn OfflineConfig.finish(c: OfflineConfig, run_id: str, summary: str, outcome: RunOutcome, reason: str, conditions: Vec<StopCondition> = []) -> OfflineEnd needs { std.sys.Fs } {
+    let r = OfflineResult { schema: OFFLINE_RESULT_SCHEMA, run_id: run_id.clone(), outcome: outcome.text(), reason: safe_reason(reason) }
+    let failed = if summary == "" { "empty summary" } else {
+        // Через временный файл рядом: читатель не увидит половину JSON.
+        try { std.sys.Fs.write_atomic(c.summary_path, summary)?; "" } catch { e => file_error("open", e) }
+    }
+    if failed != "" {
+        r.outcome = "aborted"
+        r.reason = "summary not written"
+        return OfflineEnd { line: go_json(r), code: if c.fail_on_slo { EXIT_GENERATOR_FAILED } else { OFFLINE_ABORTED }, log: "run: summary: $failed" }
+    }
+    if c.fail_on_slo {
+        let v = match outcome {
+            .Aborted => if reason.starts_with("$TARGET_NOT_READY:") { RunVerdict { word: "fail", code: EXIT_TARGET_DOWN } } else { RunVerdict { word: "not_measured", code: if reason.starts_with("$EXPORT_UNAVAILABLE:") || reason.starts_with("$EXPORT_LOST:") { EXIT_NO_RESULT } else { EXIT_GENERATOR_FAILED } } }
+            _ => run_verdict(std.json.decode<Summary>(summary) catch { _ => Summary {} }, conditions)
+        }
+        r.verdict = v.word.clone()
+        return OfflineEnd { line: go_json(r), code: if outcome == .Stopped { EXIT_INTERRUPTED } else { v.code } }
+    }
+    OfflineEnd { line: go_json(r), code: if outcome == .Aborted { OFFLINE_ABORTED } else { OFFLINE_OK } }
+}

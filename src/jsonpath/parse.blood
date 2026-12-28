@@ -1,0 +1,489 @@
+/// JSONPath по RFC 9535 над `Val`: разбор с проверкой типов функций. Порт internal/jsonpath;
+/// сверяется официальным набором testdata/rfc9535-cts.
+namespace loadgen
+
+const PATH_MAX_CHARS: u64 = 8192
+const PATH_MAX_BRACKETS: u64 = 64
+
+@derive(Eq, std.Show)
+pub struct BadPath { pub detail: str }
+
+/// Разобранный запрос.
+pub struct JsonPath {
+    priv segs: Vec<PathSeg>,
+    /// Шаблоны match()/search(), которые не I-Regexp: запрос верен, но функция всегда ложна.
+    pub invalid_regexps: Vec<str>,
+    /// Запрос выбирает не больше одного узла (только имена и индексы).
+    pub singular: bool,
+}
+
+/// Имена, которые запрос называет по пути (без фильтров).
+pub fn JsonPath.names(q: JsonPath) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in q.segs { for x in s.sels { if x is .Name { name } { out.push(name.clone()) } } }
+    out
+}
+
+struct PathSeg {
+    descendant: bool,
+    /// Пробелы внутри скобок: такой сегмент не одиночный.
+    spaced: bool,
+    sels: Vec<PathSel>,
+}
+
+enum PathSel {
+    Name { name: str }
+    Wild
+    Index { index: i64 }
+    Slice { start: Option<i64>, end: Option<i64>, step: i64 }
+    Filter { expr: PathExpr }
+}
+
+struct PathQuery { absolute: bool, segs: Vec<PathSeg> }
+
+enum PathExpr {
+    Or { subs: Vec<PathExpr> }
+    And { subs: Vec<PathExpr> }
+    /// В списке ровно одно выражение.
+    Not { subs: Vec<PathExpr> }
+    Compare { op: PathOp, left: PathTerm, right: PathTerm }
+    Query { query: PathQuery }
+    Call { call: PathCall }
+}
+
+@derive(Copy, Eq)
+enum PathOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+/// Сторона сравнения или аргумент функции.
+enum PathTerm {
+    Literal { value: Val }
+    Query { query: PathQuery }
+    Call { call: PathCall }
+    Logic
+}
+
+@derive(Copy, Eq)
+enum PathFn { Length, Count, Match, Search, Value }
+
+struct PathCall {
+    name: PathFn,
+    args: Vec<PathTerm>,
+    /// Шаблон-литерал match()/search(), разобранный заранее.
+    re: Option<regex.Matcher>,
+}
+
+fn PathFn.is_logical(f: PathFn) -> bool { f == .Match || f == .Search }
+
+/// Одни сегменты-дети с одним именем или индексом.
+priv fn path_singular(segs: Vec<PathSeg>) -> bool {
+    for s in segs {
+        if s.descendant || s.spaced || s.sels.len() != 1 || !(s.sels[0] is .Name { .. } | .Index { .. }) { return false }
+    }
+    true
+}
+
+priv struct PathParser { text: str, at: u64, bad: Vec<str> }
+
+priv fn path_syntax() -> BadPath { BadPath { detail: "jsonpath: invalid query" } }
+
+/// Разбирает запрос; отказ — запрос не по RFC 9535 или за пределами.
+pub fn JsonPath.compile(text: str) -> JsonPath fails { BadPath } {
+    if text.is_empty() || utf16_len(text) > PATH_MAX_CHARS || !path_brackets_ok(text) { fail path_syntax() }
+    let p = PathParser { text: text.clone(), at: 0, bad: [] }
+    if !p.eat('$') { fail path_syntax() }
+    let segs = p.segments()?
+    if p.at != text.len() { fail path_syntax() }
+    let singular = path_singular(segs)
+    let PathParser { bad, .. } = move p
+    JsonPath { segs: move segs, invalid_regexps: move bad, singular }
+}
+
+priv fn path_brackets_ok(text: str) -> bool {
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '[' || c == '(' {
+            depth += 1
+            if depth > PATH_MAX_BRACKETS.to_i64() { return false }
+        } else if c == ']' || c == ')' {
+            depth -= 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// Байт под курсором; 0 — конец.
+priv fn PathParser.peek(p: PathParser) -> u8 { if p.at < p.text.len() { p.text.byte(p.at) } else { 0 } }
+
+priv fn PathParser.eat(mut p: PathParser, c: u8) -> bool {
+    if p.at >= p.text.len() || p.text.byte(p.at) != c { return false }
+    p.at += 1
+    true
+}
+
+priv fn PathParser.eat_word(mut p: PathParser, word: str) -> bool {
+    if !std.text.matches_at(p.text, p.at, word) { return false }
+    p.at += word.len()
+    true
+}
+
+priv fn path_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn path_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn path_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn PathParser.blanks(mut p: PathParser) { while path_blank(p.peek()) { p.at += 1 } }
+
+/// Пробелы съедаются, только если за ними `want`.
+priv fn PathParser.next_is(mut p: PathParser, want: str) -> bool {
+    let save = p.at
+    p.blanks()
+    if p.eat_word(want) { return true }
+    p.at = save
+    false
+}
+
+priv fn PathParser.digits(mut p: PathParser) fails { BadPath } {
+    let from = p.at
+    while path_digit(p.peek()) { p.at += 1 }
+    if p.at == from { fail path_syntax() }
+}
+
+priv fn PathParser.segments(mut p: PathParser) -> Vec<PathSeg> fails { BadPath } {
+    let segs: Vec<PathSeg> = []
+    while true {
+        let save = p.at
+        p.blanks()
+        if p.peek() != '.' && p.peek() != '[' { p.at = save; break }
+        segs.push(p.segment()?)
+    }
+    segs
+}
+
+priv fn PathParser.segment(mut p: PathParser) -> PathSeg fails { BadPath } {
+    let descendant = p.eat_word("..")
+    let child = !descendant && p.eat('.')
+    if !child && p.eat('[') {
+        let from = p.at
+        let sels = p.bracketed()?
+        return PathSeg { descendant, spaced: path_has_blanks(p.text[from..p.at]), sels: move sels }
+    }
+    let sel = if p.eat('*') { PathSel.Wild } else { PathSel.Name { name: p.member_name()? } }
+    PathSeg { descendant, spaced: false, sels: [move sel] }
+}
+
+/// Есть ли пробелы вне строковых литералов.
+priv fn path_has_blanks(seg: str) -> bool {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < seg.len() {
+        let c = seg.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if path_blank(c) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Строка всегда верный UTF-8, поэтому любой байт от 0x80 — часть допустимого символа имени.
+priv fn PathParser.member_name(mut p: PathParser) -> str fails { BadPath } {
+    let from = p.at
+    while p.at < p.text.len() {
+        let c = p.peek()
+        if !(path_lower(c) || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 || (p.at > from && path_digit(c))) { break }
+        p.at += 1
+    }
+    if p.at == from { fail path_syntax() }
+    p.text[from..p.at].clone()
+}
+
+priv fn PathParser.bracketed(mut p: PathParser) -> Vec<PathSel> fails { BadPath } {
+    let sels: Vec<PathSel> = []
+    while true {
+        p.blanks()
+        sels.push(p.selector()?)
+        p.blanks()
+        if p.eat(']') { break }
+        if !p.eat(',') { fail path_syntax() }
+    }
+    sels
+}
+
+priv fn PathParser.selector(mut p: PathParser) -> PathSel fails { BadPath } {
+    let c = p.peek()
+    if c == '\'' || c == '"' { return PathSel.Name { name: p.string_literal()? } }
+    if p.eat('*') { return .Wild }
+    if p.eat('?') {
+        p.blanks()
+        return PathSel.Filter { expr: p.logical_or()? }
+    }
+    let start = p.maybe_integer()?
+    if !p.next_is(":") {
+        if start is .Some(index) { return PathSel.Index { index } }
+        fail path_syntax()
+    }
+    p.blanks()
+    let end = p.maybe_integer()?
+    if end is .Some(_) { p.blanks() }
+    if !p.eat(':') { return PathSel.Slice { start, end, step: 1 } }
+    p.blanks()
+    let step = p.maybe_integer()?
+    PathSel.Slice { start, end, step: step ?? 1 }
+}
+
+priv fn PathParser.maybe_integer(mut p: PathParser) -> Option<i64> fails { BadPath } {
+    if p.peek() == '-' || path_digit(p.peek()) { return .Some(p.integer()?) }
+    .None
+}
+
+/// Целое по RFC: 0 или [-]DIGIT1 *DIGIT в пределах I-JSON.
+priv fn PathParser.integer(mut p: PathParser) -> i64 fails { BadPath } {
+    let from = p.at
+    let minus = p.eat('-')
+    if p.eat('0') {
+        if minus || path_digit(p.peek()) { fail path_syntax() }
+        return 0
+    }
+    p.digits()?
+    let n = std.num.parse_i64(p.text[from..p.at]) catch { _ => fail path_syntax() }
+    if n > 9007199254740991 || n < -9007199254740991 { fail path_syntax() }
+    n
+}
+
+priv fn PathParser.hex4(mut p: PathParser) -> u32 fails { BadPath } {
+    let v: u32 = 0
+    for _k in 0..4 {
+        let .Some(d) = std.enc.hex_nibble(p.peek()) else { fail path_syntax() }
+        v = v * 16 + d.to_u32()
+        p.at += 1
+    }
+    v
+}
+
+priv fn PathParser.string_literal(mut p: PathParser) -> str fails { BadPath } {
+    let quote = p.peek()
+    p.at += 1
+    let out = ""
+    let from = p.at
+    while true {
+        let c = p.peek()
+        if c < 0x20 { fail path_syntax() }
+        p.at += 1
+        if c == quote {
+            out.push(p.text[from..p.at - 1])
+            return out
+        }
+        if c != '\\' { continue }
+        out.push(p.text[from..p.at - 1])
+        let e = p.peek()
+        p.at += 1
+        match e {
+            'b' => out.push("\u{8}")
+            'f' => out.push("\u{c}")
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            '/' => out.push("/")
+            '\\' => out.push("\\")
+            'u' => {
+                let hi = p.hex4()?
+                if hi >= 0xdc00 && hi <= 0xdfff { fail path_syntax() }
+                if hi < 0xd800 || hi > 0xdfff {
+                    std.text.push_scalar(mut out, hi)
+                } else {
+                    if !p.eat_word("\\u") { fail path_syntax() }
+                    let lo = p.hex4()?
+                    if lo < 0xdc00 || lo > 0xdfff { fail path_syntax() }
+                    std.text.push_scalar(mut out, 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+                }
+            }
+            _ => {
+                if e != quote { fail path_syntax() }
+                out.push(p.text[p.at - 1..p.at])
+            }
+        }
+        from = p.at
+    }
+    out
+}
+
+priv fn PathParser.logical_or(mut p: PathParser) -> PathExpr fails { BadPath } {
+    let first = p.logical_and()?
+    if !p.next_is("||") { return first }
+    let subs: Vec<PathExpr> = [move first]
+    while true {
+        p.blanks()
+        subs.push(p.logical_and()?)
+        if !p.next_is("||") { break }
+    }
+    PathExpr.Or { subs: move subs }
+}
+
+priv fn PathParser.logical_and(mut p: PathParser) -> PathExpr fails { BadPath } {
+    let first = p.basic()?
+    if !p.next_is("&&") { return first }
+    let subs: Vec<PathExpr> = [move first]
+    while true {
+        p.blanks()
+        subs.push(p.basic()?)
+        if !p.next_is("&&") { break }
+    }
+    PathExpr.And { subs: move subs }
+}
+
+/// paren-expr, comparison-expr или test-expr.
+priv fn PathParser.basic(mut p: PathParser) -> PathExpr fails { BadPath } {
+    if p.eat('!') {
+        p.blanks()
+        let sub = if p.eat('(') { p.paren()? } else { p.test()? }
+        return PathExpr.Not { subs: [move sub] }
+    }
+    if p.eat('(') { return p.paren()? }
+    let from = p.at
+    if (try p.comparable()) is .Ok(left) {
+        p.blanks()
+        if p.compare_op() is .Some(op) {
+            p.blanks()
+            return PathExpr.Compare { op, left: left.clone(), right: p.comparable()? }
+        }
+    }
+    p.at = from
+    p.test()?
+}
+
+priv fn PathParser.paren(mut p: PathParser) -> PathExpr fails { BadPath } {
+    p.blanks()
+    let e = p.logical_or()?
+    p.blanks()
+    if !p.eat(')') { fail path_syntax() }
+    e
+}
+
+priv fn PathParser.compare_op(mut p: PathParser) -> Option<PathOp> {
+    if p.eat_word("==") { return .Some(.Eq) }
+    if p.eat_word("!=") { return .Some(.Ne) }
+    if p.eat_word("<=") { return .Some(.Le) }
+    if p.eat_word(">=") { return .Some(.Ge) }
+    if p.eat_word("<") { return .Some(.Lt) }
+    if p.eat_word(">") { return .Some(.Gt) }
+    .None
+}
+
+/// Запрос или функция с логическим результатом.
+priv fn PathParser.test(mut p: PathParser) -> PathExpr fails { BadPath } {
+    if p.peek() == '@' || p.peek() == '$' { return PathExpr.Query { query: p.filter_query()? } }
+    let call = p.function()?
+    if !call.name.is_logical() { fail path_syntax() }
+    PathExpr.Call { call: move call }
+}
+
+priv fn PathParser.filter_query(mut p: PathParser) -> PathQuery fails { BadPath } {
+    let absolute = p.peek() == '$'
+    p.at += 1
+    PathQuery { absolute, segs: p.segments()? }
+}
+
+/// Литерал, одиночный запрос или функция со значением.
+priv fn PathParser.comparable(mut p: PathParser) -> PathTerm fails { BadPath } {
+    let c = p.peek()
+    if c == '@' || c == '$' {
+        let query = p.filter_query()?
+        if !path_singular(query.segs) { fail path_syntax() }
+        return PathTerm.Query { query: move query }
+    }
+    if p.keyword() is .Some(value) { return PathTerm.Literal { value: value.clone() } }
+    if !path_lower(c) { return PathTerm.Literal { value: p.literal()? } }
+    let call = p.function()?
+    if call.name.is_logical() { fail path_syntax() }
+    PathTerm.Call { call: move call }
+}
+
+priv fn PathParser.keyword(mut p: PathParser) -> Option<Val> {
+    let save = p.at
+    let v = if p.eat_word("true") { Val.boolean(true) } else if p.eat_word("false") { Val.boolean(false) }
+        else if p.eat_word("null") { Val.Null } else { return .None }
+    let c = p.peek()
+    if path_lower(c) || path_digit(c) || c == '_' || c == '(' { p.at = save; return .None }
+    .Some(v)
+}
+
+/// Число, строка, true, false или null.
+priv fn PathParser.literal(mut p: PathParser) -> Val fails { BadPath } {
+    if p.peek() == '\'' || p.peek() == '"' { return Val.Str { value: p.string_literal()? } }
+    if p.keyword() is .Some(v) { return v.clone() }
+    let from = p.at
+    let _seen = p.eat('-')
+    if !p.eat('0') { p.digits()? } else if path_digit(p.peek()) { fail path_syntax() }
+    if p.eat('.') { p.digits()? }
+    if p.eat('e') || p.eat('E') {
+        if !p.eat('+') { let _seen = p.eat('-') }
+        p.digits()?
+    }
+    Val.num(std.num.parse_f64(p.text[from..p.at]) catch { _ => fail path_syntax() })
+}
+
+priv fn PathParser.function(mut p: PathParser) -> PathCall fails { BadPath } {
+    let name: PathFn = if p.eat_word("length(") { .Length } else if p.eat_word("count(") { .Count }
+        else if p.eat_word("match(") { .Match } else if p.eat_word("search(") { .Search }
+        else if p.eat_word("value(") { .Value } else { fail path_syntax() }
+    let args: Vec<PathTerm> = []
+    p.blanks()
+    if !p.eat(')') {
+        while true {
+            args.push(p.argument()?)
+            p.blanks()
+            if p.eat(')') { break }
+            if !p.eat(',') { fail path_syntax() }
+            p.blanks()
+        }
+    }
+    if args.len() != (if name.is_logical() { 2 } else { 1 }) { fail path_syntax() }
+    let nodes = name == .Count || name == .Value
+    for a in args {
+        let fits = match a {
+            .Literal { .. } => !nodes
+            .Query { query } => nodes || path_singular(query.segs)
+            .Call { call } => !nodes && !call.name.is_logical()
+            .Logic => false
+        }
+        if !fits { fail path_syntax() }
+    }
+    let re: Option<regex.Matcher> = .None
+    if name.is_logical() && args[1] is .Literal { value } && value is .Str { value: pattern } {
+        re = iregexp_compile(pattern, name == .Match)
+        if re is .None { p.bad.push(pattern.clone()) }
+    }
+    PathCall { name, args: move args, re: move re }
+}
+
+/// Литерал и функция считаются аргументом, только если за ними сразу `,` или `)`.
+priv fn PathParser.argument(mut p: PathParser) -> PathTerm fails { BadPath } {
+    let from = p.at
+    let c = p.peek()
+    if c != '@' && c != '$' && c != '!' && c != '(' {
+        if (try p.literal()) is .Ok(value) { if p.argument_ends() { return PathTerm.Literal { value: value.clone() } } }
+        p.at = from
+        if (try p.function()) is .Ok(call) { if p.argument_ends() { return PathTerm.Call { call: call.clone() } } }
+        p.at = from
+    }
+    match p.logical_or()? {
+        .Query { query } if c != '!' && c != '(' => PathTerm.Query { query: query.clone() }
+        _ => .Logic
+    }
+}
+
+priv fn PathParser.argument_ends(mut p: PathParser) -> bool {
+    p.blanks()
+    p.peek() == ',' || p.peek() == ')'
+}

@@ -1,0 +1,73 @@
+/// Клиент WebSocket для сигналинга: рукопожатие и кадры, без сценария. Байты приходят и уходят через драйвер.
+namespace loadgen
+
+pub enum SocketItem {
+    /// Ждём ещё байты.
+    More
+    Opened
+    Message { data: Vec<u8> }
+    /// Соединения больше нет; `status` — ответ, если апгрейда не было.
+    Closed { status: u64 }
+}
+
+pub struct SignalSocket {
+    /// Байты к отправке; драйвер забирает их сам.
+    pub tx: Vec<u8>,
+    pub open: bool = false,
+    priv key: str,
+    priv head: Vec<u8> = [],
+    priv decoder: WsDecoder = WsDecoder {},
+    priv rng: std.rand.Rng,
+    priv over: bool = false,
+}
+
+/// `None` — заголовки не годятся для рукопожатия.
+pub fn SignalSocket.start(host: str, target: str, headers: Vec<(str, str)>, seed: u64) -> Option<SignalSocket> {
+    let rng = std.rand.seeded(seed)
+    let nonce: Vec<u8> = []
+    nonce.push_u64_be(rng.next())
+    nonce.push_u64_be(rng.next())
+    let key = std.enc.base64_str(nonce, .Standard)
+    let request = ws_handshake(host, target, key, "", headers) ?? return .None
+    .Some(SignalSocket { tx: request, key, rng })
+}
+
+pub fn SignalSocket.feed(mut s: SignalSocket, bytes: [u8]) { if s.open { s.decoder.feed(bytes) } else { s.head.push_bytes(bytes) } }
+
+/// Следующее событие; звать до `More` или `Closed`.
+pub fn SignalSocket.next(mut s: SignalSocket) -> SocketItem {
+    if s.over { return .More }
+    if !s.open {
+        match ws_read_head(s.head) {
+            .Incomplete => return .More
+            .Bad => return s.lost(0)
+            .Ready { head } => {
+                if !ws_upgraded(head, s.key) { return s.lost(head.status) }
+                s.decoder.feed(s.head[head.len..s.head.len()])
+                s.head = []
+                s.open = true
+                return .Opened
+            }
+        }
+    }
+    while true {
+        match s.decoder.next() {
+            .More => return .More
+            .Pong { .. } => {}
+            .Ping { data } => s.push_frame(http.WS_OPCODE_PONG, data)
+            .Close { .. } | .Bad { .. } | .Torn => return s.lost(0)
+            .Message { data, .. } => return .Message { data }
+        }
+    }
+    .More
+}
+
+priv fn SignalSocket.lost(mut s: SignalSocket, status: u64) -> SocketItem {
+    s.over = true
+    .Closed { status }
+}
+
+priv fn SignalSocket.push_frame(mut s: SignalSocket, opcode: u8, payload: [u8]) { s.tx.push_bytes(ws_client_frame(opcode, payload, mut s.rng).view_of()) }
+pub fn SignalSocket.text(mut s: SignalSocket, message: str) { s.push_frame(http.WS_OPCODE_TEXT, message) }
+pub fn SignalSocket.binary(mut s: SignalSocket, message: [u8]) { s.push_frame(http.WS_OPCODE_BINARY, message) }
+pub fn SignalSocket.bye(mut s: SignalSocket) { s.push_frame(http.WS_OPCODE_CLOSE, ws_close_payload(1000, "")) }

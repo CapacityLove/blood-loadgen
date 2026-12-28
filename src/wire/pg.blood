@@ -1,0 +1,654 @@
+/// Одно соединение с PostgreSQL: TLS посреди соединения, вход, расширенный запрос, отмена.
+namespace loadgen
+
+/// Подготовленных запросов на соединение.
+const PG_MAX_PREPARED: u64 = 256
+const PG_MAX_FIELD: u64 = 65_536
+/// Одно сообщение сервера: больше — ошибка счёта или чужой протокол.
+const PG_MAX_PACKET: u64 = 67_108_864
+/// Сколько ждём конца отменённого запроса или отката.
+const PG_DRAIN: u64 = 1_000_000_000
+const PG_MAX_PARAMS: u64 = 1000
+pub const SQL_ERROR: str = "sql_error"
+
+@derive(Copy, Eq, std.Show)
+pub enum SqlAction { Query, Begin, Commit, Rollback }
+
+pub struct SqlSpec {
+    pub action: SqlAction = .Query,
+    /// Запрос или команда начала транзакции.
+    pub text: str = "",
+    /// Типы параметров по порядку.
+    pub types: Vec<u32> = [],
+    /// Запрос остаётся подготовленным на соединении.
+    pub named: bool = true,
+    /// Значения — список наборов.
+    pub batch: bool = false,
+    pub max_rows: u64 = 1000,
+    /// Строк за порцию; 0 — все сразу.
+    pub fetch: u64 = 0,
+}
+
+pub fn SqlSpec.parse(v: Val) -> SqlSpec fails { BadPlan } {
+    let action: SqlAction = match field_str(v, "action") {
+        "query" => .Query
+        "begin" => .Begin
+        "commit" => .Commit
+        "rollback" => .Rollback
+        other => fail wire_bad("sql: unknown action ${quoted(other)}")
+    }
+    let s = SqlSpec { action, text: field_str(v, "text"), named: plan_bool(v, "named", true)?, batch: plan_bool(v, "batch", false)?, fetch: plan_count(v, "fetch")? }
+    if v.field("maxRows") is .Some(_) { s.max_rows = std.num.min(plan_count(v, "maxRows")?, 10_000) }
+    if v.field("types") is .Some(t) && t is .List { items } {
+        for x in items { s.types.push(pg_oid(x.js_string()) ?? fail wire_bad("sql: unknown type ${quoted(x.js_string())}")) }
+    }
+    if s.types.len() > PG_MAX_PARAMS || s.fetch > 1_000_000 { fail wire_bad("sql: too many parameters or rows in a portion") }
+    if s.text == "" && (action == .Query || action == .Begin) { fail wire_bad("sql: no text") }
+    s
+}
+
+pub fn pg_message(kind: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if kind != 0 { out.push(kind) }
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// Нулевой байт оборвал бы строку протокола раньше срока.
+fn push_cstr(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { if b != 0 { out.push(b) } }
+    out.push(0)
+}
+
+fn pg_simple(text: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_cstr(mut b, text)
+    pg_message('Q', b)
+}
+
+fn pg_execute(rows: u64) -> Vec<u8> {
+    let b: Vec<u8> = [0]
+    b.push_u32_be(rows.to_u32())
+    pg_message('E', b)
+}
+
+fn read_cstr(mut r: MqttReader) -> str {
+    let b: Vec<u8> = []
+    while r.left() > 0 {
+        let c = r.byte()
+        if c == 0 { break }
+        b.push(c)
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+@derive(Copy, Eq)
+priv enum PgPhase { Fresh, AskedTls, Login, Init, Idle, Busy, Draining, Over }
+
+priv struct PgPrepared { key: str, name: str, used: u64 }
+priv struct PgColumn { name: str, oid: u32 }
+
+pub struct PgLine {
+    nonce: str,
+    /// Посчитанные ключи SCRAM потока; приходят на время входа.
+    pub known: Map<str, Vec<u8>> = Map.new(),
+    /// Не вход, а отмена чужого запроса этими байтами.
+    cancel: Vec<u8>,
+    rx: Vec<u8> = [],
+    phase: PgPhase = .Fresh,
+    tls: bool = false,
+    user: str = "",
+    password: str = "",
+    scram: Option<Scram> = .None,
+    /// Команды подготовки, последняя — первой.
+    init: Vec<str> = [],
+    pid: u32 = 0,
+    key: u32 = 0,
+    /// `I`, `T` или `E`: вне транзакции, в ней, в оборванной.
+    status: u8 = 0,
+    prepared: Vec<PgPrepared> = [],
+    /// Сервер разобрал запрос шага: имя у него есть.
+    parsed: bool = false,
+    /// Имя, которое пора освободить у сервера.
+    outworn: str = "",
+    names: u64 = 0,
+    clock: u64 = 0,
+    job: Option<u64> = .None,
+    spec: SqlSpec = SqlSpec {},
+    input: Val = Val.Undefined,
+    /// Запрос уже повторён после смены таблицы.
+    again: bool = false,
+    replan: bool = false,
+    /// Концов чужих обменов, которые придут раньше нашего.
+    skip: u64 = 0,
+    columns: Vec<PgColumn> = [],
+    rows: Vec<Val> = [],
+    row_count: u64 = 0,
+    row_bytes: u64 = 0,
+    cut: bool = false,
+    command: str = "",
+    affected: u64 = 0,
+    /// Колонка, поле которой больше предела.
+    large: str = "",
+    result: WireResult = WireResult {},
+    drain_until: u64 = 0,
+    /// Транзакция кончилась: соединение возвращают в пул.
+    pub ended: bool = false,
+}
+
+pub fn PgLine.new(nonce: str, cancel: Vec<u8>) -> PgLine { PgLine { nonce: nonce.clone(), cancel: cancel.clone() } }
+/// Дочитывает отменённое или откатывает: брать соединение рано.
+pub fn PgLine.held(l: PgLine) -> bool { l.phase == .Draining }
+pub fn PgLine.in_transaction(l: PgLine) -> bool { l.status == 'T' || l.status == 'E' }
+
+/// TCP открыт, а после `StartTls` — и TLS.
+pub fn PgLine.opened(mut l: PgLine, ep: WireEndpoint, mut out: Vec<WireAct>) {
+    if ep.addr.secure() && !l.tls {
+        l.phase = .AskedTls
+        let b: Vec<u8> = []
+        b.push_u32_be(80_877_103)
+        out.push(.Write { bytes: pg_message(0, b) })
+        return
+    }
+    if l.cancel.len() > 0 {
+        // Ответа на отмену нет: сервер закрывает соединение.
+        l.phase = .Over
+        out.push(.Write { bytes: l.cancel.clone() })
+        return
+    }
+    l.user = ep.user.clone()
+    l.password = ep.password.clone()
+    l.init = [x.clone() for x in ep.init]
+    l.init.reverse()
+    let b: Vec<u8> = []
+    b.push_u32_be(196_608)
+    let database = if ep.database == "" { ep.user.clone() } else { ep.database.clone() }
+    let options: Vec<(str, str)> = [("user", ep.user.clone()), ("database", database), ("client_encoding", "UTF8"), ("DateStyle", "ISO"), ("application_name", "capacitylab")]
+    for o in options {
+        push_cstr(mut b, o.0)
+        push_cstr(mut b, o.1)
+    }
+    b.push(0)
+    l.phase = .Login
+    out.push(.Write { bytes: pg_message(0, b) })
+}
+
+priv fn PgLine.refuse(mut l: PgLine, reason: str, code: str, mut out: Vec<WireAct>) {
+    l.phase = .Over
+    out.push(.Refused { reason: reason.clone(), code: code.clone() })
+}
+
+pub fn PgLine.begin(mut l: PgLine, spec: SqlSpec, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    l.job = .Some(job)
+    l.phase = .Busy
+    l.spec = spec.clone()
+    l.input = input.clone()
+    l.again = false
+    l.skip = 0
+    l.ended = false
+    l.result = WireResult { began: now, ended: now, sent: 1 }
+    l.fresh_answer()
+    let bytes: Vec<u8> = []
+    if spec.action == .Query {
+        bytes = l.ask() ?? {
+            l.phase = .Idle
+            l.done("value_rejected", now, mut out)
+            return
+        }
+    } else {
+        // Новая попытка блока начинает с чистого листа.
+        if spec.action == .Begin && l.in_transaction() {
+            bytes.push_bytes(pg_simple("rollback"))
+            l.skip = 1
+        }
+        bytes.push_bytes(pg_simple(match spec.action { .Begin => spec.text.clone(), .Commit => "commit", _ => "rollback" }))
+    }
+    l.result.bytes_out = bytes.len()
+    out.push(.Write { bytes })
+}
+
+priv fn PgLine.fresh_answer(mut l: PgLine) {
+    l.columns = []
+    l.rows = []
+    l.row_count = 0
+    l.row_bytes = 0
+    l.cut = false
+    l.command = ""
+    l.affected = 0
+    l.large = ""
+    l.replan = false
+}
+
+/// Весь обмен одного шага; `None` — значение не годится.
+priv fn PgLine.ask(mut l: PgLine) -> Option<Vec<u8>> {
+    let sets: Vec<Vec<Val>> = []
+    let params = l.input.field("params") ?? Val.Undefined
+    if l.spec.batch {
+        if params is .List { items } { for x in items { if x is .List { items: one } { sets.push(one.clone()) } else { return .None } } }
+        if sets.len() == 0 || sets.len() > PG_MAX_PARAMS { return .None }
+    } else { sets.push(if params is .List { items } { items.clone() } else { [] }) }
+    // Негодное значение видно до того, как строка запроса займёт место среди подготовленных.
+    let texts: Vec<Vec<Option<Vec<u8>>>> = []
+    for one in sets {
+        if one.len() > PG_MAX_PARAMS { return .None }
+        let row: Vec<Option<Vec<u8>>> = []
+        for k in 0..one.len() { row.push(pg_text(one[k], if k < l.spec.types.len() { l.spec.types[k] } else { 0 }) ?? return .None) }
+        texts.push(move row)
+    }
+    let out: Vec<u8> = []
+    let name = ""
+    let known = false
+    if l.spec.named {
+        l.clock += 1
+        let key = "${std.text.join([std.text.show(x) for x in l.spec.types], ",")} ${l.spec.text}"
+        for i in 0..l.prepared.len() {
+            if l.prepared[i].key != key { continue }
+            known = true
+            l.prepared[i].used = l.clock
+            name = l.prepared[i].name.clone()
+        }
+        if !known {
+            if l.prepared.len() >= PG_MAX_PREPARED {
+                let old: u64 = 0
+                for i in 0..l.prepared.len() { if l.prepared[i].used < l.prepared[old].used { old = i } }
+                let gone = l.prepared.remove(old) catch { _ => return .None }
+                let b: Vec<u8> = ['S']
+                push_cstr(mut b, gone.name)
+                out.push_bytes(pg_message('C', b))
+            }
+            l.names += 1
+            name = "s${l.names}"
+            l.prepared.push(PgPrepared { key, name: name.clone(), used: l.clock })
+        }
+    }
+    if l.outworn != "" {
+        let b: Vec<u8> = ['S']
+        push_cstr(mut b, l.outworn)
+        out.push_bytes(pg_message('C', b))
+        l.outworn = ""
+    }
+    l.parsed = known
+    if !known {
+        let b: Vec<u8> = []
+        push_cstr(mut b, name)
+        push_cstr(mut b, l.spec.text)
+        b.push_u16_be(l.spec.types.len().to_u16())
+        for t in l.spec.types { b.push_u32_be(t) }
+        out.push_bytes(pg_message('P', b))
+    }
+    for i in 0..sets.len() {
+        let b: Vec<u8> = [0]
+        push_cstr(mut b, name)
+        b.push_u16_be(0)
+        b.push_u16_be(sets[i].len().to_u16())
+        for k in 0..sets[i].len() {
+            if texts[i][k] is .Some(x) {
+                b.push_u32_be(x.len().to_u32())
+                b.push_bytes(x)
+            } else { b.push_u32_be(0xffff_ffff) }
+        }
+        b.push_u16_be(0)
+        out.push_bytes(pg_message('B', b))
+        if i == 0 { out.push_bytes(pg_message('D', ['P', 0])) }
+        out.push_bytes(pg_execute(l.spec.fetch))
+    }
+    // Порции просим по одной: Sync закрыл бы портал.
+    out.push_bytes(pg_message(if l.spec.fetch > 0 { 'H' } else { 'S' }, []))
+    if out.len() > WIRE_MAX_QUEUED { return .None }
+    .Some(out)
+}
+
+pub fn PgLine.receive(mut l: PgLine, bytes: [u8], now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Over || bytes.len() == 0 { return }
+    if l.phase == .AskedTls {
+        // Байты вместе с `S` пришли открыто: их мог дописать посредник (CVE-2021-23222).
+        if bytes[0] == 'S' && bytes.len() == 1 {
+            l.tls = true
+            out.push(.StartTls)
+        } else { l.refuse(if bytes[0] == 'S' { WIRE_PROTOCOL } else { WIRE_NO_RESPONSE }, "tls", mut out) }
+        return
+    }
+    l.rx.push_bytes(bytes)
+    if l.job is .Some(_) {
+        l.result.bytes_in += bytes.len()
+        l.result.answered = true
+    }
+    let at: u64 = 0
+    while l.phase != .Over && at + 5 <= l.rx.len() {
+        let size = (l.rx[at + 1].to_u64() << 24) | (l.rx[at + 2].to_u64() << 16) | (l.rx[at + 3].to_u64() << 8) | l.rx[at + 4].to_u64()
+        if size < 4 || size > PG_MAX_PACKET {
+            l.broken(now, mut out)
+            return
+        }
+        if at + 1 + size > l.rx.len() { break }
+        let kind = l.rx[at]
+        let body = MqttReader { b: l.rx[at + 5..at + 1 + size].to_vec() }
+        at += 1 + size
+        l.packet(kind, move body, now, mut out)
+    }
+    if at > 0 { l.rx = l.rx[at..l.rx.len()].to_vec() }
+}
+
+priv fn PgLine.broken(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Login || l.phase == .Init {
+        l.refuse(WIRE_PROTOCOL, "", mut out)
+        return
+    }
+    l.done(WIRE_PROTOCOL, now, mut out)
+    l.phase = .Over
+    out.push(.Close { polite: false })
+}
+
+priv fn PgLine.packet(mut l: PgLine, kind: u8, move r: MqttReader, now: u64, mut out: Vec<WireAct>) {
+    let mine = l.job is .Some(_) && l.skip == 0
+    match kind {
+        'R' => l.auth(move r, mut out)
+        'K' => {
+            l.pid = r.long()
+            l.key = r.long()
+        }
+        'Z' => {
+            l.status = r.byte()
+            l.ready(now, mut out)
+        }
+        'E' => l.fault(move r, now, mut out)
+        '1' => if mine { l.parsed = true }
+        'T' => if mine {
+            l.columns = []
+            for _ in 0..r.word().to_u64() {
+                let name = read_cstr(mut r)
+                let _ = r.bytes(6)
+                let oid = r.long()
+                let _ = r.bytes(8)
+                let own = name.clone()
+                let same: u64 = 1
+                while l.columns.any(|c| c.name == own) {
+                    same += 1
+                    own = "${name}_$same"
+                }
+                l.columns.push(PgColumn { name: own, oid })
+            }
+        }
+        'D' => if mine { l.row(move r, now) }
+        'C' => if mine {
+            if l.result.first == 0 { l.result.first = now }
+            l.tag(read_cstr(mut r))
+            if l.fetching() { out.push(.Write { bytes: pg_message('S', []) }) }
+        }
+        // Порция кончилась: просим следующую, а отменённому запросу — конец обмена.
+        's' => if mine {
+            let more = pg_execute(l.spec.fetch)
+            more.push_bytes(pg_message('H', []))
+            out.push(.Write { bytes: more })
+        } else { out.push(.Write { bytes: pg_message('S', []) }) }
+        // COPY шаг не ведёт: сервер ждал бы нас вечно.
+        'G' | 'H' | 'W' => l.broken(now, mut out)
+        _ => ()
+    }
+}
+
+priv fn PgLine.fetching(l: PgLine) -> bool { l.spec.fetch > 0 && l.spec.action == .Query }
+
+/// `INSERT 0 5`, `UPDATE 5`, `SELECT 5`, `COMMIT`.
+priv fn PgLine.tag(mut l: PgLine, text: str) {
+    let words = text.split(" ")
+    l.command = words[0].clone()
+    if l.command != "SELECT" { l.affected += std.num.parse_u64(words[words.len() - 1]) ?? 0 }
+}
+
+priv fn PgLine.row(mut l: PgLine, move r: MqttReader, now: u64) {
+    if l.result.first == 0 { l.result.first = now }
+    l.row_count += 1
+    l.result.received += 1
+    if l.row_count > l.spec.max_rows || l.cut {
+        l.cut = true
+        return
+    }
+    let o = Obj.new()
+    for i in 0..r.word().to_u64() {
+        let size = r.long()
+        if i >= l.columns.len() { break }
+        if size == 0xffff_ffff {
+            o.set(l.columns[i].name, Val.Null)
+            continue
+        }
+        let raw = r.bytes(size.to_u64())
+        if raw.len() > PG_MAX_FIELD {
+            l.large = l.columns[i].name.clone()
+            continue
+        }
+        l.row_bytes += raw.len()
+        o.set(l.columns[i].name, pg_value(raw, l.columns[i].oid))
+    }
+    if l.row_bytes > WIRE_MAX_MESSAGE {
+        l.cut = true
+        return
+    }
+    l.rows.push(Val.object(move o))
+}
+
+priv fn PgLine.auth(mut l: PgLine, move r: MqttReader, mut out: Vec<WireAct>) {
+    let what = r.long()
+    let b: Vec<u8> = []
+    match what {
+        0 => return
+        3 => push_cstr(mut b, l.password)
+        5 => {
+            let inner = std.bytes.of_str(std.text.to_hex(std.crypto.md5(std.bytes.of_str("${l.password}${l.user}"))[..].to_vec()))
+            inner.push_bytes(r.bytes(4))
+            push_cstr(mut b, "md5${std.text.to_hex(std.crypto.md5(inner)[..].to_vec())}")
+        }
+        10 => {
+            let found = false
+            while r.left() > 1 { if read_cstr(mut r) == "SCRAM-SHA-256" { found = true } }
+            if !found {
+                l.refuse(WIRE_AUTH, "unsupported_mechanism", mut out)
+                return
+            }
+            let s = Scram.new("", l.password, l.nonce, false)
+            let first = std.bytes.of_str(s.first())
+            push_cstr(mut b, "SCRAM-SHA-256")
+            b.push_u32_be(first.len().to_u32())
+            b.push_bytes(first)
+            l.scram = .Some(s)
+        }
+        11 => {
+            let text = std.text.from_utf8_lossy(r.rest())
+            let s = std.mem.replace<Option<Scram>>(mut l.scram, .None) ?? {
+                l.refuse(WIRE_PROTOCOL, "", mut out)
+                return
+            }
+            let reply = s.answer(text, mut l.known) ?? {
+                l.refuse(WIRE_AUTH, "scram_refused", mut out)
+                return
+            }
+            b.push_bytes(std.bytes.of_str(reply))
+            l.scram = .Some(s)
+        }
+        12 => {
+            let text = std.text.from_utf8_lossy(r.rest())
+            let honest = if l.scram is .Some(s) { s.proven(text) } else { false }
+            if !honest { l.refuse(WIRE_AUTH, "server_signature", mut out) }
+            return
+        }
+        _ => {
+            l.refuse(WIRE_AUTH, "unsupported_mechanism", mut out)
+            return
+        }
+    }
+    out.push(.Write { bytes: pg_message('p', b) })
+}
+
+priv fn PgLine.fault(mut l: PgLine, move r: MqttReader, now: u64, mut out: Vec<WireAct>) {
+    let code = ""
+    let fatal = false
+    while r.left() > 1 {
+        let field = r.byte()
+        if field == 0 { break }
+        let text = read_cstr(mut r)
+        if field == 'V' && (text == "FATAL" || text == "PANIC") { fatal = true }
+        if field == 'C' { code = text }
+    }
+    if l.phase == .Login || l.phase == .Init {
+        l.refuse(if code.starts_with("28") { WIRE_AUTH } else { SQL_ERROR }, code, mut out)
+        return
+    }
+    if l.job is .Some(_) && l.skip == 0 {
+        if l.result.first == 0 { l.result.first = now }
+        // Таблица сменилась под подготовленным запросом: сервер просит подготовить его заново.
+        if code == "0A000" && l.spec.named && !l.again && l.spec.action == .Query && !l.in_transaction() { l.replan = true } else {
+            l.result.codes.push(code.clone())
+            l.result.reason = match code { "40001" => "serialization_failure", "40P01" => "deadlock", _ => SQL_ERROR.clone() }
+        }
+        // Имя забываем, только если у сервера его нет или разбор устарел: иначе каждый провал оставлял бы там запрос.
+        if l.spec.named && l.spec.action == .Query && (!l.parsed || l.replan || code == "26000") {
+            let last = l.clock
+            if l.parsed && l.replan { for p in l.prepared { if p.used == last { l.outworn = p.name.clone() } } }
+            l.prepared.retain(|p| p.used != last)
+        }
+        if fatal {
+            let why = l.result.reason.clone()
+            l.done(why, now, mut out)
+        }
+    }
+    if fatal {
+        l.phase = .Over
+        out.push(.Close { polite: false })
+        return
+    }
+    // После ошибки сервер молчит до Sync, а порции его не посылают.
+    if l.fetching() && l.skip == 0 { out.push(.Write { bytes: pg_message('S', []) }) }
+}
+
+/// Сервер готов к следующему: конец входа, команды подготовки, шага или отмены.
+priv fn PgLine.ready(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Login || l.phase == .Init {
+        if l.init.len() > 0 {
+            l.phase = .Init
+            let text = l.init.pop() ?? ""
+            out.push(.Write { bytes: pg_simple(text) })
+            return
+        }
+        l.phase = .Idle
+        out.push(.Ready)
+        return
+    }
+    if l.skip > 0 { l.skip -= 1; return }
+    if l.phase == .Draining {
+        l.phase = .Idle
+        out.push(.Ready)
+        return
+    }
+    if l.phase != .Busy { return }
+    if l.replan {
+        l.again = true
+        l.fresh_answer()
+        let bytes = l.ask() ?? []
+        l.result.first = 0
+        l.result.bytes_out += bytes.len()
+        out.push(.Write { bytes })
+        return
+    }
+    l.phase = .Idle
+    l.done("", now, mut out)
+}
+
+/// Почему ответ не тот, которого ждали; пусто — тот.
+priv fn PgLine.unexpected(l: PgLine) -> str {
+    let want = l.input.field("expect") ?? return ""
+    if want.field("rows") is .Some(x) && !pg_within(x, l.row_count) { return "rows" }
+    if want.field("affected") is .Some(x) && !pg_within(x, l.affected) { return "affected" }
+    if want.field("column") is .Some(x) {
+        let name = field_str(x, "name")
+        if !l.columns.any(|c| c.name == name) { return "no column ${quoted(name)}; columns: ${std.text.join([c.name.clone() for c in l.columns], ", ")}" }
+        if l.rows.len() == 0 { return "no rows" }
+        if !(l.rows[0].field(name) ?? Val.Null).strict_equal(x.field("equals") ?? Val.Null) { return "column ${quoted(name)}" }
+    }
+    ""
+}
+
+/// Число само или его границы `{min, max}`.
+fn pg_within(v: Val, n: u64) -> bool {
+    let x = n.to_f64()
+    if v.as_num() is .Some(exact) { return exact == x }
+    (v.field("min") is .None || num_or0(v, "min") <= x) && (v.field("max") is .None || x <= num_or0(v, "max"))
+}
+
+priv fn PgLine.done(mut l: PgLine, reason: str, now: u64, mut out: Vec<WireAct>) {
+    let .Some(job) = l.job else { return }
+    l.job = .None
+    let r = std.mem.replace<WireResult>(mut l.result, WireResult {})
+    r.ended = now
+    if reason != "" { r.reason = reason.clone() }
+    if r.reason == "" && l.large != "" {
+        r.reason = WIRE_TOO_LARGE.clone()
+        r.codes.push(l.large.clone())
+    }
+    // COMMIT оборванной транзакции сервер молча превращает в ROLLBACK.
+    if r.reason == "" && l.spec.action == .Commit && l.command != "COMMIT" {
+        r.reason = SQL_ERROR.clone()
+        r.codes.push("rolled_back")
+    }
+    if r.reason == "" {
+        let why = l.unexpected()
+        if why != "" {
+            r.reason = "unexpected_result"
+            r.codes.push(why)
+        }
+    }
+    l.ended = l.spec.action == .Commit || l.spec.action == .Rollback
+    let o = Obj.new()
+    o.set("rows", Val.List { items: std.mem.take(mut l.rows) })
+    o.set("columns", Val.List { items: [Val.Str { value: c.name.clone() } for c in l.columns] })
+    o.set("command", Val.Str { value: l.command.clone() })
+    o.set("affected", Val.Num { value: l.affected.to_f64() })
+    o.set("count", Val.Num { value: l.row_count.to_f64() })
+    if l.cut { o.set("truncated", Val.Bool { value: true }) }
+    r.body = Val.object(move o)
+    out.push(.Done { job, result: r })
+}
+
+/// Срок вышел: запрос отменяет отдельное соединение, это ждёт конца обмена ещё секунду.
+pub fn PgLine.expire(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    if l.job is .None { return }
+    l.done(WIRE_TIMEOUT, now, mut out)
+    l.drain(now)
+    let b: Vec<u8> = []
+    b.push_u32_be(80_877_102)
+    b.push_u32_be(l.pid)
+    b.push_u32_be(l.key)
+    out.push(.CancelQuery { bytes: pg_message(0, b) })
+}
+
+priv fn PgLine.drain(mut l: PgLine, now: u64) {
+    l.phase = .Draining
+    l.drain_until = now + PG_DRAIN
+}
+
+/// Соединение возвращают в пул с открытой транзакцией. Оборванный посреди запроса обмен дочитываем вместе с откатом.
+pub fn PgLine.undo(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase == .Busy || l.phase == .Draining { l.skip += 1 }
+    l.job = .None
+    out.push(.Write { bytes: pg_simple("rollback") })
+    l.drain(now)
+}
+
+/// Живо ли соединение, которое долго молчало: пустой обмен до шага.
+pub fn PgLine.probe(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    out.push(.Write { bytes: pg_message('S', []) })
+    l.drain(now)
+}
+
+pub fn PgLine.closed(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    l.done(WIRE_CLOSED, now, mut out)
+    l.phase = .Over
+}
+
+pub fn PgLine.wake_at(l: PgLine) -> Option<u64> { if l.phase == .Draining { .Some(l.drain_until) } else { .None } }
+pub fn PgLine.wake(mut l: PgLine, now: u64, mut out: Vec<WireAct>) {
+    if l.phase != .Draining || now < l.drain_until { return }
+    l.phase = .Over
+    out.push(.Close { polite: false })
+}
+pub fn PgLine.farewell(l: PgLine) -> Vec<u8> { if l.phase == .Idle { pg_message('X', []) } else { [] } }

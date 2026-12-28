@@ -1,0 +1,42 @@
+/// Закрытые ступени для снимка Worker. Источник правды — сводка.
+namespace loadgen
+
+/// Последних закрытых ступеней в снимке: Worker копит их по id.
+const LIVE_STAGES_MAX: u64 = 16
+
+/// Копия последних ступеней `live`.
+fn recent_stages(live: Vec<LiveStage>) -> Vec<LiveStage> {
+    live.slice(live.len() - std.num.min(live.len(), LIVE_STAGES_MAX), live.len())
+}
+
+/// Квантиль в мс с точностью до мкс; 0 у пустой.
+fn live_ms(h: Histogram, q: f64) -> f64 { std.f64.round(h.quantile(q)) / 1000.0 }
+
+fn verdict_text(o: VerdictOutcome) -> str {
+    match o {
+        .Fail => "fail"
+        .Inconclusive => "inconclusive"
+        .Unmeasured => "unmeasured"
+        .TooFew => "too_few"
+        .Pass => "pass"
+        .NotDelivered => "not_delivered"
+    }
+}
+
+/// Операции рядов снимка: операции плана по порядку, вызванные шагами нагрузочных workflow, до 16.
+pub fn series_steps_of(p: Plan) -> Vec<u64> {
+    let called: std.Set<str> = std.Set.new()
+    for w in p.workflows {
+        if w.role == "background" { continue }
+        for st in w.program.steps { called.insert(st.operation_id.clone()) }
+        let .Some(prog) = w.program.program else { continue }
+        for sw in prog.workflows.values_view() {
+            for n in sw.steps { if n.kind == "request" && n.request is .Some(r) { called.insert(r.operation_id.clone()) } }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..p.operations.len() {
+        if called.contains(p.operations[i].id) && out.len() < SERIES_STEPS_MAX { out.push(i) }
+    }
+    out
+}

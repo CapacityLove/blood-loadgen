@@ -1,0 +1,287 @@
+/// Голос и медиа без сети: сценарий реплик, учёт треков, разбор плана и сигналинг.
+namespace loadgen
+
+priv const CALL0: u64 = 1000 * SECOND
+
+priv fn voice_plan(turns: str) -> VoiceSpec fails { BadPlan } {
+    let v = parse_val("{\"transport\":\"livekit\",\"host\":\"A.test\",\"turns\":[$turns],\"livekit\":{\"token\":\"t\",\"url\":\"wss://a.test\"}}") catch { _ => fail BadPlan { detail: "json" } }
+    VoiceSpec.parse(v)? ?? fail BadPlan { detail: "none" }
+}
+
+priv fn voice_clips() -> Vec<VoiceClip> { [VoiceClip.new("speech", [[1, 2], [3], [4, 5, 6]])] }
+
+/// Агент говорит в [from, to) мс от CALL0; возвращает сценарий после `until` мс.
+priv fn voice_play(spec: VoiceSpec, from: u64, to: u64, until: u64) -> VoiceScript {
+    let clips = voice_clips()
+    let s = VoiceScript.start(spec, clips, CALL0)
+    let ms: u64 = 0
+    while ms <= until && !s.finished() {
+        let now = CALL0 + ms * MS
+        if ms % 20 == 0 && ms >= from && ms < to { s.heard(spec, clips, -20.0, now) }
+        if s.wake_at() is .Some(at) && now >= at { s.wake(spec, clips, now) }
+        ms += 1
+    }
+    s
+}
+
+test "voice: a reply is timed from the listen turn to the silence after it" {
+    let spec = voice_plan("{\"kind\":\"say\",\"clip\":\"speech\"},{\"kind\":\"listen\",\"silenceMs\":500}")?
+    let s = voice_play(spec, 160, 760, 5000)
+    assert s.finished() && s.result.fail_reason == ""
+    assert s.result.turns == 1 && s.result.completed == 1
+    assert s.result.turn_ms == [100.0]
+    assert s.result.speech_ms == [600.0]
+}
+
+test "voice: silence is no_audio and endless speech is a timeout" {
+    let spec = voice_plan("{\"kind\":\"listen\",\"timeoutMs\":1000}")?
+    let quiet = voice_play(spec, 9000, 9001, 3000)
+    assert quiet.result.fail_reason == VOICE_NO_AUDIO && quiet.result.no_audio == 1 && quiet.result.turns == 1
+    let long = voice_play(spec, 100, 9000, 3000)
+    assert long.result.fail_reason == VOICE_TIMEOUT && long.result.timeout == 1
+}
+
+test "voice: the tail of the last reply does not start the next turn" {
+    let spec = voice_plan("{\"kind\":\"hold\",\"ms\":100},{\"kind\":\"listen\",\"silenceMs\":200,\"timeoutMs\":600}")?
+    let s = voice_play(spec, 0, 300, 3000)
+    assert s.result.fail_reason == VOICE_NO_AUDIO
+}
+
+test "voice: the end of a call after speech completes it, before speech breaks it" {
+    let spec = voice_plan("{\"kind\":\"listen\"},{\"kind\":\"say\",\"clip\":\"speech\"}")?
+    let clips = voice_clips()
+    let s = VoiceScript.start(spec, clips, CALL0)
+    s.track_ended(spec, clips, CALL0 + MS)
+    assert !s.finished()
+    s.heard(spec, clips, -10.0, CALL0 + 40 * MS)
+    s.call_ended()
+    assert s.finished() && s.result.fail_reason == "" && s.result.completed == 1
+    let cut = VoiceScript.start(spec, clips, CALL0)
+    cut.call_ended()
+    assert cut.result.fail_reason == VOICE_CLOSED_EARLY
+}
+
+test "voice: frames of the clip go once, then silence" {
+    let spec = voice_plan("{\"kind\":\"say\",\"clip\":\"speech\",\"ms\":200}")?
+    let clips = voice_clips()
+    let s = VoiceScript.start(spec, clips, CALL0)
+    assert s.next_frame(clips) is .Some(f) && f == [1, 2]
+    assert s.next_frame(clips) is .Some(f) && f == [3]
+    assert s.next_frame(clips) is .Some(f) && f == [4, 5, 6]
+    assert s.next_frame(clips) is .None
+    let lost = voice_plan("{\"kind\":\"say\",\"clip\":\"nope\"}")?
+    assert VoiceScript.start(lost, clips, CALL0).result.fail_reason == FAIL_CONNECT
+}
+
+test "media: only wss on the admitted host" {
+    assert media_url_allowed("wss://a.test/rtc", "A.test:443")
+    assert media_url_allowed("wss://a.test.:443", "a.test")
+    for bad in ["ws://a.test", "wss://b.test", "wss://a.test:8443", "wss://u@a.test", "wss://", "wss://a.test@b.test/"] {
+        assert !media_url_allowed(bad, "a.test")
+    }
+}
+
+test "media: losses across the wrap, jitter and silence" {
+    let t = MediaTracks.new(true, false)
+    t.published("TR", CALL0)
+    assert !t.silent(CALL0 + NO_MEDIA_AFTER) && t.silent(CALL0 + NO_MEDIA_AFTER + 1)
+    t.subscribed("TR", CALL0)
+    let seqs: [u16; 5] = [65533, 65534, 0, 65535, 3]
+    for i in 0..5 { t.packet("TR", seqs[i], (i * 960).to_u32(), 48000, 100, CALL0 + SECOND + i * 20 * MS) }
+    let r = MediaResult {}
+    t.fill(CALL0, mut r)
+    assert r.packets == 5 && r.lost == 2 && r.bytes_in == 500 && r.first_ms == 1000.0
+    assert r.jitter_ms < 0.001 && r.tracks_expected == 1 && r.tracks_received == 1
+    t.muted("TR", true, CALL0)
+    assert !t.silent(CALL0 + 60 * SECOND)
+    t.muted("TR", false, CALL0 + 60 * SECOND)
+    assert !t.silent(CALL0 + 69 * SECOND) && t.silent(CALL0 + 71 * SECOND)
+    t.unpublished("TR")
+    assert !t.silent(CALL0 + 200 * SECOND)
+}
+
+test "media: a plan with broken livekit is refused" {
+    let ok = "\"tokenPath\":[\"/t\"],\"tokenPointer\":\"/token\",\"url\":\"wss://a\",\"host\":\"A\""
+    let s = MediaSpec.parse(parse_val("{$ok,\"subscribe\":\"server\",\"video\":\"camera\"}")?)?
+    assert s.server && s.camera && s.publish == "speech" && s.host == "a"
+    for more in [",\"video\":\"x\"", ",\"subscribe\":\"x\"", ",\"subscribe\":1", ",\"publish\":\"x\"", ",\"urlPointer\":\"/u\""] {
+        assert (try MediaSpec.parse(parse_val("{$ok$more}")?)) is .Err(_)
+    }
+}
+
+test "signal: broken bytes never trap" {
+    let rng = std.rand.seeded(7)
+    let good = lk_add_track("TR_cl1", true, 640, 360)
+    for _k in 0..100_000 {
+        let b = good.clone()
+        for _j in 0..3 {
+            let at = rng.next() % b.len()
+            b[at] = (rng.next() & 255).to_u8()
+        }
+        b.truncate(rng.next() % (b.len() + 1))
+        let _ = try LkMessage.decode(b.view_of())
+    }
+}
+
+/// Эталоны сняты с github.com/livekit/protocol v1.54.1.
+test "signal: requests match livekit/protocol byte for byte" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        (lk_offer("v=0"), "0a0c0a056f666665721203763d30"),
+        (lk_answer("v=0"), "120d0a06616e737765721203763d30"),
+        (lk_trickle_request("{}", .Subscriber), "1a060a027b7d1001"),
+        (lk_add_track("TR_cl1", false, 0, 0), "22160a0654525f636c31120a6d6963726f70686f6e654002"),
+        (lk_add_track("TR_cl2", true, 640, 360), "221a0a0654525f636c32120663616d657261180120800528e8024001"),
+        (lk_leave(), "42021001"),
+        (lk_ping(1790000000123), "82010708fbd8c1a28c34"),
+    ]
+    for c in cases { assert std.enc.hex_str(c.0) == c.1 }
+}
+
+priv fn lk_reply(hex: str) -> LkMessage fails { ProtobufError } {
+    let b: Vec<u8> = Vec.filled(hex.len() / 2, 0)
+    let n = std.enc.hex_decode(hex, mut b) catch { _ => fail ProtobufError { detail: "hex" } }
+    LkMessage.decode(b[..n])?
+}
+
+test "signal: replies of livekit/protocol are read" {
+    let join = lk_reply("0a730a040a02524d120b0a0550415f6d6512026d651a320a0450415f621802221b0a0454525f611a036d6963200148025a0a617564696f2f6f707573220b0a0454525f7610012880052203312e392a1f0a0b7374756e3a613a333437380a0a7475726e3a623a3434331201751a01633001500f5805")?
+    let .Join { join: j } = join else { assert false; return }
+    assert j.self_sid == "PA_me" && j.subscriber_primary && j.ping_interval == 5
+    assert j.others.len() == 1 && j.others[0].sid == "PA_b" && !j.others[0].gone && j.others[0].tracks.len() == 2
+    assert j.others[0].tracks[0].sid == "TR_a" && j.others[0].tracks[0].audio && j.others[0].tracks[0].muted
+    assert j.others[0].tracks[1].sid == "TR_v" && j.others[0].tracks[1].video && !j.others[0].tracks[1].muted
+    assert j.ice_servers.len() == 1 && j.ice_servers[0].urls == ["stun:a:3478", "turn:b:443"]
+    assert j.ice_servers[0].username == "u" && j.ice_servers[0].credential == "c"
+    assert lk_reply("2a340a320a0450415f621803221b0a0454525f611a036d6963200148025a0a617564696f2f6f707573220b0a0454525f761001288005")? is .Update { participants } && participants[0].gone
+    assert lk_reply("22070a037b787d1001")? is .Trickle { init, target } && init == "{x}" && target == .Subscriber
+    assert lk_reply("32250a0654525f636c31121b0a0454525f611a036d6963200148025a0a617564696f2f6f707573")? is .TrackPublished { cid } && cid == "TR_cl1"
+    assert lk_reply("42021005")? is .Leave
+    assert lk_reply("900105")? is .Other
+    assert lk_reply("1a0e0a056f666665721203763d311804")? is .Offer { sdp } && sdp == "v=1"
+}
+
+test "ear: the clip is loud, silence is silent, broken packets are skipped" {
+    let desk = EarDesk.new()
+    let ear = VoiceEar {}
+    let heard: Vec<f64> = []
+    let frames = ogg_frames(std.enc.base64_decode_vec(CLIP_SPEECH, .Standard)?)
+    for f in frames { ear.hear(mut desk, f, mut heard) }
+    let loud: u64 = 0
+    for db in heard { if db > -40.0 { loud += 1 } }
+    assert loud * 2 > heard.len() && heard.len() + 2 >= frames.len()
+    let quiet: Vec<f64> = []
+    let still = VoiceEar {}
+    for _ in 0..50 { still.hear(mut desk, [0xf8, 0xff, 0xfe], mut quiet) }
+    assert quiet.len() == 50
+    for db in quiet { assert db < -60.0 }
+    // Мусор не роняет слух.
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for i in 0..20_000 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        let p = frames[i % frames.len()].clone()
+        let at = (x >> 8) % p.len()
+        p[at] = (x & 255).to_u8()
+        p.truncate(1 + (x >> 32) % p.len())
+        ear.hear(mut desk, p, mut heard)
+        heard.clear()
+    }
+}
+
+test "socket: the handshake, a split message and the close" {
+    let .Some(s) = SignalSocket.start("a.test", "/rtc?x=1", [("Authorization", "Bearer t")], 7) else { assert false; return }
+    assert std.text.from_utf8_lossy(s.tx).contains("GET /rtc?x=1 HTTP/1.1\r\n")
+    assert std.text.from_utf8_lossy(s.tx).contains("Authorization: Bearer t\r\n")
+    s.feed(bytes_of("HTTP/1.1 401 No\r\n"))
+    assert s.next() is .More
+    s.feed(bytes_of("Content-Length: 0\r\n\r\n"))
+    assert s.next() is .Closed { status: 401 }
+}
+
+test "перенаправление ice.get: относительные адреса и чужой хост" {
+    let from = "https://a.test:8443/hop/1/token?x=1"
+    let good: Vec<(str, str)> = [("/v1/ice?a=b#c", "/v1/ice?a=b"), ("../../v1/ice", "/v1/ice"), ("next", "/hop/1/next"),
+        ("./next?q=/../z", "/hop/1/next?q=/../z"), ("?y=2", "/hop/1/token?y=2"), ("../../../z", "/z")]
+    for g in good { assert same_host_target(from, g.0) == .Some("https://a.test:8443${g.1}") }
+    assert same_host_target(from, "https://A.test:8443/z") is .Some(_)
+    for bad in ["https://a.test/z", "//b.test:8443/z", "http://a.test:8443/z"] { assert same_host_target(from, bad) is .None }
+}
+
+test "ice: an agent with too many checks in flight does not ask to be woken in the past" {
+    let now: u64 = 1_000_000_000_000
+    let end = now + 40_000_000_000
+    let a = ice.IceAgent.new(ice.IceConfig { controlling: true, ask: false }, [1; 32], now)
+    for i in 1..41u64 { let _ = a.add_socket(i.to_u32(), std.sys.SocketAddr.parse("10.98.0.$i:4000")?, now) }
+    let _ = a.set_remote("peer", "a password of the silent peer", false, now)
+    for i in 1..41u64 { let _ = a.add_remote("candidate:$i 1 udp 2130706431 10.98.1.$i 5000 typ host", now) }
+    // Собеседник молчит: проверки копятся, пока не истекут. Срок «сейчас или раньше» повесил бы раннер.
+    while now < end && !(a.state() is .Failed) {
+        a.tick(now)
+        while a.take() is .Some(_) {}
+        assert a.next_at() > now
+        now = a.next_at()
+    }
+    assert a.state() is .Failed
+}
+
+test "media: a token request without a free file is the generator's shortage, not a refused token" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let net = Net.open(.Any, vtls.TrustStore.new())?
+        let pool = net.add_pool(false, .Target)
+        let lease = net.acquire(pool, CALL0)
+        for (code, why) in [(FaultCode.GeneratorFiles, "generator_files"), (.ConnectRefused, FAIL_TOKEN)] {
+            let h = RtcHub {}
+            let seat = RtcSeat { step: "play", origin: "https://127.0.0.1:1", path: "/token", headers: [] }
+            let i = h.join(mut net, MediaSpec { token_pointer: "/token" }, seat, 1, 1, lease, CALL0)
+            let reply = NetReply { error: .Some(NetError { kind: .NoAnswer, detail: "", code }) }
+            h.token_came(mut net, i, reply, CALL0)
+            assert h.done.len() == 1
+            assert h.done[0] is .Member { media, .. } && media.fail_reason == why
+        }
+        Net.close(move net)
+    }
+}
+
+/// WAV PCM16: `n` отсчётов тона громкостью `level`.
+priv fn wav_tone(rate: u64, channels: u64, n: u64, level: f64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_bytes("RIFF\0\0\0\0WAVEfmt ")
+    d.push_bytes([16u8, 0, 0, 0])
+    for x in [1u64, channels] { d.push((x & 255).to_u8()); d.push((x >> 8).to_u8()) }
+    for x in [rate, rate * channels * 2] { for i in 0..4u64 { d.push(((x >> (8 * i)) & 255).to_u8()) } }
+    for x in [channels * 2, 16u64] { d.push((x & 255).to_u8()); d.push((x >> 8).to_u8()) }
+    d.push_bytes("data")
+    for i in 0..4u64 { d.push((((n * channels * 2) >> (8 * i)) & 255).to_u8()) }
+    for i in 0..n { for _c in 0..channels {
+        let v = (std.f64.sin(i.to_f64() * 2764.6 / rate.to_f64()) * level).to_i64()
+        let u = (v + 65536).to_u64() & 65535
+        d.push((u & 255).to_u8()); d.push((u >> 8).to_u8())
+    } }
+    d
+}
+
+priv fn wav_refused(d: Vec<u8>) -> str { let _ = clip_of_bytes("w", true, d) catch { BadPlan { detail } => return detail.clone() }; "" }
+
+test "clips: builtin speech is loud and of the promised length" {
+    for x in [("speech", 201u64), ("speech-en-2", 215), ("speech-ru", 144), ("speech-es", 138), ("speech-de", 156), ("tone", 51)] {
+        let c = builtin_clip(x.0)
+        assert is_builtin_say(x.0) && c.len() == x.1
+        let desk = EarDesk.new()
+        let ear = VoiceEar {}
+        let loud: Vec<f64> = []
+        for i in 0..c.len() { ear.hear(mut desk, c.frame(i), mut loud) }
+        assert loud.filter({ db => db > -40.0 }).len() * 10 > loud.len() * 7
+    }
+}
+
+test "clips: WAV of every rate becomes frames of 20 ms" {
+    for rate in [8000u64, 12000, 16000, 24000, 48000] {
+        // 1,01 с — 51 кадр: последний дополнен тишиной.
+        for channels in [1u64, 2] { assert clip_of_bytes("w", true, wav_tone(rate, channels, rate * 101 / 100, 8000.0))?.len() == 51 }
+    }
+    assert wav_refused(wav_tone(44100, 1, 44100, 8000.0)).contains("44100 Hz")
+    assert wav_refused(wav_tone(16000, 1, 16000, 20.0)).contains("silent")
+    assert wav_refused(wav_tone(8000, 1, 8000 * 31, 8000.0)).contains("30 s")
+    assert wav_refused([82, 73, 70, 70]).contains("not a WAV")
+}

@@ -1,0 +1,79 @@
+/// Сессии MCP старых версий: одна на итерацию и адрес. Открывает её первый шаг, закрывает — конец итерации.
+namespace loadgen
+
+const MCP_CLOSE_LIMIT_NS: u64 = 2_000_000_000
+
+/// Сессия, которую держит итерация: `detours` — прокси строки данных для закрывающего запроса; `placed` — рукопожатие посчитано в сводке.
+pub struct McpHeld { url: str, detours: Vec<DetourOwn>, link: Option<McpLink> = .None, placed: bool = false }
+
+/// Готовая сессия для шага по этому адресу.
+fn Runner.mcp_link(mut r: Runner, i: u64, url: str, detours: Vec<DetourOwn>) -> Option<McpLink> {
+    for k in 0..r.iters[i].mcp.len() {
+        if r.iters[i].mcp[k].url == url && r.iters[i].mcp[k].link is .Some(own) && !own.half {
+            let link = std.mem.replace<Option<McpLink>>(mut r.iters[i].mcp[k].link, .None)
+            return link
+        }
+    }
+    r.iters[i].mcp.push(McpHeld { url: url.clone(), detours: detours.clone() })
+    .None
+}
+
+/// Шаг кончился: его сессия ждёт следующего, рукопожатие уходит из времени запроса, тело — шагу.
+fn Runner.mcp_done(mut r: Runner, i: u64, c: u64, mut result: SessionResult) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let link: Option<McpLink> = .None
+    let aside: u64 = 0
+    let opened = false
+    with_some(mut result.mcp) { mut m =>
+        body = std.bytes.of_str(m.body)
+        aside = m.aside
+        opened = m.sessions > 0
+        link = std.mem.replace<Option<McpLink>>(mut m.link, .None)
+    }
+    if aside > 0 {
+        if r.iters[i].calls[c].planned is .Some(p) { r.iters[i].calls[c].planned = .Some(p + aside) } else if r.iters[i].sends == 0 { r.iters[i].intended += aside }
+        r.iters[i].calls[c].first += aside
+    }
+    if move link is .Some(own) {
+        let url = own.call.url.clone()
+        for k in 0..r.iters[i].mcp.len() {
+            if r.iters[i].mcp[k].url == url && r.iters[i].mcp[k].link is .None {
+                r.iters[i].mcp[k].link = .Some(own)
+                if opened { r.iters[i].mcp[k].placed = !r.iters[i].calls[c].aside && r.iters[i].stage != NO_STAGE && r.iters[i].calls[c].step != NO_STAGE }
+                break
+            }
+        }
+    }
+    body
+}
+
+/// Итерация кончилась: сервер освобождает её сессии. Прерванный прогон их бросает.
+fn Runner.mcp_leave(mut r: Runner, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let held = std.mem.replace<Vec<McpHeld>>(mut r.iters[i].mcp, [])
+    if r.iters[i].cancelled || r.stop_twice { return }
+    for h in held {
+        let .Some(k) = h.link else { continue }
+        if k.session.is_empty() { continue }
+        let call = copy_call(k.call)
+        call.method = "DELETE"
+        call.sink = .Discard
+        call.counted = false
+        call.timeout_ns = MCP_CLOSE_LIMIT_NS
+        k.mark(mut call)
+        r.net.lend_detours(r.login_lease, h.detours.clone())
+        r.mcp_closes.insert(r.net.send(r.login_lease, move call, now), (now, h.placed))
+        r.net.lend_detours(r.login_lease, [])
+    }
+}
+
+/// Ответ на `DELETE`; ложь — событие не его.
+fn Runner.mcp_event(mut r: Runner, e: NetEvent) -> bool {
+    if r.mcp_closes.len() == 0 { return false }
+    let .Done { call, reply, at } = e else { return false }
+    let (sent, placed) = r.mcp_closes.remove(call) ?? return false
+    let status = reply.status.to_u64()
+    // 405 — сервер закрывать не даёт, 404 — уже закрыл сам: спецификация разрешает оба.
+    let reason = if status >= 200 && status < 300 || status == 405 || status == 404 { "" } else if status > 0 { "$status" } else if reply.error is .Some(x) { x.code.name() } else { "no answer" }
+    if placed { r.col.record_session("mcp.close", at - std.num.min(at, sent), reason) }
+    true
+}

@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: CapacityLove/capacitylab, path: .oracle/edge }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.3 }
+      - run: tools/setup.sh && echo "$PWD/.toolchain/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood build --release && ./loadgen version
+      - name: The CLI plays a new scenario with this engine
+        run: |
+          (cd .oracle/edge && bun install --frozen-lockfile)
+          export CAPACITYLAB_ENGINE_BIN="$PWD/loadgen"
+          cli="bun $PWD/.oracle/edge/cli/cli.ts"
+          cd "$(mktemp -d)"
+          $cli echo --port 8099 > /dev/null 2>&1 &
+          for _ in $(seq 20); do curl -fs http://127.0.0.1:8099/ > /dev/null && break; sleep 1; done
+          $cli init LOAD > /dev/null
+          $cli local run LOAD --target http://127.0.0.1:8099 --smoke --debug
+          $cli local run LOAD --target http://127.0.0.1:8099 --rps 20 --duration 10s --report report.html 2>&1 | tee out || true
+          grep -q 'Done: 200 reqs.* errors=0.00%' out && test -s report.html
+      - run: ulimit -n 65535; blood test
+        if: always()

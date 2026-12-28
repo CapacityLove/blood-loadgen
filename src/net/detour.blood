@@ -1,0 +1,284 @@
+/// Дорога к цели через чужой прокси: `CONNECT` по HTTP или SOCKS5. Каким прокси идти, решает [[DetourBook]] по адресу
+/// цели и номеру итерации. Слово «proxy» в сети занято заголовком PROXY ([[ProxyLine]]).
+namespace loadgen
+
+pub const PROXIES_MAX: u64 = 16
+pub const PROXY_URLS_MAX: u64 = 256
+pub const PROXY_BYPASS_MAX: u64 = 64
+pub const PROXY_HEADERS_MAX: u64 = 8
+/// Имя и пароль SOCKS5 несут длину одним байтом; HTTP держится того же.
+pub const PROXY_LOGIN_MAX: u64 = 255
+const DETOUR_HEAD_MAX: u64 = 16_384
+
+/// `Socks` — имя цели спрашивает генератор, `SocksRemote` — прокси.
+@derive(Copy, std.Eq, std.Show)
+pub enum DetourKind { Http, Https, Socks, SocksRemote }
+
+@derive(std.Eq, std.Show)
+pub struct DetourServer {
+    pub kind: DetourKind = DetourKind.Http,
+    pub host: str = "",
+    pub port: u16 = 0,
+    /// Имя и пароль; пусто — входа нет.
+    pub login: Vec<(str, str)> = [],
+}
+
+pub fn DetourServer.place(s: DetourServer) -> str { "${s.host}:${s.port}" }
+
+/// `http://прокси:3128`. Имя и пароль внутри адреса — только у переменных окружения (`with_login`): в плане они были бы
+/// видны.
+pub fn DetourServer.parse(text: str, with_login: bool = false) -> DetourServer fails { BadPlan } {
+    // Имя и пароль в журнал не идут.
+    let after = if text.contains("@") { (text.rfind("@") ?? 0) + 1 } else { 0 }
+    let shown = text[after..]
+    let bad = BadPlan { detail: "proxy ${quoted(shown)}: write http://host:port, https://host:port, socks5://host:port or socks5h://host:port" }
+    let cut = text.find("://") ?? if with_login { 0 } else { fail bad }
+    let scheme = if cut == 0 { "http" } else { text[..cut].lower() }
+    let rest = if cut == 0 { text.clone() } else { text[cut + 3..].clone() }
+    let (kind, port): (DetourKind, u16) = match scheme {
+        "http" => (.Http, 80)
+        "https" => (.Https, 443)
+        "socks5" => (.Socks, 1080)
+        "socks5h" => (.SocksRemote, 1080)
+        _ => fail bad
+    }
+    let login: Vec<(str, str)> = []
+    let at: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { at = .Some(i) } }
+    if at is .Some(i) {
+        if !with_login { fail BadPlan { detail: "proxy ${quoted(shown)}: the login goes to auth, not to the address" } }
+        let colon = rest[..i].find(":") ?? i
+        login.push((detour_text(rest[..colon].clone()), if colon < i { detour_text(rest[colon + 1..i].clone()) } else { "" }))
+        rest = rest[i + 1..].clone()
+    }
+    let url: http.Url = http.parse_url("http://$rest${if !rest[(rest.rfind("]") ?? 0)..].contains(":") { ":$port" } else { "" }}") catch { _ => fail bad }
+    if url.host == "" || url.target != "/" || rest.contains("?") || rest.contains("#") { fail bad }
+    DetourServer { kind, host: url.host.clone(), port: url.port, login }
+}
+
+priv fn detour_text(s: str) -> str { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch { _ => return s.clone() }) }
+
+/// Чем не годится вход; `None` — годится.
+pub fn detour_login_fault(s: DetourServer) -> Option<str> {
+    for (user, password) in s.login {
+        if user.len() == 0 || user.len() > PROXY_LOGIN_MAX || password.len() > PROXY_LOGIN_MAX { return .Some("the name and the password of a proxy are 1 to $PROXY_LOGIN_MAX bytes") }
+        if s.kind is .Http | .Https && user.contains(":") { return .Some("the name of an HTTP proxy login cannot contain a colon") }
+    }
+    .None
+}
+
+/// Прокси одного источника: сервер на итерацию — по кругу.
+pub struct DetourRule {
+    pub servers: Vec<DetourServer> = [],
+    pub bypass: Vec<TargetRule> = [],
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Прокси, собранный из строки данных этой итерации.
+pub struct DetourOwn { pub rule: u64, pub server: DetourServer }
+
+pub struct DetourBook {
+    pub rules: Vec<DetourRule> = [],
+    /// Источники со своим решением: адрес и правило + 1; 0 — напрямую.
+    pub targets: Vec<(str, u16, u64)> = [],
+    /// Правило + 1 остальных адресов; 0 — его нет.
+    pub usual: u64 = 0,
+    /// Правила + 1 из окружения: для `http://` и `https://`, и чьи запросы, кроме целей, их слушают.
+    pub plain: u64 = 0,
+    pub secure: u64 = 0,
+}
+
+pub fn DetourBook.on(b: DetourBook) -> bool { b.rules.len() > 0 }
+
+/// Номер правила для адреса; `receiver` — приёмник метрик: план о нём молчит, окружение — нет.
+pub fn DetourBook.rule_for(b: DetourBook, host: str, port: u16, secure: bool, receiver: bool) -> Option<u64> {
+    let mark = if secure { b.secure } else { b.plain }
+    if !receiver {
+        let named = false
+        for t in b.targets { if t.1 == port && t.0 == host { named = true; mark = t.2 } }
+        if !named && b.usual > 0 { mark = b.usual }
+    }
+    if mark == 0 { return .None }
+    let ip = host_ip(host)
+    for r in b.rules[mark - 1].bypass { if r.passes(host, port, ip) { return .None } }
+    .Some(mark - 1)
+}
+
+/// Имя этой цели узнает только прокси: своего запроса к DNS не будет.
+pub fn DetourBook.blind(b: DetourBook, host: str, port: u16, secure: bool, receiver: bool) -> bool {
+    let k = b.rule_for(host, port, secure, receiver) ?? return false
+    b.rules[k].servers.any(|s| !(s.kind is .Socks))
+}
+
+/// `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`; ответ — строка для журнала, пусто — их нет.
+pub fn DetourBook.from_env(mut b: DetourBook, plain: str, secure: str, no: str) -> str fails { BadPlan } {
+    let shown: Vec<str> = []
+    let bypass = env_bypass(no)
+    for (name, text) in [("HTTP_PROXY", plain.clone()), ("HTTPS_PROXY", secure.clone())] {
+        if text.trim() == "" { continue }
+        let server = DetourServer.parse(text.trim(), true) catch { e => fail BadPlan { detail: "$name: ${e.detail}" } }
+        if detour_login_fault(server) is .Some(why) { fail BadPlan { detail: "$name: $why" } }
+        shown.push("$name ${server.place()}")
+        b.rules.push(DetourRule { servers: [server], bypass: bypass.clone() })
+        if name == "HTTP_PROXY" { b.plain = b.rules.len() } else { b.secure = b.rules.len() }
+    }
+    std.text.join(shown, ", ")
+}
+
+/// Как у Go: `домен` — и он сам, и всё под ним; свой компьютер всегда напрямую.
+priv fn env_bypass(text: str) -> Vec<TargetRule> {
+    let out: Vec<TargetRule> = []
+    for word in ["localhost", "127.0.0.0/8", "[::1]"] { if (try TargetRule.parse(word)) is .Ok(r) { out.push(r) } }
+    for part in text.split(",") {
+        let x = part.trim()
+        if x == "" { continue }
+        if x == "*" {
+            for all in ["0.0.0.0/0", "::/0"] { if (try TargetRule.parse(all)) is .Ok(r) { out.push(r) } }
+            out.push(.Name { name: "", under: true, port: 0 })
+            continue
+        }
+        let name = if x.starts_with("*.") { x[1..].clone() } else { x }
+        if name.starts_with(".") { if (try TargetRule.parse("*$name")) is .Ok(r) { out.push(r) }; continue }
+        let .Ok(r) = (try TargetRule.parse(name)) else { continue }
+        if r is .Name { name: host, port, .. } { out.push(.Name { name: host.clone(), under: true, port }) }
+        out.push(r)
+    }
+    out
+}
+
+priv enum DetourStep { Head, Method, Login, Bound }
+
+enum DetourNext { More, Send { bytes: Vec<u8> }, Ready, Refused { code: FaultCode, why: str } }
+
+/// Прокси одного соединения и разговор с ним.
+pub struct Detour {
+    pub server: DetourServer,
+    pub headers: Vec<(str, str)> = [],
+    /// Через `CONNECT` или SOCKS5; иначе прокси сам шлёт запрос цели.
+    pub tunnel: bool,
+    /// Куда просим: имя или адрес.
+    to: str,
+    port: u16,
+    /// Адрес цели, найденный генератором (`Socks`).
+    aim: Option<std.sys.SocketAddr> = .None,
+    /// Ищем адрес самого прокси или уже идём к нему.
+    near: bool = false,
+    done: bool = false,
+    step: DetourStep = DetourStep.Head,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Имя цели должен найти генератор.
+fn Detour.needs_address(d: Detour) -> bool { d.server.kind is .Socks && d.aim is .None && host_ip(d.to) is .None }
+
+fn detour_basic(s: DetourServer) -> Vec<(str, str)> { [("Proxy-Authorization", "Basic ${basic_login(user, password)}") for (user, password) in s.login] }
+
+/// Первые байты разговора.
+fn Detour.hello(mut d: Detour) -> Vec<u8> {
+    if d.server.kind is .Socks | .SocksRemote {
+        d.step = .Method
+        return if d.server.login.len() > 0 { [5, 2, 0, 2] } else { [5, 1, 0] }
+    }
+    let at = "${d.to}:${d.port}"
+    let out = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+    if header_value(d.headers, "User-Agent") is .None { out.push("User-Agent: $NET_AGENT\r\n") }
+    for h in detour_basic(d.server) { out.push("${h.0}: ${h.1}\r\n") }
+    for h in d.headers { out.push("${h.0}: ${h.1}\r\n") }
+    out.push("\r\n")
+    std.bytes.of_str(out)[..].to_vec()
+}
+
+/// Сколько байт читать: ни одного лишнего, дальше говорит уже цель.
+fn Detour.wants(d: Detour) -> u64 {
+    let have = d.rx.len()
+    match d.step {
+        .Head => 1
+        .Method | .Login => 2 - have
+        .Bound => {
+            if have < 5 { return 5 - have }
+            let rx = d.rx.view_of()
+            4 + 2 + match rx[3] { 1 => 4, 4 => 16, _ => 1 + rx[4].to_u64() } - have
+        }
+    }
+}
+
+/// Прочитанное лежит в `rx`.
+fn Detour.heard(mut d: Detour) -> DetourNext {
+    if d.step is .Head {
+        let rx = d.rx.view_of()
+        if rx.len > DETOUR_HEAD_MAX { return .Refused { code: .ProxyRefused, why: "the answer to CONNECT is too long" } }
+        if rx.len < 4 || rx[rx.len - 1] != '\n' { return .More }
+        let start: Option<ReplyStart> = parse_reply_start(rx) catch { _ => return .Refused { code: .ProxyRefused, why: "the answer to CONNECT is not HTTP" } }
+        let .Some(r) = start else { return .More }
+        if r.status >= 200 && r.status < 300 { return .Ready }
+        if r.status >= 100 && r.status < 200 { d.rx.clear(); return .More }
+        if r.status == 407 { return .Refused { code: .ProxyAuth, why: detour_schemes(r.headers, d.server.login.len() > 0) } }
+        return .Refused { code: .ProxyRefused, why: "CONNECT was answered with ${r.status}" }
+    }
+    if d.wants() > 0 { return .More }
+    let rx = d.rx.view_of().to_vec()
+    d.rx.clear()
+    if rx[0] != (if d.step is .Login { 1 } else { 5 }) { return .Refused { code: .ProxyRefused, why: "the answer is not SOCKS5" } }
+    match d.step {
+        .Method => match rx[1] {
+            0 => { d.step = .Bound; .Send { bytes: d.socks_connect() } }
+            2 if d.server.login.len() > 0 => {
+                let (user, password) = d.server.login[0].clone()
+                let out: Vec<u8> = [1, user.len().to_u8()]
+                for b in std.bytes.of_str(user) { out.push(b.clone()) }
+                out.push(password.len().to_u8())
+                for b in std.bytes.of_str(password) { out.push(b.clone()) }
+                d.step = .Login
+                .Send { bytes: move out }
+            }
+            _ => .Refused { code: .ProxyAuth, why: if d.server.login.len() > 0 { "the proxy takes neither a password nor an open door" } else { "the proxy asks for a login" } }
+        }
+        .Login => {
+            if rx[1] != 0 { return .Refused { code: .ProxyAuth, why: "the proxy did not take the name and the password" } }
+            d.step = .Bound
+            .Send { bytes: d.socks_connect() }
+        }
+        _ => if rx[1] == 0 { .Ready } else { .Refused { code: .ProxyRefused, why: "SOCKS5 answer ${rx[1]}: ${socks_reply(rx[1])}" } }
+    }
+}
+
+priv fn Detour.socks_connect(d: Detour) -> Vec<u8> {
+    let out: Vec<u8> = [5, 1, 0]
+    let ip = if d.aim is .Some(a) { Option.Some(a.ip()) } else { host_ip(d.to) }
+    let port = if d.aim is .Some(a) { a.port() } else { d.port }
+    match ip {
+        .Some(std.sys.IpAddr.V4(v)) => { out.push(1); for k in 0..4u64 { out.push(((v.bits() >> (24 - 8 * k).to_u32()) & 0xff).to_u8()) } }
+        .Some(std.sys.IpAddr.V6(v)) => { out.push(4); for half in [v.hi, v.lo] { for k in 0..8u64 { out.push(((half >> (56 - 8 * k).to_u32()) & 0xff).to_u8()) } } }
+        .None => { out.push(3); out.push(d.to.len().to_u8()); for b in std.bytes.of_str(d.to) { out.push(b.clone()) } }
+    }
+    out.push((port >> 8).to_u8())
+    out.push((port & 0xff).to_u8())
+    out
+}
+
+/// Что просит прокси и что умеем мы.
+fn detour_schemes(headers: Vec<(str, str)>, logged: bool) -> str {
+    let asks: Vec<str> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, "Proxy-Authenticate") { continue }
+        let word = h.1[..h.1.find(" ") ?? h.1.len()].clone()
+        if word.len() <= 32 && !asks.contains(word) { asks.push(word) }
+    }
+    if asks.any({ x => std.text.eq_ignore_ascii_case(x, "Basic") }) || asks.len() == 0 { return if logged { "407: the proxy did not take the name and the password" } else { "407: the proxy asks for a login" } }
+    "407: the proxy asks for ${std.text.join(asks, ", ")}, the generator knows Basic"
+}
+
+/// RFC 1928, 6.
+priv fn socks_reply(code: u8) -> str {
+    match code {
+        1 => "general failure"
+        2 => "not allowed by the rules of the proxy"
+        3 => "network unreachable"
+        4 => "host unreachable"
+        5 => "connection refused"
+        6 => "TTL expired"
+        7 => "command not supported"
+        8 => "address type not supported"
+        _ => "unknown"
+    }
+}

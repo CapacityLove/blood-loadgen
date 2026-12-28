@@ -1,0 +1,111 @@
+/// UDP-сокеты звонков в том же цикле, что и соединения: датаграммы приходят событиями `Datagram`.
+namespace loadgen
+
+/// Отличает токен UDP-сокета от токена соединения.
+const UDP_TOKEN: u64 = 0x0080_0000_0000
+const UDP_MAX: u64 = 2048
+/// Ответ шагу `udp`: больше датаграммы не бывает.
+const UDP_PEER_MAX: u64 = 65_536
+/// Датаграмм с одного сокета за проход: поток одного звонка не держит остальные.
+const UDP_BURST: u64 = 64
+
+struct UdpSock {
+    gen: u32 = 0,
+    fd: Option<std.os.Fd> = .None,
+    /// Сокет `dial_udp`: говорит только с этим адресом и узнаёт об отказе порта событием `End`.
+    peer: Option<std.sys.SocketAddr> = .None,
+}
+
+/// Открывает сокет на свободном порту адреса `ip`; `None` — не вышло, причина — в `udp_fault`.
+pub fn Net.open_udp(mut n: Net, ip: std.sys.IpAddr) -> Option<(u64, u16)> needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.from_ip(ip, 0)) catch { e => { n.udp_fault = io_fault(e, .Unreachable); return .None } }
+    let port = std.sys.Net.local_port(fd) ?? 0
+    .Some((n.keep_udp(move fd, .None), port))
+}
+
+/// Сокет к одному адресу: чужие датаграммы отбрасывает ядро.
+pub fn Net.dial_udp(mut n: Net, to: std.sys.SocketAddr) -> Result<u64, FaultCode> needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.sys.dial_udp(to) catch { e => return .Err(io_fault(e, .Unreachable)) }
+    .Ok(n.keep_udp(move fd, .Some(to)))
+}
+
+/// Отправка с сокета `dial_udp`; ошибка — датаграмма не ушла с этой машины.
+pub fn Net.tell_udp(n: Net, id: u64, bytes: [u8]) -> Option<FaultCode> needs { std.sys.Net } {
+    let i = n.udp_at(id) ?? return .Some(.Closed)
+    for _ in 0..2 {
+        if n.udp[i].fd is .Some(fd) && n.udp[i].peer is .Some(to) {
+            let why: Option<FaultCode> = try {
+                let _ = std.sys.Net.send_to(fd, to, bytes)?
+                .None
+            } catch { e => .Some(if e.kind is .WouldBlock { .GeneratorMemory } else { io_fault(e, .GeneratorMemory) }) }
+            // Отказ порта на прошлую датаграмму ОС отдаёт первой же операции: эта ещё не ушла.
+            if why != .Some(.ConnectRefused) { return why }
+        }
+    }
+    .Some(.ConnectRefused)
+}
+
+priv fn Net.keep_udp(mut n: Net, move fd: std.os.Fd, peer: Option<std.sys.SocketAddr>) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let i = if take_free(mut n.free_udp) is .Some(free) { free.to_u64() } else {
+        n.udp.push_linear(UdpSock {})
+        n.udp.len_linear() - 1
+    }
+    n.udp[i].gen += 1
+    let id = udp_token(i, n.udp[i].gen)
+    std.sys.Poll.register_fd(mut n.poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) ?? ()
+    close_udp(std.mem.replace<Option<std.os.Fd>>(mut n.udp[i].fd, .Some(move fd)))
+    n.udp[i].peer = peer
+    id
+}
+
+/// Датаграмма, которая не ушла, теряется, как в сети.
+pub fn Net.send_udp(mut n: Net, id: u64, to: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
+    let i = n.udp_at(id) ?? return
+    if n.udp[i].fd is .Some(fd) { n.counts.media_out += std.sys.Net.send_to(fd, to, bytes) ?? 0 }
+}
+
+pub fn Net.close_socket(mut n: Net, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = n.udp_at(id) ?? return
+    if n.udp[i].fd is .Some(fd) { std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? () }
+    close_udp(std.mem.replace<Option<std.os.Fd>>(mut n.udp[i].fd, .None))
+    n.free_udp.push(i.to_u32())
+}
+
+fn close_udp(move fd: Option<std.os.Fd>) needs { std.sys.Net } { if move fd is .Some(open) { std.sys.Net.close_quiet(move open) } }
+
+fn udp_token(i: u64, gen: u32) -> u64 { conn_token(i, gen) | UDP_TOKEN }
+
+priv fn Net.udp_at(n: Net, id: u64) -> Option<u64> {
+    let i = id & 0xffff_ffff
+    if i < n.udp.len_linear() && udp_token(i, n.udp[i].gen) == id && n.udp[i].fd is .Some(_) { .Some(i) } else { .None }
+}
+
+fn Net.read_udp(mut n: Net, id: u64) needs { std.sys.Net, std.sys.Clock } {
+    let i = n.udp_at(id) ?? return
+    for _ in 0..UDP_BURST {
+        let bytes = std.bytes.Bytes.new()
+        let max = if n.udp[i].peer is .Some(_) { UDP_PEER_MAX } else { UDP_MAX }
+        let refused = false
+        let got: Option<std.sys.DatagramInfo> = if n.udp[i].fd is .Some(fd) {
+            try { .Some(std.sys.Net.recv_from(fd, mut bytes, max)?) } catch { e => {
+                refused = !(e.kind is .WouldBlock) && io_fault(e, .Closed) == .ConnectRefused
+                .None
+            } }
+        } else { .None }
+        if refused && n.udp[i].peer is .Some(_) {
+            let at = std.sys.Clock.now()
+            n.events.push(.End { call: id, error: .Some(NetError { kind: .NoAnswer, detail: "port unreachable", code: .ConnectRefused, phase: .Wait }), timing: NetTiming {}, trailers: [], at })
+            continue
+        }
+        let info = got ?? return
+        n.counts.media_in += bytes.len()
+        n.events.push(.Datagram { sock: id, from: info.addr, bytes, at: std.sys.Clock.now() })
+    }
+}
+
+/// Может ли звонок говорить с этим адресом.
+pub fn Net.allows(n: Net, ip: std.sys.IpAddr, host: str = "", port: u16 = 0) -> bool { n.policy.allows(ip) && n.guard.admits(host, port, ip) }
+
+/// Просит разрешить имя: ответ придёт драйверу вместе с остальными.
+pub fn Net.ask(mut n: Net, host: str) { n.questions.push(host.clone()) }

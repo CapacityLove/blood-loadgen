@@ -1,0 +1,157 @@
+/// Лента событий и строки stderr прогона в очереди к сервису (`POST /runs/{id}/log`). Ввода-вывода нет: исполнитель
+/// берёт тело у [[RunLog.packet]] и говорит, чем кончилась отправка. Сбой журнала нагрузки не касается.
+namespace loadgen
+
+const LOG_PACKET_BYTES: u64 = 64 * 1024
+const LOG_QUEUE_BYTES: u64 = 256 * 1024
+const LOG_EVERY: u64 = 5_000_000_000
+/// Сколько перед выходом ждать отправки и как часто в это время повторять.
+const LOG_LAST_WAIT: u64 = 5_000_000_000
+const LOG_RETRY: u64 = 1_000_000_000
+/// Событие и строка, байт.
+const EVENT_TEXT_BYTES: u64 = 300
+const LOG_LINE_BYTES: u64 = 2000
+/// Место под `{"part":…,"seq":…}` и запас на счётчик повторов.
+const LOG_FRAME_BYTES: u64 = 256
+const EVENT_FRAME_BYTES: u64 = 160
+
+/// Событие ленты `capacitylab.run-events/1`; текст уже без секретов.
+pub struct RunEvent { pub kind: str, pub at_ms: i64, pub text: str, pub count: u64 = 1, pub last_ms: i64 = 0 }
+
+/// Начало текста не длиннее `max` байт, по границе символа.
+pub fn head_bytes(text: str, max: u64) -> str {
+    if text.len <= max { return text.clone() }
+    let b: [u8] = text
+    let end = max - "…".len
+    while end > 0 && b[end] >= 0x80 && b[end] < 0xc0 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+/// Повторы этих событий — одна запись со счётом; ступени и решения — каждое своё.
+priv fn folds(kind: str) -> bool { kind == "invalid_seconds" || kind == "export_failed" }
+
+priv fn RunEvent.json(e: RunEvent) -> str {
+    let more = if e.count > 1 { ",\"count\":${e.count},\"last_ms\":${e.last_ms}" } else { "" }
+    "{\"type\":${go_json(e.kind)},\"at_ms\":${e.at_ms},\"text\":${go_json(e.text)}$more}"
+}
+
+pub struct RunLog {
+    part: u64 = 0,
+    events: Vec<RunEvent> = [],
+    /// Строки уже как JSON.
+    lines: Vec<str> = [],
+    bytes: u64 = 0,
+    /// Не поместилось в очередь.
+    pub lost: u64 = 0,
+    seq: u64 = 0,
+    /// Тело, которое сервис ещё не принял; повтор идёт с тем же `seq`.
+    body: str = "",
+    in_body: u64 = 0,
+    flying: bool = false,
+    due: u64 = 0,
+    until: Option<u64> = .None,
+    /// Сервис журнала не берёт.
+    off: bool = false,
+}
+
+pub fn RunLog.new(on: bool) -> RunLog { RunLog { off: !on } }
+
+/// Номер машины известен только вместе с заданием.
+pub fn RunLog.of_part(mut l: RunLog, part: u64) { l.part = part }
+
+pub fn RunLog.event(mut l: RunLog, move e: RunEvent) {
+    if l.off { return }
+    let last = l.events.len()
+    if folds(e.kind) && last > 0 && l.events[last - 1].kind == e.kind {
+        l.events[last - 1].count += e.count
+        l.events[last - 1].last_ms = e.at_ms
+        return
+    }
+    e.text = head_bytes(e.text, EVENT_TEXT_BYTES)
+    let size = e.text.len * 2 + EVENT_FRAME_BYTES
+    if l.bytes + size > LOG_QUEUE_BYTES { l.lost += 1; return }
+    l.bytes += size
+    l.events.push(move e)
+}
+
+/// Строка журнала; `wall_ms` — её время.
+pub fn RunLog.line(mut l: RunLog, wall_ms: i64, text: str) {
+    if l.off || text == "" { return }
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ms / 1000 * 1_000_000_000 })
+    let line = go_json("$at ${head_bytes(text, LOG_LINE_BYTES)}")
+    if l.bytes + line.len + 1 > LOG_QUEUE_BYTES { l.lost += 1; return }
+    l.bytes += line.len + 1
+    l.lines.push(move line)
+}
+
+/// Что отправить сейчас; `None` — нечего или рано.
+pub fn RunLog.packet(mut l: RunLog, now: u64) -> Option<str> {
+    if l.off || l.flying || now < l.due { return .None }
+    if l.body == "" {
+        if l.events.len() + l.lines.len() + l.lost == 0 { return .None }
+        l.pack()
+    }
+    l.flying = true
+    l.due = now + if l.until is .Some(_) { LOG_RETRY } else { LOG_EVERY }
+    .Some(l.body.clone())
+}
+
+priv fn RunLog.pack(mut l: RunLog) {
+    let room = LOG_PACKET_BYTES - LOG_FRAME_BYTES
+    let (events, lines) = ("", "")
+    let (e, n): (u64, u64) = (0, 0)
+    while e < l.events.len() {
+        let text = l.events[e].json()
+        if events.len + text.len + 1 > room { break }
+        if e > 0 { events.push(",") }
+        events.push(text)
+        l.bytes -= l.events[e].text.len * 2 + EVENT_FRAME_BYTES
+        e += 1
+    }
+    while n < l.lines.len() {
+        if events.len + lines.len + l.lines[n].len + 1 > room { break }
+        if n > 0 { lines.push(",") }
+        lines.push(l.lines[n])
+        l.bytes -= l.lines[n].len + 1
+        n += 1
+    }
+    l.events.drop_front(e)
+    l.lines.drop_front(n)
+    l.seq += 1
+    l.in_body = e + n + l.lost
+    l.body = "{\"part\":${l.part},\"seq\":${l.seq},\"events\":[$events],\"lines\":[$lines],\"lost\":${l.lost}}"
+    l.lost = 0
+}
+
+/// Чем кончилась отправка; `code` 0 — ответа нет.
+pub fn RunLog.answered(mut l: RunLog, code: u64, now: u64) {
+    l.flying = false
+    if code == 0 || code >= 500 || code == 429 { return }
+    l.body = ""
+    if code >= 300 {
+        // Негодный пакет не повторяют, а сервис без этого адреса и закрытый прогон не примут ни одного.
+        if code != 400 && code != 413 { l.off = true }
+        l.lost += l.in_body
+    }
+    if l.until is .Some(_) { l.due = now }
+}
+
+/// Нагрузка кончилась: осталось не больше [[LOG_LAST_WAIT]].
+pub fn RunLog.close(mut l: RunLog, now: u64) {
+    if l.until is .Some(_) { return }
+    l.until = .Some(now + LOG_LAST_WAIT)
+    if !l.flying { l.due = now }
+}
+
+/// Ждать больше нечего: всё принято, сервис журнала не берёт или срок вышел.
+pub fn RunLog.over(l: RunLog, now: u64) -> bool {
+    let .Some(until) = l.until else { return false }
+    l.off || now >= until || (!l.flying && l.body == "" && l.events.len() + l.lines.len() + l.lost == 0)
+}
+
+pub fn RunLog.wake(l: RunLog) -> Option<u64> {
+    if l.off { return .None }
+    let waits = !l.flying && (l.body != "" || l.events.len() + l.lines.len() + l.lost > 0)
+    if l.until is .Some(t) { return .Some(if waits { std.num.min(l.due, t) } else { t }) }
+    if waits { .Some(l.due) } else { .None }
+}

@@ -1,0 +1,61 @@
+/// Язык `$fn` по общему с компилятором корпусу и провалы выражений в потоке.
+namespace loadgen
+
+test "functions: the shared corpora" {
+    provide { std.sys.Host } { for file in ["fn-expressions", "fn-text"] {
+        let corpus = parse_val(std.sys.Fs.read_text("testdata/golden/$file.json")?)?
+        let e = Engine.load(graph_plan([node("a", "a", "[]", "", "")], "\"maxValueBytes\":65536")?, EngineOptions { load_run_id: "r" })?
+        let .Some(p) = e.scenario("main") else { assert false; return }
+        let ignored: Vec<FlowAction> = []
+        let f = Flow.start(e, p, IterationStart { trace_id: "", trace_seed: "", wall_ms: 1790000000000 }, 0, mut ignored)
+        let at = f.new_frame(p, p.entry, .None)
+        f.frames[at].answered = true
+        f.frames[at].answer = StepAnswer { present: true, status: 200, body: bytes_of((corpus.field("body") ?? Val.Null).json()) }
+        let site = ExprSite { at_where: "step a", workflow: true, current: .None }
+        let bad: u64 = 0
+        let cases = items_of(corpus, "cases")
+        for c in cases {
+            let l = Layout {}
+            let made = try Expr.compile(mut l, site, Val.str(text_of(c, "text")))
+            let got = match made {
+                .Err(_) => "refused"
+                .Ok(x) => {
+                    let v = eval_text(mut f, e, p, at, x)
+                    if v == "error expression_failed" { "error ${f.fn_failures[f.fn_failures.len() - 1].kind}" } else { v }
+                }
+            }
+            let want = if c.field("refused") is .Some(_) { "refused" } else { golden_want(c) }
+            if got != want { bad += 1; std.sys.Stdio.eprintln("${c.json()}: $got") }
+        }
+        std.sys.Stdio.eprintln("$file: ${cases.len() - bad} of ${cases.len()}")
+        assert bad == 0
+    } }
+}
+
+test "functions: before the request a failure fails the step, after it the request" {
+    let early = run_main(simple_plan(simple_step("\"parameters\":[{\"in\":\"header\",\"name\":\"X\",\"value\":\"~fn.calc(1 / 0)\"}]"), "")?) { _c, _n => json_answer(200, "{}") }
+    assert early.records.len() == 0 && early.outcome.outcome == "failed" && early.outcome.breaking_step == "s" && !early.outcome.interrupted
+    assert early.outcome.fn_failures == [FnFailure { step: "s", place: "header:X", func: "/", kind: "range" }]
+    let late = run_main(simple_plan(simple_step("\"outputs\":{\"v\":\"~fn.number(~response.body#/a)\"}"), "")?) { _c, _n => json_answer(200, "{\"a\":\"x\"}") }
+    assert late.records.len() == 1 && late.records[0].failed
+    std.test.assert_eq("reason", late.records[0].reason, "expression_failed")
+    assert late.outcome.fn_failures == [FnFailure { step: "s", place: "output:v", func: "number", kind: "decode" }]
+}
+
+test "functions: the cost of one call" {
+    provide { std.sys.Host } {
+        let args: Vec<FnV> = [fn_num(-1.5)]
+        let from = std.sys.Clock.now()
+        let sum = 0.0
+        for _ in 0..100000 { if fn_run(0, args) is .V { value } { sum += value.as_num() ?? 0.0 } }
+        assert sum == 150000.0
+        std.sys.Stdio.eprintln("fn call, ns: ${(std.sys.Clock.now() - from) / 100000}")
+        let ready = fn_prepare("match", [.Literal { value: Val.str("") }, .Literal { value: Val.str("(a+)+$$") }], "here")?
+        let text: Vec<FnV> = [fn_str("${"a".repeat(10000)}!")]
+        let start = std.sys.Clock.now()
+        assert ready[0].run("match", text) is .Absent
+        let spent = (std.sys.Clock.now() - start) / 1000
+        std.sys.Stdio.eprintln("nested regex on 10000 characters, us: $spent")
+        assert spent < 100000
+    }
+}

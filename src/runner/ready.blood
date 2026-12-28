@@ -1,0 +1,104 @@
+/// Готовность цели до setup (`rpc.grpc-health`): `Health/Check` раз в секунду, пока служба не ответит SERVING. Нагрузки ещё нет.
+namespace loadgen
+
+/// Как часто спрашивают и сколько ждут одного ответа.
+const READY_EVERY: u64 = 1_000_000_000
+const READY_CALL: u64 = 5_000_000_000
+const READY_ANSWER_BYTES: u64 = 4_096
+/// Начало причины, когда служба не поднялась.
+pub const TARGET_NOT_READY: str = "target_not_ready"
+const HEALTH_SERVING: u64 = 1
+const HEALTH_NOT_SERVING: u64 = 2
+const HEALTH_SERVICE_UNKNOWN: u64 = 3
+
+/// Запрос пробы в сети и пришедший ответ.
+pub struct ReadyCall { net: Option<u64> = .None, reply: Option<NetReply> = .None, at: u64 = 0 }
+
+@derive(Eq, std.Show)
+pub enum ReadyState { Serving, Wait { why: str }, Never { why: str } }
+
+/// `HealthCheckRequest {service = 1}`.
+pub fn health_request(service: str) -> Vec<u8> {
+    if service.is_empty() { return grpc_frame([]) }
+    let out: Vec<u8> = [0x0a, service.len().to_u8()]
+    out.push_str(service)
+    grpc_frame(out)
+}
+
+/// `HealthCheckResponse {status = 1}`; нулевое поле не пишут.
+priv fn health_status(b: [u8]) -> u64 { if b.len() >= 2 && b[0] == 0x08 { b[1].to_u64() } else { 0 } }
+
+/// Что значит ответ: служба работает, ещё поднимается или её нет и ждать нечего.
+pub fn health_state(status: u64, late: bool, truncated: bool, headers: Vec<(str, str)>, trailers: Vec<(str, str)>, body: [u8], fault: str) -> ReadyState {
+    let call = GrpcCall { limit: READY_ANSWER_BYTES, authority: "", sent: 0 }
+    let .Some(end) = grpc_unary_end(call, status, late, truncated, headers, trailers, body) else { return .Wait { why: fault.clone() } }
+    if end.code == GRPC_OK {
+        let got: Result<Vec<u8>, GrpcEnd> = try { .Ok(GrpcReading.of(headers, READY_ANSWER_BYTES).only(body, true)?) } catch { x => .Err(x) }
+        return match got {
+            .Err(x) => .Never { why: x.message.clone() }
+            .Ok(m) => match health_status(m) {
+                HEALTH_SERVING => .Serving
+                HEALTH_NOT_SERVING => .Wait { why: "NOT_SERVING" }
+                HEALTH_SERVICE_UNKNOWN => .Never { why: "SERVICE_UNKNOWN" }
+                _ => .Wait { why: "UNKNOWN" }
+            }
+        }
+    }
+    let name = grpc_code_name(end.code)
+    let why = if end.message.is_empty() { name.clone() } else { "$name: ${end.message}" }
+    // Нет службы, нет самой проверки или не пускают — через минуту будет то же.
+    match name { "NOT_FOUND" | "UNIMPLEMENTED" | "UNAUTHENTICATED" | "PERMISSION_DENIED" => .Never { why }, _ => .Wait { why } }
+}
+
+/// Ждёт службы из `ready` по очереди; `Some` — какая не дождалась и почему: ни setup, ни нагрузки не будет.
+fn Runner.ready_first(mut r: Runner, info: RunInfo, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Fs, SockSys } fails { std.sys.IoError }
+{
+    if r.shard > 0 { return .None }
+    for p in info.plan.ready {
+        let label = if p.service.is_empty() { p.target.clone() } else { "${p.target}/${p.service}" }
+        let from = std.sys.Clock.now()
+        let until = from + p.timeout_ms * 1_000_000
+        let told = false
+        loop {
+            let sent = std.sys.Clock.now()
+            let headers: Vec<(str, str)> = [("content-type", "application/grpc"), ("te", "trailers")]
+            let limit = std.num.min(READY_CALL, std.num.max(until - std.num.min(until, sent), 1_000_000))
+            r.ready = ReadyCall { net: .Some(r.net.send(r.login_lease, NetCall {
+                method: "POST", url: "${p.base}/grpc.health.v1.Health/Check", headers, body: NetBody.of(health_request(p.service)), sink: .Keep, body_limit: READY_ANSWER_BYTES, timeout_ns: limit, h2_only: true, grpc: true, frame_limit: READY_ANSWER_BYTES,
+            }, sent)) }
+            while r.ready.net is .Some(_) && !r.stop_asked && !r.expired { r.turn(info, desk, crew, signals)? }
+            if r.ready.net is .Some(net) {
+                r.net.cancel(net, std.sys.Clock.now())
+                r.ready.net = .None
+                return .None
+            }
+            let .Some(reply) = std.mem.replace<Option<NetReply>>(mut r.ready.reply, .None) else { return .None }
+            let (late, fault) = if reply.error is .Some(e) { (e.code == .Timeout, "UNAVAILABLE: ${e.code.name()}") } else { (false, "UNAVAILABLE") }
+            let state = health_state(reply.status.to_u64(), late, reply.truncated, reply.headers, reply.trailers, reply.body.view_of(), fault)
+            r.col.record_warmup("ready:$label", r.ready.at - sent, match state { .Serving => "", _ => "not_ready" })
+            let why = match state {
+                .Serving => {
+                    if told { r.log("engine: ready: $label is SERVING after ${(r.ready.at - from) / 1_000_000} ms") }
+                    break
+                }
+                .Never { why } => return .Some("$label is not ready: $why")
+                .Wait { why } => why.clone()
+            }
+            let next = sent + READY_EVERY
+            if next >= until { return .Some("$label is not ready after ${p.timeout_ms / 1000} s: $why") }
+            if !told { told = true; r.log("engine: ready: waiting for $label: $why") }
+            while std.sys.Clock.now() < next && !r.stop_asked && !r.expired { r.turn(info, desk, crew, signals)? }
+            if r.stop_asked || r.expired { return .None }
+        }
+    }
+    .None
+}
+
+/// Ответ пробы; ложь — событие не её.
+fn Runner.ready_event(mut r: Runner, e: NetEvent) -> bool {
+    let .Done { call, reply, at } = e else { return false }
+    if r.ready.net != .Some(call) { return false }
+    r.ready = ReadyCall { reply: .Some(reply.clone()), at }
+    true
+}

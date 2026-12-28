@@ -1,0 +1,42 @@
+/// Уровни журнала движка, вид строк и ограничение отладочных.
+namespace loadgen
+
+fn log_rules(text: str, json: bool) -> LogRules {
+    let r = LogRules { json }
+    let _ = r.set_levels(text)
+    r
+}
+
+test "log: levels by part, the rest by the common one" {
+    let r = log_rules("warn,tls=debug", false)
+    assert r.on(.Tls, .Debug) && !r.on(.Net, .Info) && r.on(.Net, .Warn)
+    assert log_rules("net=error", false).on(.Run, .Info)
+    let bad = LogRules {}
+    assert (bad.set_levels("loud") ?? "").contains("unknown level")
+    assert (bad.set_levels("disk=info") ?? "").contains("unknown part")
+    assert (bad.set_levels("info,warn") ?? "").contains("two levels")
+    assert bad.plain
+}
+
+test "log: json lines parse, text keeps the old lines" {
+    let at: u64 = 1_700_000_000_123_456_789
+    let line = log_rules("debug", true).line(.Warn, .Net, 3, at, "engine: a \"b\"\u{1b}", [("host", "x y")])
+    assert line == "{\"t\":\"2023-11-14T22:13:20.123Z\",\"level\":\"warn\",\"part\":\"net\",\"thread\":3,\"msg\":\"a \\\"b\\\"\\u001b\",\"host\":\"x y\"}\n"
+    let text = log_rules("debug", false)
+    assert text.line(.Info, .Run, 0, at, "engine: stop, x", []) == "engine: stop, x\n"
+    assert text.line(.Debug, .Tls, 0, at, "open", [("host", "a.test"), ("why", "no way")]) == "engine: debug tls: open host=a.test why=\"no way\"\n"
+}
+
+test "log: a thousand debug lines a second, then a count" {
+    let l = EngineLog { rules: log_rules("debug", false) }
+    let lines = std.sync.Channel.unbounded<str>()
+    l.tick(5 * SECOND_NS)
+    for _ in 0..1500 { l.put(.Debug, .Net, "x", []) }
+    l.put(.Warn, .Run, "engine: heard", [])
+    l.tick(6 * SECOND_NS)
+    l.flush(lines)
+    let text = lines.try_recv() catch { _ => "" }
+    assert text.count("\n") == 1002
+    assert text.contains("engine: heard\n") && text.ends_with("engine: 500 debug lines left out\n")
+    std.sync.Channel.release(move lines)
+}

@@ -1,0 +1,222 @@
+/// Книга имён: какие адреса у имени, когда их пора спросить снова и с какого начать новое соединение. Сети здесь нет.
+namespace loadgen
+
+/// Умолчание `dns.ttl`: ответ свежий столько, ещё столько же годен, пока новый в пути; дальше соединения ждут нового.
+const DNS_TTL_NS: u64 = 30_000_000_000
+/// Фоновый запрос не удался: следующий не раньше.
+const DNS_RETRY_NS: u64 = 1_000_000_000
+/// `dns.ttl: inf`: спросить один раз.
+pub const DNS_FOREVER: u64 = 0x3fff_ffff_ffff_ffff
+const DNS_RECORD_MIN_NS: u64 = 1_000_000_000
+const DNS_RECORD_MAX_NS: u64 = 3_600_000_000_000
+/// Имён и смен адреса в сводке, адресов в одной смене.
+const DNS_ROWS_MAX: u64 = 16
+const DNS_SHOWN_MAX: u64 = 8
+
+/// Имя за прогон: сколько раз спросили, сколько раз без ответа, когда сменились адреса.
+@derive(std.Eq, std.Show)
+pub struct DnsStat { pub host: str, pub lookups: u64 = 0, pub failures: u64 = 0, pub changes: Vec<(u64, Vec<str>)> = [] }
+
+/// Правило выбора адреса: `dns.select` плана.
+@derive(Copy, std.Eq)
+pub enum DnsSelect { Random, RoundRobin, First }
+
+pub fn DnsSelect.of(name: str) -> DnsSelect { match name { "roundRobin" => .RoundRobin, "first" => .First, _ => .Random } }
+pub fn DnsSelect.name(s: DnsSelect) -> str { match s { .Random => "random", .RoundRobin => "roundRobin", .First => "first" } }
+
+/// `dns.family`: какой семьёй адресов ходить. `Auto`, `Prefer*` — обеими, начиная с одной; `Only*` — одной.
+@derive(Copy, std.Eq)
+pub enum DnsFamily { Auto, Prefer4, Prefer6, Only4, Only6 }
+pub fn DnsFamily.of(name: str) -> DnsFamily { match name { "prefer4" => .Prefer4, "prefer6" => .Prefer6, "only4" => .Only4, "only6" => .Only6, _ => .Auto } }
+fn DnsFamily.keeps(f: DnsFamily, ip: std.sys.IpAddr) -> bool {
+    match f { .Only4 => !(ip is std.sys.IpAddr.V6(_)), .Only6 => ip is std.sys.IpAddr.V6(_), _ => true }
+}
+/// Сколько семья, победившая на имени, пробуется первой (RFC 8305).
+const DNS_FAMILY_NS: u64 = 600_000_000_000
+/// Следующая семья идёт вдогонку, если прежняя не ответила за столько.
+const RACE_NS: u64 = 250_000_000
+
+/// Есть ли в списке обе семьи.
+fn both_families(addrs: Vec<std.sys.SocketAddr>) -> bool {
+    for a in addrs { if a.ip().family() != addrs[0].ip().family() { return true } }
+    false
+}
+
+priv struct DnsName {
+    addrs: Vec<std.sys.IpAddr> = [],
+    /// Когда ответ перестал быть свежим.
+    until: u64 = 0,
+    asked: bool = false,
+    ask_at: u64 = 0,
+    /// Последний непустой ответ по алфавиту: порядок адресов — не смена.
+    last: Vec<str> = [],
+    turn: u64,
+    /// Сколько ответ свеж.
+    ttl: u64,
+    /// Какая семья победила в последней гонке и до какого времени она первая.
+    won6: bool = false,
+    won_until: u64 = 0,
+}
+
+/// `shift` — номер потока: очереди roundRobin разных потоков начинаются с разных адресов.
+pub struct DnsBook {
+    priv names: Map<str, DnsName> = Map.new(),
+    select: DnsSelect = DnsSelect.First,
+    pub family: DnsFamily = DnsFamily.Auto,
+    ttl: u64 = DNS_TTL_NS,
+    /// `dns.ttl: record` — срок самой записи, от секунды до часа.
+    pub by_record: bool = false,
+    stats: Vec<DnsStat> = [],
+    priv shift: u64 = 0,
+    priv rng: Pcg,
+}
+
+pub fn DnsBook.new(select: DnsSelect, shift: u64, seed: u64, ttl: u64 = DNS_TTL_NS) -> DnsBook { DnsBook { select, ttl, shift, rng: Pcg.new(seed, shift) } }
+
+/// Адреса имени, если они годны, и надо ли спросить имя сейчас.
+fn DnsBook.find(mut b: DnsBook, host: str, now: u64) -> (Option<Vec<std.sys.IpAddr>>, bool) {
+    let e = b.names.get_cloned(host) ?? DnsName { turn: b.shift, ttl: b.ttl }
+    let known = e.addrs.len() > 0 && e.ttl > 0
+    if known && now < e.until { return (.Some(e.addrs), false) }
+    let usable = known && now < e.until + e.ttl
+    let ask = !e.asked && (!usable || now >= e.ask_at)
+    let out: Option<Vec<std.sys.IpAddr>> = if usable { .Some(e.addrs.clone()) } else { .None }
+    if ask { b.names.insert(host.clone(), DnsName { asked: true, ..e }) }
+    (out, ask)
+}
+
+fn DnsBook.waits(b: DnsBook, host: str) -> bool { if b.names.get_cloned(host) is .Some(e) { e.asked } else { false } }
+
+/// Записывает ответ (пустой — имя не нашлось) и отдаёт адреса, с которыми идут ждавшие соединения.
+fn DnsBook.answer(mut b: DnsBook, host: str, move addrs: Vec<std.sys.IpAddr>, now: u64, life: Option<u64> = .None) -> Vec<std.sys.IpAddr> {
+    let e = b.names.get_cloned(host) ?? DnsName { turn: b.shift, ttl: b.ttl }
+    if e.asked { b.note(host, addrs, mut e.last, now) }
+    e.asked = false
+    if addrs.len() > 0 {
+        // Очередь идёт по адресам, а не по местам в ответе: их порядок у каждого потока свой.
+        if b.select == .RoundRobin { addrs.sort_by(|x, y| std.text.cmp("$x", "$y")) }
+        e.addrs = addrs
+        if b.by_record && life is .Some(x) { e.ttl = std.num.clamp(x, DNS_RECORD_MIN_NS, DNS_RECORD_MAX_NS) }
+        e.until = now + e.ttl
+    } else if now < e.until + e.ttl { e.ask_at = now + DNS_RETRY_NS } else { e.addrs = [] }
+    let out = e.addrs.clone()
+    b.names.insert(host.clone(), e)
+    out
+}
+
+/// Строка имени; нет — место за последней.
+priv fn dns_row(list: Vec<DnsStat>, host: str) -> u64 {
+    for i in 0..list.len() { if list[i].host == host { return i } }
+    list.len()
+}
+
+priv fn sorted_text(addrs: Vec<std.sys.IpAddr>) -> Vec<str> {
+    let out: Vec<str> = ["$a" for a in addrs]
+    out.sort_by(|x, y| std.text.cmp(x, y))
+    out
+}
+
+priv fn DnsBook.note(mut b: DnsBook, host: str, addrs: Vec<std.sys.IpAddr>, mut last: Vec<str>, now: u64) {
+    let k = dns_row(b.stats, host)
+    if k == b.stats.len() { b.stats.push(DnsStat { host: host.clone() }) }
+    b.stats[k].lookups += 1
+    if addrs.len() == 0 { b.stats[k].failures += 1; return }
+    let seen = sorted_text(addrs)
+    if last.len() > 0 && last != seen && b.stats[k].changes.len() < DNS_ROWS_MAX { b.stats[k].changes.push((now, seen[..std.num.min(seen.len(), DNS_SHOWN_MAX)].to_vec())) }
+    last = seen
+}
+
+/// Берёт ответ, полученный до старта: имени снова не спрашивают, пока он свеж.
+pub fn DnsBook.seed(mut b: DnsBook, host: str, move addrs: Vec<std.sys.IpAddr>, now: u64, life: Option<u64> = .None) {
+    let last = sorted_text(addrs)
+    let _ = b.answer(host, move addrs, now, life)
+    if b.names.get_cloned(host) is .Some(e) { b.names.insert(host.clone(), DnsName { last, ..e }) }
+}
+
+/// Складывает счёт потоков: одна и та же смена у соседей — одна.
+fn add_dns_stats(mut to: Vec<DnsStat>, from: Vec<DnsStat>) {
+    for s in from {
+        let k = dns_row(to, s.host)
+        if k == to.len() { to.push(s.clone()); continue }
+        to[k].lookups += s.lookups
+        to[k].failures += s.failures
+        let all = to[k].changes.clone()
+        for c in s.changes { all.push(c.clone()) }
+        all.sort_by { (x: (u64, Vec<str>), y: (u64, Vec<str>)) -> Ordering => x.0.cmp(y.0) }
+        let kept: Vec<(u64, Vec<str>)> = []
+        for c in all { if kept.len() == 0 || kept[kept.len() - 1].1 != c.1 { kept.push(c.clone()) } }
+        kept.truncate(DNS_ROWS_MAX)
+        to[k].changes = kept
+    }
+}
+
+/// С которого из `n` адресов имени начать.
+fn DnsBook.turn_of(mut b: DnsBook, host: str, n: u64, even: bool) -> u64 {
+    if b.select == .First { return 0 }
+    if b.select == .Random && !even { return b.rng.next_u64() % n }
+    let e = b.names.get_cloned(host) ?? DnsName { turn: b.shift, ttl: b.ttl }
+    b.names.insert(host.clone(), DnsName { turn: e.turn + 1, ..e })
+    e.turn % n
+}
+
+/// Адреса в порядке попыток нового соединения: семьи чередуются, начиная с победившей недавно, названной в `dns.family`
+/// или первой в ответе (резолвер ставит вперёд достижимые, RFC 6724); внутри семьи адреса идут по кругу.
+/// `even` — прогрев: случайный выбор заменяется кругом, чтобы соединения легли поровну.
+fn DnsBook.order(mut b: DnsBook, host: str, addrs: Vec<std.sys.IpAddr>, now: u64, even: bool = false) -> Vec<std.sys.IpAddr> {
+    let kept = [a.clone() for a in addrs if b.family.keeps(a)]
+    if kept.len() < 2 { return kept }
+    let six = kept[0] is std.sys.IpAddr.V6(_)
+    if b.names.get_cloned(host) is .Some(e) && now < e.won_until { six = e.won6 }
+    if b.family == .Prefer4 { six = false }
+    if b.family == .Prefer6 { six = true }
+    let near = [a.clone() for a in kept if (a is std.sys.IpAddr.V6(_)) == six]
+    let far = [a.clone() for a in kept if (a is std.sys.IpAddr.V6(_)) != six]
+    if near.len() == 0 { near = far; far = [] }
+    let start = b.turn_of(host, near.len(), even)
+    let out: Vec<std.sys.IpAddr> = []
+    for i in 0..std.num.max(near.len(), far.len()) {
+        if i < near.len() { out.push(near[(start + i) % near.len()].clone()) }
+        if i < far.len() { out.push(far[(start + i) % far.len()].clone()) }
+    }
+    out
+}
+
+/// Гонку семей на имени выиграла эта.
+fn DnsBook.won(mut b: DnsBook, host: str, six: bool, now: u64) {
+    if b.names.get_cloned(host) is .Some(e) { b.names.insert(host.clone(), DnsName { won6: six, won_until: now + DNS_FAMILY_NS, ..e }) }
+}
+
+/// Что пришлось на адрес имени: `connections` — соединения, по которым шла нагрузка, `opened` — все.
+pub struct AddressCount {
+    pub host: str,
+    pub address: str,
+    pub connections: u64 = 0,
+    pub requests: u64 = 0,
+    pub opened: u64 = 0,
+    pub refused: u64 = 0,
+    pub failed: u64 = 0,
+    pub reset: u64 = 0,
+    pub took: Histogram = Histogram {},
+}
+
+fn AddressCount.merge(mut a: AddressCount, o: AddressCount) {
+    a.connections += o.connections
+    a.requests += o.requests
+    a.opened += o.opened
+    a.refused += o.refused
+    a.failed += o.failed
+    a.reset += o.reset
+    a.took.merge(o.took)
+}
+
+/// Предел своих строк потока; остальные адреса считаются вместе, в строке `other`.
+const MAX_REACHED: u64 = 256
+pub const ADDRESS_OTHER: str = "other"
+
+/// Строка адреса в списке, с заведением новой.
+fn reached_at(mut list: Vec<AddressCount>, host: str, address: str) -> u64 {
+    for i in 0..list.len() { if list[i].address == address && list[i].host == host { return i } }
+    if list.len() >= MAX_REACHED && address != ADDRESS_OTHER { return reached_at(mut list, "", ADDRESS_OTHER) }
+    list.push(AddressCount { host: host.clone(), address: address.clone() })
+    list.len() - 1
+}

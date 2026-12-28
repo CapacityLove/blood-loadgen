@@ -1,0 +1,79 @@
+/// События прогона в журнал приёмника (`/v1/logs`): дежурный видит, что всплеск — это тест, пока он идёт. Очередь своя и
+/// короткая; потерянная запись метрик и трасс не касается.
+namespace loadgen
+
+const OTLP_LOG_QUEUE: u64 = 64
+/// Смены ступеней чаще этого — одна запись: поиск меняет их быстрее, чем их читают.
+const OTLP_STAGE_GAP: u64 = 1_000_000_000
+
+pub struct OtlpEvent {
+    /// `run_started`, `stage_started`, `slo_breached`, `run_finished` — имена ленты `capacitylab.run-events/1`.
+    pub event: str,
+    /// Unix ns.
+    pub at: u64,
+    pub warn: bool = false,
+    pub text: str = "",
+    pub attrs: Vec<OtlpAttr> = [],
+}
+
+/// LogRecord: поле 2 у `ScopeLogs`.
+pub fn OtlpEvent.encode(m: OtlpEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.fixed64(1, m.at)
+    w.enum_i32(2, if m.warn { 13 } else { 9 })
+    w.string(3, if m.warn { "WARN" } else { "INFO" })
+    let body = proto.Writer.new()
+    body.present_string(1, m.text)
+    w.message(5, body.view_of())
+    put_attrs(mut w, 6, m.attrs.view_of())
+    w.fixed64(11, m.at)
+    w.string(12, "capacitylab.${m.event}")
+    let out = proto.Writer.with_capacity(w.len() + 4)
+    out.message(2, w.view_of())
+    out.finish()
+}
+
+/// Кладёт событие в очередь; полная теряет старейшее.
+pub fn OtlpExporter.tell(mut e: OtlpExporter, m: OtlpEvent) {
+    if !e.live || e.closed || !e.config.events { return }
+    let last = e.logs.len()
+    if last > 0 && m.event == "stage_started" && e.logs[last - 1].event == m.event && m.at < e.logs[last - 1].at + OTLP_STAGE_GAP { e.logs[last - 1] = m.clone(); return }
+    if last >= OTLP_LOG_QUEUE { e.logs.drop_front(1) }
+    e.logs.push(m.clone())
+}
+
+/// Отправляет накопленное, если прошлая отправка кончилась.
+fn OtlpExporter.send_logs(mut e: OtlpExporter, now: u64) {
+    if e.logs_call is .Some(_) || e.logs.len() == 0 || now < e.next_logs { return }
+    let items: Vec<u8> = []
+    for m in e.logs { items.append_copy(m.encode()) }
+    e.logs_sent = std.mem.take(mut e.logs)
+    e.logs_call = .Some(e.send("/v1/logs", otlp_request(e.resource.view_of(), items.view_of()), OTLP_TIMEOUT_NS))
+}
+
+/// Ответ на журнал: временная ошибка — повтор через секунду, отказ — журнал выключен.
+fn OtlpExporter.logs_answered(mut e: OtlpExporter, a: OtlpAnswer, now: u64) {
+    e.logs_call = .None
+    let sent = std.mem.take(mut e.logs_sent)
+    let text = e.clean(probe_text(a, e.config.aws is .Some(_)))
+    if a is .Status { code, .. } && code >= 200 && code < 300 { return }
+    if logs_refused(a) { e.logs_off(text); return }
+    e.seen.check.logs = text
+    if e.closing is .Some(_) { return }
+    e.next_logs = now + SECOND_NS
+    for m in e.logs { sent.push(m.clone()) }
+    while sent.len() > OTLP_LOG_QUEUE { sent.drop_front(1) }
+    e.logs = sent
+}
+
+/// Повтор не поможет.
+fn logs_refused(a: OtlpAnswer) -> bool { a is .Status { code, .. } && (code == 501 || code >= 300 && code < 500 && code != 408 && code != 429) }
+
+/// Приёмник журналов не берёт. Кто о них просил, узнаёт; у остальных причина только в сводке.
+fn OtlpExporter.logs_off(mut e: OtlpExporter, text: str) {
+    e.seen.check.logs = text.clone()
+    e.seen.no_logs = true
+    e.config.events = false
+    e.logs = []
+    if e.config.events_asked { e.actions.push(.Log { text: "engine: OTLP receiver ${endpoint_host(e.base)}: logs $text — the run goes on without its events there" }) }
+}

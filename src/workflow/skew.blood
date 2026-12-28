@@ -1,0 +1,128 @@
+/// Неравномерный выбор: одни строки, элементы и числа выпадают чаще других.
+namespace loadgen
+
+/// Первых по весу, чью долю показывает сводка.
+const SKEW_TOP: u64 = 10
+/// Значений у `random` с `zipf`: по каждому помнится вес.
+const ZIPF_VALUES_MAX: f64 = 1000000.0
+const ZIPF_LEAST: f64 = 0.5
+const ZIPF_MOST: f64 = 2.0
+/// Проб, пока значение не попадёт в границы; дальше берётся сама граница.
+const SPREAD_TRIES: u64 = 16
+
+pub enum Skew {
+    /// Вес k-го — `1 / k^power`.
+    Zipf { power: f64 }
+    /// Вес — поле строки или элемента.
+    Weight { field: str }
+}
+
+/// Числа `random`.
+pub enum Spread {
+    Uniform
+    Normal { mean: f64, dev: f64 }
+    /// От `min`; среднее до обрезки — `mean`.
+    Exponential { mean: f64 }
+    /// Накопленные веса от `min`.
+    Zipf { sums: Vec<f64> }
+}
+
+priv fn zipf_power(at_where: str, v: Val) -> f64 fails { BadPlan } {
+    if v.as_num() is .Some(n) && n >= ZIPF_LEAST && n <= ZIPF_MOST { return n }
+    fail BadPlan { detail: "$at_where: zipf must be 0.5 to 2" }
+}
+
+pub fn Skew.of(at_where: str, def: Val) -> Option<Skew> fails { BadPlan } {
+    let weight = field_str(def, "weight")
+    if def.field("skew") is .Some(s) {
+        if weight != "" { fail BadPlan { detail: "$at_where: skew or weight, not both" } }
+        return .Some(.Zipf { power: zipf_power(at_where, s.field("zipf") ?? Val.Undefined)? })
+    }
+    if weight == "" { .None } else { .Some(.Weight { field: weight }) }
+}
+
+pub fn Spread.of(at_where: str, def: Val, min: f64, max: f64) -> Spread fails { BadPlan } {
+    let mean = input_num(def, "mean")
+    match field_str(def, "distribution") {
+        "" | "uniform" => .Uniform
+        "normal" => {
+            let .Some(m) = mean else { fail BadPlan { detail: "$at_where: normal needs mean" } }
+            let dev = input_num(def, "stddev") ?? 0.0
+            if dev <= 0.0 { fail BadPlan { detail: "$at_where: normal needs stddev above 0" } }
+            .Normal { mean: m, dev }
+        }
+        "exponential" => {
+            let m = mean ?? min
+            if m <= min { fail BadPlan { detail: "$at_where: exponential needs mean above min" } }
+            .Exponential { mean: m }
+        }
+        "zipf" => {
+            if max - min + 1.0 > ZIPF_VALUES_MAX { fail BadPlan { detail: "$at_where: zipf takes at most 1000000 values" } }
+            .Zipf { sums: zipf_sums((max - min + 1.0).to_u64(), if def.field("zipf") is .Some(z) { zipf_power(at_where, z)? } else { 1.0 }) }
+        }
+        x => fail BadPlan { detail: "$at_where: distribution ${quoted(x)}" }
+    }
+}
+
+fn zipf_sums(n: u64, power: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let sum = 0.0
+    for k in 1..n + 1 { sum += std.f64.pow(k.to_f64(), 0.0 - power); out.push(sum) }
+    out
+}
+
+/// Номер строки с единицы; 0 — весят все ноль.
+struct BadWeight { row: u64 }
+
+/// Накопленные веса; `items` — вес каждой строки, у Ципфа важно только их число.
+fn Skew.sums(s: Skew, items: Vec<f64>) -> Vec<f64> fails { BadWeight } {
+    if s is .Zipf { power } { return zipf_sums(items.len(), power) }
+    let out: Vec<f64> = Vec.with_capacity(items.len())
+    let sum = 0.0
+    for i in 0..items.len() {
+        let w = items[i]
+        if !(w >= 0.0 && w <= 1e15) { fail BadWeight { row: i + 1 } }
+        sum += w
+        out.push(sum)
+    }
+    if sum <= 0.0 { fail BadWeight { row: 0 } }
+    out
+}
+
+/// Номер по `at` из `[0, 1)`: первый, чья сумма больше. Вес 0 не выпадает — его сумма равна прежней.
+fn skewed_index(sums: Vec<f64>, at: f64) -> u64 {
+    let want = at * sums[sums.len() - 1]
+    let (lo, hi) = (0u64, sums.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sums[mid] > want { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+fn weight_at(sums: Vec<f64>, i: u64) -> f64 { if i == 0 { sums[0] } else { sums[i] - sums[i - 1] } }
+
+/// Доля десяти самых тяжёлых.
+fn top_share(sums: Vec<f64>) -> f64 {
+    let all = [weight_at(sums, i) for i in 0..sums.len()]
+    all.sort_by { (a: f64, b: f64) -> Ordering => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    all.truncate(SKEW_TOP)
+    all.fold(0.0) { n, w => n + w } / sums[sums.len() - 1]
+}
+
+/// Целое из `[min, max]`.
+fn Spread.draw(s: Spread, min: f64, max: f64, mut rng: Pcg) -> f64 {
+    if s is .Zipf { sums } { return min + skewed_index(sums, rng.float64()).to_f64() }
+    let x = 0.0
+    for _ in 0..SPREAD_TRIES {
+        // Ноль у обоих ушёл бы в бесконечность.
+        let p = std.f64.max(rng.float64(), 1e-15)
+        x = std.f64.floor(0.5 + match s {
+            .Normal { mean, dev } => mean + dev * normal_quantile(p)
+            .Exponential { mean } => min - (mean - min) * std.f64.ln(p)
+            _ => min + std.f64.floor(p * (max - min + 1.0))
+        })
+        if x >= min && x <= max { return x }
+    }
+    std.f64.max(min, std.f64.min(max, x))
+}

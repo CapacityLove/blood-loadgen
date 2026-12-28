@@ -1,0 +1,81 @@
+namespace loadgen
+
+priv fn taping(mode: TapeMode) -> SessionState { SessionState { tape: [Tape.new(mode, 0)] } }
+
+priv fn say(mut st: SessionState, n: u64, size: u64) { st.tick(n); st.tape_in(true, "x".repeat(size)) }
+
+test "переписка: журнал кончается пределом, а не памятью" {
+    let st = taping(.Live)
+    for n in 0..TAPE_MESSAGES + 5 { say(mut st, n, 3) }
+    st.tape[0].close()
+    let last: view TapeLine = st.tape[0].ink[0].lines[TAPE_MESSAGES]
+    assert st.tape[0].ink[0].lines.len() == TAPE_MESSAGES + 1 && last.kind == "omitted" && last.count == 5 && st.tape[0].received == TAPE_MESSAGES + 5
+    let big = taping(.Live)
+    for n in 0..300u64 { say(mut big, n, 1_000_000) }
+    let kept: u64 = 0
+    for l in big.tape[0].ink[0].lines { kept += l.text.len() }
+    assert kept <= TAPE_BYTES && big.tape[0].ink[0].lines[0].bytes == 1_000_000 && big.tape[0].ink[0].lines[0].text.len() < 20_000
+}
+
+test "переписка: кольцо держит последние двадцать, без кольца — только счёт" {
+    let st = taping(.Ring)
+    for n in 0..30u64 { say(mut st, n, 3) }
+    assert st.tape[0].ink[0].lines.len() == RING_MESSAGES && st.tape[0].ink[0].lines[0].at == 10 && st.tape[0].received == 30
+    for n in 0..5u64 { say(mut st, n, 60_000) }
+    assert st.tape[0].ink[0].lines.len() <= 4
+    let count = taping(.Count)
+    say(mut count, 0, 3)
+    count.tape_out(true, "a")
+    assert count.tape[0].ink.len() == 0 && count.tape[0].received == 1 && count.tape[0].sent == 1
+}
+
+test "переписка: ping одной строкой, вход соединения скрыт, срок помнит ближайшее сообщение" {
+    let st = taping(.Live)
+    for n in 0..4u64 { st.tick(n); st.tape_beat() }
+    st.tape_hush()
+    st.tape_out(true, "beat")
+    st.tape_out(true, r#"{"type":"connection_init","payload":{"any":"ab1"}}"#)
+    let out: view TapeLine = st.tape[0].ink[0].lines[1]
+    assert st.tape[0].ink[0].lines[0].kind == "beats" && st.tape[0].ink[0].lines[0].count == 5 && st.tape[0].sent == 1
+    assert !out.text.contains("ab1") && out.text.contains("redacted") && !out.hide.is_absent()
+    st.tape_in(true, r#"{"type":"welcome"}"#)
+    st.tape_mark("", .Some(Miss { waits: "reply", rule: "/type", found: Val.str("welcome") }))
+    st.tape_late(.Some(Miss { waits: "reply", rule: "other" }))
+    let late: view TapeLine = st.tape[0].ink[0].lines[3]
+    assert late.kind == "timeout" && late.count == 1
+    if late.missed is .Some(m) { std.test.assert_eq("near", m.rule, "/type") } else { assert false }
+}
+
+test "переписка: длинное раскодированное сообщение хранится началом текста" {
+    let st = taping(.Ring)
+    let o = Obj.new()
+    o.set("id", Val.num(7.0))
+    o.set("pad", Val.str("я".repeat(1_000_000)))
+    st.tape_in(false, "abc", Val.object(move o))
+    st.tape_in(false, "abc", Val.List { items: [Val.num(1.0), Val.Null] })
+    let long: view TapeLine = st.tape[0].ink[0].lines[0]
+    assert long.value.is_absent() && long.kind == "message" && long.bytes == 3 && long.text.starts_with("{\"id\":7,\"pad\":\"я")
+    assert long.text.len() > TAPE_TEXT && long.text.len() <= TAPE_TEXT + REDACT_AHEAD_BYTES
+    std.test.assert_eq("короткое", st.tape[0].ink[0].lines[1].value.json(), "[1,null]")
+    let r = Redactor.new([], [])
+    let o = Val.object(letter_fields(mut r, long, "s", 0, true)).json()
+    assert o.len() < TAPE_TEXT + 500 && o.contains("\"truncated\":true") && o.contains("\"bytes\":3")
+}
+
+test "переписка: вход, который не разобрать целиком, не показывают" {
+    let pad = "x".repeat(20_000)
+    for body in [
+        "{\"type\":\"connection_init\",\"payload\":{\"any\":\"ab1\",\"pad\":\"$pad\"}}",
+        "{\"payload\":{\"any\":\"ab1\",\"pad\":\"$pad\"},\"type\":\"connection_init\"}",
+        "{\"type\":\"connection_init\",\"payload\":{\"any\":\"ab1\"",
+    ] {
+        let st = taping(.Live)
+        st.tape_out(true, body)
+        let l: view TapeLine = st.tape[0].ink[0].lines[0]
+        assert !l.text.contains("ab1") && l.bytes == body.len()
+    }
+    let st = taping(.Live)
+    st.tape_cover(parse_val("{\"any\":\"ab1\",\"pad\":\"$pad\"}")?)
+    st.tape_out(true, "40{\"any\":\"ab1\",\"pad\":\"$pad\"}")
+    assert st.tape[0].ink[0].lines[0].text == "" && !st.tape[0].ink[0].lines[0].hide.is_absent()
+}

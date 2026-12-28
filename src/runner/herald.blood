@@ -1,0 +1,122 @@
+/// Объявляет начало, ступени, нарушение SLO и конец прогона: журналу приёмников OTLP и Grafana. Говорит только ведущая
+/// часть, иначе записей было бы по числу машин.
+namespace loadgen
+
+priv struct GrafanaDesk { note: GrafanaNote, url: str, token: str, lease: u32, call: Option<u64>, receiver: u64 }
+
+pub struct RunHerald {
+    /// Номер прогона, метки и имена узлов цели.
+    attrs: Vec<OtlpAttr>,
+    title: str,
+    run_id: str,
+    tags: Vec<str>,
+    /// Нарушение уже объявлено.
+    breached: bool = false,
+    stage: str = "",
+    desks: Vec<GrafanaDesk> = [],
+}
+
+fn Runner.open_herald(mut r: Runner, info: RunInfo, secrets: Map<str, str>, keys: Vec<(Option<vtls.TrustStore>, Option<vtls.ClientIdentity>)>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let all = info.plan.receivers()
+    if all.len() == 0 || r.shard > 0 || !r.narrates { return }
+    // Машины без координатора: их прогон объявляет первая.
+    let (part, _) = segment_place(info.plan.execution_segment, info.plan.execution_segment_sequence) catch { _ => (0u64, 1u64) }
+    if part > 0 && !r.coordinated { return }
+    let hosts: Vec<str> = []
+    for t in info.engine.targets.values() {
+        let u = http.parse_url(t.base) catch { _ => continue }
+        if !hosts.any({ h => h == u.host }) { hosts.push(u.host.clone()) }
+    }
+    let attrs: Vec<OtlpAttr> = [OtlpAttr.str("capacitylab.run.id", info.run_id), OtlpAttr.str("server.address", std.text.join(hosts, ","))]
+    for a in all[0].tag_attrs() { attrs.push(a.clone()) }
+    r.herald = [RunHerald { attrs, title: "${info.plan.title}${if hosts.len() > 0 { " against ${std.text.join(hosts, ", ")}" } else { "" }}", run_id: info.run_id.clone(), tags: all[0].tags.clone() }]
+    for i in 0..all.len() {
+        let e = all[i].events
+        if e.url == "" { continue }
+        let url = e.url.clone()
+        while url.ends_with("/") { url = url[..url.len - 1].clone() }
+        // Сертификат генератора — только приёмнику: Grafana чужая ему.
+        let pool = r.net.add_receiver(keys[i].0.clone(), .None, if all[i].otlp.private == .Some(false) { .Public } else { .Receiver })
+        let lease = r.net.acquire(pool, now)
+        r.herald[0].desks.push(GrafanaDesk { note: GrafanaNote {}, url, token: secrets.get_cloned(e.token) ?? "", lease, call: .None, receiver: i })
+    }
+}
+
+/// Событие — приёмникам, у которых они включены. `at` — монотонное время.
+priv fn Runner.announce(mut r: Runner, event: str, at: u64, text: str, warn: bool, own: Vec<OtlpAttr>) {
+    let attrs = r.herald[0].attrs.clone()
+    for a in own { attrs.push(a.clone()) }
+    let m = OtlpEvent { event: event.clone(), at: r.wall(at), warn, text: r.redactor.text(text), attrs }
+    for k in 0..r.tel.len() { r.tel[k].tell(m) }
+}
+
+fn Runner.herald_start(mut r: Runner, at: u64) {
+    if r.herald.len() == 0 { return }
+    let text = "load started: ${r.herald[0].title}"
+    r.announce("run_started", at, text, false, [])
+    let tags: Vec<str> = ["capacitylab", "run:${r.herald[0].run_id}"]
+    for t in r.herald[0].tags { tags.push(t.clone()) }
+    let ms = r.wall(at) / 1_000_000
+    let shown = r.redactor.text(text)
+    for k in 0..r.herald[0].desks.len() { r.herald[0].desks[k].note.begin(ms, shown, tags) }
+}
+
+fn Runner.herald_stage(mut r: Runner, id: str, at: u64) {
+    if r.herald.len() == 0 || id == "" { return }
+    r.herald[0].stage = id.clone()
+    let own: Vec<OtlpAttr> = [OtlpAttr.str("capacitylab.stage", id)]
+    let rate = ""
+    let stages = r.col.stages()
+    for i in 0..stages.len() {
+        let s = stages[i]
+        if s.id != id { continue }
+        own.push(OtlpAttr.float("capacitylab.stage.start_rps", s.start_rps))
+        own.push(OtlpAttr.float("capacitylab.stage.target_rps", s.target_rps))
+        rate = if s.start_rps == s.target_rps { ": ${js_number(r3(s.target_rps))}/s" } else { ": ${js_number(r3(s.start_rps))}/s to ${js_number(r3(s.target_rps))}/s" }
+    }
+    r.announce("stage_started", at, "stage $id started$rate", false, own)
+}
+
+fn Runner.herald_breach(mut r: Runner, why: str, at: u64) {
+    if r.herald.len() == 0 || r.herald[0].breached { return }
+    r.herald[0].breached = true
+    r.announce("slo_breached", at, "SLO breached: $why", true, [OtlpAttr.str("capacitylab.stage", r.herald[0].stage), OtlpAttr.str("capacitylab.slo", why)])
+}
+
+fn Runner.herald_end(mut r: Runner, s: Summary, at: u64) {
+    if r.herald.len() == 0 { return }
+    if s.slo_stop is .Some(x) { r.herald_breach("${x.stage_id}: ${std.text.join(x.breached, ", ")}", at) }
+    let (outcome, reason) = r.ended()
+    let text = "load finished: ${outcome.text()}${if reason == "" { "" } else { " ($reason)" }}, ${s.requests} requests, ${js_number(r3(s.failed_rate * 100.0))}% failed, p99 ${js_number(s.latency_ms.p99)} ms"
+    r.announce("run_finished", at, text, outcome != .Completed, [OtlpAttr.str("capacitylab.outcome", outcome.text()), OtlpAttr.str("capacitylab.run.end", if reason == "" { "completed" } else { reason }), OtlpAttr.int("capacitylab.requests", s.requests.to_i64())])
+    let ms = r.wall(at) / 1_000_000
+    let shown = r.redactor.text("${r.herald[0].title}: $text")
+    for k in 0..r.herald[0].desks.len() { r.herald[0].desks[k].note.finish(ms, shown) }
+}
+
+/// Все отметки Grafana дошли или уже не дойдут.
+fn Runner.herald_done(r: Runner) -> bool { r.herald.len() == 0 || r.herald[0].desks.all({ d => d.note.done() }) }
+
+fn Runner.herald_step(mut r: Runner, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.herald.len() == 0 { return }
+    for k in 0..r.herald[0].desks.len() {
+        for c in move std.mem.take(mut r.herald[0].desks[k].note.calls) {
+            let (url, token, lease) = (r.herald[0].desks[k].url.clone(), r.herald[0].desks[k].token.clone(), r.herald[0].desks[k].lease)
+            let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer $token")]
+            r.herald[0].desks[k].call = .Some(r.net.send(lease, NetCall { method: c.method.clone(), url: "$url${c.path}", headers, body: NetBody.of(std.slice.to_vec(std.bytes.of_str(c.body))), sink: .Keep, timeout_ns: OTLP_TIMEOUT_NS }, now))
+        }
+    }
+}
+
+/// Ответ Grafana; `false` — событие не её.
+fn Runner.herald_event(mut r: Runner, e: NetEvent) -> bool needs { std.sys.Stdio } {
+    if r.herald.len() == 0 { return false }
+    let .Done { call, reply, .. } = e else { return false }
+    let .Some(k) = r.herald[0].desks.find_index({ d => d.call == .Some(call) }) else { return false }
+    let why = if reply.error is .Some(x) { net_reason(x) } else { "no answer" }
+    let line = r.herald[0].desks[k].note.answer(reply.status.to_u64(), std.text.from_utf8_lossy(reply.body.view_of()), why)
+    r.herald[0].desks[k].call = .None
+    r.tel[r.herald[0].desks[k].receiver].seen.check.logs = "Grafana ${r.herald[0].desks[k].note.state}"
+    if line is .Some(text) { r.say(.Warn, .Telemetry, text) }
+    true
+}

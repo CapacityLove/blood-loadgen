@@ -1,0 +1,87 @@
+/// `--source-addresses`: с каких адресов машины ходит прогон. Список через запятую: адрес, сеть, имя интерфейса или `auto`.
+namespace loadgen
+
+const MAX_SOURCES: u64 = 4096
+const SIOCGIFADDR: u64 = 0x8915
+const AF_INET: u16 = 2
+
+/// `struct ifreq` с адресом IPv4.
+@derive(Copy)
+@repr(C)
+pub struct IfaceAsk { name: [u8; 16], family: u16, port: u16, addr: [u8; 4], rest: [u8; 16] }
+
+pub extern service IfaceSys {
+    fn iface_address(fd: i32, request: u64, ...mut ask: IfaceAsk) -> i32 fails { std.os.Errno } = "ioctl"
+}
+
+pub fn source_addresses(text: str) -> Vec<std.sys.IpAddr> needs { std.sys.Net, std.sys.Fs, IfaceSys } fails { BadPlan } {
+    let out: Vec<std.sys.IpAddr> = []
+    for part in text.split(",") {
+        let word = part.trim().clone()
+        if word == "" { continue }
+        for a in named_sources(word)? { if !out.contains(a) { out.push(a) } }
+        if out.len() > MAX_SOURCES { fail BadPlan { detail: "run: --source-addresses: more than $MAX_SOURCES addresses" } }
+    }
+    if out.len() == 0 { fail BadPlan { detail: "run: --source-addresses names no address" } }
+    out
+}
+
+/// Адрес обязан быть на машине; из сети берутся те, что на ней есть.
+priv fn named_sources(word: str) -> Vec<std.sys.IpAddr> needs { std.sys.Net, std.sys.Fs, IfaceSys } fails { BadPlan } {
+    let single: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(word)?) } catch { _ => .None }
+    if single is .Some(ip) {
+        if !source_works(ip) { fail BadPlan { detail: "run: --source-addresses: $word is not an address of this machine" } }
+        return [ip]
+    }
+    let found: Vec<std.sys.IpAddr> = []
+    if word.contains("/") {
+        for ip in network_of(word)? { if source_works(ip) { found.push(ip) } }
+        if found.len() == 0 { fail BadPlan { detail: "run: --source-addresses: this machine has no address in $word" } }
+        return found
+    }
+    let any = word == "auto"
+    for a in std.sys.Net.local_addrs() ?? [] {
+        let ip = std.sys.IpAddr.V4(a)
+        // Петля и link-local — не для чужих целей.
+        if any { if !in4(a.bits(), 127, 0, 0, 8) && !in4(a.bits(), 169, 254, 0, 16) { found.push(ip) } } else if on_iface(word, a) { found.push(ip) }
+    }
+    for (ip, name) in local_names6() { if any || name == word { found.push(ip) } }
+    if found.len() == 0 { fail BadPlan { detail: if any { "run: --source-addresses auto: this machine has no address to go out with" } else { "run: --source-addresses: $word is neither an address, a network nor an interface with addresses" } } }
+    found
+}
+
+/// Адреса сети IPv4 или IPv6, не больше [[MAX_SOURCES]].
+fn network_of(word: str) -> Vec<std.sys.IpAddr> fails { BadPlan } {
+    let ends = word.split("/")
+    let bad = BadPlan { detail: "run: --source-addresses: $word is not a network" }
+    if ends.len() != 2 { fail bad }
+    let base: std.sys.IpAddr = std.sys.IpAddr.parse(ends[0]) catch { _ => fail bad }
+    let bits = std.num.parse_u64(ends[1]) catch { _ => fail bad }
+    let width: u64 = if base is std.sys.IpAddr.V4(_) { 32 } else { 128 }
+    if bits > width { fail bad }
+    if width - bits > 12 { fail BadPlan { detail: "run: --source-addresses: $word holds more than $MAX_SOURCES addresses" } }
+    let size: u64 = 1 << (width - bits)
+    match base {
+        std.sys.IpAddr.V4(a) => {
+            let from = a.bits().to_u64() & ~(size - 1)
+            [std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits((from + i).to_u32())) for i in 0..size]
+        }
+        std.sys.IpAddr.V6(a) => {
+            let from = a.lo & ~(size - 1)
+            [std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: a.hi, lo: from + i }) for i in 0..size]
+        }
+    }
+}
+
+/// Принадлежит ли адрес интерфейсу: ядро, спрошенное об адресе по имени, отвечает им же.
+priv fn on_iface(name: str, ip: std.sys.Ipv4Addr) -> bool needs { std.sys.Net, IfaceSys } {
+    if name.len() > 15 { return false }
+    let b = ip.bits()
+    let own: [u8; 4] = [(b >> 24).to_u8(), ((b >> 16) & 0xff).to_u8(), ((b >> 8) & 0xff).to_u8(), (b & 0xff).to_u8()]
+    let ask = IfaceAsk { name: [0; 16], family: AF_INET, port: 0, addr: own, rest: [0; 16] }
+    for i in 0..name.len() { ask.name[i] = name.byte(i) }
+    let fd = std.sys.Net.socket(.V4, .Datagram) catch { _ => return false }
+    let ok = (IfaceSys.iface_address(fd.borrow().raw_fd(), SIOCGIFADDR, mut ask) ?? -1) == 0
+    std.sys.Net.close_quiet(move fd)
+    ok && ask.addr == own
+}

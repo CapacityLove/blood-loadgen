@@ -1,0 +1,75 @@
+namespace loadgen
+
+const DT_S: u64 = 1_000_000_000
+
+priv fn ips(list: Vec<str>) -> Vec<std.sys.IpAddr> fails { std.Malformed } { [std.sys.IpAddr.parse(x)? for x in list] }
+
+test "dns: a stale answer is served while a new one is on its way" {
+    let b = DnsBook.new(.First, 0, 1)
+    let old = ips(["10.0.0.1"])?
+    let new = ips(["10.0.0.2"])?
+    assert b.find("a", 0) == (.None, true)
+    // Второе соединение ждёт того же ответа.
+    assert b.find("a", 0) == (.None, false)
+    assert b.answer("a", old.clone(), 0) == old
+    assert b.find("a", 30 * DT_S - 1) == (.Some(old.clone()), false)
+    assert b.find("a", 30 * DT_S) == (.Some(old.clone()), true)
+    assert b.find("a", 59 * DT_S) == (.Some(old.clone()), false)
+    assert b.find("a", 60 * DT_S) == (.None, false)
+    assert b.answer("a", new.clone(), 61 * DT_S) == new
+    assert b.find("a", 62 * DT_S) == (.Some(new.clone()), false)
+    // Имя пропало: прежний ответ годен до своего срока, спрашивают не чаще раза в секунду.
+    assert b.find("a", 91 * DT_S) == (.Some(new.clone()), true)
+    assert b.answer("a", [], 92 * DT_S) == new
+    assert b.find("a", 92 * DT_S) == (.Some(new.clone()), false)
+    assert b.find("a", 93 * DT_S) == (.Some(new.clone()), true)
+    assert b.answer("a", [], 121 * DT_S) == ips([])?
+    assert b.find("a", 121 * DT_S) == (.None, true)
+}
+
+priv fn turns(shift: u64) -> Vec<str> fails { std.Malformed } {
+    let b = DnsBook.new(.RoundRobin, shift, 1)
+    let known = b.answer("a", ips(["10.0.0.3", "10.0.0.1", "10.0.0.2", "::1"])?, 0)
+    let out = ["${b.order("a", known, 0)[0]}" for _ in 0..2]
+    known = b.answer("a", ips(["10.0.0.1", "10.0.0.2", "10.0.0.3"])?, 1)
+    out.push("${b.order("a", known, 0)[0]}")
+    out
+}
+
+test "dns: where a new connection starts" {
+    let addrs = ips(["10.0.0.3", "10.0.0.1", "10.0.0.2", "::1"])?
+    let first = DnsBook.new(.First, 0, 1)
+    assert first.order("a", first.answer("a", addrs.clone(), 0), 0) == ips(["10.0.0.3", "::1", "10.0.0.1", "10.0.0.2"])?
+    // Очередь переживает новый ответ в другом порядке, у другого потока сдвинута.
+    assert turns(0)? == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    assert turns(1)? == ["10.0.0.2", "10.0.0.3", "10.0.0.1"]
+    let b = DnsBook.new(.Random, 0, 7)
+    let hits: Vec<u64> = [0, 0, 0]
+    for _ in 0..3000 {
+        let o = b.order("a", addrs, 0)
+        assert o.len() == 4 && o[1] == addrs[3]
+        for i in 0..3 { if o[0] == addrs[i] { hits[i] += 1 } }
+        // Перебор идёт дальше по кругу.
+        for i in 0..3 { if o[0] == addrs[i] { assert o[2] == addrs[(i + 1) % 3] && o[3] == addrs[(i + 2) % 3] } }
+    }
+    for h in hits { assert h > 900 && h < 1100 }
+}
+
+test "dns: families take turns, the winner of a race goes first for ten minutes" {
+    let addrs = ips(["2001:db8::1", "2001:db8::2", "10.0.0.1"])?
+    let b = DnsBook.new(.First, 0, 1)
+    let _ = b.answer("a", addrs.clone(), 0)
+    assert b.order("a", addrs, 0) == ips(["2001:db8::1", "10.0.0.1", "2001:db8::2"])?
+    b.won("a", false, 5)
+    assert b.order("a", addrs, 6)[0] == addrs[2]
+    assert b.order("a", addrs, 5 + DNS_FAMILY_NS)[0] == addrs[0]
+    b.family = .Prefer6
+    assert b.order("a", addrs, 6)[0] == addrs[0]
+    b.family = .Prefer4
+    assert b.order("a", addrs, 6)[0] == addrs[2]
+    b.family = .Only4
+    assert b.order("a", addrs, 6) == ips(["10.0.0.1"])?
+    b.family = .Only6
+    assert b.order("a", addrs, 6) == ips(["2001:db8::1", "2001:db8::2"])?
+    assert b.order("a", ips(["10.0.0.1"])?, 6).len() == 0
+}

@@ -1,0 +1,83 @@
+/// Текст ошибки сервера для отчёта. Порядок строгий: маскировка, замена меняющегося на `*`, обрезка.
+namespace loadgen
+
+/// Тело ошибки длиннее не читается.
+pub const ERROR_BODY_BYTES: u64 = 65536
+pub const ERROR_TEXT_BYTES: u64 = 200
+/// Слово длиннее — не слово: UUID, подпись, путь.
+const WORD_CHARS: u64 = 32
+const HEX_CHARS: u64 = 8
+
+/// `pointer` — где в теле ошибки её текст; `values` — показывать ли полученное проверкой.
+@derive(std.Eq, std.Show)
+pub struct ErrorTextSpec { pub pointer: str, pub values: bool = true }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+priv fn is_alnum(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Слово с `*` вместо чисел и длинных шестнадцатеричных строк.
+priv fn plain_word(w: str, mut out: str) {
+    let t = std.bytes.of_str(w)
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < t.len() {
+        if !is_alnum(t[i]) { i += 1; continue }
+        let end = i
+        let hex = true
+        while end < t.len() && is_alnum(t[end]) { hex = hex && is_hex(t[end]); end += 1 }
+        if hex && end - i >= HEX_CHARS {
+            out.push(w[kept..i])
+            out.push("*")
+            kept = end
+            i = end
+            continue
+        }
+        while i < end {
+            if !is_digit(t[i]) { i += 1; continue }
+            out.push(w[kept..i])
+            out.push("*")
+            // Дробь, версия и адрес — одно число.
+            while i < t.len() && (is_digit(t[i]) || ((t[i] == '.' || t[i] == ',') && i + 1 < t.len() && is_digit(t[i + 1]))) { i += 1 }
+            kept = i
+        }
+    }
+    out.push(w[kept..w.len()])
+}
+
+/// Один текст у сообщений, которые различаются только числами и именами; `s` — уже без секретов.
+pub fn error_shape(s: str) -> str {
+    let out = ""
+    let t = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] <= ' ' { i += 1; continue }
+        let from = i
+        while i < t.len() && t[i] > ' ' { i += 1 }
+        if !out.is_empty() { out.push(" ") }
+        let w = s[from..i]
+        if char_count(w) > WORD_CHARS { out.push("*") } else { plain_word(w, mut out) }
+        // Дальше предела всё равно отрежется; запас — на многоточие.
+        if out.len() > ERROR_TEXT_BYTES * 2 { break }
+    }
+    head_bytes(out, ERROR_TEXT_BYTES)
+}
+
+/// Текст из тела ответа; `None` — тело длинное, не JSON или на месте не строка.
+pub fn body_error_text(r: Redactor, spec: ErrorTextSpec, body: [u8]) -> Option<str> {
+    if body.len() == 0 || body.len() > ERROR_BODY_BYTES { return .None }
+    let text = std.text.from_utf8_lossy(body)
+    let doc = parse_val(text) catch { _ => return .None }
+    let found = resolve_pointer(doc, spec.pointer) ?? return .None
+    let s = (found.as_str() ?? return .None).to_owned()
+    if r.hides_pointer(spec.pointer) { return .Some(redacted_label(s.len())) }
+    if s.is_empty() { .None } else { .Some(r.text(s)) }
+}
+
+/// Что ждала и что получила проваленная проверка.
+pub fn CheckDetail.error_text(d: CheckDetail, spec: ErrorTextSpec) -> str {
+    let out = "expected ${if d.selector.is_empty() { d.name } else { d.selector }} ${d.condition}"
+    if d.expected is .Some(x) { out.push(" $x") }
+    if spec.values && d.actual is .Some(x) { out.push(", got $x") } else if d.why != "not_equal" { out.push(", ${d.why}") }
+    out
+}

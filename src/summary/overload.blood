@@ -1,0 +1,257 @@
+/// Чего не хватило генератору: по секундам ступени — какие из них плохи и почему.
+namespace loadgen
+
+/// Занятость выше неё — нехватка, %: столько же у живого сигнала (`detectGeneratorDegraded` edge).
+const BUSY_PCT: f64 = 85.0
+/// Урезание контейнера по квоте, мс за секунду.
+const QUOTA_MS: f64 = 50.0
+/// Повторов TCP от отправленных сегментов, %.
+const RETRANS_PCT: f64 = 2.0
+/// Короткий всплеск очереди соединений переживают: ресурсная нехватка — столько плохих секунд подряд.
+const STRAINED_RUN: u64 = 5
+/// Своих ошибок (файлы, порты) от плана, %.
+const OWN_FAULTS_PCT: f64 = 1.0
+/// Начатых итераций от плана ступени.
+const STARTED_SHARE: f64 = 0.95
+const MAX_CAUSES: u64 = 8
+
+/// Самоконтроль одной секунды.
+@derive(Copy, std.Eq, std.Show)
+pub struct SelfSecond {
+    /// Насколько опоздали старты, мс; 0 — вовремя.
+    pub late_ms: f64 = 0.0,
+    /// CPU всех потоков от доступных ядер и самого занятого потока от одного ядра, %.
+    pub cpu: f64 = 0.0,
+    pub thread: f64 = 0.0,
+    pub quota_ms: f64 = 0.0,
+    /// Память от предела контейнера, %.
+    pub memory: f64 = 0.0,
+    pub retrans: f64 = 0.0,
+    /// Запросов, не ушедших из-за самой машины.
+    pub files: u64 = 0,
+    pub ports: u64 = 0,
+    pub buffers: u64 = 0,
+    /// Запросов, которые прокси не довёл до цели.
+    pub proxy: u64 = 0,
+    /// Сколько ответы ждали места в памяти, мс.
+    pub held_ms: f64 = 0.0,
+}
+
+/// Другой поток или машина в ту же секунду.
+pub fn SelfSecond.merge(mut s: SelfSecond, o: SelfSecond) {
+    s.late_ms = std.f64.max(s.late_ms, o.late_ms)
+    s.cpu = std.f64.max(s.cpu, o.cpu)
+    s.thread = std.f64.max(s.thread, o.thread)
+    s.quota_ms = std.f64.max(s.quota_ms, o.quota_ms)
+    s.memory = std.f64.max(s.memory, o.memory)
+    s.retrans = std.f64.max(s.retrans, o.retrans)
+    s.files += o.files
+    s.ports += o.ports
+    s.buffers += o.buffers
+    s.proxy += o.proxy
+    s.held_ms = std.f64.max(s.held_ms, o.held_ms)
+}
+
+/// Что вышло из плана ступени.
+@derive(Copy)
+pub struct StageStarts { pub planned: u64 = 0, pub sent: u64 = 0, pub unsent_dispatch: u64 = 0, pub unsent_slot: u64 = 0, pub rate_capped: u64 = 0 }
+
+/// `bad` — недостоверна ли секунда; `late` — сколько из них опоздали со стартом.
+pub struct Overload { pub bad: Vec<bool>, pub causes: Vec<StageCause> }
+
+pub fn Overload.seconds(o: Overload) -> u64 { o.bad.fold(0) { n, x => if x { n + 1 } else { n } } }
+
+pub const STALL_MS: f64 = 100.0
+
+/// Сколько генератор мог добавить к ответу при таком опоздании. От `STALL_MS` — процесс стоял целиком: ответ ждал столько
+/// же, а потом ещё раз — пока разбирали накопившееся.
+pub fn could_add_ms(late: f64) -> f64 { if late >= STALL_MS { 2.0 * late } else { late } }
+
+/// То же по секундам ступени; `None` — стартам ничто не помешало.
+pub fn Overload.lateness(o: Overload) -> Option<f64> {
+    for c in o.causes { if c.code == "dispatch" && c.seconds > 0 { return .Some(could_add_ms(c.worst)) } }
+    .None
+}
+
+/// Причина с частой гребёнкой: плохие секунды, из них только отрезки не короче `least`.
+priv fn Overload.take(mut o: Overload, code: str, values: Vec<f64>, limit: f64, least: u64, spoils: bool) {
+    let cause = StageCause { code: code.clone() }
+    let i: u64 = 0
+    while i < values.len() {
+        let j = i
+        while j < values.len() && values[j] > limit { j += 1 }
+        if j - i >= least {
+            for k in i..j {
+                cause.seconds += 1
+                cause.worst = std.f64.max(cause.worst, r3(values[k]))
+                if spoils { o.bad[k] = true }
+            }
+        }
+        i = std.num.max(j, i + 1)
+    }
+    if cause.seconds > 0 { o.causes.push(cause) }
+}
+
+priv fn share_of_plan(planned: f64, n: u64) -> f64 { if planned > 0.0 { r3(100.0 * n.to_f64() / planned) } else { 0.0 } }
+
+/// Опоздание, при котором процесс простоял хотя бы целую секунду.
+const FROZEN_MS: f64 = 1000.0
+
+/// Ещё одна секунда ряда. Старт с опозданием на пять секунд виден только в последней, но стоял генератор все пять;
+/// `start` — где начался ряд без пропусков: дальше него опоздание не идёт.
+pub fn add_second(mut rows: Vec<SelfSecond>, row: SelfSecond, start: u64 = 0) {
+    let left = row.late_ms - FROZEN_MS
+    let k = rows.len()
+    while left >= 0.0 && k > start {
+        k -= 1
+        rows[k].late_ms = std.f64.max(rows[k].late_ms, std.f64.max(left, 1.0))
+        left -= FROZEN_MS
+    }
+    rows.push(row)
+}
+
+/// Гасит короткие всплески занятости по всему прогону: нехватка, которая тянется через границы коротких ступеней, —
+/// одна. `judged` — секунды, которые судят; остальные отрезок рвут.
+pub fn drop_bursts(mut rows: Vec<SelfSecond>, judged: Vec<bool>) {
+    for k in 0..4 {
+        let i: u64 = 0
+        while i < rows.len() {
+            let j = i
+            while j < rows.len() && judged[j] && rows[j].strained(k) { j += 1 }
+            if j - i < STRAINED_RUN { for x in i..j { rows[x].calm(k) } }
+            i = std.num.max(j, i + 1)
+        }
+    }
+}
+
+priv fn SelfSecond.strained(s: SelfSecond, k: u64) -> bool { match k { 0 => s.cpu > BUSY_PCT, 1 => s.thread > BUSY_PCT, 2 => s.quota_ms > QUOTA_MS, _ => s.memory > BUSY_PCT } }
+priv fn SelfSecond.calm(mut s: SelfSecond, k: u64) { match k { 0 => { s.cpu = 0.0 }, 1 => { s.thread = 0.0 }, 2 => { s.quota_ms = 0.0 }, _ => { s.memory = 0.0 } } }
+
+/// Причины ступени по её секундам подряд; `least` — сколько плохих секунд подряд уже нехватка (1 — после [[drop_bursts]]).
+pub fn overload(rows: Vec<SelfSecond>, starts: StageStarts, least: u64 = STRAINED_RUN) -> Overload {
+    let o = Overload { bad: Vec.filled(rows.len(), false), causes: [] }
+    o.take("dispatch", rows.map { r => r.late_ms }, 0.0, 1, true)
+    let planned = starts.planned.to_f64()
+    if dispatch_unreliable(planned, starts.unsent_dispatch) && o.causes.len() == 0 { o.causes.push(StageCause { code: "dispatch" }) }
+    o.take("cpu", rows.map { r => r.cpu }, BUSY_PCT, least, true)
+    o.take("thread", rows.map { r => r.thread }, BUSY_PCT, least, true)
+    o.take("cpu_quota", rows.map { r => r.quota_ms }, QUOTA_MS, least, true)
+    o.take("memory", rows.map { r => r.memory }, BUSY_PCT, least, true)
+    o.take("response_memory", rows.map { r => r.held_ms }, 0.0, 1, true)
+    let files = rows.fold(0) { n, r => n + r.files }
+    let ports = rows.fold(0) { n, r => n + r.ports }
+    if files > 0 { o.causes.push(StageCause { code: "files", seconds: rows.fold(0) { n, r => if r.files > 0 { n + 1 } else { n } }, worst: share_of_plan(planned, files) }) }
+    if ports > 0 { o.causes.push(StageCause { code: "ports", seconds: rows.fold(0) { n, r => if r.ports > 0 { n + 1 } else { n } }, worst: share_of_plan(planned, ports) }) }
+    let proxy = rows.fold(0) { n, r => n + r.proxy }
+    if proxy > 0 { o.causes.push(StageCause { code: "proxy", seconds: rows.fold(0) { n, r => if r.proxy > 0 { n + 1 } else { n } }, worst: share_of_plan(planned, proxy) }) }
+    for i in 0..rows.len() { if rows[i].files + rows[i].ports + rows[i].buffers + rows[i].proxy > 0 { o.bad[i] = true } }
+    if planned > 0.0 && (starts.sent + starts.unsent_slot + starts.rate_capped).to_f64() < STARTED_SHARE * planned {
+        o.causes.push(StageCause { code: "below_plan", seconds: rows.len(), worst: share_of_plan(planned, starts.sent) })
+    }
+    // Виноватым может быть и путь, и цель: только подсказка.
+    o.take("network", rows.map { r => r.retrans }, RETRANS_PCT, 1, false)
+    o.causes.truncate(MAX_CAUSES)
+    o
+}
+
+/// Сколько секунд подряд терпеть нехватку, если план не сказал.
+pub const OVERLOAD_AFTER_S: u64 = 15
+/// Полос нехватки помнит прогон: нужны только те, что на последней ступени.
+const STREAKS_MAX: u64 = 64
+pub const GENERATOR_OVERLOADED: str = "generator_overloaded"
+
+/// Нехватка в конце ряда секунд: сколько последних подряд плохи и чего в них не хватало.
+@derive(std.Eq, std.Show)
+pub struct Strain { pub seconds: u64 = 0, pub cause: str = "" }
+
+/// То же правило, что у ступени: ресурсная нехватка видна с пятой секунды подряд, зато сразу за все пять.
+pub fn strain_of(rows: Vec<SelfSecond>) -> Strain {
+    let bad = overload(rows, StageStarts {}).bad
+    let n: u64 = 0
+    while n < bad.len() && bad[bad.len() - 1 - n] { n += 1 }
+    if n == 0 { return Strain {} }
+    let tail = rows[rows.len() - n..].to_vec()
+    let own = overload(tail, StageStarts {}).causes
+    // Поздний старт — следствие: причина — ресурс, которого не хватало хотя бы половину этих секунд.
+    for c in own { if c.code != "dispatch" && c.code != "network" && c.seconds * 2 >= n { return Strain { seconds: n, cause: c.code.clone() } } }
+    Strain { seconds: n, cause: if own.any({ c => c.code == "dispatch" }) || own.len() == 0 { "dispatch" } else { own[0].code.clone() } }
+}
+
+/// Счёт негодных секунд прогона: негодна у одной машины — негодна вся секунда.
+pub struct OverloadWatch {
+    priv after: u64,
+    pub stops: bool,
+    /// Секунды, о которых судили, и годны ли они.
+    priv seconds: Vec<(u64, bool)> = [],
+    /// Терпение кончилось: остановка или предупреждение.
+    pub fired: Option<GeneratorStop> = .None,
+    /// Полосы нехватки, последняя растёт.
+    priv streaks: Vec<GeneratorStop> = [],
+}
+
+pub fn OverloadWatch.new(after: u64, stops: bool) -> OverloadWatch { OverloadWatch { after, stops } }
+
+/// Сколько последних секунд хватает, чтобы судить.
+pub fn OverloadWatch.span(w: OverloadWatch) -> u64 { w.after + STRAINED_RUN * 2 }
+
+/// Секунда `k` по всем машинам; `true` — терпение кончилось именно сейчас.
+pub fn OverloadWatch.note(mut w: OverloadWatch, k: u64, all: [Strain]) -> bool {
+    if w.fired is .Some(_) || all.len() == 0 { return false }
+    // Координатор повторяет секунду, пока её не подтвердили.
+    if w.seconds.len() > 0 && w.seconds[w.seconds.len() - 1].0 >= k { return false }
+    w.seconds.push((k, false))
+    if w.seconds.len() > w.span() { let _ = w.seconds.try_remove(0) }
+    let cause = ""
+    let most: u64 = 0
+    for x in all {
+        for i in 0..std.num.min(x.seconds, w.seconds.len()) { let at = w.seconds.len() - 1 - i; w.seconds[at].1 = true }
+        if x.seconds > most { most = x.seconds; cause = x.cause.clone() }
+    }
+    let n: u64 = 0
+    while n < w.seconds.len() && w.seconds[w.seconds.len() - 1 - n].1 { n += 1 }
+    if n == 0 { return false }
+    let stop = GeneratorStop { reason: GENERATOR_OVERLOADED.clone(), cause, from_s: w.seconds[w.seconds.len() - n].0, seconds: n }
+    // Плохая секунда открывает и прежние: полоса могла начаться раньше, чем казалось.
+    while w.streaks.len() > 0 && w.streaks[w.streaks.len() - 1].from_s + w.streaks[w.streaks.len() - 1].seconds >= stop.from_s { w.streaks.truncate(w.streaks.len() - 1) }
+    w.streaks.push(stop.clone())
+    if w.streaks.len() > STREAKS_MAX { let _ = w.streaks.try_remove(0) }
+    if n < w.after { return false }
+    w.fired = .Some(stop)
+    true
+}
+
+/// Самая долгая нехватка с секунды `from`.
+pub fn OverloadWatch.worst_since(w: OverloadWatch, from: f64) -> Option<GeneratorStop> {
+    let best: Option<GeneratorStop> = .None
+    for x in w.streaks { if (x.from_s + x.seconds).to_f64() > from && (best is .None || (best is .Some(b) && x.seconds > b.seconds)) { best = .Some(x.clone()) } }
+    best
+}
+
+/// Поиск кончился на недовезённой ступени: нехватка была рывками короче терпения, но причина конца — она.
+pub fn Summary.name_shortage(mut s: Summary, watch: OverloadWatch) {
+    let .Some(x) = s.search.clone() else { return }
+    if s.generator_stop is .Some(_) || x.end != "not_delivered" || x.decisions.len() == 0 { return }
+    let last = x.decisions[x.decisions.len() - 1].clone()
+    if watch.worst_since(last.start_s) is .Some(stop) { s.generator_stop = .Some(stop); return }
+    // Негодных секунд не было: план не довезён целиком (файлы, порты, старты).
+    for st in s.stages {
+        if st.id != last.stage { continue }
+        for c in st.causes { if c.code != "network" { s.generator_stop = .Some(GeneratorStop { reason: GENERATOR_OVERLOADED.clone(), cause: c.code.clone(), from_s: std.f64.floor(last.start_s).to_u64(), seconds: c.seconds }); return } }
+    }
+}
+
+/// Прогон кончила нехватка генератора: поиск выше последней пройденной ступени ничего не узнал.
+pub fn Summary.generator_gave_up(mut s: Summary, stop: GeneratorStop) {
+    s.generator_stop = .Some(stop.clone())
+    let .Some(x) = s.search.clone() else { return }
+    if x.end != "stopped" { return }
+    x.end = "not_delivered"
+    if x.decisions.len() > 0 && x.decisions[x.decisions.len() - 1].outcome == "stopped" { x.decisions[x.decisions.len() - 1].outcome = "not_delivered" }
+    s.search = .Some(x)
+}
+
+/// Причина сама не даёт ступени быть довезённой, сколько бы секунд она ни заняла.
+pub fn StageCause.decides(c: StageCause) -> bool { c.code == "below_plan" || ((c.code == "files" || c.code == "ports" || c.code == "proxy") && c.worst > OWN_FAULTS_PCT) }
+
+/// Старты опоздали или их не было. У остальных причин опоздания может не быть, а ответы лежать в буфере.
+pub fn StageCause.is_late_start(c: StageCause) -> bool { c.code == "dispatch" || c.code == "below_plan" || c.code == "network" }

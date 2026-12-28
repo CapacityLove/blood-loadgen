@@ -1,0 +1,562 @@
+/// Выражения значений, разобранные при загрузке: ссылка на имя — уже номер слота, опечатка в имени отклоняет план.
+namespace loadgen
+
+pub enum Expr {
+    Literal { value: Val }
+    /// Строка с `{$...}`; `broken` — после последней вставки осталась незакрытая.
+    Template { parts: Vec<ExprPart>, tail: str, broken: bool }
+    Input { slot: u64, at: str }
+    /// Выход шага или вызванного workflow; `strict` — нет значения, значит отказ (простая программа).
+    Output { slot: u64, at: str, strict: bool }
+    /// Выход вызванного workflow внутри узла вызова (`$outputs`).
+    Current { name: str, at: str }
+    Answer { what: AnswerExpr }
+    /// Селектор над выражением; в списке ровно одно.
+    Select { sel: Selection, from: Vec<Expr> }
+    List { items: Vec<Expr> }
+    Object { keys: Vec<str>, items: Vec<Expr> }
+    /// Cookie итерации для адреса операции; пусто — операции этого шага.
+    Cookie { name: str, operation: str }
+    /// Селектор с `match`.
+    Match { pick: Picking }
+    /// Вызов `$fn` и знаки внутри него.
+    Call { call: FnCall }
+    Op { op: str, items: Vec<Expr>, step: str, place: str }
+    /// Исход шага по его счётчику заходов: имя или, если `ok`, удача ли это.
+    Fate { at: u64, ok: bool }
+    /// Провалился ли уже шаг, от которого зависит исход итерации.
+    Spoiled
+    /// Значение памяти пользователя, его номер и номер прохода.
+    User { slot: u64, at: str }
+    UserId
+    UserIteration
+    /// Сведения о прогоне на начало итерации.
+    Fact { fact: RunFact }
+    RoomId
+    RoomSeat
+    RoomOutput { step: str, name: str, at: str }
+    Reject
+    /// Тело с узлами [[body_nodes]]: считается целиком.
+    Built { from: Vec<Expr> }
+    Repeat { what: BodyRepeat }
+    When { on: Vec<Expr>, value: Vec<Expr> }
+    /// Элемент ближайшего повтора и его номер.
+    Item { at: str }
+    ItemIndex
+}
+
+/// Имя, под которым ответ хранит `$response.messages`: у переменных сессии доллара в имени не бывает.
+pub const WIRE_MESSAGES: str = "$$messages"
+
+pub struct ExprPart { pub before: str, pub value: Expr }
+
+/// Что взять из ответа шага и отправленного запроса.
+pub enum AnswerExpr {
+    Status
+    Url
+    Method
+    RequestBody { at: str }
+    RequestPart { part: RequestPart, name: str }
+    Captured { name: str, at: str }
+    StreamFinal { at: str }
+    Header { name: str }
+    /// Заголовок после тела; `at` — какое из его значений.
+    Trailer { name: str, at: u64 }
+    Grpc { part: GrpcPart, at: str }
+    /// Все заголовки текстом.
+    Headers
+    /// Cookie из `Set-Cookie` этого ответа.
+    SetCookie { name: str }
+    BodyText
+    BodyLength
+    BodySum { bit: u8 }
+    /// Адрес последнего ответа цепочки переходов и их число.
+    LastUrl
+    Redirects
+    /// Соединение ответа.
+    Link { part: LinkPart }
+    Body { at: str }
+    /// XPath или регулярное выражение над текстом тела.
+    Html { sel: Selection }
+    Nothing
+}
+
+@derive(Copy, Eq)
+pub enum LinkPart { Version, Cipher, Remote }
+
+@derive(Copy, Eq)
+pub enum GrpcPart { Status, Message, Details }
+
+@derive(Copy, Eq)
+pub enum RequestPart { Path, Query, Header }
+
+/// Объект `{context, selector, type}`.
+pub enum Selection {
+    Path { query: JsonPath }
+    Pointer { at: str }
+    Jmes { query: Jmes }
+    Html { query: XPath }
+    Regex { find: TextRegex }
+    /// Текст между двумя метками.
+    Between { left: str, right: str }
+    Css { pick: CssPick }
+    /// XPath над деревом; прежний вид с одним атрибутом — `Html`.
+    XPath { pick: XPathPick }
+    /// Неверный селектор: отказ при вычислении.
+    Bad { html: bool }
+}
+
+priv fn selection_failed() -> Fault { plain_fault("json_selection_failed") }
+
+fn is_selection(v: Val) -> bool {
+    if v.field("context") is .None { return false }
+    (v.field("selector") is .Some(_) && v.field("type") is .Some(_)) || (field_str(v, "type") == "value" && v.field("match") is .Some(_))
+}
+
+pub fn Selection.of(v: Val, at_where: str) -> Selection fails { BadPlan } {
+    let text = field_str(v, "selector")
+    let kind = if v.field("type") is .Some(t) && t is .Obj { .. } { field_str(t, "type") } else { field_str(v, "type") }
+    match kind {
+        "jsonpath" => {
+            let query = JsonPath.compile(text) ?? return .Bad { html: false }
+            if query.invalid_regexps.len() > 0 { fail BadPlan { detail: regex_error(at_where, query.invalid_regexps[0]) } }
+            .Path { query: move query }
+        }
+        "jsonpointer" => if pointer_valid(text) { .Pointer { at: text } } else { .Bad { html: false } }
+        "jmespath" => .Jmes { query: Jmes.of(text, at_where)? }
+        "regex" => .Regex { find: TextRegex.of(v, at_where)? }
+        "between" => {
+            let at = v.field("selector") ?? Val.Undefined
+            let left = field_str(at, "left")
+            let right = field_str(at, "right")
+            if left.is_empty() && right.is_empty() { fail BadPlan { detail: "$at_where: between needs left or right" } }
+            .Between { left, right }
+        }
+        "css" => .Css { pick: CssPick.of(v, at_where)? }
+        "xpath" => {
+            if !xpath_extended(v) { if XPath.parse(text) is .Some(query) { return .Html { query: query.clone() } } }
+            .XPath { pick: XPathPick.of(v, at_where)? }
+        }
+        _ => .Bad { html: false }
+    }
+}
+
+/// Читает тело ответа текстом, а не разобранным JSON.
+priv fn Selection.is_html(s: Selection, context: str) -> bool { (s is .Regex { .. } | .Between { .. } | .Css { .. } | .XPath { .. } | .Html { .. } && context == "$$response.body") || s is .Bad { html: true } }
+
+fn first_found(list: Vec<Val>) -> Val { if list.len() > 0 { list[0].clone() } else { Val.Undefined } }
+
+/// Выбор из объекта, списка или текста HTML; `Undefined` — ничего не нашлось.
+pub fn Selection.select(s: Selection, ctx: Val) -> Val fails { Fault } {
+    match s {
+        .Html { query } => {
+            let .Some(html) = ctx.as_str() else { fail selection_failed() }
+            if query.find(html) is .Some(v) { Val.str(v) } else { Val.Undefined }
+        }
+        .Css { .. } | .XPath { .. } => first_found(s.every(ctx, 1)?)
+        .Regex { find } => {
+            if ctx.is_undefined() { return Val.Undefined }
+            let text = ctx.as_str() ?? fail plain_fault("extract_context")
+            find.first(text)
+        }
+        .Between { left, right } => {
+            if ctx.is_undefined() { return Val.Undefined }
+            let text = ctx.as_str() ?? fail plain_fault("extract_context")
+            if between_of(text, left, right) is .Some(v) { Val.Str { value: v } } else { Val.Undefined }
+        }
+        .Pointer { at } => {
+            if !ctx.is_container() { fail selection_failed() }
+            if resolve_pointer(ctx, at) is .Some(v) { v.to_owned() } else { Val.Undefined }
+        }
+        .Jmes { query } => {
+            if ctx.is_undefined() { fail selection_failed() }
+            let v = query.found(ctx)?
+            if v is .Null { Val.Undefined } else { v }
+        }
+        .Path { query } => {
+            if !ctx.is_container() { fail selection_failed() }
+            if query.singular {
+                let nodes = query.select_views(ctx) ?? fail selection_failed()
+                return if nodes.len() > 0 { nodes[0].to_owned() } else { Val.Undefined }
+            }
+            Val.List { items: query.select(ctx) ?? fail selection_failed() }
+        }
+        .Bad { .. } => fail selection_failed()
+    }
+}
+
+pub fn Jmes.of(text: str, at_where: str) -> Jmes fails { BadPlan } {
+    Jmes.compile(text) catch { BadJmes { at, why } => fail BadPlan { detail: "$at_where: JMESPath ${quoted(text)}, character $at: $why" } }
+}
+
+/// Значение выражения; отказ называет функцию с неверным аргументом или `steps`.
+pub fn Jmes.found(q: Jmes, ctx: Val) -> Val fails { Fault } {
+    q.search(ctx) catch { JmesFault { what } => fail plain_fault("$JMES_FAILED$what") }
+}
+
+const JMES_FAILED: str = "json_selection_failed: "
+
+/// Хвост имени в отчёте: какая функция не вышла.
+pub fn jmes_blamed(code: str) -> str { if code.starts_with(JMES_FAILED) { ": ${code[JMES_FAILED.len()..]} failed" } else { "" } }
+
+/// Критерий jsonpath: запрос выбирает хотя бы один узел; у скаляра узел только корень.
+pub fn JsonPath.matches(q: JsonPath, ctx: Val) -> bool {
+    if ctx.is_absent() { return false }
+    let nodes = q.select_views(ctx) ?? return false
+    nodes.len() > 0
+}
+
+/// Слоты одной простой программы или одного workflow.
+pub struct Layout {
+    pub inputs: Map<str, u64> = Map.new(),
+    /// Выходы шагов (`шаг\nимя`) и вызванных workflow (`\nworkflow\nимя`): слоты общие для кадра.
+    pub outputs: Map<str, u64> = Map.new(),
+    /// Имена шагов вместе с шагами блоков, в порядке счётчиков заходов.
+    pub steps: Vec<str> = [],
+    /// Выражения читают тело ответа или отправленный запрос.
+    pub reads_body: bool = false,
+    pub reads_request: bool = false,
+    pub reads_headers: bool = false,
+    /// Нужен размер всего тела, даже сверх предела хранения.
+    pub reads_length: bool = false,
+    /// Какие хеши тела читают ([[BodySums]]).
+    pub sums: u8 = 0,
+    pub follows: bool = false,
+    pub links: bool = false,
+    /// Компилируется содержимое `$repeat`.
+    pub in_repeat: bool = false,
+    /// Память пользователя: есть ли она и имена значений.
+    pub keeps_user: bool = false,
+    pub user_names: Vec<str> = [],
+    /// Итерации открытой модели ничьи.
+    pub no_user: bool = false,
+    /// Для `$run.*` и `$workflow.id`.
+    pub place: RunPlace = RunPlace {},
+    pub scenario: str = "",
+    pub workflow: str = "",
+    pub reads_moment: bool = false,
+    /// Есть вызов, чьё значение зависит от времени или случая.
+    pub reads_clock: bool = false,
+    /// Входы `totp` и те из них, что прочитаны.
+    pub codes: Vec<str> = [],
+    pub reads_codes: Vec<u64> = [],
+    /// Хранилища плана; входы, прочитанные разобранными выражениями, и чьи генераторы какие входы читают.
+    stores: Vec<StoreSpec> = [],
+    deliveries: Vec<str> = [],
+    captures: Vec<str> = [],
+    touched: Vec<u64> = [],
+    input_deps: Vec<Vec<u64>> = [],
+}
+
+pub fn Layout.add_input(mut l: Layout, name: str) { if !l.inputs.contains_str(name) { l.inputs.insert(name.clone(), l.inputs.len()) } }
+pub fn Layout.add_output(mut l: Layout, step: str, name: str) { l.add_key("$step\n$name") }
+pub fn Layout.add_called(mut l: Layout, workflow: str, name: str) { l.add_key("\n$workflow\n$name") }
+/// Входы программы; среди них — одноразовые коды.
+pub fn Layout.add_inputs(mut l: Layout, inputs: Val) {
+    for k in obj_keys(inputs) {
+        l.add_input(k)
+        if inputs.field(k) is .Some(def) && field_str(def, "kind") == "totp" { l.codes.push(k.clone()) }
+    }
+}
+priv fn Layout.add_key(mut l: Layout, move key: str) { if !l.outputs.contains_str(key) { l.outputs.insert(move key, l.outputs.len()) } }
+pub fn Layout.output(l: Layout, step: str, name: str) -> Option<u64> { l.outputs.lookup_str("$step\n$name") }
+pub fn Layout.called(l: Layout, workflow: str, name: str) -> Option<u64> { l.outputs.lookup_str("\n$workflow\n$name") }
+
+/// Где стоит выражение: от этого зависят доступные ссылки и текст отказа плану.
+pub struct ExprSite {
+    pub at_where: str,
+    /// Структурная программа.
+    pub workflow: bool,
+    /// Выходы вызванного workflow для `$outputs`; `None` — здесь их нет.
+    pub current: Option<Vec<str>>,
+    /// Простой шаг после ответа: критерии и выходы видят его.
+    pub answer: bool = false,
+    /// Шаг и место для учёта провалов выражений.
+    pub step: str = "",
+    pub place: str = "",
+    /// Списки и объекты — с выражениями внутри и у простой программы.
+    pub deep: bool = false,
+}
+
+/// То же место плана, названное точнее.
+pub fn ExprSite.placed(s: ExprSite, step: str, place: str) -> ExprSite {
+    ExprSite { at_where: s.at_where.clone(), workflow: s.workflow, current: s.current.clone(), answer: s.answer, step: step.clone(), place: place.clone() }
+}
+
+pub fn ExprSite.bad(s: ExprSite, detail: str) -> BadPlan { BadPlan { detail: "${s.at_where}: $detail" } }
+
+/// Ссылка `$корень.имя...#указатель`, разобранная на имена.
+priv struct NameRef { names: Vec<str>, at: str }
+
+/// Разбирает `text` после `prefix`: имена через `middle`, затем необязательный `#указатель`.
+priv fn name_ref(text: str, prefix: str, middle: str, max_first: u64, max_last: u64) -> Option<NameRef> {
+    if !text.starts_with(prefix) { return .None }
+    let at = prefix.len()
+    let names: Vec<str> = []
+    let count: u64 = if middle.is_empty() { 1 } else { 2 }
+    while names.len() < count {
+        if names.len() == 1 {
+            if !text.matches_at(at, middle) { return .None }
+            at += middle.len()
+        }
+        let from = at
+        while at < text.len() && is_name_byte(text.byte(at)) { at += 1 }
+        if at == from || at - from > (if names.len() + 1 == count { max_last } else { max_first }) { return .None }
+        names.push(text[from..at].clone())
+    }
+    if at == text.len() { return .Some(NameRef { names: move names, at: "" }) }
+    if text.byte(at) != '#' { return .None }
+    .Some(NameRef { names: move names, at: text[at + 1..text.len()].clone() })
+}
+
+/// Шаг и имя выхода в ссылке входа `{kind: setup}`.
+pub fn setup_ref(text: str) -> Option<(str, str)> {
+    let r = name_ref(text, "$$steps.", ".outputs.", std.u64.MAX, std.u64.MAX) ?? return .None
+    if text.contains("#") { return .None }
+    .Some((r.names[0].clone(), r.names[1].clone()))
+}
+
+pub fn is_answer_expression(v: str) -> bool {
+    v == "$$statusCode" || v == "$$url" || v == "$$method" || v.starts_with("$$response.") || v.starts_with("$$request.") || v.starts_with("$$session.")
+}
+
+/// Выход, из которого взято значение.
+pub fn Expr.source(x: Expr) -> Option<u64> {
+    match x {
+        .Output { slot, .. } => .Some(slot)
+        .Select { from, .. } => from[0].source()
+        .Template { parts, .. } => {
+            for part in parts { if part.value.source() is .Some(slot) { return .Some(slot) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Значение лежит в кадре или в ответе: его можно посмотреть без копии.
+pub fn Expr.by_ref(x: Expr) -> bool {
+    match x {
+        .Input { .. } | .Output { .. } | .Current { .. } | .RoomOutput { .. } | .User { .. } | .Item { .. } => true
+        .Answer { what } => what is .Body { .. } | .RequestBody { .. } | .RequestPart { .. } | .Captured { .. } | .StreamFinal { .. }
+        _ => false
+    }
+}
+
+/// Выражение шага или workflow.
+pub fn Expr.compile(mut l: Layout, site: ExprSite, raw: Val) -> Expr fails { BadPlan } {
+    let cookie = if raw.as_str() is .Some(s) { s.to_owned() } else if field_str(raw, "type") == "value" { field_str(raw, "context") } else { "" }
+    if cookie.starts_with("$$cookies.") && (site.workflow || site.answer) && raw.field("match") is .None {
+        return .Cookie { name: cookie[9..cookie.len()].clone(), operation: field_str(raw, "operation") }
+    }
+    if is_selection(raw) && Which.of(raw, site.at_where)? is .Some(which) {
+        let context = field_str(raw, "context")
+        let sel: Vec<Selection> = if field_str(raw, "type") == "value" { [] } else { [Selection.of(raw, site.at_where)?] }
+        let raw_text = context == "$$response.body" && sel.len() > 0 && sel[0].is_html(context)
+        let from = Expr.compile(mut l, site, Val.str(context))?
+        return .Match { pick: Picking { sel: move sel, from: [move from], which, raw: raw_text } }
+    }
+    if is_selection(raw) {
+        let sel = Selection.of(raw, site.at_where)?
+        if (site.workflow || site.answer) && sel.is_html(field_str(raw, "context")) {
+            l.reads_body = true
+            return .Answer { what: .Html { sel: move sel } }
+        }
+        let from = Expr.compile(mut l, site, raw.field("context") ?? Val.Undefined)?
+        return .Select { sel: move sel, from: [move from] }
+    }
+    if (site.workflow || site.deep) && raw is .List { items } { return .List { items: [Expr.compile(mut l, site, x)? for x in items] } }
+    if (site.workflow || site.deep) && raw is .Obj { value } {
+        return .Object { keys: value.keys.clone(), items: [Expr.compile(mut l, site, x)? for x in value.vals] }
+    }
+    let .Some(text) = raw.as_str() else { return .Literal { value: raw.clone() } }
+    if text.starts_with("$$fn.") { let call = text.to_owned(); return compile_call(mut l, site, call)? }
+    if !text.contains("{$$$$") && text.starts_with("$$$$") && !text.contains("{$$") { return .Literal { value: Val.str(unescaped(text.to_owned(), true)) } }
+    if text.contains("{$$") {
+        let parts: Vec<ExprPart> = []
+        let at: u64 = 0
+        for m in interpolations(text) {
+            let value = Expr.compile(mut l, site, Val.str(text[m.0 + 1..m.1 - 1].clone()))?
+            parts.push(ExprPart { before: unescaped(text[at..m.0].clone(), at == 0), value: move value })
+            at = m.1
+        }
+        let tail = text[at..text.len()].clone()
+        if at == 0 && text.contains("{$$$$") && !tail.replace("{$$$$", "").contains("{$$") { return .Literal { value: Val.str(unescaped(tail, true)) } }
+        let broken = at == 0 || tail.replace("{$$$$", "").contains("{$$")
+        return .Template { parts: move parts, tail: unescaped(tail, false), broken }
+    }
+    if !text.starts_with("$$") { return .Literal { value: raw.clone() } }
+    if repeat_ref(l, text) is .Some(found) { return found }
+    if text.starts_with("$$stream.") {
+        let .Some(at) = stream_final_pointer(text) else { fail site.bad("$text: invalid $$stream output expression") }
+        if !at.1 { fail site.bad("$text: invalid $$stream output expression") }
+        return .Answer { what: .StreamFinal { at: at.0.clone() } }
+    }
+    if (site.workflow || site.answer) && is_answer_expression(text) {
+        let what = AnswerExpr.of_text(text)
+        l.reads_body = l.reads_body || what is .Body { .. } | .BodyText
+        l.note(what)
+        l.reads_headers = l.reads_headers || what is .Header { .. } | .Headers | .SetCookie { .. }
+        return .Answer { what: move what }
+    }
+    if site.workflow {
+        if name_ref(text, "$$steps.", ".outputs.", std.u64.MAX, std.u64.MAX) is .Some(r) {
+            let .Some(slot) = l.output(r.names[0], r.names[1]) else { fail site.bad(no_output(text, r.names)) }
+            return .Output { slot, at: r.at.clone(), strict: false }
+        }
+        if text == "$$iteration.failed" { return .Spoiled }
+        for (tail, ok) in [(".outcome", false), (".ok", true)] {
+            if !text.starts_with("$$steps.") || !text.ends_with(tail) || text.len() < 8 + tail.len() { continue }
+            let step = text[7..text.len() - tail.len()].clone()
+            let at = l.steps.index_of(step) ?? fail site.bad("$text: no step ${quoted(step)} in this workflow")
+            return .Fate { at, ok }
+        }
+        if name_ref(text, "$$workflows.", ".outputs.", std.u64.MAX, std.u64.MAX) is .Some(r) {
+            let .Some(slot) = l.called(r.names[0], r.names[1]) else {
+                fail site.bad("$text: workflow ${quoted(r.names[0])} is not called here or declares no output ${quoted(r.names[1])}")
+            }
+            return .Output { slot, at: r.at.clone(), strict: false }
+        }
+        if name_ref(text, "$$outputs.", "", std.u64.MAX, std.u64.MAX) is .Some(r) {
+            if !(site.current is .Some(names) && names.contains(r.names[0])) {
+                fail site.bad("$text: the called workflow declares no output ${quoted(r.names[0])}")
+            }
+            return .Current { name: r.names[0].clone(), at: r.at.clone() }
+        }
+    }
+    if name_ref(text, "$$user.", "", 64, 64) is .Some(r) {
+        if l.no_user { fail site.bad("$text: user exists only in the closed model") }
+        if text == "$$user.id" { return .UserId }
+        if text == "$$user.iteration" { return .UserIteration }
+        return .User { slot: l.user_names.index_of(r.names[0]) ?? fail site.bad("$text: the user has no value ${quoted(r.names[0])}"), at: r.at.clone() }
+    }
+    if run_reference(l, site, text)? is .Some(x) {
+        l.reads_moment = l.reads_moment || x is .Fact { .. }
+        return x
+    }
+    if text == "$$room.id" { return .RoomId }
+    if text == "$$room.seat" { return .RoomSeat }
+    if name_ref(text, "$$room.steps.", ".outputs.", 120, 64) is .Some(r) {
+        return .RoomOutput { step: r.names[0].clone(), name: r.names[1].clone(), at: r.at.clone() }
+    }
+    if name_ref(text, "$$inputs.", "", 64, 64) is .Some(r) {
+        let .Some(slot) = l.inputs.lookup_str(r.names[0]) else { fail site.bad("$text: no input ${quoted(r.names[0])}") }
+        if l.codes.contains(r.names[0]) && !l.reads_codes.contains(slot) { l.reads_codes.push(slot) }
+        if l.stores.len() > 0 { l.touched.push(slot) }
+        return .Input { slot, at: r.at.clone() }
+    }
+    if !site.workflow && name_ref(text, "$$steps.", ".outputs.", 120, 64) is .Some(r) {
+        let .Some(slot) = l.output(r.names[0], r.names[1]) else { fail site.bad(no_output(text, r.names)) }
+        return .Output { slot, at: r.at.clone(), strict: true }
+    }
+    .Reject
+}
+
+priv fn no_output(text: str, names: Vec<str>) -> str { "$text: step ${quoted(names[0])} declares no output ${quoted(names[1])}" }
+
+/// Критерий или выход простого шага: выражение над самим ответом.
+pub fn Expr.compile_answer(mut l: Layout, site: ExprSite, raw: Val) -> Expr fails { BadPlan } {
+    let at_where = site.at_where
+    let text = if raw.as_str() is .Some(s) { s.to_owned() } else { "" }
+    let context = field_str(raw, "context")
+    // Вызовы, `match` и источники помимо ответа — общим путём.
+    if text.starts_with("$$fn.") || text.contains("{$$fn.") || text.starts_with("$$user.") || text.starts_with("$$run.") || text.starts_with("$$workflow.") || text.starts_with("$$step.") || text.starts_with("$$cookies.") || context.starts_with("$$cookies.") || (is_selection(raw) && (raw.field("match") is .Some(_) || !is_answer_expression(context))) {
+        let seen = site.placed(site.step, site.place)
+        seen.answer = true
+        return Expr.compile(mut l, seen, raw)?
+    }
+    let what = if is_selection(raw) {
+        let sel = Selection.of(raw, at_where)?
+        let from = AnswerExpr.of_text(field_str(raw, "context"))
+        if sel.is_html(field_str(raw, "context")) { AnswerExpr.Html { sel: move sel } }
+        else {
+            l.note(from)
+            return .Select { sel: move sel, from: [.Answer { what: move from }] }
+        }
+    } else {
+        AnswerExpr.of_text(raw.as_str() ?? "")
+    }
+    l.note(what)
+    .Answer { what: move what }
+}
+
+priv fn Layout.note(mut l: Layout, what: AnswerExpr) {
+    l.reads_length = l.reads_length || what is .BodyLength
+    if what is .BodySum { bit } { l.sums |= bit }
+    l.reads_request = l.reads_request || what.reads_request()
+    l.follows = l.follows || what is .LastUrl
+    l.links = l.links || what is .Link { .. }
+}
+
+/// Простой шаг читает тело ответа (`$response.body...`).
+pub fn answer_reads_body(raw: Val) -> bool {
+    let text = if is_selection(raw) { field_str(raw, "context") } else if raw.as_str() is .Some(t) { t.to_owned() } else { "" }
+    text.starts_with("$$response.body") && text != "$$response.bodyLength" && body_sum(text) is .None
+}
+
+/// `$$response.body.sha256` и такие же.
+pub fn body_sum(text: str) -> Option<u8> { if text.starts_with("$$response.body.") { sum_bit(text[15..].clone()) } else { .None } }
+
+priv fn AnswerExpr.reads_request(a: AnswerExpr) -> bool { a is .Url | .LastUrl | .Method | .RequestBody { .. } | .RequestPart { .. } }
+
+/// Указатель в итог потока; второе — верен ли он (простой шаг неверный не отклоняет, а не находит).
+priv fn stream_final_pointer(text: str) -> Option<(str, bool)> {
+    let rest = text[8..text.len()].clone()
+    let hash = find_at(rest, "#", 0) ?? rest.len()
+    let base = match rest[0..hash] {
+        "text" => "/text"
+        "reasoning" => "/reasoning"
+        "tool_calls" => "/tool_calls"
+        "usage.input_tokens" => "/usage/input_tokens"
+        "usage.output_tokens" => "/usage/output_tokens"
+        "usage.cache_read_tokens" => "/usage/cache_read_tokens"
+        "usage.cache_write_tokens" => "/usage/cache_write_tokens"
+        "usage.reasoning_tokens" => "/usage/reasoning_tokens"
+        "finish" => "/finish"
+        _ => return .None
+    }
+    let suffix = if hash < rest.len() { rest[hash + 1..rest.len()].clone() } else { "" }
+    if suffix.contains("\n") || (suffix != "" && !suffix.starts_with("/")) { return .None }
+    .Some(("$base$suffix", pointer_valid(suffix)))
+}
+
+pub fn AnswerExpr.of_text(s: str) -> AnswerExpr {
+    if s == "$$statusCode" { return .Status }
+    if s == "$$url" { return .Url }
+    if s == "$$method" { return .Method }
+    if s == "$$request.body" { return .RequestBody { at: "" } }
+    if s.starts_with("$$request.body#") { return .RequestBody { at: s[14..s.len()].clone() } }
+    if s.starts_with("$$request.path.") && s.len() > 14 { return .RequestPart { part: .Path, name: s[14..s.len()].clone() } }
+    if s.starts_with("$$request.query.") && s.len() > 15 { return .RequestPart { part: .Query, name: s[15..s.len()].clone() } }
+    if s.starts_with("$$request.header.") && s.len() > 16 { return .RequestPart { part: .Header, name: s[16..s.len()].lower() } }
+    if s.starts_with("$$request.") { return .Nothing }
+    if s.starts_with("$$session.") {
+        let hash = find_at(s, "#", 9) ?? s.len()
+        return .Captured { name: s[9..hash].clone(), at: if hash < s.len() { s[hash + 1..s.len()].clone() } else { "" } }
+    }
+    if s.starts_with("$$stream.") {
+        if stream_final_pointer(s) is .Some(p) { return .StreamFinal { at: p.0.clone() } }
+        return .Nothing
+    }
+    if s == "$$response.url" { return .LastUrl }
+    if s == "$$response.tls.version" { return .Link { part: .Version } }
+    if s == "$$response.tls.cipher" { return .Link { part: .Cipher } }
+    if s == "$$response.remoteAddress" { return .Link { part: .Remote } }
+    if s == "$$response.redirects" { return .Redirects }
+    if s == "$$response.messages" || s.starts_with("$$response.messages#") { return .Captured { name: WIRE_MESSAGES, at: if s.len() > 19 { s[19..s.len()].clone() } else { "" } } }
+    if s == "$$response.headers" { return .Headers }
+    if s == "$$response.bodyText" { return .BodyText }
+    if s == "$$response.bodyLength" { return .BodyLength }
+    if body_sum(s) is .Some(bit) { return .BodySum { bit } }
+    if s.starts_with("$$response.cookie.") { return .SetCookie { name: s[17..s.len()].clone() } }
+    if s.starts_with("$$response.trailer.") {
+        let hash = find_at(s, "#/", 18) ?? s.len()
+        return .Trailer { name: s[18..hash].lower(), at: if hash < s.len() { std.num.parse_u64(s[hash + 2..]) ?? return .Nothing } else { 0 } }
+    }
+    if s == "$$response.grpc.status" { return .Grpc { part: .Status, at: "" } }
+    if s == "$$response.grpc.message" { return .Grpc { part: .Message, at: "" } }
+    if s == "$$response.grpc.details" || s.starts_with("$$response.grpc.details#") { return .Grpc { part: .Details, at: if s.len() > 23 { s[23..].clone() } else { "" } } }
+    if s.starts_with("$$response.header.") { return .Header { name: s[17..s.len()].lower() } }
+    // Всё прочее харнесс читает из тела, срезая длину `$response.body#`.
+    if s == "$$response.body" || s.len() <= 15 || !s.is_char_boundary(15) { return .Body { at: "" } }
+    .Body { at: s[15..s.len()].clone() }
+}

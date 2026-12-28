@@ -1,0 +1,452 @@
+/// Вычисление выражений над кадром: сперва готовятся входы и тело ответа, потом значение только читается.
+namespace loadgen
+
+/// Что шаг отправил, как его видят `$request.*`, `$url` и `$method`.
+pub struct SentRequest {
+    pub url: str = "",
+    pub method: str = "",
+    pub path: Obj = Obj.new(),
+    pub query: Obj = Obj.new(),
+    pub header: Obj = Obj.new(),
+    pub body: Val = Val.Undefined,
+}
+
+/// Ответ шага для выражений; `present` ложно — ответа нет.
+pub struct StepAnswer {
+    pub present: bool = false,
+    pub status: u64 = 0,
+    pub header: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    /// Тело до перевода в UTF-8; пусто — не переводилось.
+    pub raw: Vec<u8> = [],
+    /// Байтов тела в ответе, даже если оно не хранится.
+    pub length: u64 = 0,
+    /// Байтов тела по проводу, время до первого байта и до конца ответа от отправки, нс.
+    pub received: u64 = 0,
+    /// Хеши тела, если их просили; нет — тело обрезано или не прочиталось.
+    pub sums: Vec<(u8, str)> = [],
+    pub first_byte: u64 = 0,
+    pub duration: u64 = 0,
+    /// Тело не читалось.
+    pub unread: bool = false,
+    pub max_bytes: u64 = 0,
+    pub request: SentRequest = SentRequest {},
+    /// Последний адрес после переходов; пусто — шаг по ним не ходил.
+    pub url: str = "",
+    pub hops: u64 = 0,
+    pub link: Option<LinkFacts> = .None,
+    pub captured: Map<str, Val> = Map.new(),
+    pub stream_final: Val = Val.Undefined,
+    /// Тело как JSON после [[StepAnswer.parse]]; `bad` — не JSON.
+    pub doc: Val = Val.Undefined,
+    pub parsed: bool = false,
+    pub trailers: Vec<(str, str)> = [],
+    pub grpc: Option<GrpcEnd> = .None,
+    pub bad: bool = false,
+    /// Тело деревом HTML и XML после [[StepAnswer.build_page]].
+    pub page: Vec<HtmlPage> = [],
+    /// Нарушение схемы у виновной проверки.
+    pub breach: Option<SchemaBreach> = .None,
+}
+
+const HTML_MAX_BYTES: u64 = 1048576
+
+priv fn read_failed() -> Fault { plain_fault("read_failed") }
+
+/// Разбирает тело один раз; без пределов — для проверок ответа операции.
+pub fn StepAnswer.parse(mut a: StepAnswer) {
+    if a.parsed { return }
+    a.parsed = true
+    a.doc = parse_val_bytes(a.body) catch { BadJson { .. } => { a.bad = true; return } }
+}
+
+/// Кадр: слоты одного вызова workflow. У прохода foreach и у блока свой кадр, который видит родительский.
+pub struct FlowFrame {
+    /// Номер владельца: входы и выходы блока — его.
+    pub wf: u64,
+    pub parent: Option<u64>,
+    /// Кадр со своими входами: сам, а у блока — ближайший охватывающий.
+    pub scope: u64,
+    /// Кадр вызова: в нём общие выходы и счётчики заходов.
+    pub base: u64,
+    /// Чьи выходы и исходы: параллельный проход foreach держит свои, остальное — у `base`.
+    pub over: u64,
+    pub ins: Vec<Val>,
+    pub outs: Vec<Val>,
+    /// Откуда взяты выходы: номер и последний адрес ответа.
+    pub urls: Vec<(u64, str)> = [],
+    pub visits: Vec<u64>,
+    /// Исходы шагов, номера те же.
+    pub fates: Vec<StepFate>,
+    /// Блоки с `whenEach` вокруг: workflow и узел.
+    pub guards: Vec<(u64, u64)>,
+    /// Повторяемый блок вокруг: номер в [[Flow]].zones.
+    pub zone: u64,
+    /// Последний ответ; пока `answered` ложно, виден ответ родителя.
+    pub answered: bool,
+    pub answer: StepAnswer,
+    /// Срок прохода с `cut` и счётчик его цикла: после срока новых шагов внутри нет.
+    pub cut: Option<(u64, u64)>,
+    /// Открытая группа вокруг: номер в [[Flow]].groups.
+    pub group: Option<u64>,
+    /// Выходы вызванного workflow, пока считаются критерии и выходы узла вызова.
+    pub current: Obj,
+    /// Для журнала: переменные при последней записи (у кадра вызова) и строки таблиц по слотам входов.
+    pub noted: Vec<NotedVar> = [],
+    pub picked: Vec<(u64, u64)> = [],
+}
+
+/// Кадр, где лежит вход: свой или ближайший родитель; `None` — значения ещё нет.
+fn Flow.input_frame(f: Flow, frame: u64, slot: u64) -> Option<u64> {
+    let at = f.frames[frame].scope
+    while f.frames[at].ins[slot].is_undefined() { at = f.frames[f.frames[at].parent ?? return .None].scope }
+    .Some(at)
+}
+
+/// Кадр, где лежит выход: свой проход, затем внешние.
+fn Flow.output_frame(f: Flow, frame: u64, slot: u64) -> u64 {
+    let at = f.frames[frame].over
+    while f.frames[at].outs[slot].is_undefined() && at != f.frames[frame].base { at = f.outer_outputs(at) }
+    at
+}
+
+/// Последний адрес ответа, из которого взят выход; пусто — выход не из ответа.
+pub fn Flow.output_url(f: Flow, frame: u64, slot: u64) -> str {
+    for x in f.frames[f.output_frame(frame, slot)].urls { if x.0 == slot { return x.1.clone() } }
+    ""
+}
+
+fn Flow.keep_url(mut f: Flow, over: u64, slot: u64, url: str) {
+    f.frames[over].urls.retain(|x| x.0 != slot)
+    if !url.is_empty() { f.frames[over].urls.push((slot, url.clone())) }
+}
+
+priv fn Flow.outer_outputs(f: Flow, over: u64) -> u64 { f.frames[f.frames[over].parent ?? return f.frames[over].base].over }
+
+pub fn Flow.answer_frame(f: Flow, frame: u64) -> u64 {
+    let at = frame
+    while !f.frames[at].answered { at = f.frames[at].parent ?? break }
+    at
+}
+
+pub fn Flow.eval(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) -> Val fails { Fault } {
+    if x.has_call() { return f.eval_calls(e, p, frame, x)? }
+    f.prepare(e, p, frame, x) catch { Fault { kind, code } => {
+        // Тело целиком, если это не JSON, — текст.
+        let a = f.frames[f.answer_frame(frame)].answer
+        if x is .Answer { what: .Body { at } } && at.is_empty() && !a.unread && (a.bad || a.body.len() == 0) { return Val.str(a.text()?) }
+        fail Fault { kind, code }
+    } }
+    f.value(p, frame, x)?
+}
+
+/// Создаёт входы и разбирает тело, которые нужны выражению.
+priv fn Flow.prepare(mut f: Flow, e: Engine, p: Program, frame: u64, x: Expr) fails { Fault } {
+    match x {
+        .Input { slot, .. } => {
+            if f.input_frame(frame, slot) is .None { f.materialize(e, p, frame, slot)? }
+            if p.naughty { f.note_naughty(e, p, frame, slot) }
+        }
+        .Output { slot, strict: false, .. } => if f.building && f.frames[f.output_frame(frame, slot)].outs[slot].is_undefined() { fail plain_fault("input_unavailable") }
+        .Template { parts, .. } => for part in parts { f.prepare(e, p, frame, part.value)? }
+        .Select { from, .. } => f.prepare(e, p, frame, from[0])?
+        .List { items } => for i in items { f.prepare(e, p, frame, i)? }
+        .Object { items, .. } => for i in items { f.prepare(e, p, frame, i)? }
+        .Answer { what } => {
+            let at = f.answer_frame(frame)
+            if what is .Html { sel } && sel.over_page() && f.frames[at].answer.present { let _ = f.frames[at].answer.build_page(sel)? }
+            if !(what is .Body { .. }) { return }
+            let a = f.frames[at].answer
+            if !a.present { return }
+            if a.unread || a.body.len() == 0 || a.too_long() { fail read_failed() }
+            f.frames[at].answer.parse()
+            if f.frames[at].answer.bad { fail read_failed() }
+        }
+        .RoomOutput { step, name, .. } => {
+            if f.start.room_id.is_empty() { fail plain_fault("input_unavailable") }
+            let at = f.room_value(step, name)
+            if at is .None {
+                f.room_need = .Some((step.clone(), name.clone()))
+                fail Fault { kind: .Room, code: "room" }
+            }
+            if at is .Some(i) && f.room_values[i].2.is_undefined() { fail plain_fault("room_wait") }
+        }
+        _ => {}
+    }
+}
+
+pub fn Flow.room_value(f: Flow, step: str, name: str) -> Option<u64> {
+    for i in 0..f.room_values.len() { if f.room_values[i].0 == step && f.room_values[i].1 == name { return .Some(i) } }
+    .None
+}
+
+/// Значение без копии для выражений [[Expr.by_ref]]; `None` — `undefined`.
+priv fn Flow.look(f: Flow, frame: u64, x: Expr) -> Option<view Val> from { f } fails { Fault } {
+    match x {
+        .Input { slot, at } => {
+            let i = f.input_frame(frame, slot) ?? fail plain_fault("input_unavailable")
+            .Some(resolve_pointer(f.frames[i].ins[slot], at) ?? fail plain_fault("input_unavailable"))
+        }
+        .Output { slot, at, strict } => {
+            let base = f.output_frame(frame, slot)
+            if !strict { return resolve_pointer(f.frames[base].outs[slot], at) }
+            if f.frames[base].outs[slot].is_undefined() { fail plain_fault("output_unavailable") }
+            .Some(resolve_pointer(f.frames[base].outs[slot], at) ?? fail plain_fault("output_unavailable"))
+        }
+        .User { slot, at } => if f.user.len() > 0 { resolve_pointer(f.user[0].values[slot], at) } else { .None }
+        .Item { at } => if f.items.len() > 0 { resolve_pointer(f.items[f.items.len() - 1].0, at) } else { .None }
+        .Current { name, at } => if f.frames[frame].current.get(name) is .Some(v) { resolve_pointer(v, at) } else { .None }
+        .RoomOutput { step, name, at } => {
+            let i = f.room_value(step, name) ?? fail plain_fault("room_wait")
+            .Some(resolve_pointer(f.room_values[i].2, at) ?? fail plain_fault("output_unavailable"))
+        }
+        .Answer { what } => f.frames[f.answer_frame(frame)].answer.look(what)
+        _ => .None
+    }
+}
+
+priv fn StepAnswer.look(a: StepAnswer, what: AnswerExpr) -> Option<view Val> from { a } {
+    match what {
+        .Body { at } => if a.parsed { resolve_pointer(a.doc, at) } else { .None }
+        .Captured { name, at } => if a.captured.get_view_str(name) is .Some(v) { resolve_pointer(v, at) } else { .None }
+        .StreamFinal { at } => resolve_pointer(a.stream_final, at)
+        .RequestBody { at } => resolve_pointer(a.request.body, at)
+        .RequestPart { part, name } => {
+            match part {
+                .Path => a.request.path.get(name)
+                .Query => a.request.query.get(name)
+                .Header => a.request.header.get(name)
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Скалярные выражения над ответом.
+priv fn StepAnswer.scalar(a: StepAnswer, what: AnswerExpr) -> Val fails { Fault } {
+    match what {
+        .Status => Val.num(a.status.to_f64())
+        .Url => Val.str(a.request.url)
+        .LastUrl => Val.str(if a.hops > 0 { a.url } else { a.request.url })
+        .Link { part } => {
+            let .Some(x) = a.link else { return Val.Undefined }
+            let text = match part { .Version => x.version, .Cipher => x.cipher, .Remote => x.remote }
+            if text.is_empty() { Val.Undefined } else { Val.str(text) }
+        }
+        .Redirects => Val.num(a.hops.to_f64())
+        .Method => Val.str(a.request.method)
+        .Header { name } => {
+            for h in a.header { if h.0.eq_ignore_ascii_case(name) { return Val.str(h.1) } }
+            Val.Undefined
+        }
+        .SetCookie { name } => {
+            let found = a.set_cookies(name)
+            if found.len() == 0 { Val.Undefined } else { Val.str(found[found.len() - 1]) }
+        }
+        .Headers => Val.str(a.header_text())
+        .Trailer { name, at } => if trailer_value(a.trailers, name, at) is .Some(v) { Val.str(v) } else { Val.Undefined }
+        .Grpc { part, at } => {
+            let .Some(g) = a.grpc else { return Val.Undefined }
+            match part {
+                .Status => Val.str(grpc_code_name(g.code))
+                .Message => Val.str(g.message)
+                .Details => if resolve_pointer(g.details, at) is .Some(v) { v.to_owned() } else { Val.Undefined }
+            }
+        }
+        .BodyText => Val.str(a.text()?)
+        .BodyLength => Val.num(a.length.to_f64())
+        .BodySum { bit } => if a.sum(bit) is .Some(s) { Val.str(s) } else { Val.Undefined }
+        .Html { sel } => {
+            if sel.over_page() { return if a.page_for(sel) is .Some(at) { first_found(sel.of_page(a.page[at], 1)?) } else { Val.Undefined } }
+            if a.too_big() { fail read_failed() }
+            if sel is .Regex { find } { return find.first_of(a.body) }
+            sel.select(Val.Str { value: std.text.from_utf8_lossy(a.body) })?
+        }
+        _ => Val.Undefined
+    }
+}
+
+/// Значение уже подготовленного выражения.
+priv fn Flow.value(f: Flow, p: Program, frame: u64, x: Expr) -> Val fails { Fault } {
+    if x.by_ref() { return if f.look(frame, x)? is .Some(v) { v.to_owned() } else { Val.Undefined } }
+    match x {
+        .Literal { value } => value.clone()
+        .Template { parts, tail, broken } => {
+            let out = ""
+            for part in parts {
+                out.push(part.before)
+                out.push(parameter_text(f.value(p, frame, part.value)?)?)
+                if out.len() > p.limits.max_value_bytes { fail plain_fault("value_rejected") }
+            }
+            out.push(tail)
+            if broken || out.len() > p.limits.max_value_bytes { fail plain_fault("value_rejected") }
+            Val.Str { value: move out }
+        }
+        .Select { sel, from } => {
+            if !from[0].by_ref() { return sel.select(f.value(p, frame, from[0])?)? }
+            if f.look(frame, from[0])? is .Some(v) { return sel.select(v)? }
+            sel.select(Val.Undefined)?
+        }
+        .Answer { what } => {
+            let a = f.frames[f.answer_frame(frame)].answer
+            if a.present { a.scalar(what)? } else { Val.Undefined }
+        }
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in items { out.push(f.value(p, frame, i)?) }
+            Val.List { items: move out }
+        }
+        .Object { keys, items } => {
+            let out = Obj.new()
+            for i in 0..keys.len() { out.set(keys[i], f.value(p, frame, items[i])?) }
+            Val.object(move out)
+        }
+        .Fate { at, ok } => {
+            let own = f.frames[frame].over
+            while f.frames[own].fates[at] == .NotRun && own != f.frames[frame].base { own = f.outer_outputs(own) }
+            let fate = f.frames[own].fates[at]
+            if ok { Val.boolean(fate == .Ok) } else { Val.str(fate.name()) }
+        }
+        .Spoiled => Val.boolean(f.spoils.len() > 0)
+        .ItemIndex => if f.items.len() > 0 { Val.num(f.items[f.items.len() - 1].1.to_f64()) } else { Val.Undefined }
+        .UserId => Val.num((f.start.user ?? (0, 0)).0.to_f64())
+        .UserIteration => Val.num((f.start.user ?? (0, 0)).1.to_f64())
+        .Fact { fact } => f.fact(fact)
+        .RoomId => {
+            if f.start.room_id.is_empty() { fail plain_fault("input_unavailable") }
+            Val.str(f.start.room_id)
+        }
+        .RoomSeat => {
+            if f.start.room_id.is_empty() { fail plain_fault("input_unavailable") }
+            Val.num(f.start.seat.to_f64())
+        }
+        _ => fail plain_fault("value_rejected")
+    }
+}
+
+const TEMPLATE_MAX_CHARS: u64 = 256
+
+/// Создаёт вход и кладёт его в слот кадра; прочитанный в блоке вход остаётся у владельца.
+pub fn Flow.materialize(mut f: Flow, e: Engine, p: Program, frame: u64, slot: u64) fails { Fault } {
+    let own = f.frames[frame].scope
+    let w = p.wfs[f.frames[frame].wf]
+    let .Some(g) = w.inputs[slot] else { fail plain_fault("input_unavailable") }
+    let v = if g.kind is .Counter { plan } { f.count_up(plan, f.frames[own].wf, slot, w.input_names[slot])? } else { f.generate(e, p, frame, g.kind)? }
+    if (f.start.traced || p.certificate.len() > 0) && g.kind is .Row { .. } | .Rows { .. } {
+        f.frames[own].picked.retain(|x| x.0 != slot)
+        if f.row_taken is .Some(row) { f.frames[own].picked.push((slot, row)) }
+    }
+    if v.is_undefined() { fail plain_fault("input_unavailable") }
+    if g.schema is .Some(schema) {
+        let one = Obj.new()
+        one.set(w.input_names[slot], move v)
+        let holder = Val.object(move one)
+        if !input_values_valid_with(w.patterns, schema, holder) { fail exec_fault("workflow_input_schema_failed") }
+        if move holder is .Obj { value } { f.frames[own].ins[slot] = std.mem.replace<Val>(mut value.vals[0], Val.Undefined) }
+        return
+    }
+    f.frames[own].ins[slot] = move v
+}
+
+pub fn Flow.uuid(mut f: Flow) -> str {
+    let hi = (f.unique.next_u64() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let lo = (f.unique.next_u64() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let a = std.text.fmt_hex_u64(hi, 16)
+    let b = std.text.fmt_hex_u64(lo, 16)
+    "${a[0..8]}-${a[8..12]}-${a[12..16]}-${b[0..4]}-${b[4..16]}"
+}
+
+/// Случайные байты, которых не повторит и другой прогон, — base64url без хвоста.
+priv fn Flow.nonce_text(mut f: Flow, size: u64) -> str {
+    let out: Vec<u8> = []
+    while out.len() < size {
+        let x = f.unique.next_u64()
+        for k in 0..8 { out.push(((x >> (8 * k)) & 255).to_u8()) }
+    }
+    std.enc.base64_str(out, .UrlNoPad)
+}
+
+fn pkce_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier))[..], .UrlNoPad) }
+
+fn Flow.draw(mut f: Flow, n: f64) -> f64 { std.f64.floor(f.rng.float64() * n) }
+
+priv fn Flow.pick(mut f: Flow, v: Val, skew: Option<Skew>) -> Val fails { Fault } {
+    let .Some(items) = v.as_list() else { fail plain_fault("pick_empty") }
+    if items.len() == 0 { fail plain_fault("pick_empty") }
+    if skew is .Some(s) {
+        let sums = s.sums(if s is .Weight { field } { [row_weight(x, field) for x in items] } else { Vec.filled(items.len(), 1.0) }) catch { BadWeight { .. } => fail plain_fault("value_rejected") }
+        return items[skewed_index(sums, f.rng.float64())].clone()
+    }
+    items[f.draw(items.len().to_f64()).to_u64()].clone()
+}
+
+priv fn Flow.generate(mut f: Flow, e: Engine, p: Program, frame: u64, kind: GenKind) -> Val fails { Fault } {
+    let once = f.once()
+    match kind {
+        .Iteration => Val.num(if once { 0.0 } else { f.start.iteration.to_f64() })
+        .User | .UserIteration => {
+            // Нет пользователя — одна итерация smoke: он первый. Открытую модель отвергла подготовка плана.
+            let u = f.start.user ?? (0, 0)
+            Val.num((if kind is .User { u.0 } else { u.1 }).to_f64())
+        }
+        .Uuid => Val.Str { value: f.uuid() }
+        .Random { min, max, pad, spread } => {
+            let v = if spread is .Uniform { min + f.draw(max - min + 1.0) } else { spread.draw(min, max, mut f.rng) }
+            let .Some(width) = pad else { return Val.num(v) }
+            let s = js_number(v)
+            if s.len() < width { s = "${"0".repeat(width - s.len())}$s" }
+            Val.Str { value: move s }
+        }
+        .Date { from, to, format } => {
+            let days = from + f.draw(to - from + 1.0)
+            let ms = f.wall_ms() + (days * 86400.0).to_i64() * 1000
+            if format == "unix_ms" { return Val.num(ms.to_f64()) }
+            if format == "unix" { return Val.num(std.i64.div_floor(ms, 1000).to_f64()) }
+            let text = std.time.format_rfc3339(std.time.Timestamp { ns: std.i64.div_floor(ms, 1000) * 1_000_000_000 })
+            Val.Str { value: if format == "datetime" { "${text[0..19]}Z" } else { text[0..10].clone() } }
+        }
+        .Secret { value } => if value is .Some(v) { Val.str(v) } else { Val.Undefined }
+        .Row { data, sequential } => {
+            let .Some(rows) = e.data.get(data) else { fail plain_fault("input_unavailable") }
+            if rows.len() == 0 { fail plain_fault("input_unavailable") }
+            let i = if !sequential { f.draw(rows.len().to_f64()).to_u64() } else if once { 0 } else { f.start.iteration_in_instance % rows.len() }
+            f.row_taken = .Some(i)
+            rows.row(i)?
+        }
+        .Rows { plan } => f.take_rows(e, plan)?
+        .Setup { step, name, pick } => {
+            let .Some(outs) = e.setup_outputs.get(step) else { fail plain_fault("input_unavailable") }
+            let .Some(v) = outs.field(name) else { fail plain_fault("input_unavailable") }
+            if v.is_undefined() { fail plain_fault("input_unavailable") }
+            if pick { f.pick(v, .None)? } else { v.to_owned() }
+        }
+        .Pick { from, skew } => {
+            let list = f.eval(e, p, frame, from)?
+            f.pick(list, skew)?
+        }
+        .Naughty { of, turns } => Val.str(e.naughty[of[if turns { if once { 0 } else { f.start.iteration_in_instance % of.len() } } else { f.draw(of.len().to_f64()).to_u64() }]])
+        .Join { parts } => {
+            let out = ""
+            for part in parts { out.push(f.eval(e, p, frame, part)?.js_string()) }
+            if utf16_len(out) > TEMPLATE_MAX_CHARS { fail plain_fault("value_rejected") }
+            Val.Str { value: move out }
+        }
+        .Decimal { plan } => f.decimal(plan)
+        .Chars { plan } => f.random_string(plan)
+        .Bytes { size, encoding } => f.random_bytes(size, encoding)
+        .Choice { plan } => f.choose_value(e, p, frame, plan)?
+        .Totp { plan } => f.one_time_code(e, p, frame, plan)?
+        .Pkce => {
+            let verifier = f.nonce_text(32)
+            let o = Obj.new()
+            o.set("challenge", Val.str(pkce_challenge(verifier)))
+            o.set("method", Val.str("S256"))
+            o.set("state", Val.str(f.nonce_text(16)))
+            o.set("nonce", Val.str(f.nonce_text(16)))
+            o.set("verifier", Val.str(verifier))
+            Val.Obj { value: move o }
+        }
+        .Fake { plan } => f.fake(plan)?
+        .Counter { .. } | .Store { .. } | .Unavailable => fail plain_fault("input_unavailable")
+    }
+}

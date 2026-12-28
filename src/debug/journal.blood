@@ -1,0 +1,422 @@
+/// Журнал прогона `capacitylab.debug-journal/1`: факт → строка JSON. Ввода-вывода здесь нет: готовые строки забирает
+/// раннер, пишет их отдельная задача. Любой текст проходит через `Redactor`.
+namespace loadgen
+
+pub const JOURNAL_SCHEMA: str = "capacitylab.debug-journal/1"
+pub const JOURNAL_MAX_BYTES: u64 = 10_485_760
+/// Столько отложено под запись `end`.
+const JOURNAL_TAIL_BYTES: u64 = 4_096
+/// Длиннее значение выхода в журнал не идёт целиком.
+const JOURNAL_VALUE_BYTES: u64 = 4_096
+/// То же для значения переменной.
+const JOURNAL_VAR_BYTES: u64 = 1_024
+const JOURNAL_FLUSH_NS: u64 = 250_000_000
+
+/// `debug` плана.
+pub struct DebugPlan {
+    /// С телами, а не только заголовками.
+    pub full: bool,
+    pub body_bytes: u64,
+}
+
+pub struct DebugJournal {
+    pub full: bool,
+    pub body_bytes: u64,
+    /// Монотонное начало прогона.
+    pub start: u64,
+    /// Номера прогона: итерации и запросы, с 1.
+    pub iterations: u64 = 0,
+    pub calls: u64 = 0,
+    /// Когда отдавать написанное.
+    pub flush_at: u64 = 0,
+    priv max: u64 = JOURNAL_MAX_BYTES,
+    priv text: str = "",
+    priv size: u64 = 0,
+    priv records: u64 = 0,
+    priv dropped: u64 = 0,
+}
+
+/// Запрос, который ещё не оценён.
+pub struct CallTrace {
+    /// Подпись запроса: в вывод не попадает.
+    pub hide: str = "",
+    pub id: u64,
+    pub call: u64,
+    pub step: str,
+    pub operation: str,
+    pub method: str,
+    pub url: str,
+    pub template: str,
+    pub span: str = "",
+    pub untraced: bool = false,
+    pub body_type: str = "",
+    pub body_bytes: u64 = 0,
+    pub body: Vec<u8> = [],
+    pub wire: Option<NetWire> = .None,
+    pub status: u64 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub received: u64 = 0,
+    pub timing: NetTiming = NetTiming {},
+    pub took: u64 = 0,
+    pub error: Option<NetError> = .None,
+    /// Тело шло потоком: журнал его не хранит.
+    pub streamed: bool = false,
+    /// Шаг с `capture`: сколько памяти занято началами тел; `blind` — её не хватило.
+    pub capture: Option<FailureCapture> = .None,
+    pub held: u64 = 0,
+    pub blind: bool = false,
+    /// Переписка сессии: ноль или одна.
+    pub tape: Vec<Tape> = [],
+}
+
+/// Чем кончился запрос для сценария.
+pub struct CallVerdict {
+    pub outcome: str,
+    pub reason: str = "",
+    pub attempt: u64 = 1,
+    pub checks: Vec<Val> = [],
+    pub naughty: Vec<(str, u64)> = [],
+    /// Тело ответа — меткой: см. `CallRecord.veiled`.
+    pub veiled: bool = false,
+}
+
+/// Что итерация говорит о себе в начале.
+pub struct TracedStart { pub workflow: str, pub role: str, pub trace_id: str, pub seat: Option<u64> = .None, pub user: Option<u64> = .None }
+
+/// Провал запроса, пока шаг не кончился.
+pub struct TracedFailure { pub step: str, pub reason: str, pub detail: Option<CheckDetail> }
+
+fn DebugPlan.journal(p: DebugPlan, now: u64) -> DebugJournal { DebugJournal { full: p.full, body_bytes: p.body_bytes, start: now } }
+
+fn put_text(mut o: Obj, key: str, v: str) { if v != "" { o.set(key, Val.str(v)) } }
+fn put_count(mut o: Obj, key: str, v: u64) { o.set(key, Val.num(v.to_f64())) }
+/// Миллисекунды с тремя знаками.
+priv fn put_ms(mut o: Obj, key: str, ns: u64) { o.set(key, Val.num(r3(ns.to_f64() / 1e6))) }
+
+/// Дописывает запись; не поместилась — теряется со всеми следующими, чтобы в журнале не было дыр посередине.
+priv fn DebugJournal.write(mut j: DebugJournal, kind: str, iter: u64, now: u64, move fields: Obj) {
+    if j.dropped > 0 { j.dropped += 1; return }
+    let line = j.line(kind, iter, now, fields)
+    if j.size + line.len > j.max - JOURNAL_TAIL_BYTES { j.dropped = 1; return }
+    j.push(line)
+}
+
+priv fn DebugJournal.line(j: DebugJournal, kind: str, iter: u64, now: u64, fields: Obj) -> str {
+    let o = Obj.new()
+    o.set("type", Val.str(kind))
+    put_count(mut o, "seq", j.records)
+    put_ms(mut o, "t_ms", now - std.num.min(j.start, now))
+    if iter > 0 { put_count(mut o, "iter", iter) }
+    for i in 0..fields.len() { if !o.has(fields.keys[i]) { o.set(fields.keys[i], fields.vals[i].clone()) } }
+    "${Val.object(move o).json()}\n"
+}
+
+priv fn DebugJournal.push(mut j: DebugJournal, line: str) {
+    j.text.push(line)
+    j.size += line.len
+    j.records += 1
+}
+
+/// Готовые строки, если пора.
+pub fn DebugJournal.take(mut j: DebugJournal, now: u64, all: bool) -> str {
+    if j.text == "" || (!all && now < j.flush_at) { return "" }
+    j.flush_at = now + JOURNAL_FLUSH_NS
+    std.mem.replace<str>(mut j.text, "")
+}
+
+pub fn DebugJournal.begin(mut j: DebugJournal, run_id: str, digest: str, started_at: str) {
+    let o = Obj.new()
+    o.set("schema", Val.str(JOURNAL_SCHEMA))
+    o.set("engine", Val.str("blood $ENGINE_VERSION"))
+    o.set("run_id", Val.str(run_id))
+    put_text(mut o, "plan_digest", digest)
+    o.set("mode", Val.str(if j.full { "full" } else { "headers" }))
+    o.set("started_at", Val.str(started_at))
+    let l = Obj.new()
+    put_count(mut l, "body_bytes", j.body_bytes)
+    put_count(mut l, "journal_bytes", JOURNAL_MAX_BYTES)
+    o.set("limits", Val.object(move l))
+    j.write("journal", 0, j.start, move o)
+}
+
+/// Номер новой итерации.
+pub fn DebugJournal.iteration(mut j: DebugJournal, s: TracedStart, now: u64) -> u64 {
+    j.iterations += 1
+    let o = Obj.new()
+    o.set("workflow", Val.str(s.workflow))
+    o.set("role", Val.str(s.role))
+    o.set("trace_id", Val.str(s.trace_id))
+    if s.seat is .Some(n) { put_count(mut o, "seat", n) }
+    if s.user is .Some(n) { put_count(mut o, "user", n) }
+    j.write("iteration_start", j.iterations, now, move o)
+    j.iterations
+}
+
+pub fn DebugJournal.iteration_end(mut j: DebugJournal, iter: u64, r: Redactor, outcome: str, step: str, reason: str, took: u64, now: u64) {
+    let o = Obj.new()
+    o.set("outcome", Val.str(outcome))
+    put_text(mut o, "failed_step", step)
+    put_text(mut o, "reason", r.text(reason))
+    put_ms(mut o, "duration_ms", took)
+    j.write("iteration_end", iter, now, move o)
+}
+
+pub fn DebugJournal.request(mut j: DebugJournal, iter: u64, mut r: Redactor, t: CallTrace, trace_id: str, v: CallVerdict, now: u64) {
+    j.write("request", iter, now, request_fields(mut r, t, trace_id, v, j.full, j.body_bytes))
+}
+
+/// Поля записи `request`: одни у журнала и у образцов провалов; `full` — с телами до `body_bytes`.
+pub fn request_fields(mut r: Redactor, t: CallTrace, trace_id: str, v: CallVerdict, full: bool, body_bytes: u64) -> Obj {
+    let o = Obj.new()
+    o.set("step", Val.str(t.step))
+    o.set("operation", Val.str(t.operation))
+    if t.call > 0 { put_count(mut o, "call", t.call) }
+    put_count(mut o, "attempt", v.attempt)
+    o.set("purpose", Val.str("step"))
+    o.set("method", Val.str(t.method))
+    o.set("url", Val.str(r.url(t.url)))
+    put_text(mut o, "template", t.template)
+    // Ответ раньше запроса: найденный в нём токен скроется и в отправленном.
+    let got = Obj.new()
+    let answered = t.status > 0
+    if answered {
+        got.set("headers", header_list(r.headers(t.headers, true)))
+        let kind = header_value(t.headers, "Content-Type") ?? ""
+        let head: Vec<u8> = if t.wire is .Some(w) { w.body.view_of().to_vec() } else { [] }
+        got.set("body", if t.streamed { unread_body(kind, t.received) } else { body_value(mut r, kind, head, t.received, true, full, body_bytes, v.veiled) })
+    }
+    if t.wire is .Some(w) {
+        let sent = Obj.new()
+        sent.set("headers", header_list(r.headers(w.sent, false)))
+        if t.body_bytes > 0 { sent.set("body", body_value(mut r, t.body_type, t.body, t.body_bytes, false, full, body_bytes, false)) }
+        o.set("sent", Val.object(move sent))
+    }
+    if answered {
+        put_count(mut o, "status", t.status)
+        o.set("received", Val.object(move got))
+    }
+    o.set("timing", timing_list(t.timing, t.took))
+    if t.wire is .Some(w) {
+        let c = Obj.new()
+        c.set("reused", Val.boolean(t.timing.reused))
+        c.set("protocol", Val.str(if w.h2 { "h2" } else { "http/1.1" }))
+        put_text(mut c, "remote", w.remote)
+        if w.tls is .Some((version, until)) {
+            c.set("tls", Val.str(version))
+            if until > 0 { put_count(mut c, "cert_until_s", until.to_u64()) }
+        }
+        o.set("conn", Val.object(move c))
+    }
+    if answered { put_count(mut o, "bytes_in", t.received) }
+    put_text(mut o, "trace_id", trace_id)
+    put_text(mut o, "span_id", t.span)
+    if t.untraced { o.set("trace_sent", Val.boolean(false)) }
+    o.set("outcome", Val.str(v.outcome))
+    put_text(mut o, "reason", r.text(v.reason))
+    if v.naughty.len() > 0 {
+        let x = Obj.new()
+        for n in v.naughty { put_count(mut x, n.0, n.1) }
+        o.set("naughty", Val.object(move x))
+    }
+    if v.checks.len() > 0 { o.set("checks", Val.List { items: v.checks.clone() }) }
+    if t.error is .Some(e) {
+        let x = Obj.new()
+        x.set("kind", Val.str(e.code.name()))
+        x.set("detail", Val.str(r.text(e.detail)))
+        o.set("error", Val.object(move x))
+    }
+    o
+}
+
+/// `head` — начало тела с запасом для маскировки, `bytes` — сколько его было на проводе.
+priv fn body_value(mut r: Redactor, kind: str, head: [u8], bytes: u64, learn: bool, full: bool, body_bytes: u64, veiled: bool) -> Val {
+    let o = Obj.new()
+    put_text(mut o, "type", kind)
+    put_count(mut o, "bytes", bytes)
+    if bytes == 0 { return Val.object(move o) }
+    // Маскировка учится на теле и там, где само оно не пишется.
+    let binary = binary_body(head)
+    let text = if binary { "" } else { r.body(head, body_bytes, learn) }
+    if !full {
+        o.set("omitted", Val.str("mode"))
+        return Val.object(move o)
+    }
+    if binary {
+        o.set("omitted", Val.str("binary"))
+        if head.len == bytes { o.set("sha256", Val.str(std.enc.hex_32(std.crypto.sha256(head)))) }
+        return Val.object(move o)
+    }
+    if veiled {
+        o.set("text", Val.str(redacted_label(bytes)))
+        return Val.object(move o)
+    }
+    o.set("text", Val.str(text))
+    if bytes > body_bytes { o.set("truncated", Val.boolean(true)) }
+    Val.object(move o)
+}
+
+priv fn unread_body(kind: str, bytes: u64) -> Val {
+    let o = Obj.new()
+    put_text(mut o, "type", kind)
+    put_count(mut o, "bytes", bytes)
+    o.set("omitted", Val.str("unread"))
+    Val.object(move o)
+}
+
+priv fn header_list(list: Vec<(str, str)>) -> Val { Val.List { items: list.map { h => Val.List { items: [Val.str(h.0), Val.str(h.1)] } } } }
+
+priv fn timing_list(t: NetTiming, took: u64) -> Val {
+    let o = Obj.new()
+    let total = std.num.max(t.total, took)
+    let send = t.send ?? 0
+    put_ms(mut o, "wait", total.saturating_sub(t.dns + t.connect + t.tls + send + t.ttfb + t.download))
+    put_ms(mut o, "dns", t.dns)
+    put_ms(mut o, "connect", t.connect)
+    put_ms(mut o, "tls", t.tls)
+    if t.send is .Some(_) { put_ms(mut o, "send", send) }
+    put_ms(mut o, "ttfb", t.ttfb)
+    put_ms(mut o, "download", t.download)
+    put_ms(mut o, "total", total)
+    Val.object(move o)
+}
+
+pub fn DebugJournal.fact(mut j: DebugJournal, iter: u64, r: Redactor, f: TraceFact, failure: Option<TracedFailure>, now: u64) {
+    let o = Obj.new()
+    match f {
+        .Wait { step, why, took } => {
+            put_text(mut o, "step", step)
+            o.set("why", Val.str(why))
+            put_ms(mut o, "ms", took)
+            j.write("wait", iter, now, move o)
+        }
+        .Resources { step, requests, failed, bytes, filtered, over, foreign } => {
+            put_text(mut o, "step", step)
+            for (name, n) in [("requests", requests), ("failed", failed), ("bytes", bytes), ("filtered", filtered), ("over_limit", over)] { put_count(mut o, name, n) }
+            o.set("foreign", Val.List { items: [Val.str(r.text(x)) for x in foreign] })
+            j.write("resources", iter, now, move o)
+        }
+        .Vars { step, set, unset } => {
+            put_text(mut o, "step", step)
+            let list: Vec<Val> = []
+            for x in set {
+                let one = Obj.new()
+                one.set("name", Val.str(x.name))
+                one.set("type", Val.str(val_type(x.value)))
+                let last = x.name.rfind(".") ?? 0
+                one.set("value", r.journal_value(x.secret || r.hides(x.name[last + 1..x.name.len()]), x.value, JOURNAL_VAR_BYTES))
+                one.set("origin", Val.str(x.origin))
+                if x.row is .Some(n) { put_count(mut one, "row", n) }
+                list.push(Val.object(move one))
+            }
+            o.set("set", Val.List { items: move list })
+            o.set("unset", Val.List { items: [Val.str(x) for x in unset] })
+            j.write("vars", iter, now, move o)
+        }
+        .StepEnd { step, end, code, outputs, action } => {
+            o.set("step", Val.str(step))
+            o.set("outcome", Val.str(end.name()))
+            let why = code.clone()
+            if failure is .Some(x) && !(end is .Ok) {
+                if why == "" { why = x.reason.clone() }
+                if x.detail is .Some(d) { o.set("failure", detail_value(d, true)) }
+            }
+            put_text(mut o, "reason", r.text(why))
+            if outputs.len() > 0 {
+                let list = Obj.new()
+                for x in outputs { list.set(x.name, r.journal_value(x.secret || r.hides(x.name), x.value)) }
+                o.set("outputs", Val.object(move list))
+            }
+            if action is .Some(a) {
+                let act = Obj.new()
+                act.set("type", Val.str(a.kind))
+                put_text(mut act, "name", a.name)
+                put_text(mut act, "target", a.target)
+                o.set("action", Val.object(move act))
+            }
+            j.write("step_end", iter, now, move o)
+        }
+    }
+}
+
+/// Сообщение шага, уже без секретов.
+pub fn DebugJournal.message(mut j: DebugJournal, iter: u64, step: str, text: str, now: u64) {
+    let o = Obj.new()
+    o.set("step", Val.str(step))
+    o.set("text", Val.str(text))
+    j.write("log", iter, now, move o)
+}
+
+/// Сообщение сессии.
+pub fn DebugJournal.letter(mut j: DebugJournal, iter: u64, mut r: Redactor, l: TapeLine, step: str, call: u64) {
+    j.write("message", iter, l.at, letter_fields(mut r, l, step, call, j.full))
+}
+
+/// Поля записи `message`: одни у журнала и у образцов провалов.
+pub fn letter_fields(mut r: Redactor, l: TapeLine, step: str, call: u64, full: bool) -> Obj {
+    r.learn_value(true, l.hide)
+    let o = Obj.new()
+    o.set("step", Val.str(step))
+    if call > 0 { put_count(mut o, "call", call) }
+    put_text(mut o, "dir", l.dir)
+    o.set("kind", Val.str(l.kind))
+    if l.dir != "" && l.kind != "close" && l.kind != "status" { put_count(mut o, "bytes", l.bytes) }
+    if l.count > 0 || l.kind == "timeout" { put_count(mut o, "count", l.count) }
+    put_text(mut o, "name", r.text(l.name))
+    if !full {
+        if l.bytes > 0 { o.set("omitted", Val.str("mode")) }
+    } else if !l.value.is_absent() {
+        r.learn_value(false, l.value)
+        o.set("value", r.journal_value(false, l.value))
+    } else if l.raw.len() > 0 {
+        o.set("hex", Val.str(r.hex(l.raw, TAPE_HEX)))
+        if l.bytes > TAPE_HEX { o.set("truncated", Val.boolean(true)) }
+    } else if l.text != "" {
+        o.set("text", Val.str(r.body(std.bytes.of_str(l.text), TAPE_TEXT, l.dir == "in")))
+        if l.bytes > TAPE_TEXT || l.text.len() > TAPE_TEXT { o.set("truncated", Val.boolean(true)) }
+    }
+    if l.headers.len() > 0 { o.set("headers", header_list(r.headers(l.headers, true))) }
+    put_text(mut o, "matched", l.matched)
+    if l.missed is .Some(m) {
+        let x = Obj.new()
+        x.set("waits", Val.str(m.waits))
+        x.set("test", Val.str(r.text(m.rule)))
+        if !m.found.is_absent() && full {
+            let last = (m.at.rfind("/") ?? 0) + 1
+            x.set("found", r.journal_value(m.at.len() > last && r.hides(m.at[last..m.at.len()]), m.found, JOURNAL_VAR_BYTES))
+        }
+        o.set("missed", Val.object(move x))
+    }
+    o
+}
+
+/// Подробности провала из учёта; имя у проверки уже названо рядом.
+pub fn detail_value(d: CheckDetail, named: bool) -> Val {
+    let v = parse_val(go_json(d)) catch { _ => return .Null }
+    let out = Obj.new()
+    let .Obj { value: o } = v else { return .Null }
+    for i in 0..o.len() { if named || o.keys[i] != "name" { out.set(o.keys[i], o.vals[i].clone()) } }
+    Val.object(move out)
+}
+
+/// Значение своим типом JSON; секрет — меткой, длинное — началом текста.
+pub fn Redactor.journal_value(r: Redactor, secret: bool, v: Val, limit: u64 = JOURNAL_VALUE_BYTES) -> Val {
+    if secret && !v.is_absent() { return Val.str(r.value(true, v)) }
+    let text = v.json()
+    if text.len > limit {
+        let shown = if v.as_str() is .Some(s) { s.to_owned() } else { text }
+        return Val.str("${r.window(shown, 0, limit)}…")
+    }
+    if v is .Str { value } { return Val.str(r.text(value)) }
+    parse_val(r.text(text)) catch { _ => Val.str(r.text(text)) }
+}
+
+/// Последняя запись; для неё место отложено.
+pub fn DebugJournal.end(mut j: DebugJournal, outcome: str, now: u64) {
+    let o = Obj.new()
+    put_count(mut o, "records", j.records + 1)
+    put_count(mut o, "dropped", j.dropped)
+    o.set("truncated", Val.boolean(j.dropped > 0))
+    o.set("outcome", Val.str(outcome))
+    let line = j.line("end", 0, now, o)
+    j.push(line)
+}

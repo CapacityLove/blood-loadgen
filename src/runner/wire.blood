@@ -1,0 +1,702 @@
+/// Соединения протоколов не по HTTP: свои у шага, именованные у итерации и общие из пула точки. Каждое — сырой запрос
+/// [[Net]] в собственной аренде, поэтому живёт дольше шага и итерации.
+namespace loadgen
+
+/// Очередь к общим соединениям одной точки.
+pub struct WirePool {
+    /// Открыто и открывается.
+    open: u64 = 0,
+    idle: Vec<u64> = [],
+    waiting: std.VecDeque<WireJob> = std.VecDeque.new(),
+    /// Срок, на который заведён будильник очереди.
+    alarm_at: u64 = 0,
+    /// Для сводки: больше всего открытых, ожидание и шаги, что не дождались.
+    open_max: u64 = 0,
+    waited: u64 = 0,
+    timeouts: u64 = 0,
+    delayed: u64 = 0,
+    taken: u64 = 0,
+}
+
+/// Владелец соединения, которое ждёт следующей итерации пользователя.
+const WIRE_OF_USER: u64 = 0xffff_ffff_ffff_ffff
+/// Принятого за секунду на поток.
+const WIRE_MAX_HEARD: u64 = 52_428_800
+
+pub struct WireHub {
+    /// План ходит не только по HTTP: иначе события сети сюда не заглядывают.
+    pub on: bool = false,
+    lines: Vec<WireLine> = [],
+    free: Vec<u64> = [],
+    /// По слоту запроса сети: сам запрос и номер соединения.
+    owners: Vec<(u64, u64)> = [],
+    pools: Vec<WirePool> = [],
+    lease: u32 = 0,
+    keys: u64 = 0,
+    /// Открыто соединений MQTT сейчас и наибольшее с последней секунды.
+    up: u64 = 0,
+    up_peak: u64 = 0,
+    /// Принято за секунду `heard_at`.
+    heard: u64 = 0,
+    heard_at: u64 = 0,
+    /// Ключи SCRAM этого потока.
+    known: Map<str, Vec<u8>> = Map.new(),
+    /// Прогрев: сколько соединений ещё открываются и почему одно не вышло.
+    warming: u64 = 0,
+    warm_fault: str = "",
+}
+
+/// Отмена запроса ещё не дошла до сервера: уйдём раньше — запрос останется у него выполняться.
+pub fn Runner.wires_cancelling(r: Runner) -> bool { r.wire.on && r.wire.lines.any(|l| l.used && l.cancel.len() > 0) }
+
+fn Runner.open_wires(mut r: Runner, info: RunInfo, peer: PoolPeer, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    if info.engine.endpoints.len() == 0 { return }
+    r.wire.on = true
+    r.open_udp_targets(info)
+    let own = r.net.add_pool(false, peer)
+    r.wire.lease = r.net.acquire(own, now)
+    r.open_kafka(info)
+    for _ in info.engine.endpoints { r.wire.pools.push(WirePool {}) }
+}
+
+fn Runner.start_wire(mut r: Runner, info: RunInfo, i: u64, id: u64, move call: HttpCall, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(prog) = r.program(info, i) else { return }
+    let _ = r.trace_send(info, i, id, call, [])
+    let step = info.step_index.get_cloned(call.operation) ?? NO_STAGE
+    let timeout = call.timeout
+    let CallKind.Wire { spec, input } = move call.kind else { return }
+    let sp = prog.wire_spec(spec)
+    let ep = info.engine.endpoints[sp.endpoint]
+    let me = iter_ref(r.iters[i].gen, i)
+    let stage = r.iters[i].stage
+    let counted = stage != NO_STAGE
+    if counted {
+        r.requests += 1
+        r.hold.request_sent(stage, now)
+    }
+    r.iters[i].calls.push(OpenCall { id, step, sent: now, first: now, addr: "${ep.addr.host}:${ep.addr.port}", host: ep.addr.host.clone(), counted })
+    r.wire.keys += 1
+    let named = if ep.by_user { "user" } else { sp.connection.clone() }
+    let hold = if ep.pool > 0 && ep.kind == .Sql { named.clone() } else { "" }
+    let job = WireJob { hold, key: r.wire.keys, iter: me, call: id, spec, input, asked: now, limit: sp.limit(timeout) }
+    if sp.what is .Udp { spec: udp } {
+        r.start_udp(info, sp.endpoint, udp, move job, stage, step, now)
+        return
+    }
+    if sp.what is .Kafka { spec: kafka } {
+        if kafka.read { r.start_kafka_wait(info, sp.endpoint, kafka, move job, stage, step, now) } else { r.start_kafka(info, sp.endpoint, kafka, move job, now) }
+        return
+    }
+    if named != "" {
+        for k in r.iters[i].wires {
+            if r.wire.lines[k].endpoint != sp.endpoint || r.wire.lines[k].name != named { continue }
+            if r.wire.lines[k].phase != .Over {
+                r.wire_give(info, k, move job, now)
+                return
+            }
+            // Закрылось между шагами: этот шаг и проваливается, следующий откроет новое.
+            let fault = std.mem.replace<Option<NetError>>(mut r.wire.lines[k].fault, .None)
+            r.wire_free(k)
+            // Обрыв между шагами приложение с пулом не заметит: возьмёт другое соединение.
+            if ep.by_user { break }
+            r.wire_fail(info, job, WIRE_CLOSED, "", fault, now)
+            return
+        }
+        if job.hold != "" {
+            r.wire_borrow(info, sp.endpoint, move job, now)
+            return
+        }
+        if r.iters[i].wires.len() >= WIRE_MAX_NAMED {
+            r.wire_fail(info, job, WIRE_PROTOCOL, "too_many_connections", .None, now)
+            return
+        }
+        let k = r.wire_dial(info, sp.endpoint, me, sp.connection, now)
+        r.iters[i].wires.push(k)
+        r.wire_give(info, k, move job, now)
+        return
+    }
+    if ep.pool == 0 {
+        let k = r.wire_dial(info, sp.endpoint, me, "", now)
+        r.iters[i].wires.push(k)
+        r.wire_give(info, k, move job, now)
+        return
+    }
+    r.wire_borrow(info, sp.endpoint, move job, now)
+}
+
+/// Соединение из пула точки или место в очереди за ним.
+priv fn Runner.wire_borrow(mut r: Runner, info: RunInfo, at: u64, move job: WireJob, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ep = info.engine.endpoints[at]
+    if r.wire.pools[at].waiting.len() == 0 {
+        if r.wire.pools[at].idle.len() > 0 {
+            let k = r.wire.pools[at].idle.pop() ?? 0
+            if ep.check > 0 && now - r.wire.lines[k].idle_from > ep.check {
+                r.wire.lines[k].probing = true
+                let out: Vec<WireAct> = []
+                r.wire.lines[k].pg[0].probe(now, mut out)
+                let gen = r.wire.lines[k].gen
+                r.wire_acts(info, k, move out, now)
+                if r.wire.lines[k].gen != gen { r.wire_borrow(info, at, move job, now); return }
+            }
+            r.wire_give(info, k, move job, now)
+            return
+        }
+        if r.wire.pools[at].open < ep.pool {
+            let k = r.wire_dial(info, at, 0, "", now)
+            r.wire_give(info, k, move job, now)
+            return
+        }
+    }
+    r.wire.pools[at].waiting.push_back(move job)
+    r.wire_queue_alarm(info, at)
+}
+
+/// Очередь к пулу идёт по порядку: будильник нужен только первому.
+priv fn Runner.wire_queue_alarm(mut r: Runner, info: RunInfo, at: u64) {
+    if r.wire.pools[at].waiting.front() is .Some(j) {
+        let t = j.asked + info.engine.endpoints[at].pool_wait
+        if r.wire.pools[at].alarm_at == t { return }
+        r.wire.pools[at].alarm_at = t
+        r.alarm(t, .WirePool { endpoint: at })
+    }
+}
+
+fn Runner.wire_waited(mut r: Runner, info: RunInfo, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let wait = info.engine.endpoints[at].pool_wait
+    while r.wire.pools[at].waiting.front() is .Some(j) && j.asked + wait <= now {
+        if r.wire.pools[at].waiting.pop_front() is .Some(job) {
+            r.wire.pools[at].timeouts += 1
+            r.wire.pools[at].waited += now - job.asked
+            r.wire_fail(info, job, WIRE_POOL_WAIT, "", .None, now)
+        }
+    }
+    r.wire.pools[at].alarm_at = 0
+    r.wire_queue_alarm(info, at)
+}
+
+/// Открывает соединение; `iter` 0 — для пула.
+fn Runner.wire_dial(mut r: Runner, info: RunInfo, at: u64, iter: u64, name: str, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ep = info.engine.endpoints[at]
+    let k = r.wire.free.pop() ?? {
+        r.wire.lines.push(WireLine {})
+        r.wire.lines.len() - 1
+    }
+    let gen = r.wire.lines[k].gen + 1
+    let net = r.net.send(r.wire.lease, NetCall { method: "", url: ep.dial_url(), counted: true, raw: true, bare: true, sink: .Stream }, now)
+    let slot = net & 0xffff_ffff
+    while r.wire.owners.len() <= slot { r.wire.owners.push((0, 0)) }
+    r.wire.owners[slot] = (net, k)
+    r.wire.lines[k] = WireLine { gen, used: true, endpoint: at, name: name.clone(), iter, net: .Some(net), opened_at: now, nonce: if ep.kind == .Mqtt || ep.kind == .Sql || ep.kind == .Kafka { std.text.to_hex(rtc_random(8)) } else { "" } }
+    if iter == 0 {
+        r.wire.pools[at].open += 1
+        r.wire.pools[at].open_max = std.num.max(r.wire.pools[at].open_max, r.wire.pools[at].open)
+    }
+    r.wire_rearm(info, k, now)
+    k
+}
+
+/// Ставит шаг на соединение; начнётся, когда оно готово и свободно.
+priv fn Runner.wire_give(mut r: Runner, info: RunInfo, k: u64, move job: WireJob, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.iter_of(job.iter) is .Some(i) {
+        if r.call_at(i, job.call) is .Some(c) { r.iters[i].calls[c].line = .Some(k) }
+        if job.hold != "" && r.wire.lines[k].iter == 0 {
+            r.wire.lines[k].pooled = true
+            r.wire.lines[k].iter = job.iter
+            r.wire.lines[k].name = job.hold.clone()
+            r.wire.lines[k].by_user = info.engine.endpoints[r.wire.lines[k].endpoint].by_user
+            r.iters[i].wires.push(k)
+        }
+    }
+    if r.wire.lines[k].iter == 0 || job.hold != "" {
+        let at = r.wire.lines[k].endpoint
+        r.wire.pools[at].taken += 1
+        if now > job.asked {
+            r.wire.pools[at].delayed += 1
+            r.wire.pools[at].waited += now - job.asked
+        }
+    }
+    r.wire.lines[k].jobs.push(move job)
+    r.wire_next(info, k, now)
+}
+
+/// Начинает следующий шаг соединения.
+priv fn Runner.wire_next(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while r.wire.lines[k].phase == .Ready && !r.wire.lines[k].held() && (r.wire.lines[k].shared() || !r.wire.lines[k].busy()) {
+        let n = r.wire.lines[k].jobs.find_index(|j| !j.started) ?? return
+        r.wire.lines[k].jobs[n].started = true
+        let limit = r.wire.lines[k].jobs[n].limit
+        if limit > 0 { r.wire.lines[k].jobs[n].deadline = now + limit }
+        let iter = r.wire.lines[k].jobs[n].iter
+        let call = r.wire.lines[k].jobs[n].call
+        let .Some(i) = r.iter_of(iter) else { return }
+        // Время шага идёт с начала записи: ожидание соединения — в запланированном времени.
+        if r.call_at(i, call) is .Some(c) {
+            r.iters[i].calls[c].sent = now
+            r.iters[i].calls[c].first = now
+        }
+        let .Some(prog) = r.program(info, i) else { return }
+        let out: Vec<WireAct> = []
+        let input = std.mem.replace<Val>(mut r.wire.lines[k].jobs[n].input, Val.Undefined)
+        let key = r.wire.lines[k].jobs[n].key
+        let spec = prog.wire_spec(r.wire.lines[k].jobs[n].spec)
+        if r.wire.lines[k].mqtt.len() > 0 && (spec.what is .Mqtt { spec: m }) && (m.action == .Connect || m.action == .Subscribe) {
+            r.wire.lines[k].mqtt[0].stage = r.iters[i].stage
+            r.wire.lines[k].mqtt[0].step = r.iters[i].calls[r.call_at(i, call) ?? 0].step
+        }
+        r.wire.lines[k].begin(info.engine.endpoints[r.wire.lines[k].endpoint], spec, if limit > 0 { limit } else { WIRE_STEP_NS }, key, input, now, mut out)
+        let gen = r.wire.lines[k].gen
+        r.wire_acts(info, k, move out, now)
+        if r.wire.lines[k].gen != gen || !r.wire.lines[k].used { return }
+    }
+}
+
+/// Событие сети; `true` — оно было отсюда.
+fn Runner.wire_event(mut r: Runner, info: RunInfo, e: NetEvent, _now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if e is .Datagram { .. } || e is .End { .. } { if r.udp_event(info, e) { return true } }
+    let net = match e { .Done { call, .. } => call, .Head { call, .. } => call, .Data { call, .. } => call, .End { call, .. } => call, .Datagram { .. } => return false }
+    let slot = net & 0xffff_ffff
+    if slot >= r.wire.owners.len() || r.wire.owners[slot].0 != net { return false }
+    let k = r.wire.owners[slot].1
+    if !r.wire.lines[k].used || r.wire.lines[k].net != .Some(net) { return true }
+    let out: Vec<WireAct> = []
+    match e {
+        .Head { at, .. } => {
+            r.wire.lines[k].timing = r.net.raw_timing(net)
+            r.wire.lines[k].phase = .Login
+            r.wire.lines[k].opened(info.engine.endpoints[r.wire.lines[k].endpoint], at, mut out)
+            r.wire_acts(info, k, move out, at)
+        }
+        .Data { bytes, at, .. } => {
+            if r.wire.lines[k].mqtt.len() > 0 { r.wire_heard(bytes.view_of().len, at) }
+            let login = r.wire.lines[k].phase == .Login
+            if login { r.wire.lines[k].swap_known(mut r.wire.known) }
+            r.wire.lines[k].receive(bytes.view_of(), at, mut out)
+            if login { r.wire.lines[k].swap_known(mut r.wire.known) }
+            r.wire_acts(info, k, move out, at)
+        }
+        .End { error, at, .. } => {
+            r.wire.lines[k].net = .None
+            r.wire.lines[k].fault = error.clone()
+            if r.wire.lines[k].phase == .Dialing || r.wire.lines[k].phase == .Login {
+                let timed = error is .Some(x) && x.kind == .Timeout
+                r.wire_refused(info, k, if timed { WIRE_TIMEOUT } else { WIRE_NO_RESPONSE }, "", at)
+                return true
+            }
+            r.wire.lines[k].closed(at, mut out)
+            let gen = r.wire.lines[k].gen
+            r.wire_acts(info, k, move out, at)
+            if r.wire.lines[k].gen == gen && r.wire.lines[k].used { r.wire_over(info, k, at) }
+        }
+        _ => ()
+    }
+    true
+}
+
+/// Подписка на всё в чужом брокере заливает генератор: это его предел, а не цели.
+priv fn Runner.wire_heard(mut r: Runner, n: u64, now: u64) needs { std.sys.Stdio } {
+    if now / SECOND != r.wire.heard_at {
+        r.wire.heard_at = now / SECOND
+        r.wire.heard = 0
+    }
+    r.wire.heard += n
+    if r.wire.heard > WIRE_MAX_HEARD { r.halt("generator: subscriptions bring more than ${WIRE_MAX_HEARD / 1_048_576} MiB/s to one thread", now) }
+}
+
+/// Открытых соединений за секунду `sec`; снимает своё число каждый поток.
+fn Runner.wire_second(mut r: Runner, sec: u64) {
+    if r.wire.up_peak > 0 { r.col.record_mqtt_open(sec, r.wire.up_peak) }
+    r.wire.up_peak = r.wire.up
+}
+
+/// Соединения, которые пользователь унесёт в следующую итерацию.
+fn Runner.wire_keep(mut r: Runner, i: u64, sc: u64, user: u64) {
+    if sc >= r.users.len() || user >= r.users[sc].len() { return }
+    let stay = [k for k in r.iters[i].wires if r.wire.lines[k].kept()]
+    for k in stay {
+        r.iters[i].wires.retain(|x| x != k)
+        r.wire.lines[k].iter = WIRE_OF_USER
+        r.users[sc][user].wires.push(k)
+    }
+}
+
+/// Прощается с соединениями ушедшего пользователя.
+fn Runner.wire_part(mut r: Runner, info: RunInfo, move wires: Vec<u64>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for k in wires {
+        if r.wire.lines[k].pooled && r.wire.lines[k].net is .Some(_) {
+            r.wire_back(info, k, now)
+            continue
+        }
+        if r.wire.lines[k].phase == .Ready { r.wire_say(k, now) }
+        r.wire.lines[k].name = ""
+        r.wire_over(info, k, now)
+    }
+}
+
+/// Нагрузка кончилась: соединения пользователей закрываются вежливо, их завещания не срабатывают.
+fn Runner.wire_part_all(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !r.wire.on { return }
+    for s in 0..r.users.len() { for u in 0..r.users[s].len() { r.wire_part(info, std.mem.take(mut r.users[s][u].wires), now) } }
+}
+
+/// Исполняет действия автомата и отдаёт соединение дальше.
+priv fn Runner.wire_acts(mut r: Runner, info: RunInfo, k: u64, move out: Vec<WireAct>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let gen = r.wire.lines[k].gen
+    let freed = false
+    for a in move out {
+        if r.wire.lines[k].gen != gen || !r.wire.lines[k].used { return }
+        match move a {
+            .Write { bytes } => if r.wire.lines[k].net is .Some(net) {
+                let _ = r.net.write(net, bytes, false, now)
+                if r.net.raw_queued(net) > WIRE_MAX_QUEUED {
+                    r.wire_over(info, k, now)
+                    return
+                }
+            }
+            .Gauge { delta } => {
+                r.wire.up = if delta > 0 { r.wire.up + 1 } else { r.wire.up.saturating_sub(1) }
+                r.wire.up_peak = std.num.max(r.wire.up_peak, r.wire.up)
+            }
+            .HalfClose => if r.wire.lines[k].net is .Some(net) { r.net.finish_raw(net, now) }
+            .StartTls => if r.wire.lines[k].net is .Some(net) { r.net.secure_raw(net, now) }
+            .CancelQuery { bytes } => {
+                let c = r.wire_dial(info, r.wire.lines[k].endpoint, WIRE_OF_USER, "", now)
+                r.wire.lines[c].cancel = move bytes
+            }
+            .Listening => {
+                r.wire.lines[k].listening = true
+                if r.wire.lines[k].listener is .Some(d) { r.delivery_ready(d) }
+            }
+            .Heard { payload, props } => if r.wire.lines[k].listener is .Some(d) { r.delivered(d, info.engine.deliveries[d].key_of_mqtt(payload, props), now) }
+            .Ready => {
+                r.wire.lines[k].phase = .Ready
+                if r.wire.lines[k].listener is .Some(d) {
+                    let more: Vec<WireAct> = []
+                    r.wire.lines[k].mqtt[0].listen(info.engine.endpoints[r.wire.lines[k].endpoint], info.engine.deliveries[d], now, mut more)
+                    r.wire_acts(info, k, move more, now)
+                    continue
+                }
+                r.wire.lines[k].probing = false
+                if r.wire.lines[k].kafka.len() > 0 {
+                    r.wire.lines[k].idle_from = now
+                    r.kafka_ready(info, k, now)
+                    continue
+                }
+                if r.wire.warming > 0 { r.wire.warming -= 1 }
+                freed = true
+            }
+            .Reply { corr, body } => r.kafka_reply(info, k, corr, move body, now)
+            .Refused { reason, code } => {
+                r.wire_refused(info, k, reason, code, now)
+                return
+            }
+            .Done { job, result } => {
+                freed = true
+                let n = r.wire.lines[k].jobs.find_index(|j| j.key == job) ?? continue
+                let done = r.wire.lines[k].jobs.remove(n) catch { _ => continue }
+                r.wire_done(k, done, move result, now)
+            }
+            .Close { polite } => {
+                if polite { r.wire_say(k, now) }
+                r.wire_over(info, k, now)
+                return
+            }
+        }
+    }
+    if r.wire.lines[k].mqtt.len() > 0 {
+        for x in r.wire.lines[k].mqtt[0].take_counts() { r.col.record_wire_count(r.wire.lines[k].mqtt[0].stage, r.wire.lines[k].mqtt[0].step, x.0, x.1) }
+    }
+    if freed { r.wire_settle(info, k, now) }
+    if r.wire.lines[k].gen == gen && r.wire.lines[k].used { r.wire_rearm(info, k, now) }
+}
+
+priv fn Runner.wire_say(mut r: Runner, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let bye = r.wire.lines[k].farewell()
+    if bye.len() > 0 && r.wire.lines[k].net is .Some(net) { let _ = r.net.write(net, bye, false, now) }
+}
+
+/// Шаг кончился: соединение берёт следующий, ждёт в пуле или закрывается.
+priv fn Runner.wire_settle(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.wire.lines[k].jobs.any(|j| !j.started) { r.wire_next(info, k, now); return }
+    if r.wire.lines[k].phase != .Ready || r.wire.lines[k].jobs.len() > 0 || r.wire.lines[k].held() { return }
+    if r.wire.lines[k].pooled && !r.wire.lines[k].by_user && r.wire.lines[k].pg[0].ended && !r.wire.lines[k].pg[0].in_transaction() {
+        r.wire_unhold(k)
+    }
+    if r.wire.lines[k].iter == 0 {
+        let at = r.wire.lines[k].endpoint
+        if r.wire.pools[at].waiting.pop_front() is .Some(job) {
+            r.wire_give(info, k, move job, now)
+            return
+        }
+        r.wire.lines[k].idle_from = now
+        r.wire.pools[at].idle.push(k)
+        return
+    }
+    if r.wire.lines[k].name == "" {
+        r.wire_say(k, now)
+        r.wire_over(info, k, now)
+    }
+}
+
+/// Соединение пула снова ничьё.
+priv fn Runner.wire_unhold(mut r: Runner, k: u64) {
+    if r.iter_of(r.wire.lines[k].iter) is .Some(i) { r.iters[i].wires.retain(|x| x != k) }
+    r.wire.lines[k].pooled = false
+    r.wire.lines[k].by_user = false
+    r.wire.lines[k].iter = 0
+    r.wire.lines[k].name = ""
+}
+
+/// Итерация ушла, не закончив транзакцию: соединение откатывает её и возвращается в пул.
+priv fn Runner.wire_back(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let unsure = r.wire.lines[k].jobs.any(|j| j.started) || r.wire.lines[k].held() || r.wire.lines[k].pg[0].in_transaction()
+    r.wire_unhold(k)
+    r.wire.lines[k].jobs = []
+    if r.wire.lines[k].phase != .Ready { return }
+    let out: Vec<WireAct> = []
+    if unsure { r.wire.lines[k].pg[0].undo(now, mut out) }
+    let gen = r.wire.lines[k].gen
+    r.wire_acts(info, k, move out, now)
+    if !unsure && r.wire.lines[k].gen == gen { r.wire_settle(info, k, now) }
+}
+
+/// Блок с транзакцией кончился, не закрыв её: ждать конца итерации незачем.
+fn Runner.wire_abandon(mut r: Runner, info: RunInfo, i: u64, name: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for k in r.iters[i].wires.clone() {
+        let l = r.wire.lines[k]
+        if l.pg.len() > 0 && l.pooled && (l.name == name || l.by_user) && l.phase == .Ready && l.pg[0].in_transaction() { r.wire_back(info, k, now) }
+    }
+}
+
+/// Открывает общие соединения до начала нагрузки.
+fn Runner.warm_wires(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for at in 0..r.wire.pools.len() {
+        let ep = info.engine.endpoints[at]
+        if !ep.warm { continue }
+        while r.wire.pools[at].open < ep.pool {
+            let _ = r.wire_dial(info, at, 0, "", now)
+            r.wire.warming += 1
+        }
+    }
+    r.warm_kafka(info, now)
+    r.listen_deliveries(info, now)
+}
+
+/// Соединения больше нет: начатые шаги кончены автоматом, неначатые проваливаются.
+fn Runner.wire_over(mut r: Runner, info: RunInfo, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let idle = r.wire.lines[k].jobs.len() == 0 && (r.wire.lines[k].net is .None || r.wire.lines[k].lost())
+    if r.wire.lines[k].mqtt.len() > 0 {
+        for x in r.wire.lines[k].mqtt[0].take_counts() { r.col.record_wire_count(r.wire.lines[k].mqtt[0].stage, r.wire.lines[k].mqtt[0].step, x.0, x.1) }
+        if r.wire.lines[k].mqtt[0].left() { r.wire.up = r.wire.up.saturating_sub(1) }
+    }
+    if r.wire.lines[k].net is .Some(net) { r.net.cancel(net, now) }
+    r.wire.lines[k].net = .None
+    r.wire.lines[k].phase = .Over
+    if r.wire.lines[k].listener is .Some(d) {
+        let why = warm_why(WIRE_CLOSED, "", r.wire.lines[k].fault)
+        r.wire_free(k)
+        r.delivery_lost(d, why, now)
+        return
+    }
+    let jobs = std.mem.replace<Vec<WireJob>>(mut r.wire.lines[k].jobs, [])
+    let fault = r.wire.lines[k].fault.clone()
+    let at = r.wire.lines[k].endpoint
+    let own = r.wire.lines[k].iter
+    // Именованное, которое закрыл собеседник между шагами, помнят до следующего шага.
+    let of_pool = r.wire.lines[k].of_pool()
+    let probing = r.wire.lines[k].probing
+    if own != 0 && idle && r.wire.lines[k].name != "" {
+        // Место в пуле освобождается сразу, помнит обрыв только итерация.
+        if of_pool {
+            r.wire.lines[k].pooled = false
+            r.wire.pools[at].open -= 1
+            r.wire_refill(info, at, now)
+        }
+        return
+    }
+    r.wire_free(k)
+    if info.engine.endpoints[at].kind == .Kafka {
+        r.wire.pools[at].open -= 1
+        r.kafka_lost(info, k, fault, now)
+        return
+    }
+    if of_pool {
+        r.wire.pools[at].open -= 1
+        r.wire.pools[at].idle.retain(|x| x != k)
+    }
+    for j in move jobs {
+        if probing {
+            r.wire.pools[at].taken = r.wire.pools[at].taken.saturating_sub(1)
+            r.wire_borrow(info, at, move j, now)
+        } else { r.wire_fail(info, j, WIRE_CLOSED, "", fault, now) }
+    }
+    if of_pool { r.wire_refill(info, at, now) }
+}
+
+/// Место в пуле освободилось, а его ждут.
+priv fn Runner.wire_refill(mut r: Runner, info: RunInfo, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while r.wire.pools[at].waiting.len() > 0 && r.wire.pools[at].open < info.engine.endpoints[at].pool {
+        let .Some(job) = r.wire.pools[at].waiting.pop_front() else { return }
+        let k = r.wire_dial(info, at, 0, "", now)
+        r.wire_give(info, k, move job, now)
+    }
+}
+
+priv fn Runner.wire_free(mut r: Runner, k: u64) {
+    if r.wire.lines[k].iter != 0 && r.iter_of(r.wire.lines[k].iter) is .Some(i) { r.iters[i].wires.retain(|x| x != k) }
+    let gen = r.wire.lines[k].gen
+    r.wire.lines[k] = WireLine { gen }
+    r.wire.free.push(k)
+}
+
+/// Соединиться или войти не вышло.
+/// Почему соединение не открылось: код протокола, а без него — сетевая причина и адрес.
+fn warm_why(reason: str, code: str, fault: Option<NetError>) -> str {
+    if code != "" { return "$reason $code" }
+    if fault is .Some(f) { "$reason ${f.code.name()} ${f.place}" } else { reason.clone() }
+}
+
+fn Runner.wire_refused(mut r: Runner, info: RunInfo, k: u64, reason: str, code: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if info.engine.endpoints[r.wire.lines[k].endpoint].kind == .Kafka {
+        r.kafka_refused(info, k, reason, code, now)
+        return
+    }
+    if r.wire.lines[k].listener is .Some(d) {
+        let why = warm_why(reason, code, r.wire.lines[k].fault)
+        if r.wire.lines[k].net is .Some(net) { r.net.cancel(net, now) }
+        r.wire_free(k)
+        r.delivery_lost(d, why, now)
+        return
+    }
+    let jobs = std.mem.replace<Vec<WireJob>>(mut r.wire.lines[k].jobs, [])
+    let fault = r.wire.lines[k].fault.clone()
+    if r.wire.warming > 0 {
+        r.wire.warming -= 1
+        r.wire.warm_fault = warm_why(reason, code, fault)
+    }
+    r.wire_over(info, k, now)
+    for j in move jobs { r.wire_fail(info, j, reason, code, fault, now) }
+}
+
+/// Провал шага, который до протокола не дошёл.
+fn Runner.wire_fail(mut r: Runner, _info: RunInfo, job: WireJob, reason: str, code: str, fault: Option<NetError>, now: u64) needs { std.sys.Stdio } {
+    let result = WireResult { reason: reason.clone(), codes: if code == "" { [] } else { [code.clone()] }, began: job.asked, ended: now }
+    let answered = reason == WIRE_AUTH || reason == WIRE_PROTOCOL
+    result.answered = answered
+    r.wire_answer(job, move result, NetTiming {}, fault, now)
+}
+
+priv fn Runner.wire_done(mut r: Runner, k: u64, job: WireJob, move result: WireResult, now: u64) needs { std.sys.Stdio } {
+    let t = r.wire.lines[k].timing
+    let fresh = r.wire.lines[k].fresh
+    r.wire.lines[k].fresh = false
+    if fresh { result.opened += 1 }
+    let first = if result.first > 0 { result.first } else { result.ended }
+    let timing = NetTiming {
+        dns: if fresh { t.dns } else { 0 }, connect: if fresh { t.connect } else { 0 }, tls: if fresh { t.tls } else { 0 }, reused: !fresh, got_conn: true,
+        ttfb: first.saturating_sub(result.began), download: result.ended.saturating_sub(first),
+    }
+    let fault: Option<NetError> = if result.reason == WIRE_TIMEOUT {
+        let (phase, place) = if r.wire.lines[k].net is .Some(net) { r.net.whereabouts(net) } else { (FaultPhase.Wait, "") }
+        .Some(NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: if result.first > 0 { .Receive } else { phase }, place })
+    } else if result.reason == WIRE_CLOSED { r.wire.lines[k].fault.clone() } else { .None }
+    r.wire_answer(job, move result, timing, fault, now)
+}
+
+/// Отдаёт исход сценарию тем же путём, что ответ HTTP.
+fn Runner.wire_answer(mut r: Runner, job: WireJob, move result: WireResult, timing: NetTiming, fault: Option<NetError>, now: u64) needs { std.sys.Stdio } {
+    let .Some(i) = r.iter_of(job.iter) else { return }
+    let .Some(c) = r.call_at(i, job.call) else { return }
+    let talked = result.reason != WIRE_TIMEOUT && result.reason != WIRE_CLOSED && result.reason != WIRE_NO_RESPONSE && result.reason != WIRE_POOL_WAIT
+    let outcome = if result.answered || talked { StopResult.Answered } else { stop_result(fault) }
+    let text: Vec<u8> = match result.body { .Str { value } => std.bytes.of_str(value), .Undefined => [], other => std.bytes.of_str(other.json()) }
+    let took = result.ended.saturating_sub(result.began)
+    let answer = HttpAnswer {
+        status: if talked { 200 } else { 0 }, body: text, duration: took, bytes_in: result.bytes_in,
+        first_byte: if result.first > 0 { result.first.saturating_sub(result.began) } else { took },
+        timed_out: result.reason == WIRE_TIMEOUT, fault: if fault is .Some(e) { .Some(e.fault(0)) } else { .None }, non_retryable: outcome is .CertError,
+        wire: .Some(move result),
+    }
+    r.answered(i, c, move answer, outcome, timing, now)
+}
+
+/// Будильник соединения: срок протокола, входа или простоя в пуле.
+priv fn Runner.wire_rearm(mut r: Runner, info: RunInfo, k: u64, now: u64) {
+    let ep = info.engine.endpoints[r.wire.lines[k].endpoint]
+    let own: Option<u64> = match r.wire.lines[k].phase { .Dialing | .Login => .Some(r.wire.lines[k].opened_at + ep.connect), .Over => return, .Ready => r.wire.lines[k].wake_at() }
+    for j in r.wire.lines[k].jobs { if j.deadline > 0 && (own ?? j.deadline) >= j.deadline { own = .Some(j.deadline) } }
+    let at = own ?? {
+        if r.wire.lines[k].iter != 0 || r.wire.lines[k].jobs.len() > 0 { return }
+        r.wire.lines[k].idle_from + ep.pool_idle
+    }
+    let armed = r.wire.lines[k].alarm_at
+    if armed > now && armed <= at { return }
+    r.wire.lines[k].alarm_at = at
+    r.alarm(at, .Wire { line: k, gen: r.wire.lines[k].gen })
+}
+
+fn Runner.wake_wire(mut r: Runner, info: RunInfo, k: u64, gen: u32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !r.wire.lines[k].used || r.wire.lines[k].gen != gen || r.wire.lines[k].alarm_at > now { return }
+    r.wire.lines[k].alarm_at = 0
+    let ep = info.engine.endpoints[r.wire.lines[k].endpoint]
+    match r.wire.lines[k].phase {
+        .Dialing | .Login => if now >= r.wire.lines[k].opened_at + ep.connect {
+            if r.wire.lines[k].net is .Some(net) {
+                let (phase, place) = r.net.whereabouts(net)
+                r.wire.lines[k].fault = .Some(NetError { kind: .Timeout, detail: "connect timeout", code: if phase == .Tls { .TlsTimeout } else if phase == .Dns { .DnsTimeout } else if phase == .Connect { .ConnectTimeout } else { .Timeout }, phase, place })
+            }
+            r.wire_refused(info, k, WIRE_TIMEOUT, "", now)
+            return
+        }
+        .Ready => {
+            if r.wire.lines[k].iter == 0 && r.wire.lines[k].jobs.len() == 0 && now >= r.wire.lines[k].idle_from + ep.pool_idle {
+                r.wire_say(k, now)
+                r.wire_over(info, k, now)
+                return
+            }
+            let out: Vec<WireAct> = []
+            let late = [j.key for j in r.wire.lines[k].jobs if j.deadline > 0 && j.deadline <= now]
+            for key in late { r.wire.lines[k].expire(key, now, mut out) }
+            if late.len() == 0 { r.wire.lines[k].wake(now, mut out) }
+            r.wire_acts(info, k, move out, now)
+            return
+        }
+        .Over => return
+    }
+    r.wire_rearm(info, k, now)
+}
+
+/// Итерация кончилась: её соединения прощаются и закрываются.
+fn Runner.wire_leave(mut r: Runner, info: RunInfo, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    r.wire_part(info, std.mem.take(mut r.iters[i].wires), now)
+}
+
+/// Шаг оборван остановкой: его соединение уже не отдать другому.
+fn Runner.wire_forget(mut r: Runner, info: RunInfo, i: u64, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let me = iter_ref(r.iters[i].gen, i)
+    let .Some(c) = r.call_at(i, id) else { return }
+    let .Some(k) = r.iters[i].calls[c].line else {
+        r.kafka_waits.retain(|w| w.job.iter != me || w.job.call != id)
+        for p in 0..r.wire.pools.len() {
+            for _ in 0..r.wire.pools[p].waiting.len() {
+                if r.wire.pools[p].waiting.pop_front() is .Some(j) && (j.iter != me || j.call != id) { r.wire.pools[p].waiting.push_back(move j) }
+            }
+        }
+        return
+    }
+    let started = r.wire.lines[k].jobs.any(|j| j.iter == me && j.call == id && j.started)
+    r.wire.lines[k].jobs.retain(|j| j.iter != me || j.call != id)
+    if started { r.wire_over(info, k, now) }
+}
+
+fn Runner.count_pools(mut r: Runner, info: RunInfo) {
+    let rows: Vec<PoolRow> = []
+    for i in 0..r.wire.pools.len() {
+        let ep = info.engine.endpoints[i]
+        if ep.pool == 0 { continue }
+        let p = r.wire.pools[i]
+        rows.push(PoolRow { target: ep.id.clone(), size: ep.pool, open_max: p.open_max, taken: p.taken, waited: p.delayed, wait_ms: p.waited.to_f64() / 1e6, wait_timeouts: p.timeouts })
+    }
+    r.col.add_pools(rows)
+}

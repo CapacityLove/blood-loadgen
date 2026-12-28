@@ -1,0 +1,41 @@
+/// Блоки «не чаще раза в срок»: общие для потока или у каждого места закрытой модели свои.
+namespace loadgen
+
+pub struct BlockMark {
+    /// Итерация, которая сейчас проходит блок; кончилась, не дойдя до конца, — место свободно.
+    holder: u64,
+    /// Новый человек на том же месте начинает сначала.
+    who: u64,
+    until: u64 = 0,
+    /// Выходы последнего удачного прохода.
+    values: Vec<Val> = [],
+}
+
+priv fn Runner.block_name(r: Runner, i: u64, key: str, user: bool) -> str {
+    let sc = r.iters[i].scenario
+    if user && r.iters[i].user is .Some(u) { "$sc $key $u" } else { "$sc $key" }
+}
+
+fn Runner.claim_block(mut r: Runner, me: u64, i: u64, key: str, user: bool, now: u64) -> (bool, Vec<Val>) {
+    let name = r.block_name(i, key, user)
+    let who = r.iters[i].who
+    let k = r.block_at.lookup(name) ?? r.blocks.len()
+    if k == r.blocks.len() {
+        r.block_at.insert(move name, k)
+        r.blocks.push(BlockMark { holder: me, who })
+        return (true, [])
+    }
+    if user && r.blocks[k].who != who { r.blocks[k] = BlockMark { holder: me, who }; return (true, []) }
+    if now < r.blocks[k].until || (r.blocks[k].holder != me && r.iter_of(r.blocks[k].holder) is .Some(_)) { return (false, r.blocks[k].values.clone()) }
+    r.blocks[k].holder = me
+    (true, [])
+}
+
+fn Runner.block_done(mut r: Runner, me: u64, i: u64, key: str, user: bool, ok: bool, until: u64, move values: Vec<Val>) {
+    let .Some(k) = r.block_at.lookup(r.block_name(i, key, user)) else { return }
+    if r.blocks[k].holder != me { return }
+    r.blocks[k].holder = std.u64.MAX
+    if !ok { return }
+    r.blocks[k].until = until
+    r.blocks[k].values = move values
+}

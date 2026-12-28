@@ -1,0 +1,3 @@
+{"maxInFlight":50,"timeoutMs":300,"target":{"workers":4,"serviceMs":40,"jitterPercent":25,"downAfterSeconds":12,"seed":11},
+"phases":[{"id":"a","startsAfterSeconds":0,"durationSeconds":8,"startRateMilli":80000,"rateMilli":80000},
+{"id":"b","startsAfterSeconds":8,"durationSeconds":8,"startRateMilli":130000,"rateMilli":130000}]}

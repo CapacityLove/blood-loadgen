@@ -1,0 +1,144 @@
+/// Годен ли приёмник OTLP: пустая отправка каждого сигнала до нагрузки, выключение сигнала, которому отказано, и потеря
+/// связи по ходу, если экспорт обязателен.
+namespace loadgen
+
+/// Причины конца прогона: приёмника нет до нагрузки или он пропал.
+pub const EXPORT_UNAVAILABLE: str = "export_unavailable"
+pub const EXPORT_LOST: str = "export_lost"
+/// Одна неудачная отправка потерей приёмника не считается.
+const OTLP_LOST_CALLS: u64 = 2
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OtlpSignal { Metrics, Traces, Logs }
+
+priv fn OtlpSignal.name(s: OtlpSignal) -> str { match s { .Metrics => "metrics", .Traces => "traces", .Logs => "logs" } }
+priv fn OtlpSignal.path(s: OtlpSignal) -> str { "/v1/${s.name()}" }
+
+/// Что проверка сказала о приёмнике; остальные потоки и вызовы берут её готовой.
+@derive(std.Eq, std.Show)
+pub struct OtlpVerdict {
+    pub check: OtlpCheck = OtlpCheck {},
+    pub no_metrics: bool = false,
+    pub no_traces: bool = false,
+    pub no_logs: bool = false,
+    /// Отказано ключу, а не сигналу.
+    pub denied: bool = false,
+}
+
+/// Неудачи сигнала подряд: начало первой из них и сколько их.
+@derive(Copy)
+struct OtlpHealth { sent: u64 = 0, since: Option<u64> = .None, failed: u64 = 0 }
+
+/// Шлёт пустые запросы включённых сигналов; кончилась — [[OtlpExporter.checking]].
+pub fn OtlpExporter.check(mut e: OtlpExporter, now: u64) {
+    if !e.live { return }
+    for (s, on) in [(OtlpSignal.Metrics, e.config.metrics), (OtlpSignal.Traces, e.config.traces), (OtlpSignal.Logs, e.config.events)] {
+        if !on { continue }
+        e.probes.push((e.send(s.path(), [], OTLP_TIMEOUT_NS), s))
+        e.set_sent(s, now)
+    }
+}
+
+pub fn OtlpExporter.checking(e: OtlpExporter) -> bool { e.probes.len() > 0 }
+pub fn OtlpExporter.verdict(e: OtlpExporter) -> OtlpVerdict { e.seen.clone() }
+
+/// Берёт проверку, сделанную другим потоком или вызовом.
+pub fn OtlpExporter.adopt(mut e: OtlpExporter, v: OtlpVerdict, now: u64) {
+    e.seen = v.clone()
+    if v.no_metrics { e.config.metrics = false }
+    if v.no_traces { e.config.traces = false }
+    if v.no_logs { e.config.events = false }
+    if v.denied { e.off_at = .Some(now) }
+}
+
+/// Почему прогон с обязательным экспортом не начнётся; `None` — начнётся.
+pub fn OtlpExporter.refusal(e: OtlpExporter) -> Option<str> {
+    if e.config.max_loss == 0 { return .None }
+    if !e.live { return .Some("$EXPORT_UNAVAILABLE: ${e.last_error}") }
+    if check_ok(e.seen.check.metrics) && check_ok(e.seen.check.traces) { return .None }
+    .Some("$EXPORT_UNAVAILABLE: ${e.check_text()}")
+}
+
+/// Почему прогон с обязательным экспортом встаёт сейчас.
+pub fn OtlpExporter.lost(e: OtlpExporter, now: u64) -> Option<str> {
+    if e.config.max_loss == 0 || e.closing is .Some(_) { return .None }
+    for (s, h) in [(OtlpSignal.Metrics, e.metrics_health), (OtlpSignal.Traces, e.traces_health)] {
+        if h.since is .Some(from) && h.failed >= OTLP_LOST_CALLS && now >= from + e.config.max_loss * SECOND_NS {
+            return .Some("$EXPORT_LOST: ${s.name()}: no successful export for ${e.config.max_loss} s: ${e.last_error}")
+        }
+    }
+    .None
+}
+
+priv fn check_ok(text: str) -> bool { text == "" || text.starts_with("ok") }
+
+priv fn OtlpExporter.set_sent(mut e: OtlpExporter, s: OtlpSignal, now: u64) { match s { .Metrics => { e.metrics_health.sent = now }, .Traces => { e.traces_health.sent = now }, .Logs => () } }
+
+/// Ответ на пустую отправку номер `i`.
+fn OtlpExporter.probed(mut e: OtlpExporter, i: u64, a: OtlpAnswer, now: u64, wall_ns: u64) {
+    let (_, s) = e.probes[i]
+    e.probes = [e.probes[k] for k in 0..e.probes.len() if k != i]
+    let text = e.clean(probe_text(a, e.config.aws is .Some(_)))
+    match s { .Metrics => { e.seen.check.metrics = text.clone() }, .Traces => { e.seen.check.traces = text.clone() }, .Logs => { e.seen.check.logs = text.clone() } }
+    if !check_ok(text) { if s != .Logs { e.failed(s, a, now, wall_ns) } else if logs_refused(a) { e.logs_off(text) } }
+    if e.probes.len() > 0 || (check_ok(e.seen.check.metrics) && check_ok(e.seen.check.traces)) { return }
+    let (metrics, traces) = (e.config.metrics, e.config.traces)
+    let end = if !metrics && !traces { "without the export" } else if e.seen.no_traces { "without traces" } else if e.seen.no_metrics { "without metrics" } else { "and keeps trying" }
+    if e.config.max_loss == 0 { e.actions.push(.Log { text: "engine: ${e.check_text()} — the run goes on $end" }) }
+    // Приёмник одних метрик — не ошибка.
+    if e.seen.denied || !check_ok(e.seen.check.metrics) || metrics && traces { e.last_error = e.check_text() }
+    e.logged = true
+}
+
+priv fn OtlpExporter.check_text(e: OtlpExporter) -> str {
+    let parts: Vec<str> = []
+    if e.seen.check.metrics != "" { parts.push("metrics ${e.seen.check.metrics}") }
+    if e.seen.check.traces != "" { parts.push("traces ${e.seen.check.traces}") }
+    "OTLP receiver ${if e.config.name == "" { "" } else { "${e.config.name} " }}${endpoint_host(e.base)}: ${std.text.join(parts, ", ")}"
+}
+
+fn endpoint_host(url: str) -> str {
+    let rest: str = url[std.num.min(8, url.len)..]
+    if (try rest.find("/")) is .Ok(i) { rest[..i].clone() } else { rest }
+}
+
+fn probe_text(a: OtlpAnswer, aws: bool) -> str {
+    match a {
+        .Status { code, .. } => if code >= 200 && code < 300 { "ok" } else if code == 400 { "ok (HTTP 400 to an empty request)" } else if aws && code == 403 { "refused (HTTP 403: $OTLP_AWS_REFUSED)" } else { "refused (HTTP $code)" }
+        .Failed { kind, detail } => "failed (${match kind {
+            .Refused => "connection refused", .Reset => "connection reset", .Dns => "DNS: $detail", .Tls => "TLS: $detail"
+            .Timeout => "timeout: no answer within ${OTLP_TIMEOUT_NS / SECOND_NS} s", .Other => detail.clone()
+        }})"
+    }
+}
+
+/// Отправка сигнала не удалась. Отказ ключу или сигналу повтор не исправит: больше его не шлют.
+fn OtlpExporter.failed(mut e: OtlpExporter, s: OtlpSignal, a: OtlpAnswer, now: u64, wall_ns: u64) {
+    let h = match s { .Metrics => e.metrics_health, .Traces => e.traces_health, .Logs => return }
+    h.since = .Some(h.since ?? h.sent)
+    h.failed += 1
+    let code = if a is .Status { code, .. } { code } else { 0 }
+    let denied = code == 401 || code == 403
+    let alien = s == .Traces && (code == 404 || code == 405 || code == 501) && (e.config.metrics || e.seen.no_metrics)
+    if denied || alien { h.failed = std.num.max(h.failed, OTLP_LOST_CALLS) }
+    match s { .Metrics => { e.metrics_health = h }, .Traces => { e.traces_health = h }, .Logs => () }
+    if !denied && !alien { return }
+    if denied && e.off_at is .None { e.off_at = .Some(now) }
+    e.seen.denied = e.seen.denied || denied
+    match s {
+        .Metrics => {
+            e.collect(wall_ns)
+            for w in e.windows { e.lose(w.points, w.seconds) }
+            e.windows = []
+            e.seen.no_metrics = true
+            e.config.metrics = false
+        }
+        .Traces => {
+            e.dropped.spans += e.spans.len()
+            e.spans = []
+            e.seen.no_traces = true
+            e.config.traces = false
+        }
+        .Logs => ()
+    }
+}

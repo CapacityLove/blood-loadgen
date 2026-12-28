@@ -1,0 +1,130 @@
+/// Ручная проверка клиента: `loadgen probe РЕЖИМ КОРЕНЬ_PEM ЧИСЛО URL...` печатает исход каждого запроса.
+/// `PROBE_TLS=min:1.3,max:1.3,ciphers:A+B,groups:X25519+P-256,resume:on` — то же, что `tls` плана.
+namespace loadgen
+
+priv fn probe_tls(text: str) -> TlsWish fails { BadPlan } {
+    let at: Map<str, str> = Map.new()
+    for part in text.split(",") {
+        let sides = part.split(":")
+        if sides.len() == 2 { at.insert(sides[0].clone(), sides[1].clone()) }
+    }
+    let ciphers = (at.get_cloned("ciphers") ?? "").split("+").filter { x => x != "" }
+    let groups = (at.get_cloned("groups") ?? "").split("+").filter { x => x != "" }
+    let w = TlsWish.of(at.get_cloned("min") ?? "", at.get_cloned("max") ?? "", ciphers, groups)?
+    w.resume = at.contains("resume")
+    w
+}
+
+pub fn net_probe(mode: str, ca: str, times: u64, urls: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio, std.sys.Dns, std.sys.Env }
+    fails { std.sys.IoError, vtls.Error, vtls.ServerConfigError }
+{
+    let roots = if ca == "-" { vtls.TrustStore.system()? } else { vtls.TrustStore.from_pem(std.sys.Fs.read(ca)?)? }
+    let identity: Option<vtls.ClientIdentity> = .None
+    if std.sys.Env.var("PROBE_CERT") is .Some(path) {
+        identity = .Some(vtls.ClientIdentity.from_pem(std.sys.Fs.read(path)?, std.sys.Fs.read(std.sys.Env.var("PROBE_KEY") ?? "")?)?)
+    }
+    let n = Net.open(.Any, roots)?
+    n.identity = identity
+    // Сертификат клиента идёт только целям плана; здесь цели — адреса из вызова.
+    for url in urls {
+        let parts = url.split(" ")
+        let site: Option<http.Url> = try { .Some(http.parse_url(parts[parts.len() - 1])?) } catch { _ => .None }
+        if site is .Some(u) { n.sites.push((u.host.clone(), u.port)) }
+    }
+    n.tls = probe_tls(std.sys.Env.var("PROBE_TLS") ?? "") catch { e => { std.sys.Stdio.write_out("refused: ${e.detail}\n") ?? (); TlsWish {} } }
+    if mode == "open" { 
+        probe_open(mut n, times, urls) catch { e => std.sys.Stdio.write_out("error $e\n") ?? () }
+        Net.close(move n)
+        return
+    }
+    let pool = n.add_pool(mode == "fresh", .Target)
+    for _ in 0..times {
+        let lease = n.acquire(pool, std.sys.Clock.now())
+        for url in urls {
+            let parts = url.split(" ")
+            let method = if parts.len() > 1 { parts[0].clone() } else { "GET" }
+            let body = std.bytes.Bytes.new()
+            if method == "POST" { body.push_str("{\"a\":1}") }
+            if method == "PUT" { for _ in 0..std.num.parse_u64(std.sys.Env.var("PROBE_BODY") ?? "0") catch { _ => 0 } { body.push_byte(97) } }
+            let _ = n.send(lease, NetCall {
+                method, url: parts[parts.len() - 1].clone(), body: NetBody.of(body.into_vec()), timeout_ns: 2_000_000_000, sink: if mode == "stream" { .Stream } else { .Keep },
+                mode: if mode == "http1" { .Http1 } else if mode == "multi" { .Multiplex } else { .Auto },
+            }, std.sys.Clock.now())
+        }
+        let open = urls.len()
+        while open > 0 {
+            for host in n.take_questions() {
+                n.resolved(look_up(host), std.sys.Clock.now())
+            }
+            if !n.has_events() { n.poll(std.num.min((n.next_deadline() ?? 0) - std.num.min(n.next_deadline() ?? 0, std.sys.Clock.now()), 100_000_000)) ?? () }
+            for e in n.take_events() {
+                match e {
+                    .Done { reply, .. } => {
+                        open -= 1
+                        let text = std.text.from_utf8_lossy(reply.body.view_of())
+                        std.sys.Stdio.write_out("${reply.status} in=${reply.bytes_in} cut=${reply.truncated} err=${reply.error} ${reply.timing} ${text[..std.num.min(text.len(), 60)]}\n") ?? ()
+                    }
+                    .Head { status, .. } => std.sys.Stdio.write_out("head $status\n") ?? ()
+                    .Datagram { .. } => {}
+                    .Data { bytes, .. } => std.sys.Stdio.write_out("data ${bytes.len()}\n") ?? ()
+                    .End { error, timing, .. } => {
+                        open -= 1
+                        std.sys.Stdio.write_out("end $error $timing\n") ?? ()
+                    }
+                }
+            }
+        }
+        n.release(lease, std.sys.Clock.now())
+    }
+    std.sys.Stdio.write_out("dials=${n.dials} reuses=${n.reuses}\n") ?? ()
+    if std.sys.Env.var("PROBE_TLS") is .Some(_) {
+        let t = n.take_tls()
+        for r in t.rows { std.sys.Stdio.write_out("tls=${r.version} ${r.cipher} ${r.group} ${r.connections}\n") ?? () }
+        std.sys.Stdio.write_out("full=${t.full.count} resumed=${t.resumed.count}\n") ?? ()
+    }
+    Net.close(move n)
+}
+
+/// Открытое тело: `times` записей по 1000 байт с номером, на каждую — исход; пустая запись закрывает тело. Адреса делят соединение.
+priv fn probe_open(mut n: Net, times: u64, urls: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns } fails { std.sys.IoError }
+{
+    let lease = n.acquire(n.add_pool(false, .Target), std.sys.Clock.now())
+    let ids: Vec<u64> = []
+    for url in urls {
+        ids.push(n.send(lease, NetCall { method: "POST", url: url.clone(), sink: .Stream, open_body: true, mode: .Multiplex, timeout_ns: 5_000_000_000 }, std.sys.Clock.now()))
+    }
+    let tail = "x".repeat(996)
+    let counts: Map<str, u64> = Map.new()
+    let ended: Vec<u64> = []
+    for k in 0..times + 1 {
+        for id in ids {
+            let text = if k == times { "" } else { "${1000 + k}$tail" }
+            let was = match n.write(id, std.bytes.of_str(text), k == times, std.sys.Clock.now()) { .Sent => "sent", .Queued { .. } => "queued", .Full => "full", .Gone => "gone" }
+            bump(mut counts, was, 1)
+        }
+        probe_turn(mut n, ids, mut ended)?
+    }
+    let until = std.sys.Clock.now() + 6_000_000_000
+    while ended.len() < ids.len() && std.sys.Clock.now() < until { probe_turn(mut n, ids, mut ended)? }
+    std.sys.Stdio.write_out("writes ${sorted_map(counts)} ended=${ended.len()} dials=${n.dials}\n")?
+}
+
+priv fn probe_turn(mut n: Net, ids: Vec<u64>, mut ended: Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns } fails { std.sys.IoError }
+{
+    for host in n.take_questions() { n.resolved(look_up(host), std.sys.Clock.now()) }
+    if !n.has_events() { n.poll(20_000_000)? }
+    for e in n.take_events() {
+        match e {
+            .Head { call, status, headers, .. } => std.sys.Stdio.write_out("${ids.index_of(call) ?? 9} head $status length=${header_value(headers, "content-length")}\n")?
+            .Data { call, bytes, .. } => std.sys.Stdio.write_out("${ids.index_of(call) ?? 9} data ${std.text.from_utf8_lossy(bytes.view_of())}\n")?
+            .End { call, error, trailers, .. } => {
+                ended.push(call)
+                std.sys.Stdio.write_out("${ids.index_of(call) ?? 9} end $error trailers=$trailers after=${n.write(call, [1], false, std.sys.Clock.now())}\n")?
+            }
+            _ => {}
+        }
+    }
+}

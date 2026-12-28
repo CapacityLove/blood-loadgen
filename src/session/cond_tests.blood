@@ -1,0 +1,62 @@
+/// Таблица «условие × сообщение»: одна на сокет и поток.
+namespace loadgen
+
+priv fn cond_json(text: str) -> Condition fails { BadPlan } {
+    condition_of(parse_val(text) catch { _ => fail BadPlan { detail: "test: $text" } }, true)?
+}
+
+test "conditions: условие и сообщение" {
+    let price = "{\"price\":150,\"name\":\"поле\",\"items\":[{\"sku\":\"A-1\"},{\"sku\":\"B\"}],\"seq\":\"150\"}"
+    let cases: Vec<(str, str, bool)> = [
+        (r#"{"pointer":"/price","gt":100}"#, price.clone(), true),
+        (r#"{"pointer":"/price","gt":100,"lte":149}"#, price.clone(), false),
+        (r#"{"pointer":"/price","gte":150,"lt":151}"#, price.clone(), true),
+        (r#"{"pointer":"/price","gt":150}"#, price.clone(), false),
+        (r#"{"pointer":"/seq","gt":100}"#, price.clone(), false),
+        (r#"{"pointer":"/none","gt":1}"#, price.clone(), false),
+        (r#"{"pointer":"/error","present":false}"#, price.clone(), true),
+        (r#"{"not":{"pointer":"/error","present":true}}"#, price.clone(), true),
+        (r#"{"not":{"pointer":"/error","equals":"x"}}"#, price.clone(), true),
+        (r#"{"not":{"contains":"heartbeat"}}"#, "heartbeat", false),
+        (r#"{"matches":"seq=[0-9]{6}"}"#, "a seq=123456 b", true),
+        (r#"{"matches":"^seq=[0-9]{6}$"}"#, "a seq=123456 b", false),
+        (r#"{"pointer":"/name","length":{"min":4,"max":4}}"#, price.clone(), true),
+        (r#"{"pointer":"/items","length":{"min":3}}"#, price.clone(), false),
+        (r#"{"pointer":"/price","length":{"max":9}}"#, price.clone(), false),
+        (r#"{"jsonpath":"$.items[?@.sku == 'A-1']"}"#, price.clone(), true),
+        (r#"{"jsonpath":"$.items[?@.sku == 'Z']"}"#, price.clone(), false),
+        (r#"{"any":[{"contains":"x1"},{"pointer":"/price","equals":150}]}"#, price.clone(), true),
+        (r#"{"any":[{"contains":"x1"},{"not":{"any":[{"contains":"price"},{"contains":"q"}]}}]}"#, price.clone(), false),
+        (r#"{"bytes":{"prefix":"7b22","minLength":4}}"#, price.clone(), true),
+        (r#"{"bytes":{"length":3}}"#, "ab", false),
+        (r#"{"bytes":{"at":{"offset":1,"hex":"62"}}}"#, "ab", true),
+        (r#"{"bytes":{"at":{"offset":2,"hex":"62"}}}"#, "ab", false),
+        (r#"{"bytes":{"equals":"6162"}}"#, "ab", true),
+    ]
+    let st = SessionState {}
+    for c in cases { assert (c.0.clone(), st.holds(cond_json(c.0)?, Frame.of_text(c.1.clone(), true))) == (c.0.clone(), c.2) }
+}
+
+test "conditions: двоичному сообщению видны только байты" {
+    let f = Frame { decoded: true, raw: [10u8, 27u8, 255u8, 0u8] }
+    let st = SessionState {}
+    assert st.holds(cond_json(r#"{"bytes":{"prefix":"0a","minLength":4,"at":{"offset":2,"hex":"ff"}}}"#)?, f)
+    for text in [r#"{"contains":""}"#, r#"{"matches":".*"}"#, r#"{"pointer":"","present":true}"#, r#"{"bytes":{"maxLength":3}}"#] { assert !st.holds(cond_json(text)?, f) }
+}
+
+test "conditions: незнакомое и лишнее — отказ" {
+    let deep = r#"{"not":{"not":{"not":{"not":{"not":{"contains":"x"}}}}}}"#
+    for text in [r#"{"pointer":"/a","more":1}"#, r#"{"contains":"x","gt":1}"#, r#"{"near":1}"#, r#"{"any":[{"contains":"x"}]}"#, r#"{"matches":"(?=x)"}"#, r#"{"pointer":"/a","gt":"1"}"#, r#"{"pointer":"/a","gt":1,"equals":2}"#, r#"{"bytes":{}}"#, r#"{"jsonpath":"items["}"#, deep] {
+        assert (try cond_json(text)) is .Err(_)
+    }
+}
+
+/// Линейное время: перебор вариантов на таком тексте не кончился бы никогда.
+test "conditions: выражение не разгоняется на длинном тексте" {
+    let text = "a".repeat(65535)
+    text.push("b")
+    let c = cond_json(r#"{"matches":"(a+)+$"}"#)?
+    let f = Frame.of_text(move text, false)
+    let st = SessionState {}
+    for _ in 0..200 { assert !st.holds(c, f) }
+}

@@ -1,0 +1,28 @@
+/// Принуждение веток: проходов — не больше, чем веток у самого ветвистого узла каждого пути.
+namespace loadgen
+
+fn two_of(step: str, x: str, y: str, weight: u64) -> str { choose_node("random", [branch_of("x", weight, [node(x, "a", "null", "", "")]), branch_of("y", 100, [node(y, "b", "null", "", "")])], "").replace("\"stepId\":\"next\"", "\"stepId\":\"$step\"") }
+
+fn passes_of(plan: Plan, wanted: Vec<str>, all: bool) -> Vec<str> fails { BadPlan } {
+    let e = Engine.load(plan, EngineOptions { load_run_id: "run", branches: wanted.clone(), all_branches: all })?
+    let program = e.scenario("main") ?? fail BadPlan { detail: "no main" }
+    let out: Vec<str> = []
+    for i in 0..e.forced_count("main") {
+        let start = plain_start()
+        start.iteration_in_instance = i
+        let ops = ""
+        let _r = drive_flow(e, program, start, 0, false) { c, _n => ops = "$ops${c.operation}"; json_answer(200, "{}") }
+        out.push(ops)
+    }
+    out
+}
+
+test "forced: independent choices go side by side, nested ones inside their branch" {
+    let three = choose_node("random", [branch_of("a", 1, [node("x", "a", "null", "", "")]), branch_of("b", 100, []), branch_of("c", 0, [node("z", "g", "null", "", "")]), branch_of("d", 1, [node("y", "b", "null", "", "")])], "")
+    assert passes_of(shop_plan([three.clone(), two_of("two", "cart", "pay", 1)])?, [], true)?.len() == 3
+    let nested = choose_node("rotate", [branch_of("in", 1, [two_of("two", "cart", "pay", 1)]), branch_of("out", 100, [node("receipt", "g", "null", "", "")])], "")
+    assert passes_of(shop_plan([nested.clone()])?, [], true)? == ["a", "b", "g"]
+    assert passes_of(shop_plan([nested.clone()])?, ["two/x"], false)? == ["a"]
+    assert passes_of(shop_plan([nested])?, ["next/out"], false)? == ["g"]
+    assert passes_of(shop_plan([three])?, ["next/c"], false)? == ["g"]
+}

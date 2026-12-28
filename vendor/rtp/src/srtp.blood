@@ -1,0 +1,361 @@
+/// SRTP and SRTCP (RFC 3711, RFC 7714): protects and unprotects packets for one direction of a connection.
+///
+/// One [[Srtp]] is one master key and any number of SSRCs. AES keys are expanded once, at creation. No memory is allocated
+/// per packet as long as `out` has room: the result is appended to `out`.
+namespace rtp
+
+@derive(Copy, Eq)
+pub enum SrtpProfile {
+    /// SRTP_AES128_CM_HMAC_SHA1_80, number 0x0001 in DTLS use_srtp.
+    Aes128CmSha1_80
+    /// SRTP_AEAD_AES_128_GCM, number 0x0007.
+    AeadAes128Gcm
+    /// SRTP_AEAD_AES_256_GCM, number 0x0008.
+    AeadAes256Gcm
+}
+
+/// Looks up a profile by its DTLS use_srtp number.
+pub fn SrtpProfile.from_dtls(id: u16) -> Option<SrtpProfile> {
+    match id {
+        0x0001 => .Some(.Aes128CmSha1_80)
+        0x0007 => .Some(.AeadAes128Gcm)
+        0x0008 => .Some(.AeadAes256Gcm)
+        _ => .None
+    }
+}
+
+/// Master salt length of the profile in bytes.
+pub fn SrtpProfile.salt_len(p: SrtpProfile) -> u64 { if p == .Aes128CmSha1_80 { 14 } else { 12 } }
+
+/// How many bytes of keying material to take from DTLS (`EXTRACTOR-dtls_srtp`): a key and a salt per side.
+pub fn SrtpProfile.material_len(p: SrtpProfile) -> u64 { 2 * (p.key_len() + p.salt_len()) }
+
+/// Bytes of the profile's master key.
+pub fn SrtpProfile.key_len(p: SrtpProfile) -> u64 { if p == .AeadAes256Gcm { 32 } else { 16 } }
+
+@derive(Copy, Eq, Show)
+pub enum SrtpError {
+    /// Not an RTP/RTCP packet, shorter than the tag, or unencrypted SRTCP.
+    Malformed
+    /// The authentication tag does not match.
+    BadTag
+    /// The packet was already seen or is older than the window of 128.
+    Replay
+    /// Packet indices ran out: 2^48 RTP or 2^31 RTCP packets per key.
+    Exhausted
+    /// More than 4096 distinct SSRCs on one key.
+    TooManyStreams
+}
+
+priv const SRTP_STREAMS: u64 = 4096
+priv const SRTP_CM_TAG: u64 = 10
+priv const SRTP_GCM_TAG: u64 = 16
+
+/// State of one SSRC: the highest accepted (or sent) index, and in `seen` a bit for each of the last 128, as many as
+/// [[RtpReceiver.nack]] may ask for again.
+@derive(Copy)
+priv struct SrtpStream { priv ssrc: u32, priv top: u64, priv seen: [u64; 2] }
+
+/// HMAC-SHA1 with the key blocks already compressed: saves two of five compressions per packet.
+priv struct SrtpMac { priv inner: std.crypto.Sha1, priv outer: std.crypto.Sha1 }
+
+pub struct Srtp {
+    priv profile: SrtpProfile
+    priv cm: CtrKey
+    priv cm_rtcp: CtrKey
+    priv mac: SrtpMac
+    priv mac_rtcp: SrtpMac
+    priv gcm: std.crypto.AesGcmKey
+    priv gcm_rtcp: std.crypto.AesGcmKey
+    priv salt: [u8; 16]
+    priv salt_rtcp: [u8; 16]
+    priv streams: Vec<SrtpStream>
+    priv streams_rtcp: Vec<SrtpStream>
+}
+
+/// Context for one direction from a master key and salt (RFC 3711, 4.3; for GCM, RFC 7714, 11).
+pub fn Srtp.new(profile: SrtpProfile, key: [u8], salt: [u8]) -> Srtp requires key.len == profile.key_len() && salt.len == profile.salt_len() {
+    let master = ctr_key(key)
+    let k: [u8; 32] = [0; 32]
+    let n = key.len
+    let s = Srtp { profile, cm: ctr_key(key), cm_rtcp: ctr_key(key), mac: srtp_mac_key(k[0..20]), mac_rtcp: srtp_mac_key(k[0..20]),
+        gcm: srtp_gcm(key), gcm_rtcp: srtp_gcm(key), salt: [0; 16], salt_rtcp: [0; 16], streams: [], streams_rtcp: [] }
+    srtp_derive(master, salt, 0, mut k[0..n])
+    s.cm = ctr_key(k[0..n])
+    s.gcm = srtp_gcm(k[0..n])
+    srtp_derive(master, salt, 1, mut k[0..20])
+    s.mac = srtp_mac_key(k[0..20])
+    srtp_derive(master, salt, 2, mut s.salt[0..salt.len])
+    srtp_derive(master, salt, 3, mut k[0..n])
+    s.cm_rtcp = ctr_key(k[0..n])
+    s.gcm_rtcp = srtp_gcm(k[0..n])
+    srtp_derive(master, salt, 4, mut k[0..20])
+    s.mac_rtcp = srtp_mac_key(k[0..20])
+    srtp_derive(master, salt, 5, mut s.salt_rtcp[0..salt.len])
+    std.mem.volatile_zero(mut k)
+    s
+}
+
+/// Pair of contexts (send, receive) from `material_len` bytes of DTLS keying material; `client` means we were the DTLS client.
+pub fn Srtp.from_dtls(profile: SrtpProfile, material: [u8], client: bool) -> (Srtp, Srtp) requires material.len == profile.material_len() {
+    let k = profile.key_len()
+    let n = profile.salt_len()
+    let a = Srtp.new(profile, material[0..k], material[2 * k..2 * k + n])
+    let b = Srtp.new(profile, material[k..2 * k], material[2 * k + n..2 * k + 2 * n])
+    if client { (a, b) } else { (b, a) }
+}
+
+priv fn srtp_gcm(key: [u8]) -> std.crypto.AesGcmKey requires key.len == 16 || key.len == 32 {
+    let k: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    srtp_must((try k.init_in_place(key)) is .Ok(_))
+    k
+}
+
+/// The cipher cannot fail once lengths are checked; if it ever does, a trap is better than a packet in the clear.
+priv fn srtp_must(done: bool) requires done { () }
+
+/// Session key for a label: the AES-CM keystream of the master key, with the label mixed into the salt.
+priv fn srtp_derive(master: CtrKey, salt: [u8], label: u8, mut out: [u8]) requires out.len <= 32 && salt.len <= 14 {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..salt.len { iv[i] = salt[i] }
+    iv[7] = iv[7] ^ label
+    for b in mut out { b = 0 }
+    ctr_xor(master, iv, mut out)
+}
+
+/// Position of the SSRC in the list, or the list length. A connection has a handful of tracks, so a scan is cheaper than a table.
+@inline
+priv fn srtp_find(xs: Vec<SrtpStream>, ssrc: u32) -> u64 {
+    let i: u64 = 0
+    while i < xs.len() && xs[i].ssrc != ssrc { i += 1 }
+    i
+}
+
+/// Full packet index from its 16 bits: the one closest to the last (RFC 3711, 3.3.1). The first packet has a ROC of zero.
+@inline
+priv fn srtp_index(s: SrtpStream, seq: u16) -> u64 {
+    let ahead = seq.wrapping_sub(s.top.to_u16()).to_i16().to_i64()
+    let index = s.top.to_i64() + ahead
+    if index < 0 { seq.to_u64() } else { index.to_u64() }
+}
+
+@inline
+priv fn SrtpStream.fresh(s: SrtpStream, index: u64) -> bool {
+    if index > s.top { return true }
+    s.top - index < 128 && s.seen[index / 64 % 2] >> (index % 64) & 1 == 0
+}
+
+@inline
+priv fn SrtpStream.accept(mut s: SrtpStream, index: u64) {
+    if index > s.top {
+        if index - s.top >= 128 { s.seen = [0; 2] } else {
+            for i in s.top + 1..index { s.seen[i / 64 % 2] = s.seen[i / 64 % 2] & ~(1u64 << (i % 64)) }
+        }
+        s.top = index
+    }
+    s.seen[index / 64 % 2] = s.seen[index / 64 % 2] | 1u64 << (index % 64)
+}
+
+/// AES-CM counter block (RFC 3711, 4.1.1).
+@inline
+priv fn srtp_cm_iv(salt: [u8; 16], ssrc: u32, index: u64) -> [u8; 16] {
+    let iv = salt
+    std.bytes.store_u32_be_slice(mut iv, 4, std.bytes.load_u32_be(salt, 4) ^ ssrc)
+    std.bytes.store_u64_be_slice(mut iv, 8, std.bytes.load_u64_be(salt, 8) ^ index << 16)
+    iv
+}
+
+/// GCM nonce for RTP (RFC 7714, 8.1): 00 00, SSRC, ROC, SEQ; the RTCP index (9.1) is 31 bits and falls in the same place.
+@inline
+priv fn srtp_gcm_iv(salt: [u8; 16], ssrc: u32, index: u64) -> [u8; 12] {
+    let iv: [u8; 12] = [0; 12]
+    std.bytes.store_u32_be_slice(mut iv, 0, std.bytes.load_u32_be(salt, 0) ^ ssrc >> 16)
+    std.bytes.store_u64_be_slice(mut iv, 4, std.bytes.load_u64_be(salt, 4) ^ (ssrc.to_u64() << 48 | index))
+    iv
+}
+
+priv fn srtp_mac_key(key: [u8]) -> SrtpMac requires key.len == 20 {
+    let m = SrtpMac { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new() }
+    let pad: [u8; 64] = [0x36; 64]
+    for i in 0..20 { pad[i] = pad[i] ^ key[i] }
+    m.inner.update(pad)
+    for i in 0..64 { pad[i] = pad[i] ^ 0x6a }
+    m.outer.update(pad)
+    std.mem.volatile_zero(mut pad)
+    m
+}
+
+/// HMAC-SHA1 of `d`, followed by the ROC for RTP.
+@inline
+priv fn srtp_mac(m: SrtpMac, d: [u8], roc: Option<u32>) -> [u8; 20] {
+    let tag: [u8; 20] = [0; 20]
+    let h = m.inner
+    h.update(d)
+    if roc is .Some(v) {
+        let tail: [u8; 4] = [0; 4]
+        std.bytes.store_u32_be_slice(mut tail, 0, v)
+        h.update(tail)
+    }
+    h.finish_into_wipe(mut tag)
+    let o = m.outer
+    o.update(tag)
+    o.finish_into_wipe(mut tag)
+    tag
+}
+
+/// Appends the protected RTP packet to `out`. Sequence numbers must increase; resending an old packet (answering a NACK) is
+/// allowed within half a cycle, but a number never goes with two different packets: their key stream would be the same. On error `out` is unchanged.
+pub fn Srtp.protect(mut s: Srtp, packet: [u8], mut out: std.bytes.Bytes) fails { SrtpError } {
+    let h = try { rtp_parse_header(packet)? } catch { RtpMalformed {} => fail .Malformed }
+    let i = srtp_find(s.streams, h.ssrc)
+    if i == s.streams.len() {
+        if i == SRTP_STREAMS { fail .TooManyStreams }
+        s.streams.push(SrtpStream { ssrc: h.ssrc, top: h.seq.to_u64(), seen: [0; 2] })
+    }
+    let index = srtp_index(s.streams[i], h.seq)
+    if index >> 48 != 0 { fail .Exhausted }
+    if index > s.streams[i].top { s.streams[i].top = index }
+    let at = out.len()
+    let body = at + h.body_from
+    if s.profile != .Aes128CmSha1_80 {
+        out.push_bytes(packet[0..h.body_from])
+        srtp_seal(s.gcm, srtp_gcm_iv(s.salt, h.ssrc, index), packet[0..h.body_from], packet[h.body_from..packet.len], mut out)
+        return
+    }
+    out.push_bytes(packet)
+    let end = out.len()
+    ctr_xor(s.cm, srtp_cm_iv(s.salt, h.ssrc, index), mut out.slice_mut(body, end))
+    let tag = srtp_mac(s.mac, out.view_range(at, end), .Some((index >> 16).to_u32()))
+    out.push_bytes(tag[0..SRTP_CM_TAG])
+}
+
+/// Verifies an SRTP packet and appends the plain RTP packet to `out`. On error `out` is unchanged and no SSRC state is created.
+pub fn Srtp.unprotect(mut s: Srtp, packet: [u8], mut out: std.bytes.Bytes) fails { SrtpError } {
+    let h = try { rtp_parse_header(packet)? } catch { RtpMalformed {} => fail .Malformed }
+    let gcm = s.profile != .Aes128CmSha1_80
+    if packet.len < h.body_from + (if gcm { SRTP_GCM_TAG } else { SRTP_CM_TAG }) { fail .Malformed }
+    let i = srtp_find(s.streams, h.ssrc)
+    let known = i < s.streams.len()
+    let stream = if known { s.streams[i] } else { SrtpStream { ssrc: h.ssrc, top: h.seq.to_u64(), seen: [0; 2] } }
+    let index = srtp_index(stream, h.seq)
+    if index >> 48 != 0 { fail .Exhausted }
+    if !stream.fresh(index) { fail .Replay }
+    if !known && i == SRTP_STREAMS { fail .TooManyStreams }
+    let at = out.len()
+    if gcm {
+        out.push_bytes(packet[0..h.body_from])
+        let nonce = srtp_gcm_iv(s.salt, h.ssrc, index)
+        if !srtp_open(s.gcm, nonce, packet[0..h.body_from], packet[h.body_from..packet.len], mut out) {
+            out.truncate(at)
+            fail .BadTag
+        }
+    } else {
+        let cut = packet.len - SRTP_CM_TAG
+        let tag = srtp_mac(s.mac, packet[0..cut], .Some((index >> 16).to_u32()))
+        if !std.crypto.ct_eq(tag[0..SRTP_CM_TAG], packet[cut..packet.len]) { fail .BadTag }
+        out.push_bytes(packet[0..cut])
+        let end = out.len()
+        ctr_xor(s.cm, srtp_cm_iv(s.salt, h.ssrc, index), mut out.slice_mut(at + h.body_from, end))
+    }
+    stream.accept(index)
+    if known { s.streams[i] = stream } else { s.streams.push(stream) }
+}
+
+/// Drops the state of an SSRC we no longer send from. Never use that SSRC again: its packet numbers would repeat.
+pub fn Srtp.forget(mut s: Srtp, ssrc: u32) {
+    s.streams.retain({ x => x.ssrc != ssrc })
+    s.streams_rtcp.retain({ x => x.ssrc != ssrc })
+}
+
+/// Appends the protected compound RTCP packet to `out`.
+pub fn Srtp.protect_rtcp(mut s: Srtp, packet: [u8], mut out: std.bytes.Bytes) fails { SrtpError } {
+    if packet.len < 8 { fail .Malformed }
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    let i = srtp_find(s.streams_rtcp, ssrc)
+    if i == s.streams_rtcp.len() {
+        if i == SRTP_STREAMS { fail .TooManyStreams }
+        s.streams_rtcp.push(SrtpStream { ssrc, top: 0, seen: [0; 2] })
+    }
+    if s.streams_rtcp[i].top == 0x7fffffff { fail .Exhausted }
+    s.streams_rtcp[i].top += 1
+    srtp_seal_rtcp(s, packet, ssrc, s.streams_rtcp[i].top, mut out)
+}
+
+priv fn srtp_seal_rtcp(s: Srtp, packet: [u8], ssrc: u32, index: u64, mut out: std.bytes.Bytes) requires packet.len >= 8 {
+    let trailer = 0x80000000 | index.to_u32()
+    let at = out.len()
+    if s.profile != .Aes128CmSha1_80 {
+        out.push_bytes(packet[0..8])
+        srtp_seal(s.gcm_rtcp, srtp_gcm_iv(s.salt_rtcp, ssrc, index), srtp_rtcp_aad(packet, trailer), packet[8..packet.len], mut out)
+        out.push_u32_be(trailer)
+        return
+    }
+    out.push_bytes(packet)
+    let end = out.len()
+    ctr_xor(s.cm_rtcp, srtp_cm_iv(s.salt_rtcp, ssrc, index), mut out.slice_mut(at + 8, end))
+    out.push_u32_be(trailer)
+    let tag = srtp_mac(s.mac_rtcp, out.view_range(at, out.len()), .None)
+    out.push_bytes(tag[0..SRTP_CM_TAG])
+}
+
+/// Verifies an SRTCP packet and appends the plain compound packet to `out`. On error `out` is unchanged.
+pub fn Srtp.unprotect_rtcp(mut s: Srtp, packet: [u8], mut out: std.bytes.Bytes) fails { SrtpError } {
+    let gcm = s.profile != .Aes128CmSha1_80
+    if packet.len < (if gcm { 8 + SRTP_GCM_TAG + 4 } else { 8 + 4 + SRTP_CM_TAG }) || packet[0] >> 6 != 2 { fail .Malformed }
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    let tail = packet.len - (if gcm { 4 } else { 4 + SRTP_CM_TAG })
+    let trailer = std.bytes.load_u32_be(packet, tail)
+    if trailer >> 31 == 0 { fail .Malformed }
+    let index = (trailer & 0x7fffffff).to_u64()
+    let i = srtp_find(s.streams_rtcp, ssrc)
+    let known = i < s.streams_rtcp.len()
+    let stream = if known { s.streams_rtcp[i] } else { SrtpStream { ssrc, top: index, seen: [0; 2] } }
+    if !stream.fresh(index) { fail .Replay }
+    if !known && i == SRTP_STREAMS { fail .TooManyStreams }
+    let at = out.len()
+    if gcm {
+        out.push_bytes(packet[0..8])
+        if !srtp_open(s.gcm_rtcp, srtp_gcm_iv(s.salt_rtcp, ssrc, index), srtp_rtcp_aad(packet, trailer), packet[8..tail], mut out) {
+            out.truncate(at)
+            fail .BadTag
+        }
+    } else {
+        let tag = srtp_mac(s.mac_rtcp, packet[0..tail + 4], .None)
+        if !std.crypto.ct_eq(tag[0..SRTP_CM_TAG], packet[tail + 4..packet.len]) { fail .BadTag }
+        out.push_bytes(packet[0..tail])
+        let end = out.len()
+        ctr_xor(s.cm_rtcp, srtp_cm_iv(s.salt_rtcp, ssrc, index), mut out.slice_mut(at + 8, end))
+    }
+    stream.accept(index)
+    if known { s.streams_rtcp[i] = stream } else { s.streams_rtcp.push(stream) }
+}
+
+/// Authenticated SRTCP data under GCM: the first 8 bytes of the packet and the index word (RFC 7714, 9.2).
+priv fn srtp_rtcp_aad(packet: [u8], trailer: u32) -> [u8; 12] requires packet.len >= 8 {
+    let aad: [u8; 12] = [0; 12]
+    std.bytes.store_u64_be_slice(mut aad, 0, std.bytes.load_u64_be(packet, 0))
+    std.bytes.store_u32_be_slice(mut aad, 8, trailer)
+    aad
+}
+
+@inline
+priv fn srtp_seal(key: std.crypto.AesGcmKey, nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    srtp_must((try key.seal(nonce, aad, plain, mut out)) is .Ok(_))
+}
+
+@inline
+priv fn srtp_open(key: std.crypto.AesGcmKey, nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    (try key.open(nonce, aad, sealed, mut out)) is .Ok(_)
+}
+
+/// Erases the keys; the context cannot decrypt anything afterwards.
+pub fn Srtp.wipe(mut s: Srtp) {
+    std.mem.volatile_zero(mut s.cm.rounds)
+    std.mem.volatile_zero(mut s.cm_rtcp.rounds)
+    s.mac = srtp_mac_key([0u8; 20])
+    s.mac_rtcp = srtp_mac_key([0u8; 20])
+    std.mem.volatile_zero(mut s.salt)
+    std.mem.volatile_zero(mut s.salt_rtcp)
+    s.gcm.wipe()
+    s.gcm_rtcp.wipe()
+}

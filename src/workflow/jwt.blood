@@ -1,0 +1,147 @@
+/// Подпись JWT (RFC 7515, 7518, 7519): ключ проверяется при загрузке плана, токен выписывается перед отправкой.
+namespace loadgen
+
+const JWT_FIELDS: u64 = 32
+const JWT_CLAIMS_BYTES: u64 = 8192
+const JWT_TTL_MS: u64 = 300_000
+const JWT_TTL_MIN_MS: u64 = 10_000
+const JWT_TTL_MAX_MS: u64 = 86_400_000
+
+pub enum JwtKey {
+    Hash { bits: u64, secret: Vec<u8> }
+    Pair { alg: str, key: vtls.JwsKey }
+}
+
+pub struct JwtSpec {
+    pub alg: str,
+    pub key: JwtKey,
+    pub kid: str,
+    pub ttl_s: u64,
+    pub header: str,
+    pub prefix: str,
+    /// Токен живёт дольше итерации.
+    pub lasting: bool,
+    pub claims: Vec<(str, Expr)>,
+    /// Отличает токены этого блока от токенов других: одинаковые блоки шагов делят их.
+    pub scope: str,
+}
+
+pub struct JwtToken { pub key: str, pub text: str, pub renew_ms: i64 }
+
+priv fn jwt_refuse(why: str) -> BadPlan { BadPlan { detail: "auth.$why" } }
+
+/// `secret` — значение ключа; в ошибку оно не попадает.
+pub fn JwtSpec.of(v: Val, secret: str, move claims: Vec<(str, Expr)>) -> JwtSpec fails { BadPlan } {
+    let alg = field_str(v, "alg")
+    if claims.len() > JWT_FIELDS { fail jwt_refuse("claims has ${claims.len()} fields, at most $JWT_FIELDS") }
+    let ttl = if v.field("ttlMs") is .Some(.Num { value }) { value.to_u64() } else { JWT_TTL_MS }
+    if ttl < JWT_TTL_MIN_MS || ttl > JWT_TTL_MAX_MS { fail jwt_refuse("ttlMs must be $JWT_TTL_MIN_MS to $JWT_TTL_MAX_MS") }
+    let reuse = field_str(v, "reuse")
+    if !reuse.is_empty() && reuse != "iteration" && reuse != "expiry" { fail jwt_refuse("reuse must be iteration or expiry") }
+    let header = field_str(v, "header")
+    JwtSpec {
+        alg: alg, key: JwtKey.of(alg, field_str(v, "keyEncoding"), secret)?, kid: field_str(v, "kid"), ttl_s: ttl / 1000,
+        header: if header.is_empty() { "Authorization" } else { header },
+        prefix: if v.field("prefix") is .Some(.Str { value }) { value.clone() } else { "Bearer " }, lasting: reuse == "expiry",
+        claims: move claims, scope: v.json(),
+    }
+}
+
+pub fn JwtKey.of(alg: str, encoding: str, secret: str) -> JwtKey fails { BadPlan } {
+    let bits: u64 = match alg { "HS256" => 256, "HS384" => 384, "HS512" => 512, "RS256" | "PS256" | "ES256" | "EdDSA" => 0, _ => fail jwt_refuse("alg ${quoted(alg)} is not supported") }
+    if bits > 0 {
+        let bytes = key_bytes(encoding, secret)?
+        if bytes.len() * 8 < bits { fail jwt_refuse("key: $alg needs a key of at least ${bits / 8} bytes, this one has ${bytes.len()}") }
+        return .Hash { bits, secret: move bytes }
+    }
+    if !encoding.is_empty() { fail jwt_refuse("keyEncoding belongs to HS256, HS384 and HS512") }
+    let key = pair_key(secret)?
+    let fits = match key.kind() { .Rsa => alg == "RS256" || alg == "PS256", .P256 => alg == "ES256", .Ed25519 => alg == "EdDSA", .P384 => false }
+    if !fits { fail jwt_refuse("key: $alg needs ${if alg == "ES256" { "a P-256" } else if alg == "EdDSA" { "an Ed25519" } else { "an RSA" }} key, this one is of another kind") }
+    .Pair { alg: alg.clone(), key }
+}
+
+/// Байты симметричного ключа: сам текст, base64 (обычный или url) или hex.
+pub fn key_bytes(encoding: str, secret: str) -> Vec<u8> fails { BadPlan } {
+    match encoding {
+        "" | "utf8" => std.slice.to_vec(std.bytes.of_str(secret))
+        "base64" => std.enc.base64_decode_vec_with(secret.replace("-", "+").replace("_", "/").replace("=", ""), .StandardNoPad, .Lenient) catch { std.Malformed { .. } => fail jwt_refuse("key is not base64") }
+        "hex" => std.enc.hex_decode_vec(secret) catch { std.Malformed { .. } => fail jwt_refuse("key is not hex") }
+        _ => fail jwt_refuse("keyEncoding must be utf8, base64 or hex")
+    }
+}
+
+priv fn pair_key(secret: str) -> vtls.JwsKey fails { BadPlan } {
+    if secret.trim().starts_with("{") { return jwk_key(secret)? }
+    vtls.JwsKey.from_pem(std.bytes.of_str(secret)) catch { why => fail jwt_refuse(match why {
+        .EncryptedKey => "key is encrypted: decrypt it with `openssl pkey -in key.pem -out plain.pem`"
+        .UnsupportedKey => "key is of a kind that cannot sign here: RSA, P-256 and Ed25519 can"
+        _ => "key is not a readable PEM or JWK private key"
+    }) }
+}
+
+priv fn jwk_part(v: Val, name: str) -> Vec<u8> fails { BadPlan } {
+    std.enc.base64_decode_vec_with(field_str(v, name), .UrlNoPad, .Lenient) catch { std.Malformed { .. } => fail jwt_refuse("key: field $name of the JWK is not base64url") }
+}
+
+priv fn jwk_key(secret: str) -> vtls.JwsKey fails { BadPlan } {
+    let v = parse_val(secret) catch { BadJson { .. } => fail jwt_refuse("key is not a readable JWK") }
+    let made = match field_str(v, "kty") {
+        "RSA" => {
+            for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+                if field_str(v, name).is_empty() { fail jwt_refuse("key: the RSA JWK has no `$name`; export the key with its CRT factors (p, q, dp, dq, qi)") }
+            }
+            (try vtls.JwsKey.rsa(jwk_part(v, "n")?, jwk_part(v, "e")?, jwk_part(v, "d")?, jwk_part(v, "p")?, jwk_part(v, "q")?, jwk_part(v, "dp")?, jwk_part(v, "dq")?, jwk_part(v, "qi")?))
+        }
+        "EC" => {
+            if field_str(v, "crv") != "P-256" { fail jwt_refuse("key: the EC JWK must have crv P-256") }
+            (try vtls.JwsKey.p256(jwk_part(v, "d")?))
+        }
+        "OKP" => {
+            if field_str(v, "crv") != "Ed25519" { fail jwt_refuse("key: the OKP JWK must have crv Ed25519") }
+            (try vtls.JwsKey.ed25519(jwk_part(v, "d")?))
+        }
+        _ => fail jwt_refuse("key: kty of the JWK must be RSA, EC or OKP")
+    }
+    if move made is .Ok(key) { return key }
+    fail jwt_refuse("key: the numbers of the JWK do not make a private key")
+}
+
+/// Подпись JWS над готовым входом; `None` — ключ подписать не смог.
+pub fn JwtKey.sign(k: JwtKey, input: str) -> Option<Vec<u8>> {
+    let data = std.bytes.of_str(input)
+    match k {
+        .Hash { bits, secret } => .Some(if bits == 256 { std.crypto.hmac_sha256(secret, data).to_vec() } else if bits == 384 { std.crypto.hmac_sha384(secret, data).to_vec() } else { std.crypto.hmac_sha512(secret, data).to_vec() })
+        .Pair { alg, key } => {
+            let made = match alg { "RS256" => (try key.rsa_pkcs1(.Sha256, data)), "PS256" => (try key.rsa_pss(.Sha256, data)), "ES256" => (try key.es256(data)), _ => (try key.eddsa(data)) }
+            if move made is .Ok(sig) { .Some(move sig) } else { .None }
+        }
+    }
+}
+
+pub fn jwt_base64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// Имя токена с такими полями: значения внутри него не остаются.
+pub fn JwtSpec.key_of(s: JwtSpec, claims: Val) -> str {
+    let plain = (claims.as_obj() ?? return "").to_owned()
+    let own = Obj.new()
+    for i in 0..plain.len() { if plain.keys[i] != "iat" && plain.keys[i] != "exp" && plain.keys[i] != "jti" { own.set(plain.keys[i], plain.vals[i].clone()) } }
+    std.enc.hex_32(std.crypto.sha256("${s.scope}\n${Val.object(move own).json()}"))
+}
+
+/// Токен с `iat`, `exp` и `jti`; названное автором сильнее. `None` — поля не годятся.
+pub fn JwtSpec.issue(s: JwtSpec, claims: Val, wall_ms: i64, jti: str) -> Option<JwtToken> {
+    let .Some(named) = claims.as_obj() else { return .None }
+    let body = named.to_owned()
+    let now = (wall_ms / 1000).to_f64()
+    if !body.has("iat") { body.set("iat", .Num { value: now }) }
+    if !body.has("exp") { body.set("exp", .Num { value: now + s.ttl_s.to_f64() }) }
+    if !body.has("jti") { body.set("jti", Val.str(jti)) }
+    let until = if body.get("exp") is .Some(.Num { value }) { value } else { return .None }
+    let text = Val.object(move body).json()
+    if text.len() > JWT_CLAIMS_BYTES { return .None }
+    let head = "{\"alg\":\"${s.alg}\",\"typ\":\"JWT\"${if s.kid.is_empty() { "" } else { ",\"kid\":${Val.str(s.kid).json()}" }}}"
+    let input = "${jwt_base64(std.bytes.of_str(head))}.${jwt_base64(std.bytes.of_str(text))}"
+    let sig = s.key.sign(input) ?? return .None
+    .Some(JwtToken { key: s.key_of(claims), text: "$input.${jwt_base64(sig)}", renew_ms: ((now + (until - now) * 0.9) * 1000.0).to_i64() })
+}

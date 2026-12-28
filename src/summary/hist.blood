@@ -1,0 +1,94 @@
+/// Гистограмма в кодировке summary/2 и числа сводки: квантили в миллисекундах, округление.
+namespace loadgen
+
+/// Счётчики подряд с `offset`, пустые корзины по краям опущены.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Hist {
+    pub scale: i64 = 0,
+    pub offset: i64 = 0,
+    pub counts: Vec<u64> = [],
+    @std.Json(omit_empty: true) pub zero: Option<u64> = .None,
+}
+
+/// Перевод в scale ≤ 7. Корзины лежат в 0,5 µs…2^40 µs: всё, что за краями, ложится в крайнюю.
+/// `None` — гистограмма пуста или `scale < 0`.
+pub fn Histogram.encode(h: Histogram, scale: i64) -> Option<Hist> {
+    if h.count == 0 || scale < 0 { return .None }
+    let one = 1i64 << scale
+    let out = Hist { scale, zero: nonzero(h.zero_count) }
+    for k in 0..h.buckets.len() {
+        if h.buckets[k] == 0 { continue }
+        // Сдвиг вправо у отрицательных — пол, как понижение scale в OTel.
+        let i = std.num.clamp((h.offset + k.to_i64()) >> (7 - scale), 0 - one, 40 * one - 1)
+        if out.counts.len() == 0 { out.offset = i }
+        while out.counts.len() <= (i - out.offset).to_u64() { out.counts.push(0) }
+        out.counts[(i - out.offset).to_u64()] += h.buckets[k]
+    }
+    .Some(out)
+}
+
+/// Сколько ответов не дольше `ms`. В корзине с порогом доля берётся по логарифмической шкале, итог округляется
+/// вниз, в пользу нарушения.
+pub fn Hist.count_at_most(h: Hist, ms: f64) -> u64 {
+    let zero = h.zero ?? 0
+    let us = ms * 1000.0
+    if !(us > 0.0) { return zero }
+    let position = std.f64.log2(us) * (1i64 << h.scale).to_f64()
+    let good = zero.to_f64()
+    for k in 0..h.counts.len() {
+        good += h.counts[k].to_f64() * std.f64.clamp(position - (h.offset + k.to_i64()).to_f64(), 0.0, 1.0)
+    }
+    std.f64.floor(good + 1e-9).to_u64()
+}
+
+pub fn Hist.total(h: Hist) -> u64 { h.counts.fold(h.zero ?? 0) { n, c => n + c } }
+
+/// Квантиль в миллисекундах, три знака; 0 у пустой.
+pub fn Histogram.quantile_ms(h: Histogram, q: f64) -> f64 { r3(h.quantile(q) / 1000.0) }
+
+pub fn Histogram.avg_ms(h: Histogram) -> f64 { if h.count == 0 { 0.0 } else { r3(h.sum / h.count.to_f64() / 1000.0) } }
+
+pub fn r3(v: f64) -> f64 { if std.f64.is_finite(v) { std.f64.round(v * 1000.0) / 1000.0 } else { 0.0 } }
+pub fn r2(v: f64) -> f64 { if std.f64.is_finite(v) { std.f64.round(v * 100.0) / 100.0 } else { 0.0 } }
+
+/// `omitempty` у чисел Go: ноль в JSON не пишется.
+pub fn nonzero(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+
+pub fn ns_to_s(ns: u64) -> f64 { (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1e9 }
+pub fn ns_to_ms(ns: u64) -> f64 { ns.to_f64() / 1e6 }
+pub fn ratio(part: u64, all: u64) -> f64 { if all == 0 { 0.0 } else { part.to_f64() / all.to_f64() } }
+
+pub fn bump(mut m: Map<str, u64>, key: str, n: u64) {
+    let i = m.ensure_str(key, 0)
+    let values = m.values_view_mut()
+    values[i] += n
+}
+
+pub fn bump_all(mut m: Map<str, u64>, more: Map<str, u64>) {
+    let keys = more.keys_view()
+    let values = more.values_view()
+    for i in 0..keys.len() { bump(mut m, keys[i], values[i]) }
+}
+
+/// Ключи по алфавиту: так карты печатает encoding/json.
+pub fn sorted_map<V: std.Clone>(m: Map<str, V>) -> Map<str, V> {
+    let keys = m.keys()
+    keys.sort()
+    let out: Map<str, V> = Map.new()
+    for k in keys { if m.get_cloned(k) is .Some(v) { out.insert(k.clone(), v) } }
+    out
+}
+
+/// Не больше `limit` ключей: редкие складываются в `other`.
+pub fn cap_counts(m: Map<str, u64>, limit: u64) -> Map<str, u64> {
+    if m.len() <= limit { sorted_map(m) } else { top_counts(m, limit - 1) }
+}
+
+/// `keep` самых частых ключей (при равенстве — по алфавиту) и `other` — сумма остальных.
+fn top_counts(m: Map<str, u64>, keep: u64) -> Map<str, u64> {
+    let rows = m.entries()
+    rows.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let out: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { bump(mut out, if i < keep { rows[i].0 } else { "other" }, rows[i].1) }
+    sorted_map(out)
+}

@@ -1,0 +1,193 @@
+/// Общие корпуса вердиктов движка (`testdata/golden`) и проверки его `*_test.go`.
+namespace loadgen
+
+fn verdict_corpus(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${std.sys.Env.var("LOADGEN_TESTDATA") ?? ".oracle/edge/generator/engine/testdata"}/golden/$name")?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct StageCase {
+    name: str,
+    stage: StageSummary = StageSummary {},
+    conditions: Vec<StopCondition> = [],
+    elapsed: Option<f64> = .None,
+    @std.Json(rename: "invalidSeconds") invalid_seconds: f64 = 0.0,
+    expect: StageVerdict,
+}
+
+@derive(std.Json)
+struct StageCorpus { cases: Vec<StageCase> }
+
+test "verdict: stage corpus" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<StageCorpus>(verdict_corpus("stage-verdicts.json")?)?
+        assert corpus.cases.len() == 82
+        let added: u64 = 0
+        for c in corpus.cases {
+            // Корпус Go не знает порога ошибок по умолчанию (0.4): сверяется всё, кроме него.
+            let got = stage_verdict(c.stage, VerdictOptions { elapsed: c.elapsed, invalid_seconds: c.invalid_seconds, conditions: c.conditions.clone() })
+            let whole = got.conditions.len()
+            got.conditions = got.conditions.filter { x => x.label != DEFAULT_ERRORS_LABEL }
+            added += whole - got.conditions.len()
+            assert "${c.name} ${go_json(got)}" == "${c.name} ${go_json(c.expect)}"
+        }
+        assert added == 3
+    }
+}
+
+/// Общий корпус с `shared/analysis/verdict.ts`: порог ошибок, когда его не задали.
+test "verdict: default error threshold" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<StageCorpus>(std.sys.Fs.read_text("testdata/rules/default-errors.json")?)?
+        assert corpus.cases.len() == 9
+        for c in corpus.cases {
+            let got = stage_verdict(c.stage, VerdictOptions { elapsed: c.elapsed, invalid_seconds: c.invalid_seconds, conditions: c.conditions.clone() })
+            assert "${c.name} ${go_json(got)}" == "${c.name} ${go_json(c.expect)}"
+        }
+    }
+    let reply = StopCondition { label: "reply", bounds: [Bound { metric: .Reply, percentile: 95, max_ms: 800.0 }] }
+    let h = Histogram {}
+    for _i in 0..400 { h.record_ns(1_000_000) }
+    let rooms = RoomStage { reply_hist: h.encode(5), requests: 100, failed: 5, rooms_played: 4 }
+    let failed = room_stage_verdict(rooms, [reply.clone()])
+    assert failed.outcome == .Fail && !failed.fails_early() && failed.conditions[1].label == DEFAULT_ERRORS_LABEL
+    assert room_stage_verdict(rooms, [reply, StopCondition { label: "off", error_ratio: 1.0 }]).outcome == .Pass
+}
+
+/// Общий корпус с `shared/analysis/verdict.ts`: причины, по которым генератор не довёз ступень.
+test "verdict: overload corpus" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<StageCorpus>(std.sys.Fs.read_text("testdata/rules/overload-verdicts.json")?)?
+        assert corpus.cases.len() == 8
+        for c in corpus.cases {
+            let got = stage_verdict(c.stage, VerdictOptions { elapsed: c.elapsed, invalid_seconds: c.invalid_seconds, conditions: c.conditions.clone() })
+            assert "${c.name} ${go_json(got)}" == "${c.name} ${go_json(c.expect)}"
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RoomCase { name: str, stage: RoomStage, conditions: Vec<StopCondition> = [], expect: StageVerdict }
+
+@derive(std.Json)
+struct RoomCorpus { cases: Vec<RoomCase> }
+
+test "verdict: room stage corpus" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<RoomCorpus>(verdict_corpus("room-stage-verdicts.json")?)?
+        assert corpus.cases.len() == 14
+        for c in corpus.cases {
+            assert "${c.name} ${go_json(room_stage_verdict(c.stage, c.conditions))}" == "${c.name} ${go_json(c.expect)}"
+        }
+    }
+}
+
+@derive(std.Json)
+struct MinAnswersCase { name: str, conditions: Vec<StopCondition> = [], @std.Json(rename: "minAnswers") min_answers: u64 }
+
+@derive(std.Json)
+struct MinAnswersCorpus { cases: Vec<MinAnswersCase> }
+
+test "verdict: min answers corpus" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<MinAnswersCorpus>(verdict_corpus("min-answers.json")?)?
+        assert corpus.cases.len() == 16
+        for c in corpus.cases { assert "${c.name} ${min_answers(c.conditions)}" == "${c.name} ${c.min_answers}" }
+    }
+}
+
+test "verdict: Wilson sample sizes and outcomes" {
+    assert min_sample(0.95) == 73 && min_sample(0.99) == 381
+    assert judge_share(0, 0, 0.0) == .Pass
+    assert wilson(72, 72).0 < 0.95 && wilson(73, 73).0 >= 0.95
+    let cases: Vec<(u64, u64, VerdictOutcome)> = [(72, 72, .TooFew), (73, 73, .Pass), (20, 20, .TooFew), (377, 400, .Inconclusive), (390, 400, .Pass), (350, 400, .Fail)]
+    for c in cases { assert judge_share(c.0, c.1, 0.95) == c.2 }
+}
+
+test "verdict: rooms fail limit" {
+    let cases: Vec<(u64, u64)> = [(0, 2), (8, 2), (20, 2), (21, 3), (30, 3), (31, 4)]
+    for c in cases { assert rooms_fail_limit(c.0) == c.1 }
+}
+
+fn tpot_stage(samples: u64, no_tpot: u64) -> StageSummary {
+    let h = Histogram {}
+    for _i in 0..samples { h.record_ns(30_000_000) }
+    let n = samples + no_tpot
+    StageSummary {
+        duration_s: 10.0, start_rps: 10.0, target_rps: 10.0, requests: n,
+        stream: .Some(StreamSummary { requests: n, tpot_hist: h.encode(7), no_tpot: .Some(no_tpot) }),
+    }
+}
+
+fn tpot_slo(percentile: u64) -> VerdictOptions {
+    VerdictOptions { conditions: [StopCondition { label: "tpot", bounds: [Bound { metric: .Tpot, percentile, max_ms: 50.0 }] }] }
+}
+
+test "verdict: a stream without TPOT is a violation" {
+    assert stage_verdict(tpot_stage(100, 0), tpot_slo(95)).outcome == .Pass
+    let bad = stage_verdict(tpot_stage(73, 1000), tpot_slo(95))
+    assert bad.outcome == .Fail && bad.conditions[0].n == 1073 && bad.conditions[0].good == 73
+    assert stage_verdict(tpot_stage(40, 0), tpot_slo(95)).outcome == .TooFew
+    assert min_answers(tpot_slo(50).conditions) == 4
+    assert stage_verdict(tpot_stage(4, 0), tpot_slo(50)).outcome != .TooFew
+}
+
+fn step_of(name: str, n: u64, ms: u64) -> StageStep {
+    let h = Histogram {}
+    for _i in 0..n { h.record_ns(ms * 1_000_000) }
+    StageStep { operation: name.clone(), requests: n, latency_hist: h.encode(7) }
+}
+
+/// Те же числа — в cli/test/for-each.test.ts capacitylab-edge.
+test "verdict: each operation is judged alone and a rare one fails nothing" {
+    let st = StageSummary { duration_s: 60.0, start_rps: 10.0, target_rps: 10.0, requests: 431, business_operations: 600, steps: [step_of("a", 400, 300), step_of("rare", 31, 912)] }
+    let any = StopCondition { label: "any", bounds: [Bound { metric: .Latency, percentile: 95, max_ms: 800.0 }], operations: .Some(["a", "rare"]), each: .Some(.Operation) }
+    let v = stage_verdict(st, VerdictOptions { conditions: [any.clone()] })
+    assert v.outcome == .Pass && v.conditions[1].outcome == .TooFew && v.conditions[1].level == "warn"
+    st.steps[0] = step_of("a", 400, 912)
+    let broken = stage_verdict(st, VerdictOptions { conditions: [any.clone()] })
+    assert broken.outcome == .Fail && broken.conditions[0].label == "any (a)"
+    let soft = StopCondition { severity: .Warn, ..any.clone() }
+    let warned = stage_verdict(st, VerdictOptions { conditions: [soft] })
+    assert warned.outcome == .Pass && warned.conditions[0].outcome == .Fail && warned.conditions[0].level == "warn" && !warned.fails_early()
+    st.steps = [step_of("rare", 31, 912)]
+    assert stage_verdict(st, VerdictOptions { conditions: [any] }).outcome == .TooFew
+}
+
+test "verdict: warnings leave the default error limit on" {
+    let st = StageSummary { duration_s: 60.0, requests: 1000, failed_rate: 0.2 }
+    let soft = StopCondition { label: "soft", error_ratio: 0.5, severity: .Warn }
+    let v = stage_verdict(st, VerdictOptions { conditions: [soft] })
+    assert v.outcome == .Fail && v.conditions[1].label == DEFAULT_ERRORS_LABEL
+}
+
+test "verdict: a failure the generator's own standstill explains is excused, a slow target is not" {
+    let slow = StopCondition { label: "p95<300", bounds: [Bound { metric: .Latency, percentile: 95, max_ms: 300.0 }] }
+    let h = Histogram {}
+    for _i in 0..800 { h.record_ns(1_000_000) }
+    for _i in 0..200 { h.record_ns(1_500_000_000) }
+    let st = StageSummary { requests: 1000, business_operations: 1000, duration_s: 15.0, start_rps: 66.0, target_rps: 66.0, latency_hist: h.encode(7), lateness_ms: .Some(3000.0), causes: [StageCause { code: "dispatch", seconds: 2, worst: 1500.0 }] }
+    let opt = VerdictOptions { elapsed: .Some(15.0), invalid_seconds: 2.0, conditions: [slow] }
+    let v = stage_verdict(st, opt)
+    assert v.outcome == .Fail && v.excused(st, opt)
+    // Опоздание меньше, чем задержка сверх порога, или негодна всего одна секунда из многих: виновата цель.
+    assert !v.excused(StageSummary { lateness_ms: .Some(900.0), ..st.clone() }, opt)
+    assert !v.excused(st, VerdictOptions { elapsed: .Some(60.0), ..opt.clone() })
+    assert !v.excused(StageSummary { lateness_ms: .None, ..st.clone() }, opt)
+}
+
+/// Общий корпус с `shared/analysis/verdict.ts`: пределы, сценарии, метки и длительность итерации.
+test "verdict: limits corpus" {
+    provide { std.sys.Host } {
+        let corpus = std.json.decode<StageCorpus>(std.sys.Fs.read_text("testdata/rules/limit-verdicts.json")?)?
+        assert corpus.cases.len() == 31
+        let bad: Vec<str> = []
+        for c in corpus.cases {
+            let got = stage_verdict(c.stage, VerdictOptions { elapsed: c.elapsed, invalid_seconds: c.invalid_seconds, conditions: c.conditions.clone() })
+            if go_json(got) != go_json(c.expect) { bad.push("${c.name}\n  got  ${go_json(got)}\n  want ${go_json(c.expect)}") }
+        }
+        assert std.text.join(bad, "\n") == ""
+    }
+}

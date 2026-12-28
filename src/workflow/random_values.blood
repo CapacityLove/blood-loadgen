@@ -1,0 +1,150 @@
+/// Случайная дробь, строка, байты и выбор из списка. Засев — итерации: для настоящих паролей не годится.
+namespace loadgen
+
+const STRING_MAX_CHARS: u64 = 4096
+const BYTES_MAX: u64 = 3072
+const CHOICE_MAX: u64 = 1000
+const CHOICE_WEIGHT_MAX: f64 = 1_000_000.0
+
+/// Дробь считается в целых долях: `low`…`low + span`, доля — 10^-digits.
+@derive(Copy)
+pub struct DecimalPlan { pub low: f64, pub span: f64, pub digits: u64, pub text: bool }
+
+/// `chars` — свои знаки; пусто — `ranges` кодов.
+pub struct StringPlan { pub least: u64, pub most: u64, pub chars: Vec<u64>, pub ranges: Vec<(u64, u64)> }
+
+pub struct ChoicePlan {
+    /// Ровно одно из двух: свои значения или ссылка на список.
+    pub values: Vec<Val>,
+    pub from: Vec<Expr>,
+    pub weights: Vec<u64>,
+    /// 0 — одно значение, иначе список из стольких разных.
+    pub unique: u64,
+}
+
+fn DecimalPlan.of(at_where: str, def: Val) -> DecimalPlan fails { BadPlan } {
+    let digits = counter_num(at_where, def, "digits")? ?? 0
+    if digits < 0 || digits > 9 { fail bad_rows(at_where, "digits must be 0 to 9") }
+    let scale: f64 = 1.0
+    for _ in 0..digits.to_u64() { scale *= 10.0 }
+    let low = std.f64.round((input_num(def, "min") ?? 0.0) * scale)
+    let high = std.f64.round((input_num(def, "max") ?? 0.0) * scale)
+    if high < low || std.f64.abs(low) > 9.0e15 || std.f64.abs(high) > 9.0e15 { fail bad_rows(at_where, "min and max do not fit $digits digits") }
+    DecimalPlan { low, span: high - low, digits: digits.to_u64(), text: field_str(def, "as") == "string" }
+}
+
+fn StringPlan.of(at_where: str, def: Val) -> StringPlan fails { BadPlan } {
+    let (least, most): (Option<f64>, Option<f64>) = match def.field("length") {
+        .Some(.List { items }) if items.len() == 2 => (items[0].as_num(), items[1].as_num())
+        .Some(v) => (v.as_num(), v.as_num())
+        .None => (.None, .None)
+    }
+    let a = least ?? fail bad_rows(at_where, "length is a number or [from, to]")
+    let b = most ?? fail bad_rows(at_where, "length is a number or [from, to]")
+    if a < 0.0 || b < a || b > STRING_MAX_CHARS.to_f64() { fail bad_rows(at_where, "length must be within 0 to $STRING_MAX_CHARS") }
+    let ranges: Vec<(u64, u64)> = match field_str(def, "charset") {
+        "" | "alnum" => [(48, 57), (65, 90), (97, 122)]
+        "alpha" => [(65, 90), (97, 122)]
+        "digits" => [(48, 57)]
+        "hex" => [(48, 57), (97, 102)]
+        "lower" => [(97, 122)]
+        "upper" => [(65, 90)]
+        // Письменности и эмодзи без управляющих знаков и половин пар.
+        "unicode" => [(0x21, 0x7e), (0xa1, 0xac), (0xae, 0x24f), (0x391, 0x3a1), (0x3b1, 0x3c9), (0x410, 0x44f), (0x5d0, 0x5ea), (0x3041, 0x3096), (0x4e00, 0x9fa5), (0xac00, 0xd7a3), (0x1f600, 0x1f64f)]
+        x => fail bad_rows(at_where, "charset ${quoted(x)}")
+    }
+    let chars: Vec<u64> = []
+    for c in field_str(def, "chars").chars() { let code: u32 = c; chars.push(code.to_u64()) }
+    StringPlan { least: a.to_u64(), most: b.to_u64(), chars: move chars, ranges: move ranges }
+}
+
+fn ChoicePlan.of(at_where: str, def: Val, site: ExprSite, mut l: Layout) -> ChoicePlan fails { BadPlan } {
+    let given = def.field("values") ?? fail bad_rows(at_where, "choice needs values")
+    let from: Vec<Expr> = if given.as_str() is .Some(_) { [Expr.compile(mut l, site, given.to_owned())?] } else { [] }
+    let values: Vec<Val> = if given.as_list() is .Some(items) { items.to_vec() } else { [] }
+    if from.len() == 0 && (values.len() == 0 || values.len() > CHOICE_MAX) { fail bad_rows(at_where, "choice takes 1 to $CHOICE_MAX values") }
+    let weights: Vec<u64> = []
+    if def.field("weights") is .Some(.List { items }) {
+        for w in items {
+            if w.as_num() is .Some(n) && n >= 0.0 && n <= CHOICE_WEIGHT_MAX && std.f64.floor(n) == n { weights.push(n.to_u64()) } else { fail bad_rows(at_where, "weights are integers from 0 to 1000000") }
+        }
+        if (from.len() == 0 && weights.len() != values.len()) || !weights.any(|w| w > 0) { fail bad_rows(at_where, "weights: one for each value, at least one above 0") }
+    }
+    let unique = row_num(at_where, def, "unique", CHOICE_MAX)? ?? 0
+    let real = if weights.len() > 0 { let n: u64 = 0; for w in weights { if w > 0 { n += 1 } }; n } else { values.len() }
+    if from.len() == 0 && unique > real { fail bad_rows(at_where, "unique $unique is more than $real values") }
+    ChoicePlan { values: move values, from: move from, weights: move weights, unique }
+}
+
+fn Flow.decimal(mut f: Flow, d: DecimalPlan) -> Val {
+    let n = d.low + f.draw(d.span + 1.0)
+    let scale: f64 = 1.0
+    for _ in 0..d.digits { scale *= 10.0 }
+    if !d.text { return Val.num(n / scale) }
+    let s = js_number(std.f64.abs(n))
+    if s.len() <= d.digits { s = "${"0".repeat(d.digits + 1 - s.len())}$s" }
+    let cut = s.len() - d.digits
+    let sign = if n < 0.0 { "-" } else { "" }
+    Val.Str { value: if d.digits == 0 { "$sign$s" } else { "$sign${s[0..cut]}.${s[cut..s.len()]}" } }
+}
+
+fn Flow.random_string(mut f: Flow, s: StringPlan) -> Val {
+    let n = s.least + f.draw((s.most - s.least + 1).to_f64()).to_u64()
+    let out = ""
+    let all: u64 = s.chars.len()
+    for r in s.ranges { if s.chars.len() == 0 { all += r.1 - r.0 + 1 } }
+    for _ in 0..n {
+        let at = f.draw(all.to_f64()).to_u64()
+        if s.chars.len() > 0 { push_symbol(mut out, s.chars[at]); continue }
+        for r in s.ranges {
+            let size = r.1 - r.0 + 1
+            if at < size { push_symbol(mut out, r.0 + at); break }
+            at -= size
+        }
+    }
+    Val.Str { value: move out }
+}
+
+fn Flow.random_bytes(mut f: Flow, size: u64, encoding: str) -> Val {
+    let out: Vec<u8> = Vec.with_capacity(size + 8)
+    while out.len() < size {
+        let x = f.rng.next_u64()
+        for k in 0..8 { out.push(((x >> (8 * k)) & 255).to_u8()) }
+    }
+    out.truncate(size)
+    Val.Str { value: match encoding { "hex" => hex_text(out), "base64" => std.enc.base64_str(out, .Standard), _ => std.enc.base64_str(out, .UrlNoPad) } }
+}
+
+fn Flow.choose_value(mut f: Flow, e: Engine, p: Program, frame: u64, c: ChoicePlan) -> Val fails { Fault } {
+    let list: Vec<Val> = []
+    if c.from.len() > 0 {
+        let v = f.eval(e, p, frame, c.from[0])?
+        list = (v.as_list() ?? fail plain_fault("pick_empty")).to_vec()
+    }
+    let n = if c.from.len() > 0 { list.len() } else { c.values.len() }
+    if n == 0 || c.unique > n || (c.weights.len() > 0 && c.weights.len() != n) { fail plain_fault("pick_empty") }
+    let took: Vec<u64> = []
+    let want = std.num.max(c.unique, 1)
+    while took.len() < want {
+        if c.weights.len() == 0 {
+            // Место среди ещё не взятых: взятые обходятся по возрастанию.
+            let at = f.draw((n - took.len()).to_f64()).to_u64()
+            let seen = took.clone()
+            seen.sort()
+            for t in seen { if t <= at { at += 1 } }
+            took.push(at)
+            continue
+        }
+        let total: u64 = 0
+        for i in 0..n { if !took.contains(i) { total += c.weights[i] } }
+        if total == 0 { fail plain_fault("pick_empty") }
+        let left = f.draw(total.to_f64()).to_u64()
+        for i in 0..n {
+            if took.contains(i) { continue }
+            if left < c.weights[i] { took.push(i); break }
+            left -= c.weights[i]
+        }
+    }
+    let out: Vec<Val> = [if c.from.len() > 0 { list[i].clone() } else { c.values[i].clone() } for i in took]
+    if c.unique > 0 { Val.List { items: move out } } else { out.try_pop() ?? Val.Undefined }
+}

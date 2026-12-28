@@ -1,0 +1,64 @@
+/// Счёт шагов не по HTTP в клетке «ступень × шаг» и его строка сводки.
+namespace loadgen
+
+struct WireStat {
+    sent: u64 = 0,
+    received: u64 = 0,
+    bytes_out: u64 = 0,
+    bytes_in: u64 = 0,
+    opened: u64 = 0,
+    codes: Map<str, u64> = Map.new(),
+    counts: Map<str, u64> = Map.new(),
+    times: Vec<(str, Histogram)> = [],
+}
+
+/// Разных кодов в памяти: код вырезан из ответа цели, их число ничем не ограничено.
+const WIRE_CODES_KEPT: u64 = 256
+
+fn WireStat.count(mut s: WireStat, code: str, n: u64) {
+    let known = s.codes.contains_str(code) || s.codes.len() < WIRE_CODES_KEPT
+    bump(mut s.codes, if known { code.clone() } else { "other" }, n)
+}
+
+/// Гистограмма части шага по имени; имён сверх [[WIRE_MAX_TIMES]] не бывает.
+fn WireStat.timed(mut s: WireStat, name: str) -> u64 {
+    if s.times.find_index(|x| x.0 == name) is .Some(i) { return i }
+    if s.times.len() >= WIRE_MAX_TIMES && name != "other" { return s.timed("other") }
+    s.times.push((name.clone(), Histogram {}))
+    s.times.len() - 1
+}
+
+fn Cell.add_wire(mut c: Cell, t: WireTally) {
+    if c.wire.len() == 0 { c.wire.push(WireStat {}) }
+    c.wire[0].sent += t.sent
+    c.wire[0].received += t.received
+    c.wire[0].bytes_out += t.bytes_out
+    c.wire[0].bytes_in += t.bytes_in
+    c.wire[0].opened += t.opened
+    if t.untimed { bump(mut c.wire[0].counts, "untimed", 1) }
+    for x in t.codes { c.wire[0].count(x, 1) }
+    for x in t.counts { bump(mut c.wire[0].counts, x.0.clone(), x.1) }
+    for x in t.times {
+        let i = c.wire[0].timed(x.0)
+        c.wire[0].times[i].1.record_ns(x.1)
+    }
+}
+
+fn Cell.merge_wire(mut c: Cell, o: WireStat) {
+    c.add_wire(WireTally { sent: o.sent, received: o.received, bytes_out: o.bytes_out, bytes_in: o.bytes_in, opened: o.opened })
+    for x in o.codes.keys_view() { c.wire[0].count(x, o.codes.lookup_str(x) ?? 0) }
+    for x in o.counts.keys_view() { bump(mut c.wire[0].counts, x.clone(), o.counts.lookup_str(x) ?? 0) }
+    for x in o.times {
+        let i = c.wire[0].timed(x.0)
+        c.wire[0].times[i].1.merge(x.1)
+    }
+}
+
+/// `limit` ужимает коды вместе с причинами провалов.
+fn Cell.wire_row(c: Cell, limit: u64) -> Option<WireRow> {
+    if c.wire.len() == 0 { return .None }
+    let w = c.wire[0]
+    let commands: Map<str, MedP95> = Map.new()
+    for x in w.times { commands.insert(x.0.clone(), x.1.med_p95()) }
+    .Some(WireRow { commands, counts: w.counts.clone(), sent: w.sent, received: w.received, bytes_out: w.bytes_out, bytes_in: w.bytes_in, opened: w.opened, codes: cap_counts(w.codes, std.num.min(limit, WIRE_MAX_CODES)) })
+}

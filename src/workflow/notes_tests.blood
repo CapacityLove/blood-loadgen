@@ -1,0 +1,75 @@
+/// Сообщения шагов и переменные журнала.
+namespace loadgen
+
+/// `+имя=значение/происхождение`, `-имя` по записям `vars`.
+fn vars_of(run: TestRun) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in run.facts {
+        let .Vars { step, set, unset } = f else { continue }
+        let line = "$step:"
+        for x in set { line.push(" +${x.name}=${if x.secret { "?" } else { x.value.json() }}/${x.origin}${if x.row is .Some(n) { "#$n" } else { "" }}") }
+        for x in unset { line.push(" -$x") }
+        out.push(line)
+    }
+    out
+}
+
+fn run_traced(p: Plan, reply: |HttpCall, u64| -> HttpAnswer) -> TestRun fails { BadPlan } {
+    let e = load_test(p)?
+    let .Some(prog) = e.scenario("main") else { fail BadPlan { detail: "no main" } }
+    let start = plain_start()
+    start.traced = true
+    drive_flow(e, prog, move start, 0, false, reply)
+}
+
+fn said_step(id: str, more: str) -> str { "{\"stepId\":\"$id\",\"operationId\":\"a\",\"successCriteria\":[{\"left\":\"~statusCode\",\"op\":\"==\",\"right\":200}],$more}" }
+
+test "variables: a full record at the start, then one change per step" {
+    let steps = [said_step("s$i", "\"outputs\":{\"v\":\"~response.body#/v\"}") for i in 1..4]
+    let r = run_traced(simple_plan(std.text.join(steps, ","), "0:1")?) { _c, n => json_answer(200, "{\"v\":$n}") }?
+    assert vars_of(r) == [dollars(x) for x in [":", "s1: +~steps.s1.outputs.v=0/output", "s2: +~steps.s2.outputs.v=1/output", "s3: +~steps.s3.outputs.v=2/output"]]
+}
+
+test "variables: an output that disappears on the second turn is unset, a default is named" {
+    let out = "\"outputs\":{\"v\":{\"type\":\"value\",\"context\":\"~response.body#/v\",\"required\":false},\"d\":{\"type\":\"value\",\"context\":\"~response.body#/d\",\"default\":7}}"
+    let p = graph_plan([node("a", "a", "[]", out, "\"repetition\":{\"kind\":\"times\",\"maxItems\":2,\"times\":2}")], "")?
+    let r = run_traced(p) { _c, n => json_answer(200, if n == 0 { "{\"v\":1,\"d\":1}" } else { "{}" }) }?
+    assert vars_of(r) == [dollars(x) for x in [":", "a: +~steps.a.outputs.v=1/output +~steps.a.outputs.d=1/output", "a: +~steps.a.outputs.d=7/default -~steps.a.outputs.v"]]
+}
+
+test "message: outputs, gaps, objects and secrets" {
+    let log = "\"log\":\"id {~steps.s.outputs.id}, {~response.body#/none}, {~response.body#/o}, {~response.body#/token}\""
+    let p = simple_plan(simple_step("\"outputs\":{\"id\":\"~response.body#/id\"},$log"), "0:1")?
+    let r = run_main(p) { _c, _n => json_answer(200, "{\"id\":5,\"o\":{\"a\":1},\"token\":\"CANARY-7f3a91\"}") }
+    assert r.said == ["id 5, <none>, {\"a\":1}, [redacted:13]"] && r.outcome.outcome == "completed"
+    // Провал шага сообщения не отменяет и причины не меняет.
+    let bad = run_main(p) { _c, _n => json_answer(500, "{}") }
+    assert bad.said == ["id <none>, <none>, <none>, <none>"] && bad.outcome.breaking_step == "s"
+    let e = load_test(p)?
+    let .Some(prog) = e.scenario("main") else { fail BadPlan { detail: "no main" } }
+    let quiet = plain_start()
+    quiet.hushed = message_bit(0)
+    assert drive_flow(e, prog, move quiet, 0, false) { _c, _n => json_answer(200, "{}") }.said == ["(skipped)"] && e.messages == ["s"]
+}
+
+test "message: in a structured scenario, once per turn" {
+    let p = graph_plan([node("a", "a", "[]", "\"outputs\":{\"v\":\"~response.body#/v\"},\"log\":\"v={~steps.a.outputs.v}\"", "\"repetition\":{\"kind\":\"times\",\"maxItems\":3,\"times\":3}")], "")?
+    let r = run_main(p) { _c, n => json_answer(200, "{\"v\":$n}") }
+    assert r.said == ["v=0", "v=1", "v=2"]
+}
+
+test "message: one line of a terminal" {
+    assert terminal_line("\u{1b}[2Jя\n\t\u{9b}") == "\\u001b[2Jя\\n\\t\\u009b"
+}
+
+test "message: twenty lines for a run on any number of threads" {
+    for shards in [1u64, 3, 32] {
+        let total: u64 = 0
+        for s in 0..shards {
+            let q = MessageQuota.new(2, s, shards)
+            for _ in 0..50 { if q.take(1) { total += 1 } }
+            assert (q.hushed & message_bit(1)) != 0
+        }
+        assert total == 20
+    }
+}

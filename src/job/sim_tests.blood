@@ -1,0 +1,239 @@
+/// Виртуальное время, Worker и RunCoordinator для [[CloudRun]]: проверяется и то, что `wake` будит вовремя.
+namespace loadgen
+
+const SIM_MS: u64 = 1_000_000
+const SIM_WALL0: i64 = 1_800_000_000_000
+const SIM_START: u64 = 5_000_000_000
+const SIM_NEVER: u64 = 1 << 62
+
+/// Что делает нагрузка.
+priv enum SimLoad {
+    Snap { json: str }
+    Order { order: StageOrder }
+    Done { res: LoadResult }
+}
+
+priv enum SimEvent {
+    Answer { id: u64, code: u64, body: str }
+    Snap { json: str }
+    Order { order: StageOrder }
+    Loaded { kind: LoadKind, res: LoadResult }
+}
+
+priv struct SimDrop { kind: str = "", at: u64 = 0, before: bool = false }
+
+/// Сценарий: ответы сервиса и поведение нагрузки. Времена — ms.
+priv struct SimPlan {
+    job: str = "{\"coordinator\":true,\"part\":0}",
+    job_codes: Vec<u64> = [200],
+    result_codes: Vec<u64> = [204],
+    progress_code: u64 = 200,
+    progress_body: str = "{}",
+    max_seconds: u64 = 60,
+    /// Команды после второго sync.
+    first: str = "{\"type\":\"start\",\"t0_ms\":0}",
+    /// Часы координатора впереди.
+    skew_ms: i64 = 0,
+    /// Сообщение, на котором обмен рвётся один раз: вид, номер, до обработки ли.
+    drop: SimDrop = SimDrop {},
+    /// После старта координатор отвечает 503.
+    mute: bool = false,
+    /// Сервис молчит с `quiet_from` по `quiet_to` мс от старта нагрузки; `quiet_code` вместо тишины — его ответ.
+    quiet_from: u64 = 0,
+    quiet_to: u64 = 0,
+    quiet_code: u64 = 0,
+    /// Столько первых кадров не доходит.
+    down: u64 = 0,
+    /// Кадр с этим seq висит до срока запроса.
+    hang: u64 = 0,
+    /// Номер кадра, который координатор счёл слишком большим.
+    large: u64 = 0,
+    on_stop: Vec<(u64, SimLoad)> = [],
+    on_cancel: Vec<(u64, SimLoad)> = [],
+    on_budget: Vec<(u64, SimLoad)> = [],
+}
+
+pub struct Sim {
+    code: u8 = 255,
+    now: u64 = SIM_START,
+    logs: Vec<str> = [],
+    /// Принятые координатором сообщения, кроме sync и poll.
+    kinds: Vec<str> = [],
+    seen: Vec<Val> = [],
+    result: Val = .Undefined,
+    results: u64 = 0,
+    exit_code: str = "",
+    reason: str = "",
+    loads: Vec<LoadKind> = [],
+    load_at: u64 = 0,
+    leads: bool = false,
+    outputs: Val = .Undefined,
+    stops: u64 = 0,
+    /// Когда нагрузка встала из-за потери связи.
+    lost_at: u64 = 0,
+    /// Последний ответ до тишины.
+    last_ok: u64 = 0,
+    cancels: Vec<LoadKind> = [],
+    /// Команды на ходу и их миг.
+    controls: Vec<(ControlCommand, Option<u64>)> = [],
+    /// Команды нагрузке.
+    stages: Vec<CoordCommand> = [],
+    stage_at: Vec<u64> = [],
+    progress: u64 = 0,
+    heard: Vec<u64> = [],
+    counts: Map<str, u64> = Map.new(),
+    queue: Vec<(u64, SimEvent)> = [],
+    syncs: u64 = 0,
+    missed: str = "",
+    dropped: bool = false,
+}
+
+fn sim_wall(now: u64) -> i64 { SIM_WALL0 + (now / SIM_MS).to_i64() }
+pub fn Sim.got(s: Sim, kind: str) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for i in 0..s.kinds.len() { if s.kinds[i] == kind { out.push(s.seen[i].clone()) } }
+    out
+}
+
+/// Ответ координатора на сообщение: команды через запятую; "lose" — ответ потерян.
+pub fn Sim.coordinator(mut s: Sim, p: SimPlan, kind: str, m: Val, reply: (str, Val, u64, u64) -> str) -> str {
+    let n = (s.counts.lookup(kind) ?? 0) + 1
+    s.counts.insert(kind.clone(), n)
+    if kind == "sync" {
+        s.syncs += 1
+        let ack = "{\"type\":\"sync_ack\",\"server_ms\":${sim_wall(s.now) + p.skew_ms}}"
+        return if s.syncs == 2 { "$ack,${p.first}" } else { ack }
+    }
+    if kind != "poll" { s.kinds.push(kind.clone()); s.seen.push(m.clone()) }
+    reply(kind, m, n, s.now)
+}
+
+pub fn Sim.exchange(mut s: Sim, p: SimPlan, id: u64, body: str, reply: (str, Val, u64, u64) -> str) {
+    let m = parse_val(body) ?? Val.Undefined
+    let kind = if m.field("type") is .Some(t) { t.js_string() } else { "bucket" }
+    let seq = if m.field("seq") is .Some(q) { (q.as_num() ?? 0.0).to_u64() } else { 0 }
+    let later = s.now + 10 * SIM_MS
+    if p.hang > 0 && seq == p.hang && !s.dropped {
+        s.dropped = true
+        s.queue.push((s.now + 3 * SECOND_NS, SimEvent.Answer { id, code: 0, body: "timeout" }))
+        return
+    }
+    let hits = (s.counts.lookup("try $kind") ?? 0) + 1
+    s.counts.insert("try $kind", hits)
+    if p.large > 0 && kind == "bucket" && seq == p.large { s.queue.push((later, SimEvent.Answer { id, code: 413, body: "" })); return }
+    let cut = (kind == p.drop.kind && hits == p.drop.at) || (kind == "bucket" && hits <= p.down)
+    if cut && (p.drop.before || p.down > 0) { s.queue.push((later, SimEvent.Answer { id, code: 502, body: "" })); return }
+    let commands = s.coordinator(p, kind, m, reply)
+    if cut {
+        s.missed = move commands
+        s.queue.push((later, SimEvent.Answer { id, code: 502, body: "" }))
+        return
+    }
+    if m.field("again") is .Some(_) && s.missed != "" {
+        commands = if commands == "" { s.missed.clone() } else { "${s.missed},$commands" }
+        s.missed = ""
+    }
+    s.heard.push(s.now)
+    let code: u64 = if commands == "lose" { 502 } else if p.mute && kind != "sync" { 503 } else { 200 }
+    s.queue.push((later, SimEvent.Answer { id, code, body: "[$commands]" }))
+}
+
+pub fn Sim.plan_load(mut s: Sim, kind: LoadKind, script: Vec<(u64, SimLoad)>) {
+    for e in script {
+        let ev: SimEvent = match e.1 { .Snap { json } => .Snap { json: json.clone() }, .Order { order } => .Order { order: order.clone() }, .Done { res } => .Loaded { kind, res: LoadResult { summary: res.summary.clone(), outcome: res.outcome, reason: res.reason.clone(), outputs: res.outputs.clone(), setup_ok: res.setup_ok } } }
+        s.queue.push((s.now + e.0 * SIM_MS, move ev))
+    }
+}
+
+/// Прогон до выхода; `load` — что делает запущенная часть нагрузки.
+priv fn sim_run(p: SimPlan, reply: (str, Val, u64, u64) -> str, load: (LoadKind) -> Vec<(u64, SimLoad)>) -> Sim {
+    let r = CloudRun.new(CloudConfig { job_url: "https://e.test/runs/1/job", result_url: "https://e.test/runs/1/result", progress_url: "https://e.test/runs/1/progress", run_token: "tok-1", max_seconds: p.max_seconds })
+    let s = Sim {}
+    let (jobs, puts): (u64, u64) = (0, 0)
+    r.tick(RunTime { now: s.now, wall_ms: sim_wall(s.now) })
+    for _turn in 0..20_000u64 {
+        for a in r.take_actions() {
+            match a {
+                .Exit { code } => { s.code = code; return s }
+                .Log { text } => { assert !text.contains("tok-1"); s.logs.push(text.clone()) }
+                .Stop { lost, .. } => { s.stops += 1; if lost { s.lost_at = s.now }; s.plan_load(if s.loads.contains(.Whole) { .Whole } else { .Body }, p.on_stop) }
+                .Cancel { kind } => { s.cancels.push(kind); s.plan_load(kind, if kind == .Teardown { p.on_budget } else { p.on_cancel }) }
+                .Load { kind, outputs, leads } => {
+                    s.loads.push(kind)
+                    if kind == .Body || kind == .Whole { s.load_at = s.now; s.outputs = outputs.clone(); s.leads = leads }
+                    s.plan_load(kind, load(kind))
+                }
+                .Stage { command } => { s.stages.push(command.clone()); s.stage_at.push(s.now) }
+                .Control { command, at } => s.controls.push((command.clone(), at))
+                .Forget { id } => s.queue.retain { e => !(e.1 is .Answer { id: other, code: _, body: _ } && other == id) }
+                .Call { call } => {
+                    assert call.headers[0].1 == "Bearer tok-1"
+                    let later = s.now + 10 * SIM_MS
+                    let since = (s.now - std.num.min(s.load_at, s.now)) / SIM_MS
+                    if s.load_at > 0 && since >= p.quiet_from && since < p.quiet_to && !call.url.ends_with("/result") {
+                        s.queue.push((s.now + if p.quiet_code == 0 { call.timeout_ns } else { 10 * SIM_MS }, SimEvent.Answer { id: call.id, code: p.quiet_code, body: "timeout" }))
+                        continue
+                    }
+                    if s.lost_at == 0 { s.last_ok = later }
+                    if call.url.ends_with("/bucket") { s.exchange(p, call.id, call.body, reply); continue }
+                    let (code, body) = if call.url.ends_with("/job") {
+                        jobs += 1
+                        (p.job_codes[std.num.min(jobs, p.job_codes.len()) - 1], p.job.clone())
+                    } else if call.url.ends_with("/progress") {
+                        s.progress += 1
+                        (p.progress_code, p.progress_body.clone())
+                    } else {
+                        puts += 1
+                        s.results += 1
+                        s.result = parse_val(call.body) ?? Val.Undefined
+                        s.exit_code = call.headers[2].1.clone()
+                        s.reason = if call.headers.len() > 3 { call.headers[3].1.clone() } else { "" }
+                        (p.result_codes[std.num.min(puts, p.result_codes.len()) - 1], "")
+                    }
+                    s.queue.push((later, SimEvent.Answer { id: call.id, code, body }))
+                }
+            }
+        }
+        let first: Option<u64> = .None
+        for i in 0..s.queue.len() { if first is .None || s.queue[i].0 < s.queue[first ?? 0].0 { first = .Some(i) } }
+        let event_at = if first is .Some(i) { s.queue[i].0 } else { SIM_NEVER }
+        let wake = r.wake() ?? SIM_NEVER
+        assert event_at != SIM_NEVER || wake != SIM_NEVER
+        s.now = std.num.max(s.now, std.num.min(event_at, wake))
+        let at = RunTime { now: s.now, wall_ms: sim_wall(s.now) }
+        if event_at > wake { r.tick(at); continue }
+        let (_, e) = s.queue.remove(first ?? 0) ?? (0, SimEvent.Snap { json: "{}" })
+        match move e {
+            .Answer { id, code, body } => r.answer(id, if code == 0 { ServiceAnswer.Failed { error: move body } } else { ServiceAnswer.Status { code, body: move body } }, at)
+            .Snap { json } => r.publish(sim_snapshot(json))
+            .Order { order } => r.order(move order)
+            .Loaded { kind, res } => r.loaded(kind, move res, at)
+        }
+    }
+    s
+}
+
+priv fn sim_done(summary: str, outcome: RunOutcome, reason: str) -> SimLoad {
+    SimLoad.Done { res: LoadResult { summary: summary.clone(), outcome, reason: reason.clone() } }
+}
+priv fn sim_snap(second: u64, rest: str) -> SimLoad { SimLoad.Snap { json: "{\"elapsed_s\":$second$rest}" } }
+
+/// Снимок из JSON: обычные поля и поля секунды `stage_id`, `health`, `evidence`.
+fn sim_snapshot(json: str) -> Snapshot {
+    let v = parse_val(json) ?? Val.Undefined
+    Snapshot {
+        elapsed_s: command_count(v, "elapsed_s"), sent: command_count(v, "sent"), failed: command_count(v, "failed"), in_flight: command_count(v, "in_flight"),
+        operations: std.json.decode<Vec<LiveOperation>>(json_of(v, "operations")) ?? [],
+        media_failed: std.json.decode<Map<str, u64>>(json_of(v, "media_failed")) ?? Map.new(),
+        second: SnapshotSecond {
+            stage_id: command_str(v, "stage_id"), health: .Some(std.json.decode<Health>(json_of(v, "health")) ?? Health {}),
+            evidence: if v.field("evidence") is .Some(x) { x.to_owned() } else { Val.Undefined },
+        },
+    }
+}
+priv fn sim_setup(ok: bool) -> SimLoad {
+    SimLoad.Done { res: LoadResult { summary: "{\"setup\":{\"ok\":$ok}}", outcome: .Completed, outputs: parse_val("{\"login\":{\"token\":\"abc\"}}") ?? Val.Undefined, setup_ok: ok } }
+}
+priv fn sim_teardown() -> SimLoad { sim_done("{\"teardown\":{\"ok\":true}}", .Completed, "") }
+priv fn submit_on_drained(kind: str) -> str { if kind == "drained" { "{\"type\":\"submit_result\"}" } else { "" } }
+fn sim_gap(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }

@@ -1,0 +1,87 @@
+/// Файл выходов подготовок: данные одного прогона — следующим и последней уборке.
+namespace loadgen
+
+const SETUP_FILE_SCHEMA: str = "capacitylab.setup-outputs/1"
+
+/// Что делает офлайн-прогон с подготовкой.
+pub struct SetupFlags {
+    /// Нагрузка без setup и teardown.
+    pub skip: bool = false,
+    /// Только teardown.
+    pub only_teardown: bool = false,
+    /// Откуда выходы и куда их записать; пусто — ни то ни другое.
+    pub from: str = "",
+    pub save: str = "",
+}
+
+/// Одни и те же подготовки к одним целям: их строки, цели и операции, которые они зовут. Нагрузку можно менять.
+fn setup_digest(plan: Val) -> str {
+    let kept = Obj.new()
+    let used: Set<str> = Set.new()
+    for key in ["setup", "setups"] {
+        if plan.field(key) is .Some(x) { operation_ids(x, mut used); kept.set(key, x.to_owned()) }
+    }
+    kept.set("targets", plan_raw(plan, "targets"))
+    let ops: Vec<Val> = []
+    if plan_raw(plan, "operations") is .List { items } { for o in items { if used.contains(field_str(o, "id")) { ops.push(o.clone()) } } }
+    kept.set("operations", Val.List { items: move ops })
+    "sha256:${std.enc.hex_32(std.crypto.sha256(Val.object(move kept).json()))}"
+}
+
+priv fn operation_ids(v: Val, mut out: Set<str>) {
+    match v {
+        .List { items } => { for x in items { operation_ids(x, mut out) } }
+        .Obj { value } => {
+            for i in 0..value.len() {
+                if value.keys[i] == "operationId" && value.vals[i] is .Str { value: id } { let _ = out.insert(id.clone()) } else { operation_ids(value.vals[i], mut out) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Вход, который берёт выход подготовки.
+priv fn reads_setup(v: Val) -> bool {
+    match v {
+        .List { items } => items.any(|x| reads_setup(x))
+        .Obj { value } => (field_str(v, "kind") == "setup" && field_str(v, "from").starts_with("$$steps.")) || value.vals.any(|x| reads_setup(x))
+        _ => false
+    }
+}
+
+/// Выходы для прогона; `None` — файла нет. Чужой файл — отказ.
+pub fn SetupFlags.outputs(f: SetupFlags, plan: Val) -> Option<Obj> needs { std.sys.Fs } fails { UsageError } {
+    if f.skip && f.only_teardown { fail usage("--no-setup and --only-teardown do not go together") }
+    if f.save != "" && (f.skip || f.only_teardown) { fail usage("--save-setup-outputs needs the setup to run") }
+    if f.from != "" && !f.skip && !f.only_teardown { fail usage("--setup-outputs goes with --no-setup or --only-teardown") }
+    if f.save != "" {
+        if plan_raw(plan, "setup").is_absent() && plan_raw(plan, "setups").is_absent() { fail usage("--save-setup-outputs: the plan has no setup") }
+        let dir = summary_dir(f.save)
+        if !((try std.sys.Fs.stat(std.sys.Fs.resolve(dir) ?? dir)) is .Ok(st) && st.kind == .Dir) { fail usage("save-setup-outputs: directory $dir does not exist") }
+    }
+    if f.only_teardown && plan_raw(plan, "teardown").is_absent() && plan_raw(plan, "teardowns").is_absent() { fail usage("--only-teardown: the plan has no teardown") }
+    if f.from == "" {
+        if (f.skip && reads_setup(plan_raw(plan, "workflows"))) || (f.only_teardown && (reads_setup(plan_raw(plan, "teardown")) || reads_setup(plan_raw(plan, "teardowns")))) {
+            fail usage("this run reads outputs of the setup: give them with --setup-outputs FILE")
+        }
+        return .None
+    }
+    // Содержимое не печатаем: в выходах могут быть секреты.
+    let v = parse_val_bytes(read_input("setup-outputs", f.from)?) catch { _ => fail usage("setup-outputs: ${f.from} is not JSON") }
+    if field_str(v, "schema") != SETUP_FILE_SCHEMA { fail usage("setup-outputs: ${f.from} is not a file of --save-setup-outputs") }
+    if field_str(v, "digest") != setup_digest(plan) { fail usage("setup-outputs: ${f.from} is from another scenario: its setup, the operations it calls or the targets differ (run ${field_str(v, "run_id")})") }
+    let .Obj { value } = plan_raw(v, "outputs") else { fail usage("setup-outputs: ${f.from} has no outputs") }
+    .Some(value)
+}
+
+/// Пишет выходы: новый файл с правами 0600 вместо прежнего. Ответ — строка лога; пусто — записано или нечего писать.
+pub fn SetupFlags.keep(f: SetupFlags, plan: Val, run_id: str, outputs: Val) -> str needs { std.sys.Fs } {
+    if f.save == "" { return "" }
+    if !(outputs is .Obj { value } && value.len() > 0) { return "run: setup-outputs: the setup gave nothing to save" }
+    let o = Obj.new()
+    o.set("schema", Val.str(SETUP_FILE_SCHEMA))
+    o.set("run_id", Val.str(run_id))
+    o.set("digest", Val.str(setup_digest(plan)))
+    o.set("outputs", outputs.clone())
+    write_private(f.save, Val.object(move o).json(), "setup-outputs")
+}

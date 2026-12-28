@@ -1,0 +1,214 @@
+/// Track sender: sequence numbers, timestamps, VP8 packetization, history for NACK retransmission, sender report.
+namespace rtp
+
+/// Largest unencrypted RTP packet, same as pion (`outboundMTU`).
+pub const RTP_MTU: u64 = 1200
+
+/// How many recent camera packets the sender remembers: about two seconds at 600 kbit/s. A multiple of 64.
+pub const RTP_HISTORY: u64 = 128
+/// The same packet is sent again no more often: a peer with a shorter round trip asks for it only once anyway.
+priv const AGAIN_NS: u64 = 50_000_000
+/// The largest hole left in the numbers of someone else's track. SRTP would take half a cycle for a step back.
+priv const STEP_MOST: i64 = 0x7000
+
+pub struct RtpSender {
+    pub ssrc: u32
+    pub payload_type: u8
+    pub clock: u32
+    /// Sequence number and timestamp of the next packet.
+    pub seq: u16
+    pub ts: u32
+    pub packets: u32
+    pub octets: u32
+    /// The peer's latest report about our track.
+    pub remote: Option<RtcpBlock>
+    priv sent_ts: u32
+    priv sent_ns: u64
+    priv picture: u16
+    priv keeps: bool
+    priv kept: Vec<std.bytes.Bytes>
+    /// When each of `kept` was last sent again.
+    priv again: Vec<u64> = []
+    priv source: Option<RtpSource> = .None
+    /// A bit for each of the last [[RTP_HISTORY]] numbers that may not be used any more. A number names the key stream: a second
+    /// packet with it would give both away (RFC 3711, 9.1).
+    priv used: [u64; 2] = [std.u64.MAX; 2]
+}
+
+/// Where someone else's track stands in our numbering: what to add to its numbers and timestamps.
+@derive(Copy)
+priv struct RtpSource { ssrc: u32, seq: u16, ts: u32 }
+
+/// An Opus track (`clock` 48000) or VP8 (90000, `keeps: true` to answer NACKs). `seq` and `ts` are random starting points;
+/// the top bit of `seq` is cleared: otherwise losing the first packets before the 65535 wrap would desync the peer's SRTP ROC.
+pub fn RtpSender.new(ssrc: u32, payload_type: u8, clock: u32, seq: u16, ts: u32, keeps: bool) -> RtpSender {
+    RtpSender { ssrc, payload_type, clock, seq: seq & 0x7fff, ts, packets: 0, octets: 0, remote: .None,
+        sent_ts: 0, sent_ns: 0, picture: 0, keeps, kept: [] }
+}
+
+/// Appends one packet with an Opus frame to `out`; `ticks` is the frame duration (960 for 20 ms). Marker is always set, as in pion.
+/// An empty frame only advances time.
+pub fn RtpSender.audio(mut s: RtpSender, frame: [u8], ticks: u32, now_ns: u64, mut out: std.bytes.Bytes) {
+    if frame.len > 0 {
+        let at = out.len()
+        s.head(true, mut out)
+        out.push_bytes(frame)
+        s.sent(at, frame.len, now_ns, out)
+    }
+    s.ts = s.ts.wrapping_add(ticks)
+}
+
+/// Appends a VP8 frame split by [[RTP_MTU]] to `out`, and the packet ends within `out` to `ends`. Descriptor as in pion:
+/// 15-bit PictureID, S on the first packet; marker on the last.
+pub fn RtpSender.vp8(mut s: RtpSender, frame: [u8], ticks: u32, now_ns: u64, mut out: std.bytes.Bytes, mut ends: Vec<u64>) {
+    let most = RTP_MTU - 12 - 4
+    let from: u64 = 0
+    while from < frame.len {
+        let to = std.num.min(from + most, frame.len)
+        let at = out.len()
+        s.head(to == frame.len, mut out)
+        out.push_byte(if from == 0 { 0x90 } else { 0x80 })
+        out.push_byte(0x80)
+        out.push_u16_be(0x8000 | s.picture)
+        out.push_bytes(frame[from..to])
+        s.sent(at, to - from + 4, now_ns, out)
+        ends.push(out.len())
+        from = to
+    }
+    if frame.len > 0 { s.picture = s.picture.wrapping_add(1) & 0x7fff }
+    s.ts = s.ts.wrapping_add(ticks)
+}
+
+/// Appends a packet of someone else's track as one of ours. SSRC and payload type become ours, the number and the timestamp are
+/// shifted by constants: a gap stays a gap, and a late packet takes the number that was left for it. The marker and the payload stay
+/// as they are; header extensions, CSRC and padding are not passed on. When the source's SSRC changes, or its numbers leap, it goes on
+/// where the old one stopped. `false`: the number has already been used or is too old, and nothing was appended.
+pub fn RtpSender.forward(mut s: RtpSender, from: RtpFields, payload: [u8], now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    let x = RtpSource { ssrc: from.ssrc, seq: s.seq.wrapping_sub(from.seq), ts: s.ts.wrapping_sub(from.ts) }
+    if s.source is .Some(old) && old.ssrc == from.ssrc && s.ahead(from.seq.wrapping_add(old.seq)) <= STEP_MOST { x = old } else if s.packets > 0 {
+        // The clocks of the two sources have nothing in common: only the time between their packets is known.
+        let past = rtp_ticks(now_ns - std.num.min(s.sent_ns, now_ns), s.clock).to_u32()
+        x.ts = s.sent_ts.wrapping_add(std.num.max(past, 1)).wrapping_sub(from.ts)
+        // The holes that the old source left are not for the new one.
+        s.used = [std.u64.MAX; 2]
+    }
+    let seq = from.seq.wrapping_add(x.seq)
+    let ts = from.ts.wrapping_add(x.ts)
+    let ahead = s.ahead(seq)
+    if ahead < 0 && !s.is_free(seq) { return false }
+    s.source = .Some(x)
+    let at = out.len()
+    rtp_write_header(RtpFields { marker: from.marker, payload_type: s.payload_type, seq, ts, ssrc: s.ssrc }, [], [], false, mut out)
+    out.push_bytes(payload)
+    if ahead >= 0 {
+        // The numbers in between are left for packets that come late.
+        for n in 0..std.num.min(ahead.to_u64(), RTP_HISTORY) {
+            let hole = seq.wrapping_sub(n.to_u16() + 1)
+            s.mark(hole, false)
+            // Whoever asks for it must not get the packet that had this number a cycle ago.
+            if !s.kept.is_empty() { s.kept[hole.to_u64() % RTP_HISTORY].clear() }
+        }
+        s.seq = seq
+        s.ts = ts
+        s.sent(at, payload.len, now_ns, out)
+        return true
+    }
+    s.count(payload.len)
+    s.keep(seq, at, out)
+    true
+}
+
+/// How far a number is from the next one.
+priv fn RtpSender.ahead(s: RtpSender, seq: u16) -> i64 { seq.wrapping_sub(s.seq).to_i16().to_i64() }
+
+/// Whether a number below the next one was left out and may still be used.
+priv fn RtpSender.is_free(s: RtpSender, seq: u16) -> bool {
+    s.seq.wrapping_sub(seq).wrapping_sub(1).to_u64() < RTP_HISTORY && s.used[seq.to_u64() / 64 % 2] >> (seq.to_u64() % 64) & 1 == 0
+}
+
+priv fn RtpSender.mark(mut s: RtpSender, seq: u16, used: bool) {
+    let bit = 1u64 << (seq.to_u64() % 64)
+    let i = seq.to_u64() / 64 % 2
+    s.used[i] = if used { s.used[i] | bit } else { s.used[i] & ~bit }
+}
+
+priv fn RtpSender.head(s: RtpSender, marker: bool, mut out: std.bytes.Bytes) {
+    let f = RtpFields { marker, payload_type: s.payload_type, seq: s.seq, ts: s.ts, ssrc: s.ssrc }
+    rtp_write_header(f, [], [], false, mut out)
+}
+
+priv fn RtpSender.sent(mut s: RtpSender, at: u64, size: u64, now_ns: u64, out: std.bytes.Bytes) {
+    // A frame's time is the time of its first packet: splitting a large frame must not shift the report.
+    if s.packets == 0 || s.sent_ts != s.ts {
+        s.sent_ts = s.ts
+        s.sent_ns = now_ns
+    }
+    s.count(size)
+    s.keep(s.seq, at, out)
+    s.seq = s.seq.wrapping_add(1)
+}
+
+priv fn RtpSender.count(mut s: RtpSender, size: u64) {
+    s.packets = s.packets.wrapping_add(1)
+    s.octets = s.octets.wrapping_add(size.to_u32())
+}
+
+/// Takes the number of the packet that starts at `at`, and remembers the packet for [[RtpSender.resend]].
+priv fn RtpSender.keep(mut s: RtpSender, seq: u16, at: u64, out: std.bytes.Bytes) {
+    s.mark(seq, true)
+    if !s.keeps { return }
+    if s.kept.is_empty() { for _ in 0..RTP_HISTORY { s.kept.push(std.bytes.Bytes.new()); s.again.push(0) } }
+    let slot = seq.to_u64() % RTP_HISTORY
+    s.kept[slot].clear()
+    s.kept[slot].push_bytes(out.view_range(at, out.len()))
+    s.again[slot] = 0
+}
+
+/// Appends the stored packet `seq` to `out` unchanged; `false` means it is already gone, or was sent again a moment ago.
+pub fn RtpSender.resend(mut s: RtpSender, seq: u16, now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    if s.kept.is_empty() { return false }
+    let slot = seq.to_u64() % RTP_HISTORY
+    if s.kept[slot].len() < 12 || std.bytes.load_u16_be(s.kept[slot], 2) != seq { return false }
+    if s.again[slot] != 0 && now_ns < s.again[slot].saturating_add(AGAIN_NS) { return false }
+    s.again[slot] = std.num.max(now_ns, 1)
+    out.push_bytes(s.kept[slot])
+    true
+}
+
+/// Appends a sender report (SR) without reception blocks; `ntp` is wall-clock time in NTP format ([[rtcp_ntp]]). There is no
+/// report until at least one packet has been sent.
+pub fn RtpSender.report(s: RtpSender, now_ns: u64, ntp: u64, mut out: std.bytes.Bytes) -> bool {
+    if s.packets == 0 { return false }
+    let past = rtp_ticks(now_ns - std.num.min(s.sent_ns, now_ns), s.clock)
+    out.push_u32_be(0x80C80006)
+    out.push_u32_be(s.ssrc)
+    out.push_u64_be(ntp)
+    out.push_u32_be(s.sent_ts.wrapping_add(past.to_u32()))
+    out.push_u32_be(s.packets)
+    out.push_u32_be(s.octets)
+    true
+}
+
+/// Whether a VP8 payload is the start of a key frame (RFC 7741, 4.2 and 4.3).
+pub fn vp8_starts_key(b: [u8]) -> bool {
+    // S is set and the partition is the first.
+    if b.len < 2 || b[0] & 0x10 == 0 || b[0] & 7 != 0 { return false }
+    let at: u64 = 1
+    if b[0] & 0x80 != 0 {
+        let has = b[1]
+        at = 2
+        if has & 0x80 != 0 {
+            if b.len <= at { return false }
+            at += if b[at] & 0x80 != 0 { 2 } else { 1 }
+        }
+        if has & 0x40 != 0 { at += 1 }
+        if has & 0x30 != 0 { at += 1 }
+    }
+    at < b.len && b[at] & 1 == 0
+}
+
+/// Nanoseconds in codec clock ticks.
+priv fn rtp_ticks(ns: u64, clock: u32) -> u64 {
+    let c = clock.to_u64()
+    (ns / 1000000000).wrapping_mul(c).wrapping_add(ns % 1000000000 * c / 1000000000)
+}

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Move a k6 test — CapacityLab</title>
+    <meta name="description" content="capacitylab-load import script.js --out ./LOAD --report ./LOAD/.import-report.json reads the script as text and never runs it (import.md). It covers requests…" />
+    <link rel="canonical" href="https://capacitylab.dev/docs/migrate-k6/" />
+    <link rel="alternate" type="text/markdown" href="/docs/migrate-k6.md" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="CapacityLab" />
+    <meta property="og:title" content="Move a k6 test" />
+    <meta property="og:description" content="capacitylab-load import script.js --out ./LOAD --report ./LOAD/.import-report.json reads the script as text and never runs it (import.md). It covers requests…" />
+    <meta property="og:url" content="https://capacitylab.dev/docs/migrate-k6/" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Move a k6 test",
+        "description": "capacitylab-load import script.js --out ./LOAD --report ./LOAD/.import-report.json reads the script as text and never runs it (import.md). It covers requests…",
+        "url": "https://capacitylab.dev/docs/migrate-k6/",
+        "mainEntityOfPage": "https://capacitylab.dev/docs/migrate-k6/",
+        "inLanguage": "en",
+        "publisher": {
+          "@type": "Organization",
+          "name": "CapacityLab",
+          "url": "https://capacitylab.dev/"
+        }
+      }
+    </script>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <p class="name"><a href="/">CapacityLab</a></p>
+      <nav aria-label="Site">
+        <a href="/blog/">Blog</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/docs/" aria-current="page">Docs</a>
+        <a href="/enterprise/">Enterprise</a>
+      </nav>
+      <a class="sign-in" href="https://app.capacitylab.dev/account">Sign in</a>
+    </header>
+
+    <main class="doc">
+      <p><a href="/docs/">← All guides</a> · <a href="/docs/migrate-k6.md">Plain Markdown (for AI agents)</a></p>
+      <h1>Move a k6 test</h1>
+<p><code>capacitylab-load import script.js --out ./LOAD --report ./LOAD/.import-report.json</code> reads the script as text and never runs it (<a href="/docs/import/">import.md</a>). It covers requests, checks, groups, <code>sleep</code>, scenarios and thresholds. Two cases need your help:</p>
+<ul>
+<li>options built in code: the person runs <code>k6 inspect script.js &gt; inspect.json</code>, then <code>--options inspect.json</code>;</li>
+<li>requests built in code: <a href="/docs/record-har/">record one pass</a>, then <code>--requests recording.har</code>.</li>
+</ul>
+<p>The rest of the way is in <a href="/docs/migrate/">migrate.md</a>.</p>
+<h2 id="scenario">Scenario</h2>
+<table>
+<thead>
+<tr><th>k6</th><th><code>LOAD/</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>export default function</code>, <code>exec</code> of a scenario</td><td>a workflow</td></tr>
+<tr><td><code>http.get</code>, <code>http.post</code>, <code>http.request</code></td><td>a step</td></tr>
+<tr><td><code>tags: {name: &quot;Cart&quot;}</code></td><td><code>stepId</code> and <code>description</code></td></tr>
+<tr><td><code>http.url`/items/${id}`</code></td><td>a path parameter: <code>/items/{id}</code></td></tr>
+<tr><td><code>check(res, {…})</code></td><td><code>successCriteria</code> and <code>checks</code></td></tr>
+<tr><td><code>res.json(&quot;token&quot;)</code>, <code>res.headers[&quot;Location&quot;]</code></td><td>an output</td></tr>
+<tr><td><code>sleep(2)</code>, <code>sleep(randomIntBetween(1, 3))</code></td><td><code>x-capacitylab-client.pause.after: 2s</code>, <code>1s-3s</code></td></tr>
+<tr><td><code>SharedArray</code>, <code>papaparse</code>, <code>open()</code></td><td><code>data</code> and an input of <code>kind: row</code></td></tr>
+<tr><td><code>group(&quot;Checkout&quot;, …)</code></td><td>a block of steps</td></tr>
+<tr><td><code>http.batch([...])</code></td><td>steps that do not depend on each other, <code>dependsOn</code></td></tr>
+<tr><td><code>setup()</code>, <code>teardown()</code></td><td><code>setup</code>, <code>teardown</code></td></tr>
+<tr><td><code>__ENV.HOST</code></td><td><code>--target</code>; secrets by name</td></tr>
+<tr><td><code>__VU</code>, <code>__ITER</code></td><td>inputs <code>{kind: user}</code>, <code>{kind: iteration}</code></td></tr>
+</tbody>
+</table>
+<h2 id="load">Load</h2>
+<table>
+<thead>
+<tr><th>k6 executor</th><th>Model</th><th><code>LOAD/</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>constant-arrival-rate</code>, <code>rate: 20, timeUnit: &quot;1s&quot;</code></td><td><strong>open</strong></td><td><code>rps: 20</code></td></tr>
+<tr><td><code>ramping-arrival-rate</code></td><td><strong>open</strong></td><td><code>start</code>, <code>stages</code></td></tr>
+<tr><td><code>constant-vus</code>, <code>vus</code> with <code>duration</code></td><td><strong>closed</strong></td><td><code>users</code>, and a <code>maxRate</code> above what they reach</td></tr>
+<tr><td><code>ramping-vus</code>, <code>stages</code> at the top level</td><td><strong>closed</strong></td><td><code>users</code>, <code>rampUp</code>; steps of users one profile each</td></tr>
+<tr><td><code>shared-iterations</code>, <code>per-vu-iterations</code></td><td>a set number of iterations</td><td><code>--smoke</code> for one pass, or a rate and a duration</td></tr>
+<tr><td><code>maxVUs</code>, <code>preAllocatedVUs</code></td><td>open</td><td><code>maxVUs</code></td></tr>
+</tbody>
+</table>
+<p><code>rate</code> with <code>timeUnit: &quot;1m&quot;</code> is per minute: divide by 60.</p>
+<table>
+<thead>
+<tr><th>k6</th><th><code>LOAD/</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>http_req_duration: [&quot;p(95)&lt;800&quot;]</code></td><td><code>slo.aggregate.latency: {percentile: p95, maxMs: 800}</code></td></tr>
+<tr><td><code>http_req_failed: [&quot;rate&lt;0.01&quot;]</code></td><td><code>slo.aggregate.errorRatio: 0.01</code></td></tr>
+<tr><td><code>http_req_duration{name:Cart}</code></td><td>a condition of <code>stop</code> with <code>operations: [cart]</code></td></tr>
+<tr><td><code>abortOnFail: true</code></td><td><code>stop</code></td></tr>
+</tbody>
+</table>
+<h2 id="not-here">Not here</h2>
+<ul>
+<li>JavaScript at run time, <code>xk6</code> extensions, custom metrics computed in code.</li>
+<li><code>k6/browser</code>: see <a href="/docs/migrate-playwright/">migrate-playwright.md</a>.</li>
+</ul>
+<h2 id="traps">Traps</h2>
+<ul>
+<li><strong>A failed <code>check</code> in k6 does not fail anything by itself</strong>; here it fails the step and ends the iteration. Checks that were informational belong to <code>checks</code> with a decision of the person, not to <code>successCriteria</code>.</li>
+<li><code>http_req_duration</code> of k6 leaves out DNS, connecting and TLS. Do not compare it with the latency here; compare with the next run here.</li>
+<li>k6 follows up to 10 redirects by itself; here a redirect is an answer of its own.</li>
+<li><code>--vus 100 --duration 5m</code> is a closed model without pauses: the rate is set by the service, so a slow service gets less load. Ask whether the person wants that or a rate.</li>
+</ul>
+      <p class="doc-next"><a class="button" href="/#request-key">Request a free trial key</a></p>
+    </main>
+
+    <footer>
+      <nav aria-label="More">
+        <a href="/">Home</a>
+        <a href="/blog/">Blog</a>
+        <a href="/docs/">Guides</a>
+        <a href="/docs/migrate-k6.md">Markdown version</a>
+        <a href="/llms.txt">For AI agents: llms.txt</a>
+      </nav>
+    </footer>
+  </body>
+</html>

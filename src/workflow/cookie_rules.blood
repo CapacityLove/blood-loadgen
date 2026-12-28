@@ -1,0 +1,91 @@
+/// Правила cookie шага: банка, очистка, удаление, установка; начальные cookie итерации.
+namespace loadgen
+
+const COOKIE_BANKS_MAX: u64 = 4
+const COOKIE_VALUE_MAX_BYTES: u64 = 4096
+/// Банка шага с `cookies: off`: всегда пустая.
+const NO_BANK: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq)
+pub enum CookieClear { Nothing, All, Session }
+/// Без `domain` cookie только хоста цели.
+pub struct CookieSet { pub name: str, pub value: Expr, pub domain: str }
+/// `bank` 0 — обычная банка, дальше — номера имён в [[Program.banks]].
+pub struct CookieRules { pub bank: u64 = 0, pub clear: CookieClear = CookieClear.Nothing, pub delete: Vec<str> = [], pub set: Vec<CookieSet> = [] }
+
+pub fn cookie_sets(e: Engine, mut l: Layout, site: ExprSite, v: Val, most: u64) -> Vec<CookieSet> fails { BadPlan } {
+    if v.is_absent() { return [] }
+    let .Some(list) = v.as_list() else { fail site.bad("cookies must be a list") }
+    if list.len() > most { fail site.bad("at most $most cookies") }
+    let out: Vec<CookieSet> = []
+    for x in list {
+        for key in obj_keys(x) { if key != "name" && key != "value" && key != "domain" { fail site.bad("cookies: unknown field ${quoted(key)}") } }
+        let name = field_str(x, "name")
+        if !cookie_name_ok(name) { fail site.bad("cookies: ${quoted(name)} is not a cookie name") }
+        let raw = x.field("value") ?? Val.Undefined
+        let value: Expr = if raw.field("secret") is .Some(slot) { .Literal { value: Val.str(e.options.secrets.lookup_str(slot.as_str() ?? "") ?? fail site.bad("cookies: the secret has no value")) } } else { Expr.compile(mut l, site, raw)? }
+        out.push(CookieSet { name, value: move value, domain: field_str(x, "domain").lower() })
+    }
+    out
+}
+
+/// `banks` — имена банок программы; незнакомое добавляется.
+pub fn CookieRules.of(e: Engine, mut l: Layout, site: ExprSite, v: Val, mut banks: Vec<str>) -> CookieRules fails { BadPlan } {
+    if v.is_absent() { return CookieRules {} }
+    if v.as_str() is .Some(s) && s == "off" { return CookieRules { bank: NO_BANK } }
+    let out = CookieRules { set: cookie_sets(e, mut l, site, v.field("set") ?? Val.Undefined, 16)? }
+    for key in obj_keys(v) { if !["jar", "clear", "delete", "set"].to_vec().contains(key) { fail site.bad("http.cookies: unknown field ${quoted(key)}") } }
+    let jar = field_str(v, "jar")
+    if !jar.is_empty() && jar != "default" {
+        if !banks.contains(jar) { banks.push(jar.clone()) }
+        if banks.len() >= COOKIE_BANKS_MAX { fail site.bad("http.cookies.jar: at most $COOKIE_BANKS_MAX jars, the default one included") }
+        for i in 0..banks.len() { if banks[i] == jar { out.bank = i + 1 } }
+    }
+    out.clear = match field_str(v, "clear") { "" => .Nothing, "all" => .All, "session" => .Session, x => fail site.bad("http.cookies.clear: ${quoted(x)} is not all or session") }
+    if v.field("delete") is .Some(names) {
+        for x in names.as_list() ?? fail site.bad("http.cookies.delete must be a list") { out.delete.push(x.js_string()) }
+    }
+    out
+}
+
+pub fn Flow.jar_at(f: Flow, bank: u64) -> view CookieJar { if bank == 0 { f.jar } else { f.banks[std.num.min(bank, f.banks.len()) - 1] } }
+
+/// Cookie ответа — в банку шага.
+pub fn Flow.keep_at(mut f: Flow, bank: u64, site: Site, path: str, header: Vec<(str, str)>, at: i64) {
+    if bank == NO_BANK { return }
+    if bank == 0 { f.jar.keep(site, path, header, at) } else { f.banks[bank - 1].keep(site, path, header, at) }
+}
+
+priv fn Flow.ready_cookies(mut f: Flow, e: Engine, p: Program, frame: u64, list: Vec<CookieSet>, host: str) -> Vec<Cookie> fails { Fault } {
+    let out: Vec<Cookie> = []
+    for x in list {
+        let value = parameter_text(f.request_value(e, p, frame, x.value)?)?
+        if value.len() > COOKIE_VALUE_MAX_BYTES || !cookie_value_ok(value) { fail plain_fault("value_rejected") }
+        out.push(Cookie { name: x.name.clone(), value: move value, domain: if x.domain.is_empty() { host.clone() } else { x.domain.clone() }, path: "/", host_only: x.domain.is_empty(), secure: false, expires: .None })
+    }
+    out
+}
+
+/// До выбора cookie запроса: начальные — перед первым запросом итерации, затем правила шага.
+pub fn Flow.apply_cookies(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest, url: Option<AnswerUrl>) fails { Fault } {
+    if p.initial.len() > 0 && !f.jar.seeded {
+        let host = e.place(p.deployment_id, f.start.spin)?.site.host.clone()
+        for c in f.ready_cookies(e, p, 0, p.initial, host)? { f.jar.put(c) }
+        f.jar.seeded = true
+    }
+    let rules = r.cookies
+    if rules.bank == NO_BANK || (rules.clear == .Nothing && rules.delete.len() == 0 && rules.set.len() == 0) { return }
+    let host = site_as(if url is .Some(u) { u.origin.site() } else { target_of(f.start.spin, e, p, e.ops[r.op])?.site.clone() }, r.http).host
+    let ready = f.ready_cookies(e, p, frame, rules.set, host)?
+    if rules.bank == 0 { f.jar.change(rules, ready) } else { f.banks[rules.bank - 1].change(rules, ready) }
+}
+
+priv fn CookieJar.change(mut j: CookieJar, rules: CookieRules, ready: Vec<Cookie>) {
+    match rules.clear {
+        .Nothing => {}
+        .All => { j.list = [] }
+        .Session => { j.list.retain(|c| c.expires is .Some(_)) }
+    }
+    if rules.delete.len() > 0 { j.list.retain(|c| !rules.delete.contains(c.name)) }
+    for c in ready { j.put(c) }
+}

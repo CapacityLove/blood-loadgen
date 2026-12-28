@@ -1,0 +1,478 @@
+/// Проверки ответа: именованные, с отрицанием, «хватит одной» и предупреждения. Выполняются все; провал запроса — у
+/// первой по порядку, что не предупреждение.
+namespace loadgen
+
+/// Имя без `name` — вид и селектор, не длиннее.
+const CHECK_NAME_CHARS: u64 = 40
+const CHECKS_PER_STEP: u64 = 50
+const CHECK_ANY_MIN: u64 = 2
+const CHECK_ANY_MAX: u64 = 10
+const CHECK_HEX_BYTES: u64 = 4096
+
+/// Строка учёта проверки у операции.
+@derive(Eq, std.Show)
+pub struct CheckName { pub name: str, pub warn: bool = false }
+
+@derive(Copy, Eq, std.Show)
+pub enum CheckEnd { Passed, Failed, Skipped, NotRun }
+
+/// Исход одной проверки запроса; `slot` — номер строки у операции.
+@derive(Copy, Eq, std.Show)
+pub struct CheckMark { pub slot: u64, pub end: CheckEnd }
+
+/// Проверка шага, готовая к исполнению.
+pub struct StepCheck {
+    pub slot: u64,
+    pub name: str,
+    pub warn: bool,
+    /// Группа `any`: хватит одной.
+    pub any: bool,
+    pub tests: Vec<CheckTest>,
+    pub when: Option<FlowCriterion> = .None,
+    /// Доля проверяемых ответов.
+    pub sample: f64 = 1.0,
+}
+
+/// Одна проверка; `expected` — ожидаемое считается на каждый ответ, `on` — источник текста, `find` — шаблон.
+pub struct CheckTest { pub check: Check, pub expected: Option<Expr> = .None, pub on: Option<Expr> = .None, pub find: Option<TextRegex> = .None, pub shapes: Vec<ShapeCase> = [], pub pick: Option<XPathPick> = .None, pub bytes: Vec<u8> = [] }
+
+/// Случай схемы с её номером в [[Engine.schemas]].
+pub struct ShapeCase { pub case: SchemaCase, pub at: Option<u64> }
+
+/// Посчитанное для проверки до неё: по одному значению на ветку. `trouble` — посчитать не вышло.
+pub struct CheckInput { pub skip: bool = false, pub trouble: bool = false, pub broken: Vec<bool> = [], pub expected: Vec<Val> = [], pub on: Vec<Val> = [] }
+
+/// Почему проверка не прошла; `Fine` — прошла.
+@derive(Copy, Eq, std.Show)
+pub enum CheckWhy { Fine, Unchecked, NotEqual, NotFound, Unparsable, Unread, ExpressionFailed, Context, Transform, Limit, Doctype, BrokenXml, Truncated, NoHash }
+
+pub fn CheckWhy.text(w: CheckWhy) -> str {
+    match w {
+        .Fine => ""
+        .Unchecked => "unchecked"
+        .NotEqual => "not_equal"
+        .NotFound => "not_found"
+        .Unparsable => "unparsable"
+        .Unread => "unread"
+        .ExpressionFailed => "expression_failed"
+        .Context => "extract_context"
+        .Transform => "extract_transform"
+        .Limit => "extract_limit"
+        .Doctype => "xml_doctype"
+        .BrokenXml => "xml_broken"
+        .Truncated => "body_truncated"
+        .NoHash => "not_a_hash"
+    }
+}
+
+/// Читает ли проверка тело ответа.
+pub fn check_reads_body(c: Check) -> bool {
+    match c.kind {
+        "text_contains" | "body_bytes_equals" | "body_sha256_equals" | "json_pointer_equals" | "json_schema" | "xml" | "bytes" => true
+        "text_matches" => c.on.is_empty() || c.on == "$$response.bodyText" || (c.on.starts_with("$$response.body") && c.on != "$$response.bodyLength" && body_sum(c.on) is .None)
+        "content_type" => is_json_type(c.expected)
+        _ => c.any.any(|x| check_reads_body(x))
+    }
+}
+
+/// Нужен размер всего тела.
+pub fn check_reads_length(c: Check) -> bool { c.kind == "body_size" || c.any.any(|x| check_reads_length(x)) }
+
+priv fn is_json_type(expected: Val) -> bool { if expected.as_str() is .Some(s) { s == "json" } else { false } }
+
+/// Вид без ожиданий, что проверка вышла: `Fine` и `NotEqual` меняет местами `not`, остальное — провал и с ним.
+fn check_test(t: CheckTest, c: Check, on: Val, mut a: StepAnswer) -> CheckWhy {
+    if a.unread && check_reads_body(c) { return .Unread }
+    match c.kind {
+        "text_contains" => {
+            let want = if c.expected.as_str() is .Some(s) { s.to_owned() } else { "" }
+            if std.text.from_utf8_lossy(a.body).contains(want) { .Fine } else { a.unequal() }
+        }
+        "body_bytes_equals" => if a.sent_body().len().to_f64() == (c.expected.as_num() ?? 0.0) { .Fine } else { a.unequal() }
+        "body_sha256_equals" => if c.expected.as_str() is .Some(s) && s == "sha256:${std.enc.hex_32(std.crypto.sha256(a.sent_body()[..]))}" { .Fine } else { a.unequal() }
+        "json_pointer_equals" => {
+            a.parse()
+            if a.bad { return if a.too_long() { .Unread } else { .Unparsable } }
+            let .Some(v) = resolve_pointer(a.doc, c.pointer) else { return .NotFound }
+            if v.equal(c.expected) { .Fine } else { .NotEqual }
+        }
+        "text_matches" => {
+            let .Some(r) = t.find else { return .ExpressionFailed }
+            if c.on.is_empty() {
+                if a.too_long() || a.sent_body().len() > HTML_MAX_BYTES { return .Unread }
+                return if r.find(a.body) is .Some(_) { .Fine } else { .NotEqual }
+            }
+            if on.is_undefined() { return .NotFound }
+            let .Some(text) = on.as_str() else { return .Context }
+            if r.find(std.bytes.of_str(text)) is .Some(_) { .Fine } else { .NotEqual }
+        }
+        "xml" => a.xml_fits(t, c)
+        "bytes" => {
+            let body = a.sent_body()
+            let here = if c.offset is .Some(at) { at + t.bytes.len() <= body.len() && std.bytes.starts_with(body[at..body.len()], t.bytes[..]) } else { find_bytes(body[..], t.bytes[..]) is .Some(_) }
+            if here { .Fine } else { a.unequal() }
+        }
+        "hash" => {
+            let .Some(own) = a.sum(c.sum()) else { return .Truncated }
+            let want = plain_hash(if c.expected.as_str() is .Some(s) { s.to_owned() } else { "" })
+            if want.len() != own.len() || want.contains("-") { return .NoHash }
+            if want == own { .Fine } else { .NotEqual }
+        }
+        "duration" => if (if c.first_byte { a.first_byte } else { a.duration }) <= c.max_ms * 1_000_000 { .Fine } else { .NotEqual }
+        "body_size" => if size_breach(c, check_size(c, a)) is .None { .Fine } else { .NotEqual }
+        "content_type" => {
+            let .Some(kind) = a.media_type() else { return .NotFound }
+            if !is_json_type(c.expected) { return if c.expected.as_str() is .Some(s) && s.eq_ignore_ascii_case(kind) { .Fine } else { .NotEqual } }
+            if kind != "application/json" && !kind.ends_with("+json") { return .NotEqual }
+            a.parse()
+            if !a.bad { .Fine } else if a.too_long() { .Unread } else { .Unparsable }
+        }
+        "cache" => {
+            let from = answer_cache(a.header)
+            if from.is_empty() { return .NotFound }
+            if c.expected.as_str() is .Some(s) && s == (if from == CACHE_MISS { "miss" } else { "hit" }) { .Fine } else { .NotEqual }
+        }
+        _ => .NotEqual
+    }
+}
+
+/// Размер, о котором проверка `body_size`.
+pub fn check_size(c: Check, a: StepAnswer) -> u64 { if c.size_received { a.received } else { a.length } }
+
+/// Первый нарушенный предел: знак и число.
+pub fn size_breach(c: Check, n: u64) -> Option<(str, u64)> {
+    if c.size_min is .Some(x) && n < x { return .Some((">=", x)) }
+    if c.size_max is .Some(x) && n > x { return .Some(("<=", x)) }
+    if c.size_equals is .Some(x) && n != x { return .Some(("==", x)) }
+    .None
+}
+
+/// `тип/подтип` ответа без параметров, в нижнем регистре.
+fn StepAnswer.media_type(a: StepAnswer) -> Option<str> {
+    for h in a.header {
+        if !h.0.eq_ignore_ascii_case("content-type") { continue }
+        let own = h.1[0..find_at(h.1, ";", 0) ?? h.1.len()].clone()
+        let kind = own.trim().lower()
+        return if kind.is_empty() { .None } else { .Some(kind) }
+    }
+    .None
+}
+
+/// Кеш ответа по тем же признакам, что в сводке; подтверждённое у источника — тоже из кеша.
+pub fn answer_cache(headers: Vec<(str, str)>) -> str {
+    let from = cache_source(headers)
+    if from != CACHE_MISS { return from }
+    for h in headers {
+        if (h.0.eq_ignore_ascii_case("cf-cache-status") || h.0.eq_ignore_ascii_case("x-vercel-cache") || h.0.eq_ignore_ascii_case("x-cache")) &&
+            h.1.lower().contains("revalidated") { return "revalidated" }
+    }
+    from
+}
+
+/// Исход с учётом `not`: не найденный указатель или текст — тоже «не равно».
+fn check_run_with(t: CheckTest, c: Check, on: Val, mut a: StepAnswer) -> CheckWhy {
+    let why = check_test(t, c, on, mut a)
+    c.settled(why, a)
+}
+
+/// Подходит ли тело под схему своего статуса и типа; нет такого описания — `Unchecked`. Нарушение остаётся в ответе.
+priv fn shape_test(t: CheckTest, schemas: Vec<AnswerSchema>, mut a: StepAnswer) -> CheckWhy {
+    let at = if t.check.schema.is_empty() {
+        let cases = [x.case.clone() for x in t.shapes]
+        let .Some(k) = schema_case(cases, a.status, a.media_type() ?? "") else { return .Unchecked }
+        t.shapes[k].at
+    } else { t.shapes[0].at }
+    let .Some(n) = at else { return .Unchecked }
+    if a.unread { return .Unread }
+    a.parse()
+    if a.bad { return if a.too_long() { .Unread } else { .Unparsable } }
+    let w = SchemaWalk {}
+    let fits = schema_check(schemas[n], a.doc, mut w)
+    if w.spent { return .Limit }
+    a.breach = std.mem.take(mut w.breach)
+    if fits { .Fine } else { .NotEqual }
+}
+
+priv fn Check.settled(c: Check, why: CheckWhy, a: StepAnswer) -> CheckWhy {
+    if !c.negate || why == .Unchecked { return why }
+    // Чего нет в прочитанной части, могло быть дальше.
+    if a.too_long() && check_reads_body(c) { return .Unread }
+    match why {
+        .Fine => .NotEqual
+        .NotEqual => .Fine
+        .NotFound => if c.kind == "content_type" || c.kind == "cache" { .NotFound } else { .Fine }
+        _ => why
+    }
+}
+pub fn check_run(c: Check, mut a: StepAnswer) -> CheckWhy { check_run_with(CheckTest { check: c.clone() }, c, Val.Undefined, mut a) }
+
+/// Хеш проверки `hash`.
+pub fn Check.sum(c: Check) -> u8 { let bit = sum_bit(c.algorithm) ?? 0; if c.wire { bit << SUM_WIRE } else { bit } }
+
+/// Хеши всех веток.
+priv fn check_sums(c: Check) -> u8 {
+    let out = if c.kind == "hash" { c.sum() } else { 0 }
+    for x in c.any { out |= check_sums(x) }
+    out
+}
+
+/// Хеш без того, чем его окружают: кавычки и `W/` у `ETag`, `sha256:` у отпечатка.
+fn plain_hash(text: str) -> str {
+    let s = text.trim().lower()
+    if s.starts_with("w/") { s = s[2..].clone() }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s = s[1..s.len() - 1].clone() }
+    for name in ["sha256:", "sha1:", "md5:"] { if s.starts_with(name) { return s[name.len()..].clone() } }
+    s
+}
+
+/// Хеш тела; нет — тело обрезано или его никто не считал.
+pub fn StepAnswer.sum(a: StepAnswer, bit: u8) -> Option<str> {
+    if found_sum(a.sums, bit) is .Some(s) { return .Some(s) }
+    if a.unread || bit > SUM_ALL || a.length != a.sent_body().len() { return .None }
+    found_sum(sums_of(bit, a.sent_body()[..]), bit)
+}
+
+priv fn StepAnswer.xml_fits(mut a: StepAnswer, t: CheckTest, c: Check) -> CheckWhy {
+    if a.too_long() { return .Unread }
+    let found: Vec<Val> = []
+    let at = a.build_tree(true) catch { Fault { code, .. } => return read_trouble(a, code) }
+    if t.pick is .Some(x) { found = x.values(a.page[at]) catch { Fault { code, .. } => return read_trouble(a, code) } } else { return .Fine }
+    if found.len() == 0 { return .NotFound }
+    if c.expected.is_undefined() || found[0].equal(c.expected) || found[0].js_string() == c.expected.js_string() { .Fine } else { .NotEqual }
+}
+
+priv fn StepAnswer.unequal(a: StepAnswer) -> CheckWhy { if a.too_long() { .Unread } else { .NotEqual } }
+
+/// Тело длиннее `maxResponseBytes`: раннер отдаёт на байт больше предела.
+pub fn StepAnswer.too_long(a: StepAnswer) -> bool { a.max_bytes > 0 && a.sent_body().len() > a.max_bytes }
+/// Тела нет или его размер больше предела, а без предела — [[HTML_MAX_BYTES]].
+pub fn StepAnswer.too_big(a: StepAnswer) -> bool { a.unread || a.sent_body().len() > (if a.max_bytes > 0 { a.max_bytes } else { HTML_MAX_BYTES }) }
+
+/// `spent` — проверки, на схему которых не хватило бюджета.
+pub struct CheckRun { pub marks: Vec<CheckMark> = [], pub blamed: Option<u64> = .None, pub why: CheckWhy = CheckWhy.Fine, pub spent: Vec<u64> = [] }
+
+/// Все проверки шага; `blamed` — номер первой проваленной, что не предупреждение. `ran: false` — ответа нет или он отказ.
+/// `inputs` пуст, если считать для проверок нечего.
+pub fn run_checks(checks: Vec<StepCheck>, inputs: Vec<CheckInput>, schemas: Vec<AnswerSchema>, mut a: StepAnswer, ran: bool) -> CheckRun {
+    let out = CheckRun {}
+    let breach: Option<SchemaBreach> = .None
+    for i in 0..checks.len() {
+        a.breach = .None
+        let c = checks[i]
+        if !ran { out.marks.push(CheckMark { slot: c.slot, end: .NotRun }); continue }
+        if inputs.len() > 0 && inputs[i].skip { out.marks.push(CheckMark { slot: c.slot, end: .Skipped }); continue }
+        let why = CheckWhy.Fine
+        if inputs.len() > 0 && inputs[i].trouble { why = .ExpressionFailed } else {
+            for k in 0..c.tests.len() {
+                let t = c.tests[k]
+                let one = if inputs.len() > 0 && inputs[i].broken[k] { CheckWhy.ExpressionFailed }
+                    else if t.check.kind == "json_schema" { t.check.settled(shape_test(t, schemas, mut a), a) }
+                    else if inputs.len() == 0 { check_run_with(t, t.check, Val.Undefined, mut a) }
+                    else if t.expected is .None { check_run_with(t, t.check, inputs[i].on[k], mut a) }
+                    else { check_run_with(t, t.check.expecting(inputs[i].expected[k]), inputs[i].on[k], mut a) }
+                if one == .Fine { why = .Fine; break }
+                if k == 0 || one == .Unchecked { why = one }
+            }
+        }
+        // Схема длиннее бюджета или ответ без описания: проверить нечем, это не провал.
+        if why == .Unchecked || (why == .Limit && c.tests.any(|t| t.check.kind == "json_schema")) {
+            if why == .Limit { out.spent.push(i) }
+            out.marks.push(CheckMark { slot: c.slot, end: .Skipped })
+            continue
+        }
+        out.marks.push(CheckMark { slot: c.slot, end: if why == .Fine { .Passed } else { .Failed } })
+        if why != .Fine && !c.warn && out.blamed is .None { out.blamed = .Some(i); out.why = why; breach = std.mem.take(mut a.breach) }
+    }
+    a.breach = move breach
+    out
+}
+
+pub fn Check.expecting(c: Check, v: Val) -> Check { let out = c.clone(); out.expected = v.clone(); out }
+
+/// Посчитанное ожидаемое годится этому виду проверки; пустая строка нашлась бы в любом тексте.
+priv fn expected_fits(kind: str, v: Val) -> bool {
+    match kind {
+        "text_contains" => if v.as_str() is .Some(s) { !s.is_empty() } else { false }
+        "body_sha256_equals" | "content_type" | "cache" | "hash" => v is .Str { .. }
+        "body_bytes_equals" => v is .Num { .. }
+        _ => true
+    }
+}
+
+/// Условия, ожидаемое и тексты проверок; ответ уже виден кадру как текущий.
+pub fn Flow.check_inputs(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) -> Vec<CheckInput> {
+    let out: Vec<CheckInput> = []
+    for c in r.checks {
+        let place = "check:${c.name}"
+        let one = CheckInput {}
+        if c.when is .Some(w) {
+            let known = f.fn_failures.len()
+            one.skip = !(f.criterion_holds(e, p, frame, w, false) catch { Fault { .. } => {
+                one.trouble = true
+                if f.fn_failures.len() == known { let _ = f.fn_fail(r.id, place, "when", "type") }
+                true
+            } })
+        }
+        if !one.skip && c.sample < 1.0 { one.skip = f.check_draw(e, p) >= c.sample }
+        if !one.skip && !one.trouble {
+            for t in c.tests {
+                let want = Val.Undefined; let broken = false
+                if t.expected is .Some(x) {
+                    let known = f.fn_failures.len()
+                    want = f.eval(e, p, frame, x) catch { Fault { .. } => Val.Undefined }
+                    if want.is_undefined() || !expected_fits(t.check.kind, want) {
+                        broken = true
+                        if f.fn_failures.len() == known { let _ = f.fn_fail(r.id, place, "expected", if want.is_undefined() { "absent" } else { "type" }) }
+                    }
+                }
+                one.expected.push(move want); one.broken.push(broken)
+                one.on.push(if t.on is .Some(x) { f.eval(e, p, frame, x) catch { Fault { .. } => Val.Undefined } } else { Val.Undefined })
+            }
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// Доля ответов у `sample` — из своего потока чисел: прочие случайные значения от него не сдвигаются.
+priv fn Flow.check_draw(mut f: Flow, e: Engine, p: Program) -> f64 {
+    if f.check_rng.len() == 0 { f.check_rng.push(Pcg.new(schedule_seed(f.seed_parts(e, p, "", "check", 0)), 0x5851_f42d_4c95_7f2d)) }
+    f.check_rng[0].float64()
+}
+
+/// Имя проверки без `name`: вид и селектор; у указателя — он сам.
+fn check_label(c: Check) -> str {
+    if c.any.len() > 0 { return "any of ${c.any.len()}: ${check_label(c.any[0])}" }
+    let own = match c.kind {
+        "json_pointer_equals" => if c.pointer.is_empty() { "body" } else { c.pointer.clone() }
+        "body_sha256_equals" => c.kind.clone()
+        "json_schema" => if c.schema.is_empty() { "response schema" } else { "schema ${c.schema}" }
+        "text_matches" => "${if c.on.is_empty() { "body" } else { c.on }} matches ${c.pattern}"
+        "duration" => "${if c.first_byte { "first byte" } else { "duration" }} <= ${c.max_ms} ms"
+        "body_size" => {
+            let parts: Vec<str> = []
+            if c.size_min is .Some(n) { parts.push(">= $n") }
+            if c.size_max is .Some(n) { parts.push("<= $n") }
+            if c.size_equals is .Some(n) { parts.push("== $n") }
+            "body size ${std.text.join(parts, ", ")}"
+        }
+        "xml" => if c.xpath is .Some(x) { "xml ${field_str(x, "selector")}${if c.expected.is_undefined() { "" } else { " == ${c.expected.json()}" }}" } else { "well-formed xml" }
+        "bytes" => if c.offset is .Some(n) { "bytes at $n are ${c.hex}" } else { "bytes contain ${c.hex}" }
+        "hash" => "body ${c.algorithm}${if c.wire { " on the wire" } else { "" }}"
+        _ => "${c.kind} ${c.expected.json()}"
+    }
+    if c.negate { "not $own" } else { own }
+}
+
+/// Имена проверок шага по порядку: у повторов — номер.
+pub fn check_names(checks: Vec<Check>, r: Redactor) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in checks {
+        let base = if c.name.is_empty() { short_text(r.text(check_label(c)), CHECK_NAME_CHARS) } else { r.text(c.name) }
+        let name = base.clone()
+        let n: u64 = 1
+        while out.contains(name) { n += 1; name = "$base ($n)" }
+        out.push(move name)
+    }
+    out
+}
+
+/// Проверки шага: свои или, если их нет, проверки операции (прежний план).
+pub fn PlanStep.all_checks(s: PlanStep, op_checks: Vec<Check>) -> Vec<Check> { if s.checks.len() > 0 { s.checks.clone() } else { op_checks.clone() } }
+
+/// Проверяет поля проверок и заводит им строки у операции: у одного имени в двух шагах строка одна.
+pub fn OpTemplate.add_checks(mut op: OpTemplate, at_where: str, checks: Vec<Check>, r: Redactor) fails { BadPlan } {
+    if checks.len() > CHECKS_PER_STEP { fail BadPlan { detail: "$at_where: ${checks.len()} checks, at most $CHECKS_PER_STEP" } }
+    let names = check_names(checks, r)
+    for i in 0..checks.len() {
+        let c = checks[i]
+        if c.any.len() > 0 && (c.any.len() < CHECK_ANY_MIN || c.any.len() > CHECK_ANY_MAX) { fail BadPlan { detail: "$at_where: any takes $CHECK_ANY_MIN to $CHECK_ANY_MAX checks" } }
+        let row = CheckName { name: names[i].clone(), warn: c.warn }
+        if !op.check_names.contains(row) { op.check_names.push(move row) }
+    }
+}
+
+/// Строки мягких ожиданий сессии: они считаются как предупреждения.
+pub fn OpTemplate.add_soft(mut op: OpTemplate, s: PlanStep) {
+    let items: Val = if s.grpc is .Some(g) { g.whole.clone() } else { s.websocket.clone() }
+    for x in field_list(items, "messages") ?? [] {
+        let row = CheckName { name: field_str(x, "name"), warn: true }
+        if field_str(x, "severity") == "warn" && !op.check_names.contains(row) { op.check_names.push(move row) }
+    }
+}
+
+/// Место строки мягкого ожидания у каждого элемента.
+pub fn WsSpec.place_soft(mut s: WsSpec, op: OpTemplate) {
+    for i in 0..s.messages.len() {
+        if s.messages[i].warn { s.messages[i].slot = op.check_names.index_of(CheckName { name: s.messages[i].name.clone(), warn: true }) ?? 0 }
+    }
+}
+
+/// Выражение в ожидаемом: ссылка, вызов или вставка; прочее с `$` — просто текст.
+pub fn is_value_expression(text: str) -> bool {
+    for root in ["fn.", "inputs.", "steps.", "workflows.", "outputs.", "response.", "request.", "cookies.", "room."] {
+        if text.starts_with("$$$root") || text.contains("{$$$root") { return true }
+    }
+    text == "$$url" || text == "$$method" || text == "$$statusCode"
+}
+
+/// Шаблон `text_matches`; `full` — весь текст, а не его часть.
+fn check_regex(c: Check, at_where: str) -> TextRegex fails { BadPlan } {
+    let v = Obj.new()
+    v.set("selector", Val.str(if c.full { "\\A(?:${c.pattern})\\z" } else { c.pattern.clone() }))
+    if !c.flags.is_empty() { v.set("flags", Val.str(c.flags)) }
+    v.set("group", Val.num(0.0))
+    if char_count(c.pattern) > REGEX_SELECTOR_CHARS { fail BadPlan { detail: "$at_where: a pattern takes at most $REGEX_SELECTOR_CHARS characters" } }
+    TextRegex.of(Val.object(move v), at_where)?
+}
+
+/// `live: false` — проверки операции (`responseChecks`): ожидаемое там всегда буквальное.
+pub fn OpTemplate.step_checks(op: OpTemplate, checks: Vec<Check>, schemas: Vec<AnswerSchema>, r: Redactor, mut l: Layout, site: ExprSite, live: bool) -> Vec<StepCheck> fails { BadPlan } {
+    let names = check_names(checks, r)
+    let out: Vec<StepCheck> = []
+    for i in 0..checks.len() {
+        let c = checks[i]
+        let seen = site.placed(site.step, "check:${names[i]}")
+        seen.at_where = "${site.at_where} check ${quoted(names[i])}"
+        seen.answer = true
+        let list: Vec<Check> = if c.any.len() > 0 { c.any.clone() } else { [c.clone()] }
+        let tests: Vec<CheckTest> = []
+        for x in list {
+            let t = CheckTest { check: x.clone() }
+            if live && x.expected.as_str() is .Some(s) && is_value_expression(s) { t.expected = .Some(Expr.compile(mut l, seen, x.expected)?) }
+            if !x.on.is_empty() { t.on = .Some(Expr.compile(mut l, seen, Val.str(x.on))?) }
+            if x.kind == "text_matches" { t.find = .Some(check_regex(x, seen.at_where)?) }
+            if x.xpath is .Some(v) { t.pick = .Some(XPathPick.of(v, seen.at_where)?) }
+            if x.kind == "bytes" {
+                t.bytes = std.text.from_hex(x.hex) ?? []
+                if t.bytes.len() == 0 || t.bytes.len() > CHECK_HEX_BYTES { fail BadPlan { detail: "${seen.at_where}: bytes takes 1 to $CHECK_HEX_BYTES bytes in hex" } }
+            }
+            if x.kind == "hash" && sum_bit(x.algorithm) is .None { fail BadPlan { detail: "${seen.at_where}: a hash is sha256, sha1 or md5" } }
+            if x.kind == "json_schema" { t.shapes = check_shapes(x, schemas, seen.at_where)? }
+            tests.push(move t)
+        }
+        l.reads_length = l.reads_length || check_reads_length(c)
+        l.sums |= check_sums(c)
+        out.push(StepCheck {
+            slot: op.check_names.index_of(CheckName { name: names[i].clone(), warn: c.warn }) ?? 0, name: names[i].clone(), warn: c.warn,
+            any: c.any.len() > 0, sample: c.sample, tests, when: if c.when is .Some(w) { .Some(compile_criterion(mut l, seen, w)?) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn check_shapes(c: Check, schemas: Vec<AnswerSchema>, at_where: str) -> Vec<ShapeCase> fails { BadPlan } {
+    let cases: Vec<SchemaCase> = if c.schema.is_empty() { c.responses.clone() } else { [SchemaCase { status: "", schema: c.schema.clone() }] }
+    if cases.len() == 0 { fail BadPlan { detail: "$at_where: json_schema needs schema or responses" } }
+    let out: Vec<ShapeCase> = []
+    for x in cases {
+        let at: Option<u64> = .None
+        for i in 0..schemas.len() { if schemas[i].name == x.schema { at = .Some(i) } }
+        if at is .None && !x.schema.is_empty() { fail BadPlan { detail: "$at_where: no schema ${quoted(x.schema)} in the plan" } }
+        out.push(ShapeCase { case: x.clone(), at })
+    }
+    out
+}
+
+/// Для проверки надо что-то посчитать до неё.
+pub fn StepCheck.live(c: StepCheck) -> bool { c.when is .Some(_) || c.sample < 1.0 || c.tests.any(|t| t.expected is .Some(_) || t.on is .Some(_)) }

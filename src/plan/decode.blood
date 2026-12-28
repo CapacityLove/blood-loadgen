@@ -1,0 +1,1469 @@
+/// Разбор плана из JSON. `null` — то же, что нет поля; значение другого типа и незнакомое поле отклоняют план: молча
+/// пропущенное поле — это прогон не с той нагрузкой. Содержимое полей `Val` здесь не проверяется.
+namespace loadgen
+
+/// Строк в `setups` и в `teardowns` и самый долгий срок одной.
+const MAX_ROLES: u64 = 16
+const MAX_ROLE_SECONDS: u64 = 600
+
+/// Команду старта раздаёт координатор сервиса.
+pub const START_NEEDS_SERVICE: str = "the plan waits for a start command (start): only the service can give it"
+
+const DEBUG_BODY_MIN: u64 = 1_024
+const DEBUG_BODY_MAX: u64 = 65_536
+
+pub fn Plan.decode(text: str) -> Plan fails { BadPlan } {
+    let v = parse_val(text) catch { BadJson { at } => fail BadPlan { detail: "plan: invalid JSON at byte $at" } }
+    Plan.from_val(v)?
+}
+
+/// `onPartLost: continue`: прогон переживает потерю машины. Поиск предела без её доли искал бы другое.
+priv fn keeps_going(mode: str, v: Val) -> bool fails { BadPlan } {
+    if mode == "" || mode == "stop" { return false }
+    if mode != "continue" { fail BadPlan { detail: "plan: onPartLost must be stop or continue" } }
+    if v.field("search") is .Some(_) { fail BadPlan { detail: "plan: onPartLost: continue does not go with a search: without a machine the search would look for another limit" } }
+    true
+}
+
+/// `start {mode: "command", max_wait_s}`: сколько ждать команду старта; без него — 0.
+priv fn start_wait(v: Val) -> u64 fails { BadPlan } {
+    let .Some(o) = plan_part(v, "start")? else { return 0 }
+    plan_struct(o, "start", ["mode", "max_wait_s"])?
+    if plan_str(o, "mode")? != "command" { fail BadPlan { detail: "plan: start.mode must be command" } }
+    let wait = plan_count(o, "max_wait_s")?
+    if wait < 30 || wait > 600 { fail BadPlan { detail: "plan: start.max_wait_s must be from 30 to 600" } }
+    wait
+}
+
+/// `overload {afterSeconds, action}`; без него прогон предупреждает, а поиск останавливается: выше он честно не измерит.
+priv fn overload_rule(v: Val) -> (u64, bool) fails { BadPlan } {
+    let .Some(o) = plan_part(v, "overload")? else { return (OVERLOAD_AFTER_S, v.field("search") is .Some(_)) }
+    plan_struct(o, "overload", ["afterSeconds", "action"])?
+    let after = if o.field("afterSeconds") is .Some(_) { plan_count(o, "afterSeconds")? } else { OVERLOAD_AFTER_S }
+    let action = if o.field("action") is .Some(_) { plan_str(o, "action")? } else if v.field("search") is .Some(_) { "stop" } else { "warn" }
+    if after < 5 || after > 300 { fail BadPlan { detail: "plan: overload.afterSeconds must be from 5 to 300" } }
+    if action != "stop" && action != "warn" { fail BadPlan { detail: "plan: overload.action must be warn or stop" } }
+    (after, action == "stop")
+}
+
+pub fn Plan.from_val(v: Val) -> Plan fails { BadPlan } {
+    // Раньше остального: иначе план с новым полем отвергло бы незнакомое поле, а не названная возможность.
+    check_requires(plan_strs(v, "requires")?, engine_capabilities())?
+    plan_struct(v, "plan", [
+        "schema", "compilerVersion", "loadPlanDigest", "requires", "title", "variables", "environment", "preview", "targets", "operations", "data", "secretData", "dataFiles", "files",
+        "inputSecretEnvironment", "requiredSecretEnv", "secrets", "correlation", "setup", "teardown", "setups", "teardowns", "workflows",
+        "insecureSkipTLSVerify", "tls", "pool", "dns", "hosts", "proxies", "proxy", "targetOptions", "allowHosts", "executionSegment", "executionSegmentSequence", "stopConditions", "adaptiveHold",
+        "search", "telemetry", "telemetryMore", "redact", "pauseFactor", "seed", "debug", "protobuf", "schemas", "onPartLost", "overload", "endpoints", "trace", "start", "labels", "metrics", "requestRateMilli", "requestCaps", "targetPools", "stores", "deliveries", "captures", "helpers", "detail", "samples", "ready",
+    ])?
+    let p = Plan {
+        schema: plan_str(v, "schema")?,
+        compiler_version: plan_str(v, "compilerVersion")?,
+        load_plan_digest: plan_str(v, "loadPlanDigest")?,
+        title: plan_str(v, "title")?,
+        variables: plan_strs_by_name(v, "variables")?,
+        environment: plan_str(v, "environment")?,
+        request_rate: if v.field("requestRateMilli") is .Some(_) { .Some(plan_count(v, "requestRateMilli")?.to_f64() / 1000.0) } else { .None },
+        request_caps: plan_caps(v)?,
+        preview: plan_strs(v, "preview")?,
+        pause_factor: if v.field("pauseFactor") is .Some(_) { plan_float(v, "pauseFactor")? } else { 1.0 },
+        overload_after: overload_rule(v)?.0, overload_stops: overload_rule(v)?.1,
+        keep_going: keeps_going(plan_str(v, "onPartLost")?, v)?,
+        start_wait_s: start_wait(v)?,
+        seed: plan_str(v, "seed")?,
+        targets: plan_strs_by_name(v, "targets")?,
+        balance: plan_balance(v)?,
+        endpoints: Map.new(),
+        operations: [Operation.from_val(x)? for x in plan_items(v, "operations")?],
+        data: [], secret_tables: secret_tables(v)?,
+        schemas: plan_raw(v, "schemas"),
+        files: Map.new(),
+        input_secret_environment: plan_strs_by_name(v, "inputSecretEnvironment")?,
+        required_secret_env: plan_strs(v, "requiredSecretEnv")?,
+        secrets: [Secret.from_val(x)? for x in plan_items(v, "secrets")?],
+        correlation: Correlation.from_val(plan_raw(v, "correlation"))?,
+        setup: RoleWorkflow.from_val(plan_raw(v, "setup"))?,
+        teardown: RoleWorkflow.from_val(plan_raw(v, "teardown"))?,
+        setups: role_rows(v, "setups", "setup")?,
+        teardowns: role_rows(v, "teardowns", "teardown")?,
+        workflows: [Workflow.from_val(x)? for x in plan_items(v, "workflows")?],
+        insecure_skip_tls_verify: plan_bool(v, "insecureSkipTLSVerify", false)?,
+        allow_hosts: plan_strs(v, "allowHosts")?,
+        stale_retry: true, pool: PoolRules {}, target_pools: Map.new(),
+        dns_select: .Random,
+        tls: TlsWish {},
+        dns_ttl: DNS_TTL_NS,
+        dns_warmup: 0,
+        dns_early: false,
+        dns_family: .None,
+        proxies: plan_proxies(v)?, proxy: plan_str(v, "proxy")?,
+        hosts: [plan_host(x)? for x in plan_items(v, "hosts")?],
+        target_tls: Map.new(), target_versions: Map.new(),
+        execution_segment: plan_str(v, "executionSegment")?,
+        execution_segment_sequence: plan_str(v, "executionSegmentSequence")?,
+        stop_conditions: plan_raw(v, "stopConditions"),
+        adaptive_hold: .None,
+        search: Search.from_val(plan_raw(v, "search"))?,
+        redact: plan_strs(v, "redact")?,
+        labels: [PlanLabel.from_val(x)? for x in plan_items(v, "labels")?],
+        metrics: [PlanMetric.from_val(x)? for x in plan_items(v, "metrics")?],
+        protobuf: plan_raw(v, "protobuf"),
+        telemetry: Telemetry.from_val(plan_raw(v, "telemetry"))?,
+        telemetry_more: more_receivers(v)?,
+        debug: .None,
+        detail: plan_bool(v, "detail", false)?,
+    }
+    if plan_part(v, "trace")? is .Some(t) {
+        plan_struct(t, "trace", ["iterations"])?
+        p.trace_iterations = plan_bool(t, "iterations", false)?
+    }
+    p.stores = plan_stores(plan_raw(v, "stores"))?
+    if plan_part(v, "deliveries")? is .Some(o) && o.as_obj() is .Some(all) {
+        if all.len() > DELIVERIES_MAX { fail BadPlan { detail: "plan: at most $DELIVERIES_MAX deliveries" } }
+        for i in 0..all.len() {
+            plan_struct(all.vals[i], "deliveries", ["key", "target", "topic", "qos", "version", "timeoutMs"])?
+            p.deliveries.push((all.keys[i].clone(), all.vals[i].clone()))
+        }
+    }
+    p.captures = plan_capture_files(plan_raw(v, "captures"))?
+    p.samples = PlanSamples.from_val(plan_raw(v, "samples"))?
+    p.check_samples()?
+    p.helpers = plan_helpers(p, plan_raw(v, "helpers"))?
+    p.ready = plan_ready(v)?
+    if plan_part(v, "endpoints")? is .Some(o) && o.as_obj() is .Some(all) {
+        for i in 0..all.len() { p.endpoints.insert(all.keys[i].clone(), all.vals[i].clone()) }
+    }
+    if plan_part(v, "pool")? is .Some(o) {
+        plan_struct(o, "pool", ["staleRetry", "http2", "idleTimeoutMs", "maxAgeMs", "maxPerTarget", "keepAliveMs", "channels", "onStreamLimit"])?
+        p.pool = plan_pool(o, p.pool)?
+        if plan_part(o, "http2")? is .Some(h) { p.http2 = plan_http2(h)? }
+        p.stale_retry = plan_choice(o, "staleRetry", ["on", "off"])? != "off"
+    }
+    if p.hosts.len() > HOST_RULES_MAX { fail BadPlan { detail: "plan: hosts has at most $HOST_RULES_MAX rules" } }
+    if plan_part(v, "targetOptions")? is .Some(all) && all.as_obj() is .Some(o) {
+        for i in 0..o.len() {
+            plan_struct(o.vals[i], "targetOptions", ["pool", "tls", "httpVersion", "proxy"])?
+            if plan_part(o.vals[i], "pool")? is .Some(x) {
+                plan_struct(x, "targetOptions.pool", ["idleTimeoutMs", "maxAgeMs", "maxPerTarget", "keepAliveMs", "channels", "onStreamLimit"])?
+                p.target_pools.insert(o.keys[i].clone(), plan_pool(x, p.pool)?)
+            }
+            let version = plan_choice(o.vals[i], "httpVersion", ["", "1.1", "2"])?
+            if version != "" { p.target_versions.insert(o.keys[i].clone(), if version == "2" { HttpVersion.Two } else { HttpVersion.One }) }
+            let proxy = plan_str(o.vals[i], "proxy")?
+            if proxy != "" { p.target_proxies.insert(o.keys[i].clone(), proxy) }
+            if plan_part(o.vals[i], "tls")? is .Some(t) { p.target_tls.insert(o.keys[i].clone(), plan_tls(t)?) }
+        }
+    }
+    if plan_part(v, "dns")? is .Some(o) {
+        plan_struct(o, "dns", ["select", "ttlMs", "warmup", "family", "servers"])?
+        let servers = plan_strs(o, "servers")?
+        if servers.len() > DNS_SERVERS_MAX { fail BadPlan { detail: "plan: dns.servers has at most $DNS_SERVERS_MAX addresses" } }
+        for s in servers { p.dns_servers.push(dns_server(s) ?? fail BadPlan { detail: "plan: dns.servers: ${quoted(s)} is not an IP address with an optional port" }) }
+        if o.field("ttlMs") is .Some(t) && t.as_str() == .Some("record") {
+            if p.dns_servers.len() == 0 { fail BadPlan { detail: "plan: dns.ttlMs: record needs dns.servers" } }
+            p.dns_early = true
+            p.dns_by_record = true
+        } else if o.field("ttlMs") is .Some(t) {
+            p.dns_early = true
+            p.dns_ttl = if t.as_str() == .Some("inf") { DNS_FOREVER } else { plan_count(o, "ttlMs")? * 1_000_000 }
+            if p.dns_ttl != DNS_FOREVER && p.dns_ttl != 0 && (p.dns_ttl < 1_000_000_000 || p.dns_ttl > 3_600_000_000_000) { fail BadPlan { detail: "plan: dns.ttlMs must be 0, 1000..3600000 or inf" } }
+        }
+        if plan_part(o, "warmup")? is .Some(w) {
+            plan_struct(w, "dns.warmup", ["connections"])?
+            p.dns_early = true
+            p.dns_warmup = plan_count(w, "connections")?
+            if p.dns_warmup > 1000 { fail BadPlan { detail: "plan: dns.warmup.connections must be 0..1000" } }
+        }
+        if o.field("family") is .Some(_) { p.dns_family = .Some(DnsFamily.of(plan_choice(o, "family", ["auto", "prefer4", "prefer6", "only4", "only6"])?)) }
+        p.dns_select = DnsSelect.of(plan_choice(o, "select", ["random", "roundRobin", "first"])?)
+    }
+    if plan_part(v, "tls")? is .Some(o) {
+        plan_struct(o, "tls", ["min", "max", "ciphers", "groups", "resume"])?
+        p.tls = TlsWish.of(plan_choice(o, "min", ["1.2", "1.3"])?, plan_choice(o, "max", ["1.2", "1.3"])?, plan_strs(o, "ciphers")?, plan_strs(o, "groups")?)?
+        p.tls.resume = plan_bool(o, "resume", false)?
+    }
+    if plan_part(v, "debug")? is .Some(o) {
+        plan_struct(o, "debug", ["mode", "bodyBytes"])?
+        let mode = plan_choice(o, "mode", ["headers", "full"])?
+        let bytes = if o.field("bodyBytes") is .Some(_) { plan_count(o, "bodyBytes")? } else { DEBUG_BODY_MAX }
+        if bytes < DEBUG_BODY_MIN || bytes > DEBUG_BODY_MAX { fail plan_type_error("bodyBytes", "a number from $DEBUG_BODY_MIN to $DEBUG_BODY_MAX") }
+        if p.workflows.any(|w| w.arrivals.kind != "once") { fail BadPlan { detail: "plan: debug_needs_single_pass: debug works only when every workflow has arrivals.kind once" } }
+        p.debug = .Some(DebugPlan { full: mode == "full", body_bytes: bytes })
+    }
+    if plan_part(v, "adaptiveHold")? is .Some(h) {
+        plan_struct(h, "adaptiveHold", ["minSeconds"])?
+        p.adaptive_hold = .Some(AdaptiveHold { min_seconds: plan_count(h, "minSeconds")? })
+    }
+    if plan_part(v, "data")? is .Some(d) && d.as_obj() is .Some(o) {
+        for i in 0..o.len() { 
+            if !(o.vals[i] is .List { .. } | .Null | .Undefined) { fail plan_type_error(o.keys[i], "a list") }
+            p.data.push(o.keys[i].clone())
+        }
+    }
+    if plan_part(v, "dataFiles")? is .Some(d) && d.as_obj() is .Some(o) { for k in o.keys { p.data.push(k.clone()) } }
+    if plan_part(v, "files")? is .Some(d) && d.as_obj() is .Some(o) {
+        let sends_bytes = plan_strs(v, "requires")?.contains("websocket.binary")
+        for i in 0..o.len() {
+            let f = o.vals[i]
+            plan_struct(f, "files", ["format", "filename", "contentType", "content", "size", "sha256"])?
+            let kind = plan_str(f, "contentType")?
+            // Чужие байты не копируются: план читает каждый поток, а файл бывает в десятки мегабайт.
+            // Двоичное сообщение сокета — не больше мегабайта, и ему нужны сами байты.
+            let size: Option<u64> = .None
+            if f.field("content") is .Some(x) && x.as_str() is .Some(s) { size = .Some(base64_size(s)) }
+            let sent = (size ?? 0) <= 1 << 20 && sends_bytes
+            let content = if kind.lower() == "audio/ogg" || kind.lower() == "audio/wav" || size is .None || sent { plan_str(f, "content")? } else { "" }
+            p.files.insert(o.keys[i].clone(), File {
+                format: plan_str(f, "format")?, filename: plan_str(f, "filename")?, at: i, size: size ?? 0,
+                content, content_type: kind,
+            })
+        }
+    }
+    if p.schema != PLAN_SCHEMA { fail BadPlan { detail: "plan: schema ${quoted(p.schema)}, want ${quoted(PLAN_SCHEMA)}" } }
+    p
+}
+
+/// Текст в кавычках, как `%q` у обычных строк.
+pub fn quoted(s: str) -> str {
+    let out = ""
+    write_json_str(mut out, s)
+    out
+}
+
+priv fn plan_type_error(key: str, want: str) -> BadPlan { BadPlan { detail: "plan: field ${quoted(key)} must be $want" } }
+
+priv fn plan_object(v: Val, key: str) fails { BadPlan } {
+    if !(v is .Obj { .. } | .Undefined | .Null) { fail plan_type_error(key, "an object") }
+}
+
+/// Объект поля `key` с полями только из `known`; `null` или нет значения — пустой.
+fn plan_struct(v: Val, key: str, known: Vec<str>) fails { BadPlan } {
+    plan_object(v, key)?
+    let .Some(o) = v.as_obj() else { return }
+    for k in o.keys { if !known.contains(k) { fail BadPlan { detail: "plan: json: unknown field ${quoted(k)}" } } }
+}
+
+/// Вложенный объект; `None` — поля нет или `null`.
+fn plan_part(v: Val, key: str) -> Option<view Val> fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return .None }
+    if x.is_absent() { return .None }
+    plan_object(x, key)?
+    .Some(x)
+}
+
+priv fn plan_raw(v: Val, key: str) -> Val { if v.field(key) is .Some(x) { x.to_owned() } else { Val.Undefined } }
+
+priv fn plan_str(v: Val, key: str) -> str fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return "" }
+    match x {
+        .Str { value } => value.clone()
+        .Null | .Undefined => ""
+        _ => fail plan_type_error(key, "a string")
+    }
+}
+
+/// Одно из `choices`; нет поля — пустая строка.
+fn plan_choice(v: Val, key: str, choices: Vec<str>) -> str fails { BadPlan } {
+    let got = plan_str(v, key)?
+    if got != "" && !choices.contains(got) { fail plan_type_error(key, "one of ${std.text.join(choices, ", ")}") }
+    got
+}
+
+fn plan_float(v: Val, key: str) -> f64 fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return 0.0 }
+    match x {
+        .Num { value } => value
+        .Null | .Undefined => 0.0
+        _ => fail plan_type_error(key, "a number")
+    }
+}
+
+priv fn plan_int(v: Val, key: str) -> i64 fails { BadPlan } {
+    let x = plan_float(v, key)?
+    if x != std.f64.floor(x) || x < -9007199254740992.0 || x > 9007199254740992.0 { fail plan_type_error(key, "an integer") }
+    x.to_i64()
+}
+
+fn plan_count(v: Val, key: str) -> u64 fails { BadPlan } {
+    let x = plan_int(v, key)?
+    if x < 0 { fail plan_type_error(key, "a non-negative integer") }
+    x.to_u64()
+}
+
+fn plan_bool(v: Val, key: str, absent: bool) -> bool fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return absent }
+    match x {
+        .Bool { value } => value
+        .Null | .Undefined => absent
+        _ => fail plan_type_error(key, "a boolean")
+    }
+}
+
+priv fn plan_items(v: Val, key: str) -> Vec<Val> fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return [] }
+    match x {
+        .List { items } => items.clone()
+        .Null | .Undefined => []
+        _ => fail plan_type_error(key, "a list")
+    }
+}
+
+fn plan_strs(v: Val, key: str) -> Vec<str> fails { BadPlan } {
+    let out: Vec<str> = []
+    for x in plan_items(v, key)? {
+        let .Some(s) = x.as_str() else { fail plan_type_error(key, "a list of strings") }
+        out.push(s.to_owned())
+    }
+    out
+}
+
+priv fn plan_counts(v: Val, key: str) -> Vec<u64> fails { BadPlan } {
+    let out: Vec<u64> = []
+    for x in plan_items(v, key)? {
+        let .Some(n) = x.as_num() else { fail plan_type_error(key, "a list of integers") }
+        if n < 0.0 || n != std.f64.floor(n) { fail plan_type_error(key, "a list of integers") }
+        out.push(n.to_u64())
+    }
+    out
+}
+
+priv fn plan_strs_by_name(v: Val, key: str) -> Map<str, str> fails { BadPlan } {
+    let out: Map<str, str> = Map.new()
+    let .Some(x) = plan_part(v, key)? else { return out }
+    let .Some(o) = x.as_obj() else { return out }
+    for i in 0..o.len() { out.insert(o.keys[i].clone(), plan_str(x, o.keys[i])?) }
+    out
+}
+
+priv fn Search.from_val(v: Val) -> Option<Search> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "search", ["fromMilli", "toMilli", "precision", "unit", "units", "roomStartEveryMs"])?
+    .Some(Search {
+        from_milli: plan_count(v, "fromMilli")?,
+        to_milli: plan_count(v, "toMilli")?,
+        precision: plan_float(v, "precision")?,
+        unit: plan_str(v, "unit")?,
+        units: if plan_part(v, "units")? is .Some(u) { .Some(plan_units(u)?) } else { .None },
+        room_start_every_ms: plan_count(v, "roomStartEveryMs")?,
+    })
+}
+
+priv fn plan_units(v: Val) -> UnitNames fails { BadPlan } {
+    plan_struct(v, "units", ["one", "many"])?
+    UnitNames { one: plan_str(v, "one")?, many: plan_str(v, "many")? }
+}
+
+/// Приёмников сверх первого и заголовков на всех.
+const MORE_RECEIVERS: u64 = 2
+const RECEIVER_HEADERS: u64 = 16
+
+/// `telemetryMore`: у каждого своё имя, флаг в `traceparent` на всех один, а два приёмника одного и того же не бывают.
+priv fn more_receivers(v: Val) -> Vec<Telemetry> fails { BadPlan } {
+    if plan_raw(v, "telemetryMore").is_absent() { return [] }
+    let .Some(first) = Telemetry.from_val(plan_raw(v, "telemetry"))? else { fail BadPlan { detail: "plan: telemetryMore: only with telemetry" } }
+    let items = plan_items(v, "telemetryMore")?
+    if items.len() == 0 || items.len() > MORE_RECEIVERS { fail BadPlan { detail: "plan: telemetryMore: 1 to $MORE_RECEIVERS receivers beside the first" } }
+    let all: Vec<Telemetry> = [first]
+    for x in items { if Telemetry.from_val(x)? is .Some(t) { all.push(t) } else { fail BadPlan { detail: "plan: telemetryMore: a receiver is an object" } } }
+    let headers = all.fold(0) { n, t => n + t.otlp.headers.len() }
+    if headers > RECEIVER_HEADERS { fail BadPlan { detail: "plan: telemetryMore: more than $RECEIVER_HEADERS headers in all" } }
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.name == "" { fail BadPlan { detail: "plan: telemetryMore: every receiver needs a name" } }
+        if t.traces.propagate_sampled != all[0].traces.propagate_sampled { fail BadPlan { detail: "plan: telemetryMore: propagateSampled is one for the run" } }
+        for o in all[..i] {
+            if o.name == t.name { fail BadPlan { detail: "plan: telemetryMore: two receivers are named ${quoted(t.name)}" } }
+            if o.otlp.endpoint == t.otlp.endpoint && o.metrics == t.metrics && o.traces.enabled == t.traces.enabled { fail BadPlan { detail: "plan: telemetryMore: ${quoted(o.name)} and ${quoted(t.name)} send the same to one address" } }
+        }
+    }
+    std.slice.to_vec(all[1..])
+}
+
+priv fn Telemetry.from_val(v: Val) -> Option<Telemetry> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "telemetry", ["name", "otlp", "traces", "serviceName", "attributes", "tags", "metricPrefix", "metrics", "required", "maxLossSeconds", "events", "partAttribute"])?
+    let required = plan_bool(v, "required", false)?
+    if !required && !plan_raw(v, "maxLossSeconds").is_absent() { fail BadPlan { detail: "telemetry.maxLossSeconds: only with required" } }
+    let otlp = plan_raw(v, "otlp")
+    plan_struct(otlp, "otlp", ["endpoint", "headers", "temporality", "intervalSeconds", "tls", "allowPrivateAddress", "auth"])?
+    let tls = plan_raw(otlp, "tls")
+    if !tls.is_absent() { plan_struct(tls, "tls", ["ca", "cert", "key"])? }
+    if (plan_str(tls, "cert")? == "") != (plan_str(tls, "key")? == "") { fail BadPlan { detail: "telemetry.otlp.tls: cert and key go together" } }
+    let traces = plan_raw(v, "traces")
+    plan_struct(traces, "traces", ["exportRatio", "propagateSampled", "enabled", "slowerThanMs"])?
+    let slower = plan_raw(traces, "slowerThanMs")
+    if !slower.is_absent() {
+        plan_struct(slower, "slowerThanMs", ["total", "ttfb", "connect", "tls"])?
+        if ["total", "ttfb", "connect", "tls"].all({ k => plan_raw(slower, k).is_absent() }) { fail BadPlan { detail: "telemetry.traces.slowerThanMs: at least one of total, ttfb, connect, tls" } }
+    }
+    let metrics = plan_raw(v, "metrics")
+    if !metrics.is_absent() { plan_struct(metrics, "metrics", ["enabled", "include", "exclude", "steps", "detail"])? }
+    let steps = plan_raw(metrics, "steps")
+    if !steps.is_absent() { plan_struct(steps, "steps", ["include", "exclude"])? }
+    .Some(Telemetry {
+        name: plan_str(v, "name")?, service: plan_str(v, "serviceName")?, attributes: plan_strs_by_name(v, "attributes")?, tags: plan_strs(v, "tags")?, prefix: plan_str(v, "metricPrefix")?, by_part: plan_bool(v, "partAttribute", false)?,
+        max_loss: if required { plan_between(v, "maxLossSeconds", 5, 600, 30)? } else { 0 },
+        metrics: plan_bool(metrics, "enabled", true)?, totals: plan_choice(metrics, "detail", ["", "steps", "totals"])? == "totals",
+        only: OtlpRules { include: plan_strs(metrics, "include")?, exclude: plan_strs(metrics, "exclude")? },
+        steps: OtlpRules { include: plan_strs(steps, "include")?, exclude: plan_strs(steps, "exclude")? },
+        events: TelemetryEvents.from_val(plan_raw(v, "events"))?,
+        otlp: TelemetryOtlp {
+            endpoint: plan_str(otlp, "endpoint")?,
+            headers: [TelemetryHeader.from_val(h)? for h in plan_items(otlp, "headers")?],
+            cumulative: plan_choice(otlp, "temporality", ["", "delta", "cumulative"])? == "cumulative",
+            interval: plan_between(otlp, "intervalSeconds", 1, 60, 1)?,
+            ca: plan_str(tls, "ca")?, cert: plan_str(tls, "cert")?, key: plan_str(tls, "key")?,
+            private: if plan_raw(otlp, "allowPrivateAddress").is_absent() { .None } else { .Some(plan_bool(otlp, "allowPrivateAddress", false)?) },
+            aws: TelemetryAws.from_val(otlp)?,
+        },
+        traces: TelemetryTraces { export_ratio: plan_float(traces, "exportRatio")?, propagate_sampled: plan_float(traces, "propagateSampled")?, enabled: plan_bool(traces, "enabled", true)?, limits: TraceLimits { total: trace_limit(slower, "total")?, ttfb: trace_limit(slower, "ttfb")?, connect: trace_limit(slower, "connect")?, tls: trace_limit(slower, "tls")? } },
+    })
+}
+
+/// Порог в ns; нет поля — 0.
+priv fn trace_limit(v: Val, key: str) -> u64 fails { BadPlan } { if plan_raw(v, key).is_absent() { 0 } else { plan_between(v, key, 1, 600_000, 1)? * 1_000_000 } }
+
+/// `otlp`, `off` или `{grafana: {url, token}}`; нет поля — `otlp`, но об отказе приёмника молчат.
+priv fn TelemetryEvents.from_val(v: Val) -> TelemetryEvents fails { BadPlan } {
+    if v.is_absent() { return TelemetryEvents {} }
+    if v is .Str { value } {
+        if value != "otlp" && value != "off" { fail BadPlan { detail: "plan: telemetry.events: otlp, off or {grafana: {url, token}}" } }
+        return TelemetryEvents { on: value == "otlp", asked: true }
+    }
+    plan_struct(v, "events", ["grafana"])?
+    let g = plan_raw(v, "grafana")
+    plan_struct(g, "grafana", ["url", "token"])?
+    let url = plan_str(g, "url")?
+    if !endpoint_ok(url) { fail BadPlan { detail: "plan: telemetry.events.grafana.url: an https:// URL without credentials, query or fragment" } }
+    TelemetryEvents { on: false, url, token: plan_str(g, "token")? }
+}
+
+priv fn TelemetryAws.from_val(otlp: Val) -> Option<TelemetryAws> fails { BadPlan } {
+    let v = plan_raw(otlp, "auth")
+    if v.is_absent() { return .None }
+    plan_struct(v, "auth", ["kind", "region", "service", "accessKey", "secretKey", "sessionToken"])?
+    let _ = plan_choice(v, "kind", ["aws_sigv4"])?
+    let out = TelemetryAws { service: plan_str(v, "service")?, zone: plan_str(v, "region")?, id: plan_str(v, "accessKey")?, secret: plan_str(v, "secretKey")?, token: plan_str(v, "sessionToken")? }
+    if out.service.is_empty() || out.zone.is_empty() || out.id.is_empty() || out.secret.is_empty() { fail BadPlan { detail: "plan: telemetry.otlp.auth needs region, service, accessKey and secretKey" } }
+    for h in plan_items(otlp, "headers")? { if plan_str(h, "name")?.lower() == "authorization" { fail BadPlan { detail: "plan: telemetry.otlp.auth writes the authorization header, and headers has it too" } } }
+    .Some(out)
+}
+
+priv fn TelemetryHeader.from_val(v: Val) -> TelemetryHeader fails { BadPlan } {
+    plan_struct(v, "headers", ["name", "env"])?
+    TelemetryHeader { name: plan_str(v, "name")?, env: plan_str(v, "env")? }
+}
+
+priv fn Correlation.from_val(v: Val) -> Correlation fails { BadPlan } {
+    plan_struct(v, "correlation", ["profile", "traceContext", "loadRunIdHeader"])?
+    Correlation {
+        profile: plan_str(v, "profile")?,
+        trace_context: plan_str(v, "traceContext")?,
+        load_run_id_header: plan_str(v, "loadRunIdHeader")?,
+    }
+}
+
+priv fn Operation.from_val(v: Val) -> Operation fails { BadPlan } {
+    plan_struct(v, "operations", [
+        "id", "deploymentId", "name", "websocket", "method", "path", "headers", "body", "expectedStatuses",
+        "responseChecks", "businessRefusals", "maxResponseBytes", "protocol", "graphql", "soap", "cloud",
+    ])?
+    Operation {
+        id: plan_str(v, "id")?,
+        deployment_id: plan_str(v, "deploymentId")?,
+        name: plan_str(v, "name")?,
+        websocket: plan_bool(v, "websocket", false)?,
+        method: plan_str(v, "method")?,
+        path: plan_str(v, "path")?,
+        headers: plan_raw(v, "headers"),
+        body: if plan_part(v, "body")? is .Some(b) { .Some(Body.from_val(b)?) } else { .None },
+        expected_statuses: plan_counts(v, "expectedStatuses")?,
+        response_checks: [Check.from_val(x)? for x in plan_items(v, "responseChecks")?],
+        business_refusals: [Refusal.from_val(x)? for x in plan_items(v, "businessRefusals")?],
+        max_response_bytes: plan_count(v, "maxResponseBytes")?,
+        protocol: plan_str(v, "protocol")?,
+        graphql: if plan_part(v, "graphql")? is .Some(g) { plan_graphql(g)? } else { "" },
+        persisted: if plan_part(v, "graphql")? is .Some(g) { plan_choice(g, "persisted", ["", "automatic"])? == "automatic" } else { false },
+        cloud: if v.field("cloud") is .Some(_) { plan_choice(v, "cloud", ["lambda", "sqs", "sns", "kinesis", "eventbridge", "pubsub", "s3"])? } else { "" },
+        soap: if plan_part(v, "soap")? is .Some(s) { plan_struct(s, "soap", ["fault"])?; plan_choice(s, "fault", ["fail", "expect"])? } else { "" },
+    }
+}
+
+priv fn plan_graphql(v: Val) -> str fails { BadPlan } {
+    plan_struct(v, "graphql", ["errors", "persisted"])?
+    plan_choice(v, "errors", ["any_error", "no_data", "ignore"])?
+}
+
+priv fn Body.from_val(v: Val) -> Body fails { BadPlan } {
+    plan_struct(v, "body", ["kind", "value"])?
+    Body { kind: plan_str(v, "kind")?, value: plan_raw(v, "value") }
+}
+
+priv fn Check.from_val(v: Val) -> Check fails { BadPlan } {
+    plan_struct(v, "responseChecks", ["kind", "expected", "pointer"])?
+    Check { kind: plan_str(v, "kind")?, expected: plan_raw(v, "expected"), pointer: plan_str(v, "pointer")? }
+}
+
+/// Проверка из `steps[].checks`; `nested` — ветка `any`: без имени, `severity` и своих веток.
+priv fn step_check(v: Val, nested: bool) -> Check fails { BadPlan } {
+    let known: Vec<str> = ["kind", "expected", "pointer", "not", "pattern", "flags", "mode", "on", "maxMs", "phase", "min", "max", "equals", "size", "schema", "responses", "wellFormed", "xpath", "namespaces", "hex", "offset", "algorithm", "of"]
+    if !nested { for k in ["name", "severity", "any", "when", "sample"] { known.push(k.clone()) } }
+    plan_struct(v, "checks", known)?
+    let severity = plan_str(v, "severity")?
+    if severity != "" && severity != "fail" && severity != "warn" { fail plan_type_error("severity", "fail or warn") }
+    Check {
+        kind: plan_str(v, "kind")?, expected: plan_raw(v, "expected"), pointer: plan_str(v, "pointer")?, name: plan_str(v, "name")?,
+        negate: plan_bool(v, "not", false)?, warn: severity == "warn", any: [step_check(x, true)? for x in plan_items(v, "any")?],
+        when: if v.field("when") is .Some(x) { .Some(Criterion.from_val(x, false)?) } else { .None },
+        pattern: plan_str(v, "pattern")?, flags: plan_str(v, "flags")?, full: plan_either(v, "mode", "search", "full")?, on: plan_str(v, "on")?,
+        max_ms: plan_count(v, "maxMs")?, first_byte: plan_either(v, "phase", "total", "first_byte")?,
+        size_min: size_bound(v, "min")?, size_max: size_bound(v, "max")?, size_equals: size_bound(v, "equals")?,
+        size_received: plan_either(v, "size", "decoded", "received")?,
+        schema: plan_str(v, "schema")?, responses: [schema_response(x)? for x in plan_items(v, "responses")?], sample: check_share(v)?,
+        xpath: xml_selector(v)?, hex: plan_str(v, "hex")?, offset: if v.field("offset") is .Some(_) { .Some(plan_count(v, "offset")?) } else { .None },
+        algorithm: plan_str(v, "algorithm")?, wire: plan_either(v, "of", "decoded", "wire")?,
+    }
+}
+
+priv fn xml_selector(v: Val) -> Option<Val> fails { BadPlan } {
+    let text = plan_str(v, "xpath")?
+    if text == "" { return .None }
+    let out = Obj.new()
+    out.set("selector", Val.str(text))
+    if v.field("namespaces") is .Some(names) { out.set("namespaces", names.to_owned()) }
+    .Some(Val.object(move out))
+}
+
+priv fn schema_response(v: Val) -> SchemaCase fails { BadPlan } {
+    plan_struct(v, "responses", ["status", "contentType", "schema"])?
+    SchemaCase { status: plan_str(v, "status")?, content_type: plan_str(v, "contentType")?, schema: plan_str(v, "schema")? }
+}
+
+priv fn check_share(v: Val) -> f64 fails { BadPlan } {
+    if v.field("sample") is .None { return 1.0 }
+    let x = plan_float(v, "sample")?
+    if x < 0.0 || x > 1.0 { fail plan_type_error("sample", "a number from 0 to 1") }
+    x
+}
+
+priv fn size_bound(v: Val, name: str) -> Option<u64> fails { BadPlan } { if v.field(name) is .None { .None } else { .Some(plan_count(v, name)?) } }
+
+/// Поле с двумя значениями; истина — второе, нет поля — первое.
+priv fn plan_either(v: Val, name: str, first: str, second: str) -> bool fails { BadPlan } {
+    let s = plan_str(v, name)?
+    if s != "" && s != first && s != second { fail plan_type_error(name, "$first or $second") }
+    s == second
+}
+
+priv fn Refusal.from_val(v: Val) -> Refusal fails { BadPlan } {
+    plan_struct(v, "businessRefusals", ["id", "statuses", "match"])?
+    Refusal {
+        id: plan_str(v, "id")?,
+        statuses: plan_counts(v, "statuses")?,
+        match_: if plan_part(v, "match")? is .Some(m) { .Some(Check.from_val(m)?) } else { .None },
+    }
+}
+
+priv fn Secret.from_val(v: Val) -> Secret fails { BadPlan } {
+    plan_struct(v, "secrets", ["operationId", "name", "env", "placement"])?
+    let p = plan_raw(v, "placement")
+    plan_struct(p, "placement", ["kind", "pointer", "name", "prefix"])?
+    Secret {
+        operation_id: plan_str(v, "operationId")?,
+        name: plan_str(v, "name")?,
+        env: plan_str(v, "env")?,
+        placement: Placement {
+            kind: plan_str(p, "kind")?, pointer: plan_str(p, "pointer")?, name: plan_str(p, "name")?, prefix: plan_str(p, "prefix")?,
+        },
+    }
+}
+
+priv fn RoleWorkflow.from_val(v: Val) -> Option<RoleWorkflow> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "setup", ["id", "deploymentId", "program"])?
+    .Some(RoleWorkflow {
+        id: plan_str(v, "id")?, deployment_id: plan_str(v, "deploymentId")?, program: PlanProgram.from_val(plan_raw(v, "program"))?,
+    })
+}
+
+/// Строки `setups` или `teardowns`.
+priv fn role_rows(v: Val, key: str, single: str) -> Vec<RoleWorkflow> fails { BadPlan } {
+    let rows = plan_items(v, key)?
+    if rows.len() == 0 { return [] }
+    if v.field(single) is .Some(_) { fail BadPlan { detail: "plan: $key and $single do not go together" } }
+    if rows.len() > MAX_ROLES { fail BadPlan { detail: "plan: $key has ${rows.len()} rows, at most $MAX_ROLES" } }
+    let out: Vec<RoleWorkflow> = []
+    for x in rows {
+        plan_struct(x, key, ["id", "deploymentId", "program", "for", "required", "timeoutSeconds", "dependsOn"])?
+        let id = plan_str(x, "id")?
+        if out.any(|o| o.id == id) { fail BadPlan { detail: "plan: $key names ${quoted(id)} twice" } }
+        let seconds = if x.field("timeoutSeconds") is .Some(_) { plan_count(x, "timeoutSeconds")? } else { 60 }
+        if seconds < 1 || seconds > MAX_ROLE_SECONDS { fail plan_type_error("timeoutSeconds", "a number from 1 to $MAX_ROLE_SECONDS") }
+        out.push(RoleWorkflow {
+            id, deployment_id: plan_str(x, "deploymentId")?, program: PlanProgram.from_val(plan_raw(x, "program"))?,
+            serves: plan_strs(x, "for")?, required: plan_bool(x, "required", true)?, timeout_seconds: seconds, depends_on: plan_strs(x, "dependsOn")?,
+        })
+    }
+    out
+}
+
+priv fn plan_connections(v: Val) -> str fails { BadPlan } {
+    let mode = plan_str(v, "connections")?
+    // `http1` и `h2-multiplex` edge не пишет: ими пользуются стенды.
+    if !(mode is "" | "shared" | "per-iteration" | "per-request" | "http1" | "h2-multiplex") { fail plan_type_error("connections", "shared, per-iteration or per-request") }
+    mode
+}
+
+priv fn plan_sockets(v: Val) -> PlanSockets fails { BadPlan } {
+    let .Some(s) = plan_part(v, "sockets")? else { return PlanSockets {} }
+    plan_struct(s, "sockets", ["close", "maxPerHost", "proxyProtocol", "clientCertificate"])?
+    let per_host = plan_count(s, "maxPerHost")?
+    if s.field("maxPerHost") is .Some(_) && (per_host == 0 || per_host > 256) { fail BadPlan { detail: "plan: sockets.maxPerHost must be 1..256" } }
+    let close = plan_str(s, "close")?
+    if !(close is "" | "fin" | "reset") { fail plan_type_error("close", "fin or reset") }
+    let out = PlanSockets { reset: close == "reset", per_host, certificate: plan_str(s, "clientCertificate")? }
+    if plan_part(s, "proxyProtocol")? is .Some(p) {
+        plan_struct(p, "proxyProtocol", ["version", "source"])?
+        let version = plan_count(p, "version")?
+        if version != 1 && version != 2 { fail plan_type_error("version", "1 or 2") }
+        out.proxy = .Some(PlanProxy { version, source: plan_str(p, "source")? })
+    }
+    out
+}
+
+priv fn plan_after(v: Val) -> Option<PlanAfter> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "after", ["workflow", "maxWaitSeconds"])?
+    .Some(PlanAfter { workflow: plan_str(v, "workflow")?, max_wait_s: plan_count(v, "maxWaitSeconds")? })
+}
+
+priv fn Workflow.from_val(v: Val) -> Workflow fails { BadPlan } {
+    plan_struct(v, "workflows", [
+        "id", "deploymentId", "operationId", "role", "program", "phases", "arrivals", "maxInFlight", "drainSeconds",
+        "connections", "sockets", "room", "user", "cookies", "userSetup", "userTeardown", "userOptions", "hardDrainSeconds", "cache", "browser", "after",
+    ])?
+    let a = plan_raw(v, "arrivals")
+    plan_struct(a, "arrivals", ["kind", "intervals", "maxRateMilli", "thinkMinMs", "thinkMaxMs", "thinkShape", "rampUpSeconds", "holdSeconds", "startAfterSeconds", "stages", "rampDownGraceSeconds", "iterations", "maxDurationSeconds", "paceMinMs", "paceMaxMs", "onBusy"])?
+    let busy = plan_str(a, "onBusy")?
+    if busy != "" && busy != "wait" && busy != "skip" { fail BadPlan { detail: "engine_feature: arrivals.onBusy ${quoted(busy)} is not supported by this engine" } }
+    let budget = plan_part(a, "iterations")?
+    if budget is .Some(b) { plan_struct(b, "arrivals.iterations", ["total", "perUser"])? }
+    Workflow {
+        id: plan_str(v, "id")?,
+        deployment_id: plan_str(v, "deploymentId")?,
+        operation_id: plan_str(v, "operationId")?,
+        role: plan_str(v, "role")?,
+        program: PlanProgram.from_val(plan_raw(v, "program"))?,
+        phases: [plan_phase(x)? for x in plan_items(v, "phases")?],
+        arrivals: Arrivals {
+            kind: plan_str(a, "kind")?,
+            intervals: plan_str(a, "intervals")?,
+            max_rate_milli: plan_count(a, "maxRateMilli")?,
+            think_min_ms: plan_count(a, "thinkMinMs")?,
+            think_max_ms: plan_count(a, "thinkMaxMs")?,
+            think_shape: plan_shape(a, "thinkShape")?,
+            ramp_up_seconds: plan_count(a, "rampUpSeconds")?,
+            hold_seconds: plan_count(a, "holdSeconds")?,
+            start_after_s: plan_count(a, "startAfterSeconds")?,
+            pace_min_ms: plan_count(a, "paceMinMs")?, pace_max_ms: plan_count(a, "paceMaxMs")?, skip_busy: busy == "skip",
+            stages: [plan_users(x)? for x in plan_items(a, "stages")?],
+            ramp_down_grace_s: plan_count(a, "rampDownGraceSeconds")?,
+            total: if budget is .Some(b) { plan_count(b, "total")? } else { 0 },
+            per_user: if budget is .Some(b) { plan_count(b, "perUser")? } else { 0 },
+            max_duration_s: plan_count(a, "maxDurationSeconds")?,
+        },
+        max_in_flight: plan_count(v, "maxInFlight")?,
+        drain_seconds: plan_count(v, "drainSeconds")?,
+        after: plan_after(plan_raw(v, "after"))?,
+        hard_drain_seconds: if v.field("hardDrainSeconds") is .Some(_) { .Some(plan_count(v, "hardDrainSeconds")?) } else { .None },
+        connections: plan_connections(v)?,
+        sockets: plan_sockets(v)?,
+        room: if plan_part(v, "room")? is .Some(r) { .Some(plan_room(r)?) } else { .None },
+        cookies: plan_raw(v, "cookies"),
+        cache: plan_choice(v, "cache", ["conditional", "browser"])?,
+        browser: if plan_part(v, "browser")? is .Some(x) { .Some(plan_browser(x)?) } else { .None },
+        user: if plan_part(v, "user")? is .Some(u) { .Some(plan_user(u)?) } else { .None },
+        user_setup: if plan_part(v, "userSetup")? is .Some(x) { .Some(PlanProgram.from_val(x)?) } else { .None },
+        user_teardown: if plan_part(v, "userTeardown")? is .Some(x) { .Some(PlanProgram.from_val(x)?) } else { .None },
+        user_options: if plan_part(v, "userOptions")? is .Some(x) { plan_user_options(x)? } else { PlanUserOptions {} },
+    }
+}
+
+priv fn plan_browser(v: Val) -> PlanBrowser fails { BadPlan } {
+    plan_struct(v, "browser", ["headers", "cors"])?
+    let cors: Option<PlanCors> = .None
+    if plan_part(v, "cors")? is .Some(c) {
+        plan_struct(c, "browser.cors", ["origin", "credentials"])?
+        cors = .Some(PlanCors { origin: plan_str(c, "origin")?, credentials: plan_choice(c, "credentials", ["omit", "same-origin", "include"])? })
+    }
+    PlanBrowser { headers: plan_bool(v, "headers", false)?, cors }
+}
+
+priv fn plan_user_options(v: Val) -> PlanUserOptions fails { BadPlan } {
+    plan_struct(v, "userOptions", ["timeoutSeconds", "retryTimes", "retryDelayMs", "renewStatuses", "pool", "poolOverSeconds"])?
+    let o = PlanUserOptions {}
+    if v.field("timeoutSeconds") is .Some(_) { o.timeout_s = plan_count(v, "timeoutSeconds")? }
+    if v.field("retryTimes") is .Some(_) { o.retry_times = plan_count(v, "retryTimes")? }
+    if v.field("retryDelayMs") is .Some(_) { o.retry_delay_ms = plan_count(v, "retryDelayMs")? }
+    for x in plan_items(v, "renewStatuses")? {
+        let n = x.as_num() ?? 0.0
+        if n < 100.0 || n > 599.0 || std.f64.floor(n) != n { fail BadPlan { detail: "plan: userOptions.renewStatuses holds response statuses" } }
+        o.renew_statuses.push(n.to_u64())
+    }
+    o.pool = plan_count(v, "pool")?
+    o.pool_over_s = plan_count(v, "poolOverSeconds")?
+    o
+}
+
+priv fn plan_users(v: Val) -> PlanUsers fails { BadPlan } {
+    plan_struct(v, "arrivals.stages", ["startUsers", "users", "durationSeconds"])?
+    PlanUsers { start_users: plan_count(v, "startUsers")?, users: plan_count(v, "users")? }
+}
+
+priv fn plan_shape(v: Val, key: str) -> PlanShape fails { BadPlan } {
+    let s = plan_raw(v, key)
+    plan_struct(s, key, ["kind", "a", "b", "from", "unit", "defaultMs", "factor"])?
+    PlanShape {
+        kind: plan_str(s, "kind")?, a: plan_float(s, "a")?, b: plan_float(s, "b")?,
+        from: plan_raw(s, "from"), unit: plan_str(s, "unit")?,
+        default_ms: if s.field("defaultMs") is .Some(_) { .Some(plan_count(s, "defaultMs")?) } else { .None },
+        factor: if s.field("factor") is .Some(_) { plan_float(s, "factor")? } else { 1.0 },
+    }
+}
+
+priv fn plan_user(v: Val) -> PlanUser fails { BadPlan } {
+    plan_struct(v, "user", ["keep", "values", "returning"])?
+    plan_object(plan_raw(v, "values"), "values")?
+    PlanUser { keep: plan_strs(v, "keep")?, values: plan_raw(v, "values"), returning: if v.field("returning") is .Some(_) { plan_float(v, "returning")? } else { 1.0 } }
+}
+
+priv fn plan_named(v: Val, key: str) -> Val fails { BadPlan } {
+    plan_object(plan_raw(v, key), key)?
+    plan_raw(v, key)
+}
+
+priv fn PlanRecord.from_val(v: Val) -> PlanRecord fails { BadPlan } {
+    plan_struct(v, "record", ["metric", "value", "op", "right", "labels", "on"])?
+    PlanRecord { metric: plan_str(v, "metric")?, value: plan_raw(v, "value"), labels: plan_named(v, "labels")?, always: plan_choice(v, "on", ["always"])? == "always", op: plan_choice(v, "op", ["==", "!=", "<", "<=", ">", ">=", "exists", "not_exists"])?, right: plan_raw(v, "right") }
+}
+
+priv fn PlanLabel.from_val(v: Val) -> PlanLabel fails { BadPlan } {
+    plan_struct(v, "labels", ["name", "values"])?
+    PlanLabel { name: plan_str(v, "name")?, values: plan_strs(v, "values")? }
+}
+
+priv fn PlanMetric.from_val(v: Val) -> PlanMetric fails { BadPlan } {
+    plan_struct(v, "metrics", ["name", "kind", "unit"])?
+    PlanMetric { name: plan_str(v, "name")?, kind: plan_choice(v, "kind", ["counter", "gauge", "rate", "histogram"])?, unit: plan_str(v, "unit")? }
+}
+
+priv fn PlanEffect.from_val(v: Val) -> PlanEffect fails { BadPlan } {
+    plan_struct(v, "effects", ["do", "on", "set", "reset", "store", "key", "value", "add", "delete", "as", "file", "fields", "delivery"])?
+    plan_object(plan_raw(v, "set"), "set")?
+    let all = v.field("reset") is .Some(.Bool { value: true })
+    PlanEffect { do_: plan_str(v, "do")?, on: plan_str(v, "on")?, set: plan_raw(v, "set"), reset: if all { [] } else { plan_strs(v, "reset")? }, reset_all: all,
+        store: plan_str(v, "store")?, key: plan_raw(v, "key"), value: plan_raw(v, "value"), add: plan_raw(v, "add"), delete: plan_bool(v, "delete", false)?, as_: plan_str(v, "as")?, file: plan_str(v, "file")?, fields: plan_raw(v, "fields"),
+        delivery: plan_str(v, "delivery")? }
+}
+
+const HELPERS_MAX: u64 = 4
+
+priv fn plan_helpers(p: Plan, v: Val) -> Vec<PlanHelper> fails { BadPlan } {
+    plan_object(v, "helpers")?
+    let .Some(all) = v.as_obj() else { return [] }
+    if all.len() > HELPERS_MAX { fail BadPlan { detail: "plan: at most $HELPERS_MAX helpers" } }
+    let out: Vec<PlanHelper> = []
+    for i in 0..all.len() {
+        plan_struct(all.vals[i], "helpers", ["concurrency"])?
+        if !p.targets.contains(all.keys[i]) { fail BadPlan { detail: "plan: helper ${quoted(all.keys[i])} is not in targets" } }
+        out.push(PlanHelper { name: all.keys[i].clone(), concurrency: plan_between(all.vals[i], "concurrency", 1, 1000, 32)? })
+    }
+    out
+}
+
+const READY_MAX: u64 = 8
+/// Все пробы вместе ждут не дольше: столько машина стоит впустую.
+const READY_TOTAL_MS: u64 = 120_000
+
+pub fn plan_ready(v: Val) -> Vec<PlanReady> fails { BadPlan } {
+    let targets = plan_strs_by_name(v, "targets")?
+    let out: Vec<PlanReady> = []
+    let total: u64 = 0
+    for x in plan_items(v, "ready")? {
+        plan_struct(x, "ready", ["kind", "deploymentId", "service", "timeoutMs"])?
+        if plan_str(x, "kind")? != "grpc" { fail BadPlan { detail: "plan: ready.kind must be grpc" } }
+        let target = plan_str(x, "deploymentId")?
+        let base = targets.get_cloned(target) ?? fail BadPlan { detail: "plan: ready: ${quoted(target)} is not in targets" }
+        let service = plan_str(x, "service")?
+        // Длина имени — один байт сообщения.
+        if service.len() > 127 { fail BadPlan { detail: "plan: ready.service is at most 127 bytes" } }
+        let timeout_ms = plan_count(x, "timeoutMs")?
+        if timeout_ms < 1000 || timeout_ms > READY_TOTAL_MS { fail BadPlan { detail: "plan: ready.timeoutMs must be 1000..$READY_TOTAL_MS" } }
+        total += timeout_ms
+        out.push(PlanReady { target, base, service, timeout_ms })
+    }
+    if out.len() > READY_MAX || total > READY_TOTAL_MS { fail BadPlan { detail: "plan: ready has at most $READY_MAX probes, $READY_TOTAL_MS ms together" } }
+    out
+}
+
+const CAPTURES_MAX: u64 = 8
+
+priv fn plan_capture_files(v: Val) -> Vec<PlanCapture> fails { BadPlan } {
+    plan_object(v, "captures")?
+    let .Some(all) = v.as_obj() else { return [] }
+    if all.len() > CAPTURES_MAX { fail BadPlan { detail: "plan: at most $CAPTURES_MAX captures" } }
+    let out: Vec<PlanCapture> = []
+    for i in 0..all.len() {
+        let x = all.vals[i]
+        let name = all.keys[i]
+        plan_struct(x, "captures", ["format", "maxRows", "maxBytes"])?
+        // Имя становится именем файла.
+        if std.bytes.of_str(name).any({ b => !(b >= 48 && b <= 57 || b >= 97 && b <= 122 || b == 45 || b == 95) }) || name == "" || name.len > 64 { fail BadPlan { detail: "plan: capture ${quoted(name)}: a name is lower-case letters, digits, - and _" } }
+        let format = plan_choice(x, "format", ["jsonl", "csv"])?
+        out.push(PlanCapture { name: name.clone(), csv: format == "csv", rows: plan_between(x, "maxRows", 1, 10_000_000, 10_000_000)?, bytes: plan_between(x, "maxBytes", 1024, CAPTURE_FILES_BYTES, CAPTURE_FILES_BYTES)? })
+    }
+    out
+}
+
+const STORES_MAX: u64 = 16
+const QUEUE_MAX: u64 = 100_000
+const MAP_MAX: u64 = 10_000
+
+priv fn plan_stores(v: Val) -> Vec<PlanStore> fails { BadPlan } {
+    plan_object(v, "stores")?
+    let .Some(all) = v.as_obj() else { return [] }
+    if all.len() > STORES_MAX { fail BadPlan { detail: "plan: at most $STORES_MAX stores" } }
+    let out: Vec<PlanStore> = []
+    for i in 0..all.len() {
+        let x = all.vals[i]
+        let name = all.keys[i]
+        plan_struct(x, "stores", ["kind", "capacity", "onFull", "ttlMs", "seed"])?
+        let s = PlanStore { name: name.clone(), kind: plan_choice(x, "kind", ["queue", "map"])?, capacity: plan_count(x, "capacity")?, on_full: plan_choice(x, "onFull", ["drop-oldest", "drop-new", "wait"])?, ttl_ms: plan_count(x, "ttlMs")? }
+        let most = if s.kind == "map" { MAP_MAX } else { QUEUE_MAX }
+        if s.kind == "" || s.capacity < 1 || s.capacity > most { fail BadPlan { detail: "plan: store ${quoted(name)}: kind is queue or map, capacity 1..$most" } }
+        if s.kind == "map" && s.on_full != "" || s.kind == "queue" && s.ttl_ms > 0 { fail BadPlan { detail: "plan: store ${quoted(name)}: onFull belongs to a queue, ttlMs to a map" } }
+        if s.ttl_ms > 0 && (s.ttl_ms < 1000 || s.ttl_ms > 86_400_000) { fail BadPlan { detail: "plan: store ${quoted(name)}: ttlMs is 1000 to 86400000" } }
+        if plan_part(x, "seed")? is .Some(y) {
+            plan_struct(y, "seed", ["data", "from", "workflow", "key"])?
+            s.seed_data = plan_str(y, "data")?
+            s.seed_key = plan_str(y, "key")?
+            let from = plan_str(y, "from")?
+            if (s.seed_data == "") == (from == "") || (s.kind == "map") != (s.seed_key != "") || (s.kind == "map" && from == "") { fail BadPlan { detail: "plan: store ${quoted(name)}: seed is data or from; a map takes key and from" } }
+            if from != "" {
+                let ref = setup_ref(from) ?? fail BadPlan { detail: "plan: store ${quoted(name)}: seed.from ${quoted(from)}" }
+                s.seed_step = setup_key(plan_str(y, "workflow")?, ref.0)
+                s.seed_output = ref.1.clone()
+            }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn plan_room(v: Val) -> Room fails { BadPlan } {
+    plan_struct(v, "room", ["size"])?
+    Room { size: plan_count(v, "size")? }
+}
+
+priv fn plan_balance(v: Val) -> Map<str, Vec<SpotPlan>> fails { BadPlan } {
+    let out: Map<str, Vec<SpotPlan>> = Map.new()
+    let .Some(o) = plan_part(v, "targetPools")? else { return out }
+    let .Some(all) = o.as_obj() else { return out }
+    let targets = plan_strs_by_name(v, "targets")?
+    for i in 0..all.len() {
+        let id = all.keys[i].clone()
+        let spots: Vec<SpotPlan> = []
+        for x in plan_items(o, id)? {
+            plan_struct(x, "targetPools", ["url", "weight"])?
+            spots.push(SpotPlan { url: plan_str(x, "url")?, weight: plan_count(x, "weight")? })
+        }
+        if spots.len() == 0 || spots.len() > MAX_TARGET_SPOTS || spots.any({ s => s.weight == 0 || s.weight > 1000 }) { fail BadPlan { detail: "plan: targetPools: target ${quoted(id)} needs 1 to $MAX_TARGET_SPOTS addresses with a weight of 1 to 1000" } }
+        if targets.lookup_str(id) != .Some(spots[0].url.clone()) { fail BadPlan { detail: "plan: targetPools: the first address of ${quoted(id)} must be its target" } }
+        if plan_raw(plan_raw(v, "endpoints"), id).as_obj() is .Some(_) { fail BadPlan { detail: "plan: targetPools: target ${quoted(id)} is not HTTP" } }
+        out.insert(move id, move spots)
+    }
+    out
+}
+
+priv fn plan_caps(v: Val) -> Vec<RequestCap> fails { BadPlan } {
+    let out: Vec<RequestCap> = []
+    for x in plan_items(v, "requestCaps")? {
+        plan_struct(x, "requestCaps", ["scope", "phases", "queue"])?
+        let scope = plan_raw(x, "scope")
+        plan_struct(scope, "requestCaps.scope", ["kind", "id"])?
+        let id = plan_str(scope, "id")?
+        let kind = plan_choice(scope, "kind", ["run", "workflow", "host"])?
+        if (kind == "run") != id.is_empty() { fail BadPlan { detail: "plan: requestCaps: a workflow or host scope needs an id, and the run scope has none" } }
+        let cap = RequestCap { scope: if kind == "run" { .Run } else if kind == "workflow" { .Workflow { id } } else { .Host { id } }, phases: [plan_phase(p)? for p in plan_items(x, "phases")?], queue: if x.field("queue") is .Some(_) { plan_count(x, "queue")? } else { 1000 } }
+        if cap.queue == 0 || cap.queue > 100_000 { fail BadPlan { detail: "plan: requestCaps: queue is 1 to 100000" } }
+        if cap.phases.len() == 0 || cap.phases[cap.phases.len() - 1].rate_milli == 0 || cap.phases.any({ p => p.start_rate_milli + p.rate_milli == 0 || p.count > 0 || p.burst > 0 }) { fail BadPlan { detail: "plan: requestCaps: a cap needs phases with a rate above 0, without count or burst" } }
+        out.push(cap)
+    }
+    if out.len() > MAX_REQUEST_CAPS { fail BadPlan { detail: "plan: requestCaps has at most $MAX_REQUEST_CAPS rows" } }
+    out
+}
+
+priv fn plan_phase(v: Val) -> Phase fails { BadPlan } {
+    plan_struct(v, "phases", ["id", "startsAfterSeconds", "durationSeconds", "startRateMilli", "rateMilli", "measure", "shape", "count", "burst"])?
+    let burst = plan_part(v, "burst")?
+    if burst is .Some(b) { plan_struct(b, "phases.burst", ["size", "everySeconds"])? }
+    let p = Phase {
+        id: plan_str(v, "id")?,
+        starts_after_s: plan_count(v, "startsAfterSeconds")?,
+        duration_s: plan_count(v, "durationSeconds")?,
+        start_rate_milli: plan_count(v, "startRateMilli")?,
+        rate_milli: plan_count(v, "rateMilli")?,
+        measure: plan_bool(v, "measure", true)?,
+        shape: plan_str(v, "shape")?,
+        count: plan_count(v, "count")?,
+        burst: if burst is .Some(b) { plan_count(b, "size")? } else { 0 },
+        burst_every_s: if burst is .Some(b) { plan_count(b, "everySeconds")? } else { 0 },
+    }
+    if burst is .Some(_) && p.burst == 0 { fail BadPlan { detail: "plan: phase ${p.id}: burst.size is 1 or more" } }
+    if p.count > 0 && p.burst > 0 { fail BadPlan { detail: "plan: phase ${p.id} has either count or burst, not both" } }
+    if p.count > 0 && p.start_rate_milli + p.rate_milli == 0 { fail BadPlan { detail: "plan: phase ${p.id}: count needs a rate above 0" } }
+    if p.duration_s == 0 && (p.count > 0 || p.burst > 0) { fail BadPlan { detail: "plan: phase ${p.id} needs a duration" } }
+    p
+}
+
+pub fn PlanProgram.from_val(v: Val) -> PlanProgram fails { BadPlan } {
+    plan_struct(v, "program", ["id", "name", "inputs", "inputSchema", "steps", "program", "outputLimits"])?
+    PlanProgram {
+        id: plan_str(v, "id")?,
+        name: plan_str(v, "name")?,
+        inputs: plan_raw(v, "inputs"),
+        input_schema: plan_raw(v, "inputSchema"),
+        steps: [PlanStep.from_val(x)? for x in plan_items(v, "steps")?],
+        program: if plan_part(v, "program")? is .Some(s) { .Some(Structured.from_val(s)?) } else { .None },
+        output_limits: if plan_part(v, "outputLimits")? is .Some(o) { .Some(plan_output_limits(o)?) } else { .None },
+    }
+}
+
+const OUTPUT_LIMIT_MAX: u64 = 1_048_576
+const OUTPUTS_LIMIT_MAX: u64 = 4_194_304
+priv fn plan_output_limits(v: Val) -> OutputLimits fails { BadPlan } {
+    plan_struct(v, "outputLimits", ["maxOutputBytes", "maxOutputsBytes"])?
+    let out = OutputLimits { one: plan_count(v, "maxOutputBytes")?, all: plan_count(v, "maxOutputsBytes")? }
+    // Назван один предел — второй обычный, но не противоречит названному.
+    if out.one == 0 { out.one = if out.all == 0 { OUTPUT_MAX_BYTES } else { std.num.min(OUTPUT_MAX_BYTES, out.all) } }
+    if out.all == 0 { out.all = std.num.max(OUTPUTS_MAX_BYTES, out.one) }
+    if out.one == 0 || out.one > OUTPUT_LIMIT_MAX || out.all < out.one || out.all > OUTPUTS_LIMIT_MAX { fail BadPlan { detail: "plan: outputLimits takes maxOutputBytes up to $OUTPUT_LIMIT_MAX and maxOutputsBytes from it up to $OUTPUTS_LIMIT_MAX" } }
+    out
+}
+
+priv fn plan_capture(v: Val) -> FailureCapture fails { BadPlan } {
+    plan_struct(v, "capture", ["perStep", "maxBytes"])?
+    let n = if v.field("perStep") is .Some(_) { plan_count(v, "perStep")? } else { CAPTURE_PER_STEP }
+    let bytes = if v.field("maxBytes") is .Some(_) { plan_count(v, "maxBytes")? } else { CAPTURE_BYTES }
+    if n == 0 || n > CAPTURE_PER_STEP_MAX { fail plan_type_error("perStep", "a number from 1 to $CAPTURE_PER_STEP_MAX") }
+    if bytes > CAPTURE_BYTES_MAX { fail plan_type_error("maxBytes", "a number from 0 to $CAPTURE_BYTES_MAX") }
+    FailureCapture { per_step: n, max_bytes: bytes }
+}
+
+priv fn PlanStep.from_val(v: Val) -> PlanStep fails { BadPlan } {
+    plan_struct(v, "steps", [
+        "stepId", "operationId", "maxExecutions", "parameters", "replacements", "successCriteria", "outputs",
+        "timeoutMilliseconds", "stream", "streamHoldMs", "streamConfig", "websocket", "mcp", "decode", "voice", "wire", "seats", "client", "checks", "measure", "serverTiming", "labels", "metadata", "record", "capture", "errorText", "errorValues", "http", "effects", "session", "protobuf", "grpc", "log",
+    ])?
+    PlanStep {
+        step_id: plan_str(v, "stepId")?,
+        operation_id: plan_str(v, "operationId")?,
+        max_executions: plan_count(v, "maxExecutions")?,
+        parameters: [Parameter.from_val(x)? for x in plan_items(v, "parameters")?],
+        replacements: [Replacement.from_val(x)? for x in plan_items(v, "replacements")?],
+        success_criteria: [Criterion.from_val(x, true)? for x in plan_items(v, "successCriteria")?],
+        checks: [step_check(x, false)? for x in plan_items(v, "checks")?],
+        outputs: plan_raw(v, "outputs"),
+        timeout_milliseconds: if v.field("timeoutMilliseconds") is .Some(t) && !t.is_absent() { .Some(plan_count(v, "timeoutMilliseconds")?) } else { .None },
+        stream: plan_str(v, "stream")?,
+        stream_hold_ms: plan_count(v, "streamHoldMs")?,
+        stream_config: plan_raw(v, "streamConfig"),
+        websocket: plan_raw(v, "websocket"),
+        mcp: plan_raw(v, "mcp"),
+        decode: plan_raw(v, "decode"),
+        wire: plan_raw(v, "wire"),
+        voice: plan_raw(v, "voice"),
+        seats: plan_counts(v, "seats")?,
+        capture: if plan_part(v, "capture")? is .Some(c) { .Some(plan_capture(c)?) } else { .None },
+        error_text: if v.field("errorText") is .Some(x) && !x.is_absent() { .Some(ErrorTextSpec { pointer: plan_str(v, "errorText")?, values: plan_bool(v, "errorValues", true)? }) } else { .None },
+        client: if v.field("client") is .Some(c) && !c.is_absent() { .Some(Client.from_val(c)?) } else { .None },
+        protobuf: if plan_part(v, "protobuf")? is .Some(x) { .Some(PlanProtobuf.from_val(x)?) } else { .None },
+        grpc: if plan_part(v, "grpc")? is .Some(x) { .Some(PlanGrpc.from_val(x)?) } else { .None },
+        session: if plan_part(v, "session")? is .Some(x) { .Some(PlanSession.from_val(x)?) } else { .None },
+        effects: [PlanEffect.from_val(x)? for x in plan_items(v, "effects")?],
+        http: if plan_part(v, "http")? is .Some(h) { StepHttp.from_val(h)? } else { StepHttp {} },
+        auth: if plan_part(v, "http")? is .Some(h) { step_auth(h)? } else { Val.Undefined },
+        sign: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "sign") } else { Val.Undefined },
+        url: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "url") } else { Val.Undefined },
+        parts: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "parts") } else { Val.Undefined },
+        cookies: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "cookies") } else { Val.Undefined },
+        form: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "form") } else { Val.Undefined },
+        follow: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "follow") } else { Val.Undefined },
+        resources: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "resources") } else { Val.Undefined },
+        cache: if plan_part(v, "http")? is .Some(h) { plan_choice(h, "cache", ["bypass", "clear"])? } else { "" },
+        trace: if plan_part(v, "http")? is .Some(h) { plan_raw(h, "trace") } else { Val.Undefined },
+        log: plan_str(v, "log")?,
+        measure: plan_choice(v, "measure", ["", "full", "basic", "off"])?,
+        server_timing: plan_bool(v, "serverTiming", false)?,
+        labels: plan_named(v, "labels")?, metadata: plan_named(v, "metadata")?,
+        record: [PlanRecord.from_val(x)? for x in plan_items(v, "record")?],
+    }
+}
+
+priv fn PlanSession.from_val(v: Val) -> PlanSession fails { BadPlan } {
+    plan_struct(v, "session", ["name", "op", "lookback"])?
+    let out = PlanSession { name: plan_str(v, "name")?, op: plan_choice(v, "op", ["open", "use", "close"])? }
+    if !valid_move_name(out.name) { fail plan_type_error("session.name", "a name [a-z][a-z0-9_]{0,31}") }
+    if plan_part(v, "lookback")? is .Some(b) {
+        plan_struct(b, "lookback", ["messages", "ageMs"])?
+        if out.op != "open" { fail plan_type_error("session.lookback", "a setting of the step that opens the session") }
+        out.messages = plan_count(b, "messages")?
+        let age = plan_count(b, "ageMs")?
+        if out.messages < 1 || out.messages > MAX_LOOKBACK_MESSAGES || age < 1 || age > MAX_LOOKBACK_AGE_MS { fail plan_type_error("session.lookback", "1..$MAX_LOOKBACK_MESSAGES messages and 1..$MAX_LOOKBACK_AGE_MS ms") }
+        out.age = age * MS
+    }
+    out
+}
+
+priv fn PlanProtobuf.from_val(v: Val) -> PlanProtobuf fails { BadPlan } {
+    plan_struct(v, "protobuf", ["schema", "request", "response"])?
+    PlanProtobuf { schema: plan_str(v, "schema")?, request: plan_str(v, "request")?, response: plan_str(v, "response")? }
+}
+
+priv fn PlanGrpc.from_val(v: Val) -> PlanGrpc fails { BadPlan } {
+    plan_struct(v, "grpc", ["schema", "request", "response", "codec", "kind", "deadlineMs", "ok", "refusals", "authority", "maxReceiveBytes", "maxSendBytes", "compression", "messages", "answers", "heartbeat", "capture", "tally", "sendQueueBytes", "holdMs", "until", "expect", "error", "assert", "messageTime"])?
+    PlanGrpc {
+        whole: if field_str(v, "kind") == "unary" { Val.Undefined } else { v.clone() },
+        message: PlanProtobuf { schema: plan_str(v, "schema")?, request: plan_str(v, "request")?, response: plan_str(v, "response")? },
+        kind: plan_choice(v, "kind", ["unary", "server", "client", "bidi"])?, deadline_ms: plan_count(v, "deadlineMs")?, ok: plan_strs(v, "ok")?,
+        refusals: [plan_grpc_refusal(x)? for x in plan_items(v, "refusals")?],
+        authority: plan_str(v, "authority")?, max_receive: plan_count(v, "maxReceiveBytes")?, max_send: plan_count(v, "maxSendBytes")?, gzip: plan_choice(v, "compression", ["gzip"])? == "gzip",
+        codec: plan_grpc_codec(v)?,
+    }
+}
+
+priv fn plan_grpc_codec(v: Val) -> str fails { BadPlan } {
+    let codec = plan_choice(v, "codec", ["json", "text", "bytes"])?
+    if !codec.is_empty() && (field_str(v, "kind") != "unary" || v.field("schema") is .Some(_)) { fail BadPlan { detail: "plan: grpc.codec is for a unary call without a schema" } }
+    codec
+}
+
+priv fn plan_grpc_refusal(v: Val) -> (str, Vec<str>) fails { BadPlan } {
+    plan_struct(v, "refusals", ["id", "codes"])?
+    (plan_str(v, "id")?, plan_strs(v, "codes")?)
+}
+
+priv fn StepHttp.from_val(v: Val) -> StepHttp fails { BadPlan } {
+    plan_struct(v, "http", ["timeouts", "redirects", "compression", "auth", "url", "parts", "requestCompression", "cookies", "charset", "host", "form", "follow", "trace", "resources", "cache", "sign", "abort", "expectContinue", "network"])?
+    let out = StepHttp { host: plan_str(v, "host")? }
+    if plan_part(v, "timeouts")? is .Some(t) {
+        plan_struct(t, "timeouts", ["dns", "connect", "tls", "firstByte", "idle"])?
+        let usual = out.limits
+        out.limits = PhaseLimits {
+            dns: plan_limit(t, "dns", 60_000, usual.dns)?, connect: plan_limit(t, "connect", 60_000, usual.connect)?, tls: plan_limit(t, "tls", 60_000, usual.tls)?,
+            first_byte: plan_limit(t, "firstByte", 600_000, 0)?, idle: plan_limit(t, "idle", 600_000, 0)?,
+        }
+    }
+    if plan_part(v, "redirects")? is .Some(r) {
+        plan_struct(r, "redirects", ["max", "keepMethodOn302", "allowDowngrade"])?
+        let max = if r.field("max") is .Some(_) { plan_count(r, "max")? } else { 10 }
+        if max < 1 || max > 20 { fail BadPlan { detail: "plan: redirects.max must be 1..20" } }
+        out.redirects = Redirects { max, keep_method: plan_bool(r, "keepMethodOn302", false)?, downgrade: plan_bool(r, "allowDowngrade", false)? }
+    }
+    for x in plan_items(v, "network")? {
+        plan_struct(x, "network", ["name", "weight", "downBps", "upBps", "rttMs"])?
+        let (down, up, rtt) = (plan_count(x, "downBps")?, plan_count(x, "upBps")?, plan_count(x, "rttMs")?)
+        let weight = plan_float(x, "weight")?
+        if down < 8_000 || down > 1_000_000_000 || up < 8_000 || up > 1_000_000_000 || rtt > 2_000 || !(weight > 0.0) { fail BadPlan { detail: "plan: network: downBps and upBps are 8000..1000000000, rttMs 0..2000, weight above 0" } }
+        out.network.push(NetworkShare { name: plan_str(x, "name")?, weight, shape: NetShape { down: down / 8, up: up / 8, rtt: rtt * 1_000_000 } })
+    }
+    if out.network.len() > 4 { fail BadPlan { detail: "plan: network has at most 4 shares" } }
+    if plan_part(v, "abort")? is .Some(a) {
+        plan_struct(a, "abort", ["minMs", "maxMs", "share"])?
+        let (min, max) = (plan_count(a, "minMs")?, plan_count(a, "maxMs")?)
+        let share = if a.field("share") is .Some(x) { x.as_num() ?? 0.0 } else { 1.0 }
+        if min < 1 || max < min || max > 600_000 || !(share >= 0.01 && share <= 1.0) { fail BadPlan { detail: "plan: abort: minMs..maxMs within 1..600000 and share within 0.01..1" } }
+        out.abort = AbortRule { min: min * 1_000_000, max: max * 1_000_000, share }
+    }
+    if plan_part(v, "expectContinue")? is .Some(x) {
+        plan_struct(x, "expectContinue", ["afterMs"])?
+        let after = plan_count(x, "afterMs")?
+        if after > 10_000 { fail BadPlan { detail: "plan: expectContinue.afterMs must be 0..10000" } }
+        // Ноль — «не ждать»: заголовок уходит, тело — сразу за ним.
+        out.expect = std.num.max(after * 1_000_000, 1)
+    }
+    if plan_part(v, "compression")? is .Some(c) {
+        plan_struct(c, "compression", ["accept", "lenient"])?
+        let accept = plan_strs(c, "accept")?
+        let codes: [u8; 4] = [0; 4]
+        for i in 0..accept.len() {
+            let k: u8 = 0
+            for j in 0..4 { if ENCODINGS[j] == accept[i] { k = (j + 1).to_u8() } }
+            if i > 3 || k == 0 { fail BadPlan { detail: "plan: compression.accept: up to 4 of gzip, deflate, br, zstd" } }
+            codes[i] = k
+        }
+        out.compression = Compression { accept: codes, lenient: plan_bool(c, "lenient", false)? }
+    }
+    out.pack = match plan_choice(v, "requestCompression", ["", "gzip", "deflate", "zstd"])? { "gzip" => .Gzip, "deflate" => .Deflate, "zstd" => .Zstd, _ => .Plain }
+    let charset = plan_choice(v, "charset", ["", "utf-8", "iso-8859-1", "windows-1251", "utf-16", "utf-16le", "utf-16be"])?
+    if charset != "" { out.charset = Charset.named(charset) ?? .Header }
+    out
+}
+
+/// Целое поле блока `telemetry` в пределах.
+fn plan_between(v: Val, key: str, least: u64, most: u64, absent: u64) -> u64 fails { BadPlan } {
+    if !(v.field(key) is .Some(x) && !x.is_absent()) { return absent }
+    let n = plan_count(v, key)?
+    if n < least || n > most { fail BadPlan { detail: "plan: telemetry: $key must be $least..$most" } }
+    n
+}
+
+/// Срок этапа из мс в нс.
+priv fn plan_limit(v: Val, key: str, most: u64, absent: u64) -> u64 fails { BadPlan } {
+    if !(v.field(key) is .Some(x) && !x.is_absent()) { return absent }
+    let ms = plan_count(v, key)?
+    if ms < 100 || ms > most { fail BadPlan { detail: "plan: timeouts.$key must be 100..$most ms" } }
+    ms * 1_000_000
+}
+
+priv fn plan_host(v: Val) -> HostRule fails { BadPlan } {
+    plan_struct(v, "hosts", ["match", "to"])?
+    let text = plan_str(v, "match")?
+    let mask = text.starts_with("*.")
+    let at = AllowedHost.of(if mask { text[2..text.len()].clone() } else { text.clone() })?
+    let to: Vec<HostTarget> = []
+    for x in plan_items(v, "to")? {
+        plan_struct(x, "hosts.to", ["address", "name", "port"])?
+        let (address, name) = (plan_str(x, "address")?, plan_str(x, "name")?)
+        let port = if x.field("port") is .Some(_) { plan_count(x, "port")? } else { 0 }
+        let ip: Option<std.sys.IpAddr> = if address.is_empty() { .None } else { host_ip(address) }
+        if (ip is .None) == name.is_empty() || port > 65535 { fail BadPlan { detail: "plan: hosts: ${quoted(text)} must go to an address or a name with a port" } }
+        to.push(HostTarget { ip, name: name.lower(), port: if port > 0 { .Some(port.to_u16()) } else { .None } })
+    }
+    if to.len() == 0 || to.len() > HOST_ADDRESSES_MAX || (to.len() > 1 && to.any(|t| t.ip is .None)) { fail BadPlan { detail: "plan: hosts: ${quoted(text)} must go to 1..$HOST_ADDRESSES_MAX addresses or to one name" } }
+    HostRule { host: at.host.clone(), port: at.port, mask, text, to }
+}
+
+/// Правила пула поверх `base`: чего здесь нет, берётся оттуда.
+priv fn plan_pool(v: Val, base: PoolRules) -> PoolRules fails { BadPlan } {
+    let out = base
+    for (key, low, high) in [("idleTimeoutMs", 1000u64, 600_000u64), ("maxAgeMs", 10_000, 86_400_000), ("maxPerTarget", 1, 50_000), ("keepAliveMs", 10_000, 3_600_000), ("channels", 1, 1024)] {
+        if v.field(key) is .None { continue }
+        let x = plan_count(v, key)?
+        if (x != 0 || key == "idleTimeoutMs") && (x < low || x > high) { fail plan_type_error("pool.$key", "$low..$high${if key == "idleTimeoutMs" { "" } else { " or 0" }}") }
+        out.on = true
+        match key {
+            "idleTimeoutMs" => out.idle = x * 1_000_000
+            "maxAgeMs" => out.age = x * 1_000_000
+            "maxPerTarget" => out.max = x
+            "channels" => out.channels = x
+            _ => out.alive = x / 1000
+        }
+    }
+    let limit = plan_choice(v, "onStreamLimit", ["dial", "wait"])?
+    if limit != "" { out.wait = limit == "wait" }
+    if out.channels > 0 && out.max > 0 { fail BadPlan { detail: "plan: pool.channels and pool.maxPerTarget exclude each other" } }
+    if out.wait && out.channels == 0 { fail BadPlan { detail: "plan: pool.onStreamLimit needs pool.channels" } }
+    out
+}
+
+priv fn plan_tls(v: Val) -> TargetTls fails { BadPlan } {
+    plan_struct(v, "tls", ["serverName", "ca", "caOnly", "client"])?
+    let hidden = v.field("serverName") is .Some(.Bool { value }) && !value
+    let out = TargetTls { host: "", port: 0, hide_name: hidden, server_name: if hidden { "" } else { plan_str(v, "serverName")? }, ca: plan_strs(v, "ca")?, ca_only: plan_bool(v, "caOnly", false)? }
+    if out.ca_only && out.ca.len() == 0 { fail BadPlan { detail: "plan: tls.caOnly needs tls.ca" } }
+    let .Some(c) = plan_part(v, "client")? else { return out }
+    plan_struct(c, "tls.client", ["cert", "key", "password"])?
+    out.cert = plan_str(c, "cert")?
+    if plan_part(c, "key")? is .Some(k) { out.key = plan_str(k, "secret")? }
+    if plan_part(c, "password")? is .Some(k) { out.password = plan_str(k, "secret")? }
+    if out.cert.is_empty() || out.key.is_empty() { fail BadPlan { detail: "plan: tls.client needs cert and key, a secret" } }
+    out
+}
+
+priv fn step_auth(v: Val) -> Val fails { BadPlan } {
+    if plan_part(v, "auth")? is .Some(a) { a.to_owned() } else { Val.Undefined }
+}
+
+priv fn Parameter.from_val(v: Val) -> Parameter fails { BadPlan } {
+    plan_struct(v, "parameters", ["in", "name", "value", "style", "explode", "optional", "allowReserved"])?
+    let place = plan_str(v, "in")?
+    let style = plan_str(v, "style")?
+    let join: QueryJoin = match style {
+        "" | "form" => .Comma
+        "spaceDelimited" => .Space
+        "pipeDelimited" => .Pipe
+        _ => fail BadPlan { detail: "parameters.style: ${quoted(style)} is not form, spaceDelimited or pipeDelimited" }
+    }
+    let query = QueryStyle { join, explode: plan_bool(v, "explode", join == .Comma)?, optional: plan_bool(v, "optional", false)?, allow_reserved: plan_bool(v, "allowReserved", false)? }
+    if place != "query" && query != (QueryStyle { join: .Comma }) { fail BadPlan { detail: "parameters: style, explode, optional and allowReserved are for query parameters" } }
+    Parameter { in_: place, name: plan_str(v, "name")?, value: plan_raw(v, "value"), query }
+}
+
+priv fn Replacement.from_val(v: Val) -> Replacement fails { BadPlan } {
+    plan_struct(v, "replacements", ["target", "value", "mode", "when"])?
+    Replacement {
+        target: plan_str(v, "target")?, value: plan_raw(v, "value"),
+        mode: plan_choice(v, "mode", ["", "replace", "add", "remove"])?, when_empty: plan_choice(v, "when", ["", "empty"])? == "empty",
+    }
+}
+
+/// Незнакомое клиентское поведение отклоняет план до первого запроса, а не пропускается молча.
+priv fn Client.from_val(v: Val) -> Client fails { BadPlan } {
+    let .Some(o) = v.as_obj() else { fail client_refused("not an object") }
+    if o.len() == 0 { fail BadPlan { detail: "plan: plan: client behavior needs pause or retry" } }
+    let c = Client { pause: .None, retry: .None }
+    for i in 0..o.len() {
+        let key = o.keys[i].clone()
+        let x = o.vals[i]
+        if x.is_absent() { fail BadPlan { detail: "plan: plan: client.$key cannot be null" } }
+        if key == "pause" {
+            client_fields(x, ["beforeMinMs", "beforeMaxMs", "afterMinMs", "afterMaxMs", "beforeShape", "afterShape"])?
+            c.pause = .Some(ClientPause {
+                before_min_ms: client_int(x, "beforeMinMs")?, before_max_ms: client_int(x, "beforeMaxMs")?,
+                after_min_ms: client_int(x, "afterMinMs")?, after_max_ms: client_int(x, "afterMaxMs")?,
+                before_shape: plan_shape(x, "beforeShape")?, after_shape: plan_shape(x, "afterShape")?,
+            })
+        } else if key == "retry" {
+            client_fields(x, ["maxAttempts", "on", "backoff", "delayMs", "maxDelayMs", "jitter", "respectRetryAfter"])?
+            let on = plan_strs(x, "on") catch { BadPlan { detail } => fail client_refused(detail) }
+            c.retry = .Some(ClientRetry {
+                max_attempts: client_int(x, "maxAttempts")?,
+                on: if x.field("on") is .Some(l) && !l.is_absent() { .Some(on) } else { .None },
+                backoff: plan_str(x, "backoff") catch { BadPlan { detail } => fail client_refused(detail) },
+                delay_ms: client_int(x, "delayMs")?,
+                max_delay_ms: client_int(x, "maxDelayMs")?,
+                jitter: plan_str(x, "jitter") catch { BadPlan { detail } => fail client_refused(detail) },
+                respect_retry_after: plan_bool(x, "respectRetryAfter", true) catch { BadPlan { detail } => fail client_refused(detail) },
+            })
+        } else {
+            fail client_refused("unknown field ${quoted(key)}")
+        }
+    }
+    c
+}
+
+priv fn client_refused(why: str) -> BadPlan { BadPlan { detail: "plan: engine_feature: client behavior is not supported: $why" } }
+
+priv fn client_int(v: Val, key: str) -> i64 fails { BadPlan } {
+    plan_int(v, key) catch { BadPlan { detail } => fail client_refused(detail) }
+}
+
+priv fn client_fields(v: Val, known: Vec<str>) fails { BadPlan } {
+    let .Some(o) = v.as_obj() else { fail client_refused("not an object") }
+    for k in o.keys { if !known.contains(k) { fail client_refused("json: unknown field ${quoted(k)}") } }
+}
+
+/// Незнакомый вид — отказ плана: прочитанный как другой, критерий не проверял бы ничего. У запроса шага (`simple`) — только сравнения.
+priv fn Criterion.from_val(v: Val, simple: bool) -> Criterion fails { BadPlan } {
+    let kind = plan_choice(v, "kind", if simple { ["simple"] } else { ["simple", "jsonpath", "jmespath", "expression"] })?
+    let needs: Vec<str> = []
+    if kind == "jsonpath" || kind == "jmespath" {
+        plan_struct(v, "criteria", ["kind", "context", "condition"])?
+        needs = ["context", "condition"]
+    } else if kind == "expression" {
+        plan_struct(v, "criteria", ["kind", "tokens"])?
+        needs = ["tokens"]
+    } else {
+        plan_struct(v, "criteria", ["kind", "left", "op", "right"])?
+        let op = plan_choice(v, "op", ["==", "!=", "<", "<=", ">", ">=", "exists", "not_exists"])?
+        needs = if op == "exists" || op == "not_exists" { ["left"] } else { ["left", "op", "right"] }
+    }
+    for k in needs { if v.field(k) is .None { fail BadPlan { detail: "plan: criteria: no field ${quoted(k)}" } } }
+    Criterion {
+        kind: move kind,
+        left: plan_str(v, "left")?,
+        op: plan_str(v, "op")?,
+        right: plan_raw(v, "right"),
+        context: plan_str(v, "context")?,
+        condition: plan_str(v, "condition")?,
+        tokens: [Token.from_val(t)? for t in plan_items(v, "tokens")?],
+    }
+}
+
+priv fn Token.from_val(v: Val) -> Token fails { BadPlan } {
+    plan_struct(v, "tokens", ["kind", "value", "expression", "op"])?
+    Token { kind: plan_choice(v, "kind", ["literal", "reference", "operator"])?, value: plan_raw(v, "value"), expression: plan_str(v, "expression")?, op: plan_str(v, "op")? }
+}
+
+priv fn Structured.from_val(v: Val) -> Structured fails { BadPlan } {
+    plan_struct(v, "program", ["entry", "workflows", "limits"])?
+    let workflows: Map<str, StructuredWorkflow> = Map.new()
+    if plan_part(v, "workflows")? is .Some(all) && all.as_obj() is .Some(o) {
+        for i in 0..o.len() {
+            let w = o.vals[i]
+            plan_struct(w, "workflows", ["inputs", "inputSchema", "steps", "outputs"])?
+            workflows.insert(o.keys[i].clone(), StructuredWorkflow {
+                inputs: plan_raw(w, "inputs"),
+                input_schema: plan_raw(w, "inputSchema"),
+                steps: [Node.from_val(x, 0)? for x in plan_items(w, "steps")?],
+                outputs: plan_raw(w, "outputs"),
+            })
+        }
+    }
+    let l = plan_raw(v, "limits")
+    plan_struct(l, "limits", [
+        "maxRequests", "maxTransitions", "maxDepth", "maxConcurrency", "maxDurationSeconds", "maxValueBytes",
+        "maxDataBytes",
+    ])?
+    Structured {
+        entry: plan_str(v, "entry")?,
+        workflows: move workflows,
+        limits: Limits {
+            max_requests: plan_count(l, "maxRequests")?,
+            max_transitions: plan_count(l, "maxTransitions")?,
+            max_depth: plan_count(l, "maxDepth")?,
+            max_concurrency: plan_count(l, "maxConcurrency")?,
+            max_duration_seconds: plan_float(l, "maxDurationSeconds")?,
+            max_value_bytes: plan_count(l, "maxValueBytes")?,
+            max_data_bytes: plan_count(l, "maxDataBytes")?,
+        },
+    }
+}
+
+/// Глубина вложенных блоков; та же в схеме плана.
+const MAX_BLOCK_DEPTH: u64 = 8
+
+priv fn user_scope(v: Val) -> bool fails { BadPlan } {
+    let scope = plan_str(v, "scope")?
+    if scope != "" && scope != "run" && scope != "user" { fail BadPlan { detail: "plan: unknown scope ${quoted(scope)}" } }
+    scope == "user"
+}
+
+priv fn node_limit(v: Val) -> Option<NodeLimit> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "limit", ["total", "scope", "onLimit"])?
+    let total = plan_count(v, "total")?
+    let on = plan_str(v, "onLimit")?
+    if total == 0 || total > 1_000_000_000 || (on != "" && on != "skip" && on != "end") { fail BadPlan { detail: "plan: limit: total is 1 to 1000000000, onLimit is skip or end" } }
+    .Some(NodeLimit { total, user: user_scope(v)?, end: on == "end" })
+}
+
+priv fn node_every(v: Val) -> Option<NodeEvery> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "every", ["ms", "scope", "jitter"])?
+    let (ms, jitter) = (plan_count(v, "ms")?, plan_float(v, "jitter")?)
+    if ms < 1000 || ms > 86_400_000 || !(jitter >= 0.0 && jitter <= 0.5) { fail BadPlan { detail: "plan: every: ms is 1000 to 86400000, jitter is 0 to 0.5" } }
+    .Some(NodeEvery { ms, user: user_scope(v)?, jitter })
+}
+
+priv fn Node.from_val(v: Val, depth: u64) -> Node fails { BadPlan } {
+    plan_struct(v, "steps", ["kind", "stepId", "request", "workflowId", "arguments", "outputs", "seconds", "pause", "successCriteria", "controls", "steps", "pick", "scope", "branches", "everyMs", "afterMs", "maxTimes", "target", "effects", "set", "simulate", "users", "timeoutMs"])?
+    let pause = plan_raw(v, "pause")
+    plan_struct(pause, "pause", ["minMs", "maxMs", "shape"])?
+    let inner = plan_items(v, "steps")?
+    let branches = plan_items(v, "branches")?
+    if plan_str(v, "kind")? == "choose" && (branches.len() == 0 || branches.len() > MAX_BRANCHES) { fail BadPlan { detail: "plan: a choose has 1 to $MAX_BRANCHES branches" } }
+    if inner.len() + branches.len() > 0 && depth >= MAX_BLOCK_DEPTH { fail BadPlan { detail: "plan: blocks nest at most $MAX_BLOCK_DEPTH levels" } }
+    let c = plan_raw(v, "controls")
+    plan_struct(c, "controls", ["maxVisits", "schedule", "repetition", "beforeSeconds", "afterSeconds", "paceMinMs", "paceMaxMs", "onSuccess", "onFailure", "when", "whenEach", "onError", "affectsOutcome", "blockRetry", "group", "successWhen", "failWhen", "shuffle", "limit", "every"])?
+    let retry = plan_raw(c, "blockRetry")
+    plan_struct(retry, "blockRetry", ["times", "delayMs", "reset", "on"])?
+    let schedule = plan_raw(c, "schedule")
+    plan_struct(schedule, "schedule", ["kind", "steps"])?
+    let repetition = plan_raw(c, "repetition")
+    plan_struct(repetition, "repetition", ["kind", "from", "input", "maxItems", "times", "timesFrom", "collect", "condition", "test", "maxSeconds", "onLimit", "seconds", "cut", "indexInput", "paceMinMs", "paceMaxMs", "concurrency", "offset", "end", "onItemError"])?
+    Node {
+        kind: plan_str(v, "kind")?,
+        step_id: plan_str(v, "stepId")?,
+        request: if plan_part(v, "request")? is .Some(r) { .Some(PlanStep.from_val(r)?) } else { .None },
+        workflow_id: plan_str(v, "workflowId")?,
+        arguments: plan_raw(v, "arguments"),
+        outputs: plan_raw(v, "outputs"),
+        seconds: plan_float(v, "seconds")?,
+        pause: if pause.is_absent() { .None } else { .Some(PlanPause { min_ms: plan_count(pause, "minMs")?, max_ms: plan_count(pause, "maxMs")?, shape: plan_shape(pause, "shape")? }) },
+        success_criteria: [Criterion.from_val(x, false)? for x in plan_items(v, "successCriteria")?],
+        controls: Controls {
+            max_visits: plan_count(c, "maxVisits")?,
+            schedule: NodeSchedule { kind: plan_str(schedule, "kind")?, steps: plan_strs(schedule, "steps")? },
+            repetition: Repetition {
+                kind: plan_str(repetition, "kind")?, from: plan_raw(repetition, "from"),
+                input: plan_str(repetition, "input")?, max_items: plan_count(repetition, "maxItems")?,
+                times: plan_count(repetition, "times")?, times_from: plan_raw(repetition, "timesFrom"), collect: plan_strs(repetition, "collect")?,
+                condition: [Criterion.from_val(x, false)? for x in plan_items(repetition, "condition")?], test_at: plan_str(repetition, "test")?,
+                max_seconds: plan_float(repetition, "maxSeconds")?, on_limit: plan_str(repetition, "onLimit")?,
+                seconds: plan_float(repetition, "seconds")?, cut: plan_bool(repetition, "cut", false)?, index_input: plan_str(repetition, "indexInput")?,
+                concurrency: std.num.max(plan_count(repetition, "concurrency")?, 1), offset: plan_count(repetition, "offset")?,
+                end: if repetition.field("end") is .Some(_) { .Some(plan_count(repetition, "end")?) } else { .None }, on_item_error: plan_str(repetition, "onItemError")?,
+                pace_min_ms: plan_count(repetition, "paceMinMs")?, pace_max_ms: plan_count(repetition, "paceMaxMs")?,
+            },
+            before_seconds: plan_float(c, "beforeSeconds")?,
+            after_seconds: plan_float(c, "afterSeconds")?,
+            pace_min_ms: plan_count(c, "paceMinMs")?, pace_max_ms: plan_count(c, "paceMaxMs")?,
+            on_success: [Action.from_val(x)? for x in plan_items(c, "onSuccess")?],
+            on_failure: [Action.from_val(x)? for x in plan_items(c, "onFailure")?],
+            when: [Criterion.from_val(x, false)? for x in plan_items(c, "when")?],
+            when_each: plan_bool(c, "whenEach", false)?,
+            on_error: plan_str(c, "onError")?,
+            affects_outcome: plan_bool(c, "affectsOutcome", plan_str(v, "kind")? != "background")?,
+            group: plan_str(c, "group")?,
+            success_when: [Criterion.from_val(x, false)? for x in plan_items(c, "successWhen")?],
+            fail_when: [Criterion.from_val(x, false)? for x in plan_items(c, "failWhen")?],
+            shuffle: plan_bool(c, "shuffle", false)?,
+            limit: node_limit(plan_raw(c, "limit"))?,
+            every: node_every(plan_raw(c, "every"))?,
+            block_retry: BlockRetry { times: plan_count(retry, "times")?, delay_ms: plan_count(retry, "delayMs")?, reset: plan_bool(retry, "reset", false)?, on: plan_strs(retry, "on")? },
+        },
+        steps: if branches.len() > 0 { [Node.branch(x, plan_str(v, "stepId")?, depth + 1)? for x in branches] } else { [Node.from_val(x, depth + 1)? for x in inner] },
+        weights: [plan_count(x, "weight")? for x in branches],
+        pick: plan_str(v, "pick")?,
+        scope: plan_str(v, "scope")?,
+        every_ms: plan_count(v, "everyMs")?,
+        after_ms: plan_count(v, "afterMs")?,
+        max_times: plan_count(v, "maxTimes")?,
+        target: plan_str(v, "target")?,
+        effects: [PlanEffect.from_val(x)? for x in plan_items(v, "effects")?],
+        set: plan_raw(v, "set"),
+        simulate: plan_simulate(plan_raw(v, "simulate"))?,
+        users: if plan_raw(v, "users").as_str() is .Some(s) && s == "all" { 0 } else if plan_str(v, "kind")? == "gather" { std.num.max(plan_count(v, "users")?, 1) } else { 0 },
+        timeout_ms: plan_count(v, "timeoutMs")?,
+    }
+}
+
+priv fn plan_simulate(v: Val) -> Option<f64> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "simulate", ["fail"])?
+    let share = plan_float(v, "fail")?
+    if !(share >= 0.0 && share <= 1.0) { fail BadPlan { detail: "plan: simulate: fail is 0 to 1" } }
+    .Some(share)
+}
+
+const MAX_BRANCHES: u64 = 32
+
+/// Ветка choose — блок `<шаг>/<ветка>`, может быть пустым.
+priv fn Node.branch(v: Val, step: str, depth: u64) -> Node fails { BadPlan } {
+    plan_struct(v, "branches", ["name", "weight", "steps"])?
+    if plan_count(v, "weight")? > 1_000_000 { fail BadPlan { detail: "plan: a branch weighs at most 1000000" } }
+    let block = Val.object(Obj.new())
+    let out = Node.from_val(block, depth)?
+    out.kind = "block"
+    out.step_id = "$step/${plan_str(v, "name")?}"
+    out.steps = [Node.from_val(x, depth)? for x in plan_items(v, "steps")?]
+    out
+}
+
+priv fn PlanStop.from_val(v: Val) -> PlanStop fails { BadPlan } {
+    plan_struct(v, "stop", ["mode", "after", "verdict", "reason"])?
+    let s = PlanStop { mode: plan_str(v, "mode")?, after: std.num.max(plan_count(v, "after")?, 1), verdict: plan_str(v, "verdict")?, reason: plan_raw(v, "reason") }
+    let known = match s.mode { "graceful" | "now" | "mark" | "user" => true, _ => false }
+    if !known || (s.verdict != "fail" && s.verdict != "inconclusive") { fail BadPlan { detail: "plan: stop: unknown mode or verdict" } }
+    s
+}
+
+priv fn Action.from_val(v: Val) -> Action fails { BadPlan } {
+    plan_struct(v, "actions", ["kind", "name", "target", "criteria", "retryLimit", "retryAfterSeconds", "stop"])?
+    let t = plan_raw(v, "target")
+    plan_struct(t, "target", ["kind", "stepId", "workflowId", "arguments"])?
+    let kind = plan_str(v, "kind")?
+    Action {
+        stop: if kind == "stop" { .Some(PlanStop.from_val(plan_raw(v, "stop"))?) } else { .None },
+        kind: move kind,
+        name: plan_str(v, "name")?,
+        target: ActionTarget {
+            kind: plan_str(t, "kind")?, step_id: plan_str(t, "stepId")?,
+            workflow_id: plan_str(t, "workflowId")?, arguments: plan_raw(t, "arguments"),
+        },
+        criteria: [Criterion.from_val(x, false)? for x in plan_items(v, "criteria")?],
+        retry_limit: plan_count(v, "retryLimit")?,
+        retry_after_seconds: plan_float(v, "retryAfterSeconds")?,
+    }
+}

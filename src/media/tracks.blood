@@ -1,0 +1,254 @@
+/// Участник комнаты LiveKit: описание из плана, итог и учёт треков соседей. Перенос spec.go и state из session.go.
+namespace loadgen
+
+/// Ожидаемый трек без подписки или подписанный трек без пакета дольше этого — провал `no_media`.
+pub const NO_MEDIA_AFTER: u64 = 10 * SECOND
+
+/// `media.livekit` WebSocket-сессии: токен берёт GET `token_path` с заголовками сессии.
+pub struct MediaSpec {
+    pub token_path: Vec<str> = [],
+    pub token_pointer: str = "",
+    pub url: str = "",
+    pub url_pointer: str = "",
+    pub host: str = "",
+    /// `speech`, `tone`, `silence` или `none`.
+    pub publish: str = "",
+    pub camera: bool = false,
+    pub subscribe: bool = true,
+    /// Подписками управляет сервер игры: ждут только треки, на которые он подписал участника.
+    pub server: bool = false,
+}
+
+pub fn MediaSpec.parse(v: Val) -> MediaSpec fails { BadPlan } {
+    if !(v is .Obj { .. }) { fail BadPlan { detail: "media: livekit is not an object" } }
+    let s = MediaSpec { token_pointer: field_str(v, "tokenPointer"), url: field_str(v, "url"), url_pointer: field_str(v, "urlPointer"),
+        host: field_str(v, "host").lower(), publish: field_str(v, "publish") }
+    if v.field("tokenPath") is .Some(path) && path.as_list() is .Some(items) {
+        for x in items { s.token_path.push(if x.as_str() is .Some(t) { t.to_owned() } else { "" }) }
+    }
+    if v.field("subscribe") is .Some(sub) {
+        match sub {
+            .Bool { value } => s.subscribe = value
+            .Str { value } => {
+                if value != "server" { fail BadPlan { detail: "media: unknown subscribe ${quoted(value)}" } }
+                s.server = true
+            }
+            _ => fail BadPlan { detail: "media: subscribe is true, false or \"server\"" }
+        }
+    }
+    if s.publish.is_empty() { s.publish = "speech" }
+    if v.field("video") is .Some(video) && !video.is_absent() {
+        let name = field_str(v, "video")
+        if name == "camera" { s.camera = true } else if name != "none" { fail BadPlan { detail: "media: unknown video ${video.json()}" } }
+    }
+    if s.token_path.is_empty() || !s.token_path[0].starts_with("/") || s.token_pointer.is_empty() || s.host.is_empty() {
+        fail BadPlan { detail: "media: livekit needs tokenPath, tokenPointer and host" }
+    }
+    if s.url.is_empty() == s.url_pointer.is_empty() { fail BadPlan { detail: "media: livekit needs url or urlPointer" } }
+    if s.publish != "speech" && s.publish != "tone" && s.publish != "silence" && s.publish != "none" { fail BadPlan { detail: "media: unknown publish ${quoted(s.publish)}" } }
+    s
+}
+
+/// Итог участника; времена в мс.
+pub struct MediaResult {
+    pub step: str = "",
+    pub connected: bool = false,
+    pub connect_ms: f64 = 0.0,
+    /// Меньше нуля — пакетов не было.
+    pub first_ms: f64 = -1.0,
+    pub packets: u64 = 0,
+    pub lost: u64 = 0,
+    /// Наибольший джиттер входящих аудиотреков (RFC 3550).
+    pub jitter_ms: f64 = 0.0,
+    pub video_packets: u64 = 0,
+    pub video_lost: u64 = 0,
+    pub video_bytes_in: u64 = 0,
+    /// 0 — неизвестен.
+    pub rtt_ms: f64 = 0.0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub seconds: f64 = 0.0,
+    pub tracks_expected: u64 = 0,
+    pub tracks_received: u64 = 0,
+    pub reconnects: u64 = 0,
+    pub fail_reason: str = "",
+    pub cancelled: bool = false,
+}
+
+/// Учёт входящего трека: потери по номерам RTP и джиттер RFC 3550.
+@derive(Copy)
+priv struct MediaFlow {
+    subscribed: u64,
+    last: u64 = 0,
+    got: bool = false,
+    base: i64 = 0,
+    max: i64 = 0,
+    received: u64 = 0,
+    bytes: u64 = 0,
+    transit: f64 = 0.0,
+    jitter: f64 = 0.0,
+    clock: u32 = 0,
+}
+
+/// Трек соседа по id LiveKit.
+priv struct MediaTrack {
+    id: str,
+    video: bool = false,
+    muted: bool = false,
+    /// С какого момента трек ждут; `None` — уже не ждут.
+    expected: Option<u64> = .None,
+    seen: bool = false,
+    received: bool = false,
+    /// Подписан ли в текущем соединении.
+    here: bool = false,
+    flow: Option<MediaFlow> = .None,
+}
+
+pub struct MediaTracks {
+    priv subscribe: bool,
+    priv server: bool,
+    priv tracks: Vec<MediaTrack> = [],
+    /// Снятые и переподписанные: их счётчики остаются в итоге.
+    priv gone: Vec<(bool, MediaFlow)> = [],
+    priv first: Option<u64> = .None,
+}
+
+pub fn MediaTracks.new(subscribe: bool, server: bool) -> MediaTracks { MediaTracks { subscribe, server } }
+
+priv fn MediaTracks.at(mut s: MediaTracks, id: str) -> u64 {
+    for i in 0..s.tracks.len() { if s.tracks[i].id == id { return i } }
+    s.tracks.push(MediaTrack { id: id.clone() })
+    s.tracks.len() - 1
+}
+
+priv fn MediaTracks.retire(mut s: MediaTracks, i: u64) {
+    if s.tracks[i].flow is .Some(f) { s.gone.push((s.tracks[i].video, f)) }
+    s.tracks[i].flow = .None
+}
+
+/// Соединение открыто заново: подписки прошлого кончились.
+pub fn MediaTracks.reconnected(mut s: MediaTracks) { for i in 0..s.tracks.len() { s.tracks[i].here = false } }
+
+/// Трек — видео: его меряют отдельно и не ждут.
+pub fn MediaTracks.video(mut s: MediaTracks, id: str) {
+    let i = s.at(id)
+    s.tracks[i].video = true
+}
+
+/// Сосед опубликовал трек.
+pub fn MediaTracks.published(mut s: MediaTracks, id: str, now: u64) {
+    if s.server { return }
+    let i = s.at(id)
+    if s.tracks[i].expected is .None { s.tracks[i].expected = .Some(now) }
+    s.tracks[i].seen = true
+}
+
+/// Трек снят или сосед ушёл: не провал.
+pub fn MediaTracks.unpublished(mut s: MediaTracks, id: str) {
+    let i = s.at(id)
+    s.tracks[i].expected = .None
+    s.tracks[i].muted = false
+    s.retire(i)
+}
+
+pub fn MediaTracks.subscribed(mut s: MediaTracks, id: str, now: u64) {
+    let i = s.at(id)
+    if s.tracks[i].here { return }
+    s.tracks[i].here = true
+    if s.tracks[i].expected is .None { s.tracks[i].expected = .Some(now) }
+    s.tracks[i].seen = true
+    // Переподписка: номера RTP начинаются заново.
+    s.retire(i)
+    s.tracks[i].flow = .Some(MediaFlow { subscribed: now })
+}
+
+pub fn MediaTracks.unsubscribed(mut s: MediaTracks, id: str, now: u64) {
+    let i = s.at(id)
+    s.tracks[i].here = false
+    s.retire(i)
+    // При автоподписке трек должен вернуться за NO_MEDIA_AFTER.
+    if s.server { s.tracks[i].expected = .None } else if s.tracks[i].expected is .Some(_) { s.tracks[i].expected = .Some(now) }
+}
+
+/// Сосед выключил или включил микрофон: выключенный молчит законно.
+pub fn MediaTracks.muted(mut s: MediaTracks, id: str, muted: bool, now: u64) {
+    let i = s.at(id)
+    s.tracks[i].muted = muted
+    if muted { return }
+    if s.tracks[i].flow is .Some(f) { s.tracks[i].flow = .Some(MediaFlow { subscribed: now, last: now, ..f }) }
+}
+
+/// RTP-пакет трека: `size` — вместе с заголовком, `at` — приход.
+pub fn MediaTracks.packet(mut s: MediaTracks, id: str, seq: u16, ts: u32, clock: u32, size: u64, at: u64) {
+    let i = s.at(id)
+    let flow = s.tracks[i].flow ?? return
+    flow.add(seq, ts, clock, size, at)
+    s.tracks[i].flow = .Some(flow)
+    s.tracks[i].received = true
+    if s.first is .None { s.first = .Some(at) }
+}
+
+priv fn MediaFlow.add(mut f: MediaFlow, seq: u16, ts: u32, clock: u32, size: u64, at: u64) {
+    f.received += 1
+    f.bytes += size
+    f.last = at
+    f.clock = clock
+    if !f.got {
+        f.got = true
+        f.base = seq.to_i64()
+        f.max = f.base
+    } else {
+        // Ближайший к последнему расширенный номер: перескок через 65535 продолжает счёт.
+        let step = (seq.to_i64() - f.max) & 0xffff
+        f.max = std.num.max<i64>(f.max, f.max + (if step >= 0x8000 { step - 0x10000 } else { step }))
+    }
+    if clock == 0 { return }
+    let transit = at.to_f64() / 1e9 * clock.to_f64() - ts.to_f64()
+    if f.received > 1 {
+        let d = transit - f.transit
+        f.jitter += ((if d < 0.0 { -d } else { d }) - f.jitter) / 16.0
+    }
+    f.transit = transit
+}
+
+priv fn MediaFlow.lost(f: MediaFlow) -> u64 {
+    let n = f.max - f.base + 1 - f.received.to_i64()
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Ожидаемый трек не подписан или подписанный молчит дольше срока.
+pub fn MediaTracks.silent(s: MediaTracks, now: u64) -> bool {
+    if !s.subscribe { return false }
+    for t in s.tracks {
+        if t.video || t.muted { continue }
+        if t.flow is .Some(f) {
+            if now > (if f.got { f.last } else { f.subscribed }) + NO_MEDIA_AFTER { return true }
+        } else if t.expected is .Some(at) && now > at + NO_MEDIA_AFTER { return true }
+    }
+    false
+}
+
+/// Пишет накопленное в итог; `connected` — момент подключения.
+pub fn MediaTracks.fill(s: MediaTracks, connected: u64, mut r: MediaResult) {
+    if s.first is .Some(at) { r.first_ms = (at.to_f64() - connected.to_f64()) / 1e6 }
+    for t in s.tracks {
+        if t.seen { r.tracks_expected += 1 }
+        if t.received { r.tracks_received += 1 }
+        if t.flow is .Some(f) { r.count(t.video, f) }
+    }
+    for g in s.gone { r.count(g.0, g.1) }
+}
+
+priv fn MediaResult.count(mut r: MediaResult, video: bool, f: MediaFlow) {
+    r.bytes_in += f.bytes
+    if !f.got { return }
+    if video {
+        r.video_bytes_in += f.bytes
+        r.video_packets += f.received
+        r.video_lost += f.lost()
+        return
+    }
+    r.packets += f.received
+    r.lost += f.lost()
+    if f.clock > 0 { r.jitter_ms = std.f64.max(r.jitter_ms, f.jitter / f.clock.to_f64() * 1000.0) }
+}

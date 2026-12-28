@@ -1,0 +1,110 @@
+/// Порог на долю проваленных проверок ответа (`limits[]` условия): счёт для окна, полки и ступени одним правилом.
+namespace loadgen
+
+/// Доля проваленных среди выполненных проверок меньше `value`; пустой `check` — всех проверок в области условия.
+/// Такой предел судится своим счётом, а не строками [[ScopeLimit]].
+fn Limit.on_checks(l: Limit) -> bool { l.metric == "checks" }
+fn StopCondition.check_limits(c: StopCondition) -> Vec<Limit> { c.limits.filter { l => l.on_checks() } }
+
+/// Доля проверок, которая должна пройти.
+fn Limit.target(l: Limit) -> f64 { 1.0 - l.value }
+
+fn Limit.title(l: Limit) -> str { if l.check == "" { "checks" } else { "check \"${l.check}\"" } }
+
+/// Выполненные проверки одного ключа.
+@derive(Copy, std.Default, std.Eq, std.Show)
+pub struct CheckTally { pub ran: u64 = 0, pub failed: u64 = 0 }
+
+fn CheckTally.breaks(t: CheckTally, l: Limit) -> bool { t.failed.to_f64() > l.value * t.ran.to_f64() }
+
+/// Что считать: имена проверок из условий, пустое — все проверки; `masks` — ключи по шагу и строке проверки.
+@derive(std.Default)
+pub struct CheckKeys { pub names: Vec<str> = [], masks: Vec<Vec<u64>> = [] }
+
+pub fn CheckKeys.new(conditions: Vec<StopCondition>, steps: Vec<Vec<CheckName>>) -> CheckKeys {
+    let names: Vec<str> = []
+    for c in conditions { for l in c.check_limits() { if !names.contains(l.check) { names.push(l.check.clone()) } } }
+    if names.is_empty() { return CheckKeys {} }
+    let masks = steps.map { step => step.map { x =>
+        let mask: u64 = 0
+        for k in 0..names.len() { if names[k] == "" || names[k] == x.name { mask |= 1 << k } }
+        mask
+    } }
+    CheckKeys { names, masks }
+}
+
+pub fn CheckKeys.count(k: CheckKeys, mut into: Vec<CheckTally>, step: u64, marks: Vec<CheckMark>) {
+    if k.names.is_empty() || marks.is_empty() || step >= k.masks.len() { return }
+    for m in marks { if m.end is .Passed | .Failed { k.add(mut into, step, m.slot, CheckTally { ran: 1, failed: if m.end == .Failed { 1 } else { 0 } }) } }
+}
+
+fn CheckKeys.add(k: CheckKeys, mut into: Vec<CheckTally>, step: u64, slot: u64, n: CheckTally) {
+    if slot >= k.masks[step].len() || k.masks[step][slot] == 0 { return }
+    while into.len() < k.names.len() { into.push(CheckTally {}) }
+    for i in 0..k.names.len() {
+        if (k.masks[step][slot] >> i) & 1 == 1 { into[i].ran += n.ran; into[i].failed += n.failed }
+    }
+}
+
+fn CheckKeys.of(k: CheckKeys, tallies: Vec<CheckTally>, l: Limit) -> CheckTally {
+    if k.names.find_index({ x => x == l.check }) is .Some(i) && i < tallies.len() { tallies[i] } else { CheckTally {} }
+}
+
+fn merge_tallies(mut a: Vec<CheckTally>, b: Vec<CheckTally>) {
+    while a.len() < b.len() { a.push(CheckTally {}) }
+    for i in 0..b.len() { a[i].ran += b[i].ran; a[i].failed += b[i].failed }
+}
+
+/// Счёт, по которому судят: без операции — все запросы, без имени — все проверки.
+@derive(std.Json, std.Eq, std.Show)
+pub struct JudgedChecks {
+    @std.Json(omit_empty: true) pub operation: str = "",
+    @std.Json(omit_empty: true) pub name: str = "",
+    pub passed: u64 = 0,
+    pub failed: u64 = 0,
+}
+
+/// Строка на каждый ключ и ещё по одной на операции, которые условие судит поодиночке. Операция, где проверка не
+/// выполнялась, строки не имеет.
+fn CheckKeys.rows(k: CheckKeys, conditions: Vec<StopCondition>, total: Vec<CheckTally>, names: Vec<str>, steps: Vec<Vec<CheckTally>>) -> Vec<JudgedChecks> {
+    let out: Vec<JudgedChecks> = []
+    for i in 0..k.names.len() {
+        let all = if i < total.len() { total[i] } else { CheckTally {} }
+        out.push(JudgedChecks { name: k.names[i].clone(), passed: all.ran - all.failed, failed: all.failed })
+        for j in 0..steps.len() {
+            if i >= steps[j].len() || steps[j][i].ran == 0 { continue }
+            let own = conditions.any { c => c.check_limits().any({ l => l.check == k.names[i] }) && c.operations is .Some(ops) && ops.contains(names[j]) }
+            if own { out.push(JudgedChecks { operation: names[j].clone(), name: k.names[i].clone(), passed: steps[j][i].ran - steps[j][i].failed, failed: steps[j][i].failed }) }
+        }
+    }
+    out
+}
+
+/// Счёт ступени по клеткам; `None` — всего прогона.
+fn Collector.judged_checks(c: Collector, stage: Option<u64>) -> Vec<JudgedChecks> {
+    let keys = c.check_keys
+    if keys.names.is_empty() { return [] }
+    let total: Vec<CheckTally> = []
+    let steps: Vec<Vec<CheckTally>> = [[] for _ in c.cfg.steps]
+    for x in c.cells {
+        if stage is .Some(i) && x.stage != i { continue }
+        for slot in 0..x.checks.len() { keys.add(mut steps[x.step], x.step, slot, CheckTally { ran: x.checks[slot].passed + x.checks[slot].failed, failed: x.checks[slot].failed }) }
+    }
+    for t in steps { merge_tallies(mut total, t) }
+    keys.rows(c.conditions, total, c.cfg.steps.map { s => s.name.clone() }, steps)
+}
+
+/// Исходы пределов условия: невыполнявшаяся проверка — «не измерено».
+fn judge_limits(c: StopCondition, rows: Vec<JudgedChecks>) -> Vec<ConditionVerdict> {
+    let out: Vec<ConditionVerdict> = []
+    for l in c.check_limits() {
+        let before = out.len()
+        for r in rows {
+            if r.name != l.check || r.passed + r.failed == 0 { continue }
+            let own = if c.operations is .Some(ops) { r.operation != "" && ops.contains(r.operation) } else { r.operation == "" }
+            if own { out.push(verdict_of(if r.operation == "" { c.label.clone() } else { "${c.label} (${r.operation})" }, r.passed, r.passed + r.failed, l.target())) }
+        }
+        if out.len() == before { out.push(unmeasured(c.label, l.target())) }
+    }
+    out
+}

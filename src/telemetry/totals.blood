@@ -1,0 +1,98 @@
+/// Накопительные ряды: окно прибавляется к сумме с начала прогона, а уходит сумма.
+namespace loadgen
+
+/// Неизменный ряд повторяется: Prometheus через пять минут тишины считает его пропавшим.
+const OTLP_REPEAT_NS: u64 = 60_000_000_000
+/// Корзин в накопленной гистограмме; при переполнении точность вдвое грубее.
+const OTLP_BUCKETS: u64 = 160
+
+priv struct OtlpTotal { name: str, unit: str, desc: str, kind: OtlpKind, open: bool, point: OtlpPoint, changed: bool = true, sent: u64 = 0 }
+
+pub struct OtlpTotals {
+    priv start: u64,
+    /// Рядов, число которых план не ограничивает: общий предел машины поровну на потоки.
+    priv limit: u64,
+    priv at: Map<str, u64> = Map.new(),
+    priv rows: Vec<OtlpTotal> = [],
+    priv open: u64 = 0,
+    /// Запросов и записей, чьи ряды не завелись.
+    pub dropped: u64 = 0,
+}
+
+pub fn OtlpTotals.new(start: u64, limit: u64) -> OtlpTotals { OtlpTotals { start, limit } }
+
+pub fn OtlpTotals.add(mut t: OtlpTotals, move list: Vec<OtlpMetric>) {
+    for m in move list {
+        for p in m.points {
+            let key = m.name.clone()
+            for a in p.attrs { key.push("\n"); key.push(a.key); key.push("="); key.push(a.value.text()) }
+            let i = t.at.lookup(key) ?? t.rows.len()
+            if i == t.rows.len() {
+                if m.open && t.open >= t.limit { t.dropped += if m.kind == .Hist { p.hist.count } else { 1 }; continue }
+                if m.open { t.open += 1 }
+                t.at.insert(move key, i)
+                t.rows.push(OtlpTotal { name: m.name.clone(), unit: m.unit.clone(), desc: m.desc.clone(), kind: m.kind, open: m.open, point: OtlpPoint { attrs: p.attrs.clone() } })
+            }
+            t.rows[i].changed = true
+            t.rows[i].point.exemplar = p.exemplar
+            match m.kind {
+                .Hist => gather(mut t.rows[i].point, p.hist)
+                .Count => t.rows[i].point.whole += p.whole
+                .Sum => t.rows[i].point.value += p.value
+                .Gauge | .Now => t.rows[i].point.value = p.value
+            }
+        }
+    }
+}
+
+/// Прибавляет окно (scale 7) к накопленной гистограмме, огрубляя обе, пока корзин не станет в меру.
+priv fn gather(mut to: OtlpPoint, h: Histogram) {
+    let own = h.clone()
+    for _ in 0..(7 - to.scale).to_u64() { own = half_scale(own) }
+    while joint_len(to.hist, own) > OTLP_BUCKETS {
+        to.hist = half_scale(to.hist)
+        own = half_scale(own)
+        to.scale -= 1
+    }
+    to.hist.merge(own)
+}
+
+/// Корзин понадобится обеим вместе.
+priv fn joint_len(a: Histogram, b: Histogram) -> u64 {
+    if a.buckets.len() == 0 { return b.buckets.len() }
+    if b.buckets.len() == 0 { return a.buckets.len() }
+    let from = std.num.min(a.offset, b.offset)
+    (std.num.max(a.offset + a.buckets.len().to_i64(), b.offset + b.buckets.len().to_i64()) - from).to_u64()
+}
+
+/// Точность вдвое грубее: соседние корзины сливаются, номер делится на два вниз.
+priv fn half_scale(h: Histogram) -> Histogram {
+    let out = Histogram { count: h.count, zero_count: h.zero_count, sum: h.sum, min: h.min, max: h.max, offset: h.offset >> 1 }
+    for k in 0..h.buckets.len() {
+        let i = (((h.offset + k.to_i64()) >> 1) - out.offset).to_u64()
+        while out.buckets.len() <= i { out.buckets.push(0) }
+        out.buckets[i] += h.buckets[k]
+    }
+    out
+}
+
+/// Ряды, которым пора уйти: изменившиеся и давно не отправленные. `gone` — прощание: каждый ряд без значения.
+pub fn OtlpTotals.due(mut t: OtlpTotals, now: u64, gone: bool) -> Vec<OtlpMetric> {
+    let out: Vec<OtlpMetric> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..t.rows.len() {
+        if !gone && !t.rows[i].changed && now < t.rows[i].sent + OTLP_REPEAT_NS { continue }
+        t.rows[i].changed = false
+        t.rows[i].sent = now
+        let r = t.rows[i]
+        let k = at.lookup(r.name) ?? out.len()
+        if k == out.len() {
+            at.insert(r.name.clone(), k)
+            out.push(OtlpMetric { name: r.name.clone(), unit: r.unit.clone(), desc: r.desc.clone(), kind: r.kind, open: r.open })
+        }
+        let p = if gone { OtlpPoint { attrs: r.point.attrs.clone() } } else { r.point.clone() }
+        p.gone = gone
+        out[k].points.push(move p)
+    }
+    out
+}

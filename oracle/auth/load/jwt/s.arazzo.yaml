@@ -1,0 +1,18 @@
+arazzo: "1.1.0"
+info: {title: shop, version: "1"}
+sourceDescriptions:
+  - {name: shop, url: ./a.yaml, type: openapi}
+workflows:
+  - workflowId: buy
+    summary: buy
+    steps:
+      - {stepId: cart, operationPath: "{$sourceDescriptions.shop.url}#/paths/~1cart/get", successCriteria: [{condition: "$statusCode == 200"}]}
+x-capacitylab-load:
+  schema: capacitylab.workload-arazzo/1
+  model: {kind: open, nominalRate: 2}
+  mix: {buy: 1}
+  objective: {kind: none}
+  units: {buy: {one: order, many: orders}}
+  secrets: [SIGNING_KEY]
+  sources: {shop: {auth: {type: jwt, alg: ES256, key: {secret: SIGNING_KEY}, kid: load-1, claims: {iss: loadtest, aud: api}, ttl: 2m}}}
+  correlation: {loadRunIdHeader: x-capacitylab-load-run-id, profile: capacitylab_target_telemetry, traceContext: w3c}

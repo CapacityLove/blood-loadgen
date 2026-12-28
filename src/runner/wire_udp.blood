@@ -1,0 +1,221 @@
+/// Шаги `udp`: сокеты к цели и запросы на них. Без `match` у запроса свой порт, с ним порт общий, пока номера разные.
+namespace loadgen
+
+/// Столько после срока помнят запрос: пришедшее за это время — `late`, а порт никому не отдают.
+const UDP_LATE_NS: u64 = 10_000_000_000
+
+pub struct UdpHub {
+    ports: Vec<UdpPort> = [],
+    free: Vec<u64> = [],
+    /// Порты без запросов, готовые к делу.
+    idle: Vec<u64> = [],
+    /// Сокет → порт.
+    owners: Map<u64, u64> = Map.new(),
+    /// Адрес точки или почему его нет.
+    addrs: Vec<Option<std.sys.SocketAddr>> = [],
+    faults: Vec<FaultCode> = [],
+    seq: u64 = 0,
+}
+
+/// Имена целей разрешаются до начала нагрузки: `udp` соединения не открывает, ждать его негде.
+fn Runner.open_udp_targets(mut r: Runner, info: RunInfo) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for ep in info.engine.endpoints {
+        let addr: Option<std.sys.SocketAddr> = .None
+        let fault = FaultCode.DnsNotFound
+        if ep.addr.scheme == "udp" {
+            let host = ep.addr.host.replace("[", "").replace("]", "")
+            let ip = udp_ip(host)
+            if ip is .None {
+                let found = look_up_at(host, info.plan.dns_servers)
+                fault = found.fault
+                for a in found.addrs { if ip is .None { ip = udp_ip(a) } }
+            }
+            if ip is .Some(x) { if r.net.allows(x, host, ep.addr.port) { addr = .Some(std.sys.SocketAddr.from_ip(x, ep.addr.port)) } else { fault = .ForbiddenAddress } }
+        }
+        r.udp.addrs.push(addr)
+        r.udp.faults.push(fault)
+    }
+}
+
+fn Runner.start_udp(mut r: Runner, info: RunInfo, at: u64, spec: UdpSpec, move job: WireJob, stage: u64, step: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let bytes = wire_bytes(job.input.field("send") ?? Val.Undefined) ?? []
+    let id = spec.id_of(bytes) ?? ""
+    if bytes.len() == 0 || bytes.len() > spec.max || (spec.len > 0 && id == "") {
+        r.wire_fail(info, job, "value_rejected", "", .None, now)
+        return
+    }
+    let asked = job.input.field("expect") is .Some(_)
+    let k = r.udp_port(at, spec, id, asked) catch { code => {
+        r.wire_fail(info, job, WIRE_NO_RESPONSE, "", .Some(NetError { kind: .NoAnswer, detail: "udp socket", code, phase: .Connect }), now)
+        return
+    } }
+    let sock = r.udp.ports[k].sock ?? 0
+    let result = WireResult { began: now, ended: now, sent: 1, bytes_out: bytes.len() }
+    if r.net.tell_udp(sock, bytes) is .Some(code) && code != .ConnectRefused {
+        if r.udp.ports[k].asks.len() == 0 && spec.len == 0 { r.udp.idle.push(k) }
+        r.wire_fail(info, job, WIRE_NO_RESPONSE, "", .Some(NetError { kind: .NoAnswer, detail: "udp send", code, phase: .Send }), now)
+        return
+    }
+    if !asked {
+        // Доставка неизвестна: успех — это отправка, а времени у неё нет.
+        if spec.len == 0 { r.udp.idle.push(k) }
+        result.untimed = true
+        r.wire_answer(job, move result, NetTiming { reused: true, got_conn: true }, .None, now)
+        return
+    }
+    r.udp.seq += 1
+    let seq = r.udp.seq
+    let expect: Val = match job.input.field("expect") { .Some(x) => x.to_owned(), .None => Val.Undefined }
+    r.udp.ports[k].ids.insert(seq, id.clone())
+    r.udp.ports[k].asks.insert(id.clone(), UdpAsk { job, seq, bytes, expect, wait: spec.wait, left: spec.retries, due: now + spec.wait, stage, step, result })
+    r.alarm(now + spec.wait, .UdpAsk { port: k, gen: r.udp.ports[k].gen, seq })
+}
+
+/// Порт, где номер `id` свободен.
+priv fn Runner.udp_port(mut r: Runner, at: u64, spec: UdpSpec, id: str, asked: bool) -> u64 needs { std.sys.Net, std.sys.Poll } fails { FaultCode } {
+    if spec.len == 0 {
+        for n in 0..r.udp.idle.len() {
+            let i = r.udp.idle.len() - 1 - n
+            if r.udp.ports[r.udp.idle[i]].endpoint == at { return take_at(mut r.udp.idle, i) }
+        }
+    } else {
+        for k in 0..r.udp.ports.len() {
+            let p = r.udp.ports[k]
+            if p.sock is .Some(_) && p.endpoint == at && p.len == spec.len && p.offset == spec.offset && (!asked || !p.asks.contains_str(id)) { return k }
+        }
+    }
+    let to = r.udp.addrs[at] ?? fail r.udp.faults[at]
+    let sock = match r.net.dial_udp(to) { .Ok(s) => s, .Err(code) => fail code }
+    let k = r.udp.free.pop() ?? {
+        r.udp.ports.push(UdpPort {})
+        r.udp.ports.len() - 1
+    }
+    let gen = r.udp.ports[k].gen + 1
+    r.udp.ports[k] = UdpPort { gen, endpoint: at, sock: .Some(sock), offset: spec.offset, len: spec.len }
+    r.udp.owners.insert(sock, k)
+    k
+}
+
+/// Датаграмма или отказ порта; `true` — сокет был отсюда.
+fn Runner.udp_event(mut r: Runner, info: RunInfo, e: NetEvent) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match e {
+        .Datagram { sock, bytes, at, .. } => {
+            let k = r.udp.owners.get_cloned(sock) ?? return false
+            r.udp_got(k, bytes.view_of(), at)
+            true
+        }
+        .End { call, error, at, .. } => {
+            let k = r.udp.owners.get_cloned(call) ?? return false
+            let asks = std.mem.replace<Map<str, UdpAsk>>(mut r.udp.ports[k].asks, Map.new())
+            for id in asks.keys_view() {
+                if asks.lookup(id) is .Some(a) && !a.lost {
+                    let result = a.result.clone()
+                    result.reason = WIRE_NO_RESPONSE.clone()
+                    result.ended = at
+                    r.wire_answer(a.job.clone(), move result, NetTiming { reused: true, got_conn: true }, error.clone(), at)
+                }
+            }
+            r.udp_close(k)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Runner.udp_got(mut r: Runner, k: u64, bytes: [u8], at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let shape = UdpSpec { offset: r.udp.ports[k].offset, len: r.udp.ports[k].len, wait: 0, max: 0 }
+    let id = shape.id_of(bytes) ?? return
+    let a = r.udp.ports[k].asks.remove(id) ?? return
+    if a.lost {
+        r.col.record_wire_count(a.stage, a.step, "late", 1)
+        a.result.received += 1
+        // Отправок было несколько: следующий запрос с этим номером принял бы их ответы за свой.
+        if a.result.received < a.result.sent {
+            r.udp.ports[k].asks.insert(id, a)
+            return
+        }
+        let _ = r.udp.ports[k].ids.remove(a.seq)
+        if shape.len == 0 { r.udp_close(k) }
+        return
+    }
+    a.result.answered = true
+    a.result.received += 1
+    a.result.bytes_in += bytes.len()
+    if a.result.first == 0 { a.result.first = at }
+    if !socket_meets(a.expect, bytes, .None) {
+        a.result.body = wire_value(bytes)
+        r.udp.ports[k].asks.insert(id, a)
+        return
+    }
+    let result = a.result.clone()
+    result.ended = at
+    result.body = wire_value(bytes)
+    result.messages = Val.List { items: [result.body.clone()] }
+    if a.result.received < a.result.sent {
+        // Ответ на другую отправку ещё в пути: место придержано, как у потерянного запроса.
+        let due = at + UDP_LATE_NS
+        r.udp.ports[k].asks.insert(id, UdpAsk { job: a.job.clone(), seq: a.seq, bytes: [], expect: Val.Undefined, wait: 0, left: 0, due, stage: a.stage, step: a.step, lost: true, result: WireResult { sent: a.result.sent, received: a.result.received } })
+        r.alarm(due, .UdpAsk { port: k, gen: r.udp.ports[k].gen, seq: a.seq })
+    } else {
+        let _ = r.udp.ports[k].ids.remove(a.seq)
+        if shape.len == 0 { r.udp.idle.push(k) }
+    }
+    let ttfb = at.saturating_sub(result.began)
+    r.wire_answer(a.job, move result, NetTiming { reused: true, got_conn: true, ttfb }, .None, at)
+}
+
+fn Runner.udp_wake(mut r: Runner, k: u64, gen: u32, seq: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if r.udp.ports[k].gen != gen { return }
+    let id = r.udp.ports[k].ids.get_cloned(seq) ?? return
+    let a = r.udp.ports[k].asks.remove(id) ?? return
+    if a.due > now {
+        r.udp.ports[k].asks.insert(id, a)
+        return
+    }
+    if a.lost {
+        let _ = r.udp.ports[k].ids.remove(seq)
+        if r.udp.ports[k].len == 0 { r.udp_close(k) }
+        return
+    }
+    if a.left > 0 {
+        a.left -= 1
+        a.due = now + a.wait
+        a.result.sent += 1
+        a.result.bytes_out += a.bytes.len()
+        a.result.counts = with_count(a.result.counts, "retried")
+        if r.udp.ports[k].sock is .Some(sock) { let _ = r.net.tell_udp(sock, a.bytes) }
+    } else {
+        a.lost = true
+        a.due = now + UDP_LATE_NS
+        let result = a.result.clone()
+        result.counts = with_count(result.counts, "lost")
+        result.reason = WIRE_TIMEOUT.clone()
+        result.ended = now
+        let place = std.text.show(r.udp.ports[k].endpoint)
+        r.wire_answer(a.job.clone(), move result, NetTiming { reused: true, got_conn: true }, .Some(NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: .Wait, place }), now)
+    }
+    let due = a.due
+    r.udp.ports[k].asks.insert(id, a)
+    r.alarm(due, .UdpAsk { port: k, gen, seq })
+}
+
+priv fn udp_ip(s: str) -> Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse(s)?) } catch { _ => .None } }
+
+priv fn with_count(counts: Vec<(str, u64)>, name: str) -> Vec<(str, u64)> {
+    let out = counts.clone()
+    for x in mut out { if x.0 == name { x.1 += 1; return out } }
+    out.push((name.clone(), 1))
+    out
+}
+
+priv fn Runner.udp_close(mut r: Runner, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.udp.ports[k].sock is .Some(sock) {
+        r.net.close_socket(sock)
+        let _ = r.udp.owners.remove(sock)
+    }
+    r.udp.idle.retain(|x| x != k)
+    r.udp.ports[k] = UdpPort { gen: r.udp.ports[k].gen + 1 }
+    r.udp.free.push(k)
+}

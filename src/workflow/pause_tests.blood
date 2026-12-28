@@ -1,0 +1,55 @@
+/// Паузы: формы распределений, значение от сервера, шаг без запроса.
+namespace loadgen
+
+fn shape_plan(kind: str, a: f64, b: f64) -> PlanShape { PlanShape { kind: kind.clone(), a, b, from: Val.Undefined, unit: "", default_ms: .None, factor: 1.0 } }
+
+/// Среднее, медиана и p95 ста тысяч выборок, мс.
+fn stats_of(kind: str, a: f64, b: f64, max: u64) -> (f64, f64, f64) fails { BadPlan } {
+    let s = Shape.of(shape_plan(kind, a, b)) ?? fail BadPlan { detail: "shape" }
+    let rng = Pcg.new(1, 2)
+    let all = [s.pause(rng.float64(), 0, max) for _ in 0..100000]
+    all.sort()
+    let sum: u64 = 0
+    for x in all { sum += x }
+    (sum.to_f64() / 1e11, all[50000].to_f64() / 1e6, all[95000].to_f64() / 1e6)
+}
+fn near(x: f64, want: f64) -> bool { std.f64.abs(x - want) <= want * 0.02 }
+
+test "flow pause: normal quantile" {
+    let known: Vec<(f64, f64)> = [(0.5, 0.0), (0.975, 1.959963984540054), (0.95, 1.6448536269514722), (0.01, -2.3263478740408408), (0.999, 3.090232306167813)]
+    for (p, want) in known { assert std.f64.abs(normal_quantile(p) - want) < 1e-8 }
+}
+
+/// Эталон — точные формулы с учётом обрезания, посчитаны отдельно на Python.
+test "flow pause: shapes keep their mean, median and p95" {
+    let (mean, median, p95) = stats_of("exponential", 1000.0, 0.0, 2000)?
+    assert near(mean, 864.665) && near(median, 693.147) && near(p95, 2000.0)
+    let (mean, median, p95) = stats_of("normal", 1000.0, 200.0, 600000)?
+    assert near(mean, 1000.0) && near(median, 1000.0) && near(p95, 1328.971)
+    let (mean, median, p95) = stats_of("lognormal", 4000.0, 20000.0, 60000)?
+    assert near(mean, 6387.758) && near(median, 4000.0) && near(p95, 20000.0)
+}
+
+fn wait_node(id: str, pause: str, controls: str) -> str { "{\"kind\":\"wait\",\"stepId\":\"$id\",\"pause\":$pause,\"controls\":${node_controls("null", controls)}}" }
+fn by_value(more: str) -> str { "{\"minMs\":0,\"maxMs\":120000,\"shape\":{\"kind\":\"value\",\"from\":\"~steps.x.outputs.retry\",\"unit\":\"s\"$more}}" }
+
+fn told(retry: str, more: str) -> TimedRun fails { BadPlan } {
+    drive_timed(shop_plan([node("x", "a", "null", out_of("retry"), ""), wait_node("queue", by_value(more), ""), node("y", "b", "null", "", "")])?) { _c, _n => (1u64, json_answer(200, "{\"retry\":$retry}")) }?
+}
+
+test "flow pause: a value of the answer, its default and its limit" {
+    assert times_of(told("3", "")?) == [0, 3001]
+    assert times_of(told("\"3\"", ",\"factor\":0.5")?) == [0, 1501]
+    for bad in ["\"abc\"", "-1", "null"] { assert times_of(told(bad, ",\"defaultMs\":5000")?) == [0, 5001] }
+    let r = told("\"abc\"", "")?
+    assert r.outcome.outcome == "failed" && r.outcome.code == "pause_value_invalid" && r.outcome.breaking_step == "queue"
+    let long = told("500", "")?
+    assert times_of(long) == [0, 120001] && long.counted == ["queue limit 1"]
+}
+
+test "flow pause: every pass draws its own pause, and the same run draws the same" {
+    let steps: Vec<str> = [block_node("again", [wait_node("think", "{\"minMs\":0,\"maxMs\":60000,\"shape\":{\"kind\":\"exponential\",\"a\":1000}}", ""), node("y", "b", "null", "", "")], "null", "\"repetition\":{\"kind\":\"times\",\"times\":3,\"maxItems\":3}")]
+    let first = times_of(drive_bad(steps, [])?)
+    let second = times_of(drive_bad(steps, [])?)
+    assert first == second && first.len() == 3 && first[0] != first[1] - first[0] && first[1] - first[0] != first[2] - first[1]
+}

@@ -1,0 +1,196 @@
+/// Кадры gRPC поверх HTTP/2: признак сжатия, длина, сообщение. Без ввода-вывода.
+namespace loadgen
+
+const GRPC_PREFIX: u64 = 5
+
+/// Кадр одного сообщения.
+pub fn grpc_frame(message: [u8], gzip: bool = false) -> Vec<u8> {
+    let packed: Vec<u8> = if gzip { std.compress.gzip.compress(message) } else { [] }
+    let body = if gzip { packed[..] } else { message }
+    let n = body.len()
+    let out: Vec<u8> = [if gzip { 1 } else { 0 }, (n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+/// Длина первого сообщения, когда его начало уже пришло.
+pub fn grpc_length(b: [u8]) -> Option<u64> {
+    if b.len() < GRPC_PREFIX { return .None }
+    .Some((b[1].to_u64() << 24) | (b[2].to_u64() << 16) | (b[3].to_u64() << 8) | b[4].to_u64())
+}
+
+/// `grpc-timeout`: не больше восьми цифр.
+pub fn grpc_timeout(ms: u64) -> str { if ms < 100_000_000 { "${ms}m" } else { "${ms / 1000}S" } }
+
+/// Значение `-bin`: base64 обычный или url, с выравниванием и без.
+pub fn grpc_binary(raw: str) -> Option<Vec<u8>> { parse_go_base64(raw) }
+
+/// Как прочесть сообщения ответа.
+@derive(Copy)
+pub struct GrpcReading { pub gzip: bool, pub known: bool, pub limit: u64 }
+
+pub fn GrpcReading.of(headers: Vec<(str, str)>, limit: u64) -> GrpcReading {
+    let encoding = header_value(headers, "grpc-encoding") ?? "identity"
+    GrpcReading { gzip: encoding == "gzip", known: encoding == "gzip" || encoding == "identity", limit }
+}
+
+/// Сообщение кадра, начатого в `at`; сдвигает `at` за него. `None` — кадр пришёл не весь.
+/// `unpack: false` — сообщение никто не читает: сжатое остаётся сжатым.
+pub fn GrpcReading.next(r: GrpcReading, b: [u8], mut at: u64, unpack: bool) -> Option<Vec<u8>> fails { GrpcEnd } {
+    let size = grpc_length(b[at..]) ?? return .None
+    if size > r.limit { fail r.too_large() }
+    if b.len() - at < GRPC_PREFIX + size { return .None }
+    let from = at + GRPC_PREFIX
+    let packed = b[at]
+    at = from + size
+    if packed > 1 { fail grpc_fault(GRPC_INTERNAL, "wrong compression flag") }
+    if packed == 0 || !unpack { return .Some(b[from..at].to_vec()) }
+    if !r.known { fail grpc_fault(GRPC_UNIMPLEMENTED, "unknown grpc-encoding") }
+    if !r.gzip { fail grpc_fault(GRPC_INTERNAL, "a compressed message with grpc-encoding identity") }
+    .Some(std.compress.gzip.decompress(b[from..at], r.limit) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail r.too_large()
+        _ => fail grpc_fault(GRPC_INTERNAL, "the message does not decompress")
+    })
+}
+
+fn GrpcReading.too_large(r: GrpcReading) -> GrpcEnd { grpc_fault(GRPC_EXHAUSTED, "the message is larger than ${r.limit} bytes", "grpc_message_too_large") }
+
+/// Единственное сообщение ответа с кодом OK.
+pub fn GrpcReading.only(r: GrpcReading, b: [u8], unpack: bool) -> Vec<u8> fails { GrpcEnd } {
+    let at: u64 = 0
+    let .Some(message) = r.next(b, mut at, unpack)? else { fail grpc_fault(GRPC_INTERNAL, if b.len() == 0 { "OK without a message" } else { "the message is cut" }) }
+    if at < b.len() { fail grpc_fault(GRPC_INTERNAL, "more than one message") }
+    message
+}
+
+/// Настройки вызова шага.
+pub struct GrpcSpec {
+    pub kind: str,
+    ok: Vec<u64>,
+    refusals: Vec<u64>,
+    pub authority: str,
+    pub max_receive: u64,
+    pub max_send: u64,
+    pub gzip: bool,
+    pub codec: str = "",
+}
+
+/// Что вызову нужно от сети: предел сообщения ответа и `:authority`; `sent` — байт ушедшего сообщения.
+pub struct GrpcCall { pub limit: u64, pub authority: str, pub sent: u64 }
+
+const GRPC_MESSAGE_LIMIT: u64 = 4_194_304
+const GRPC_LIMIT_MIN: u64 = 1024
+const GRPC_LIMIT_MAX: u64 = 67_108_864
+const GRPC_DEADLINE_MAX_MS: u64 = 600_000
+/// Поток живёт дольше: час сценария и запас.
+const GRPC_STREAM_DEADLINE_MAX_MS: u64 = 3_610_000
+
+pub fn GrpcSpec.of(p: PlanGrpc) -> Option<GrpcSpec> {
+    if p.deadline_ms == 0 || p.deadline_ms > (if p.kind == "unary" { GRPC_DEADLINE_MAX_MS } else { GRPC_STREAM_DEADLINE_MAX_MS }) { return .None }
+    for limit in [p.max_receive, p.max_send] { if limit != 0 && (limit < GRPC_LIMIT_MIN || limit > GRPC_LIMIT_MAX) { return .None } }
+    let ok: Vec<u64> = []
+    for name in p.ok { ok.push(grpc_code_of(name) ?? return .None) }
+    let refusals: Vec<u64> = []
+    for r in p.refusals { for name in r.1 { refusals.push(grpc_code_of(name) ?? return .None) } }
+    .Some(GrpcSpec { kind: p.kind.clone(), ok: if ok.len() == 0 { [GRPC_OK] } else { ok }, refusals, authority: p.authority.clone(), max_receive: if p.max_receive > 0 { p.max_receive } else { GRPC_MESSAGE_LIMIT }, max_send: if p.max_send > 0 { p.max_send } else { GRPC_MESSAGE_LIMIT }, gzip: p.gzip, codec: p.codec.clone() })
+}
+
+pub fn GrpcSpec.accepts(g: GrpcSpec, code: u64) -> bool { g.ok.contains(code) }
+pub fn GrpcSpec.refuses(g: GrpcSpec, code: u64) -> bool { g.refusals.contains(code) }
+
+/// Метаданные вызова и заголовки, без которых это не gRPC; остаток срока ставит сеть при отправке.
+/// Двоичное значение (`-bin`) приходит в base64 любого вида, уходит без выравнивания; прочее — только печатный ASCII.
+pub fn grpc_headers(mut headers: Vec<(str, str)>, gzip: bool) fails { Fault } {
+    for i in 0..headers.len() {
+        if headers[i].0.lower().ends_with("-bin") {
+            let bytes = grpc_binary(headers[i].1.trim()) ?? fail plain_fault("grpc_metadata_invalid")
+            headers[i].1 = std.enc.base64_str(bytes, .StandardNoPad)
+        } else {
+            for b in std.bytes.of_str(headers[i].1) { if b < ' ' || b > '~' { fail plain_fault("grpc_metadata_invalid") } }
+        }
+    }
+    if gzip { set_pair(mut headers, "grpc-encoding", "gzip") }
+    set_pair(mut headers, "te", "trailers")
+    set_pair(mut headers, "grpc-accept-encoding", "identity,gzip")
+}
+
+/// Чем кончился вызов; `None` — ответа нет, и это сбой соединения.
+pub fn grpc_unary_end(g: GrpcCall, status: u64, timed_out: bool, truncated: bool, headers: Vec<(str, str)>, trailers: Vec<(str, str)>, body: [u8]) -> Option<GrpcEnd> {
+    if status == 0 { return if timed_out { .Some(GrpcEnd { sent: g.sent, ..grpc_fault(GRPC_DEADLINE, "no answer before the deadline") }) } else { .None } }
+    if truncated && grpc_speaks(headers) {
+        let reading = GrpcReading.of(headers, g.limit)
+        let end = if (grpc_length(body) ?? 0) > g.limit { reading.too_large() } else { grpc_fault(GRPC_INTERNAL, "more than one message") }
+        return .Some(GrpcEnd { sent: g.sent, ..end })
+    }
+    .Some(GrpcEnd { sent: g.sent, ..grpc_end(status, headers, trailers) })
+}
+
+/// Читает ответ вызова: подробности статуса и сообщение, которое дальше видно как JSON. `false` — сообщение не раскодировалось.
+pub fn StepAnswer.open_grpc(mut a: StepAnswer, e: Engine, g: GrpcSpec, want: Option<PlanProtobuf>, wire: [u8], move end: GrpcEnd, move trailers: Vec<(str, str)>) -> bool {
+    a.parsed = true
+    a.max_bytes = 0
+    a.trailers = move trailers
+    if g.codec.is_empty() && !(want is .Some(w) && e.protobufs.get_view_str(w.schema) is .Some(_)) { return false }
+    if end.source == .Server && end.code != GRPC_OK && want is .Some(w) && e.protobufs.get_view_str(w.schema) is .Some(schema) { end.open_details(schema, a.header, a.trailers) }
+    let readable = true
+    end.received = grpc_length(wire) ?? 0
+    end.unpacked = end.received
+    if end.code == GRPC_OK {
+        let reading = GrpcReading.of(a.header, g.max_receive)
+        let got: Result<Vec<u8>, GrpcEnd> = try { .Ok(reading.only(wire, !a.unread)?) } catch { x => .Err(x) }
+        match move got {
+            .Err(why) => end = GrpcEnd { sent: end.sent, received: end.received, unpacked: end.unpacked, ..why }
+            .Ok(message) => {
+                end.unpacked = message.len()
+                if !a.unread {
+                    let doc = if want is .Some(w) && e.protobufs.get_view_str(w.schema) is .Some(schema) { let made: Option<Val> = try { .Some(schema.decode(w.response, message)?) } catch { _ => .None }; made } else { raw_message(g.codec, message) }
+                    readable = doc is .Some(_)
+                    a.doc = doc ?? Val.Undefined
+                    a.body = if g.codec == "text" { message.clone() } else { std.bytes.of_str(a.doc.json()) }
+                }
+            }
+        }
+    }
+    a.grpc = .Some(move end)
+    readable
+}
+
+/// Сообщение без схемы; `None` — это не то, что обещал план.
+priv fn raw_message(codec: str, message: [u8]) -> Option<Val> {
+    match codec {
+        "json" => try { .Some(parse_val_bytes(message)?) } catch { _ => .None }
+        "text" => if (try std.text.from_utf8(message.to_vec())) is .Ok(s) { .Some(Val.str(s)) } else { .None }
+        _ => {
+            let out = Obj.new()
+            out.set("base64", Val.str(std.enc.base64_str(message, .Standard)))
+            .Some(Val.object(out))
+        }
+    }
+}
+
+/// Итог потока: подробности статуса и, если метод отвечает одним сообщением, оно само.
+pub fn StepAnswer.open_stream(mut a: StepAnswer, e: Engine, want: Option<PlanProtobuf>, move reply: Val, move trailers: Vec<(str, str)>, end: Option<GrpcEnd>) {
+    a.parsed = true
+    a.max_bytes = 0
+    a.doc = move reply
+    if !a.doc.is_absent() { a.body = std.bytes.of_str(a.doc.json()) }
+    a.trailers = move trailers
+    let .Some(g) = end else { return }
+    let g = g.clone()
+    if g.source == .Server && g.code != GRPC_OK && want is .Some(w) && e.protobufs.get_view_str(w.schema) is .Some(schema) { g.open_details(schema, a.header, a.trailers) }
+    a.grpc = .Some(move g)
+}
+
+/// `$response.trailer.<имя>#/1`: значение номер `at`; двоичное — base64 с выравниванием.
+pub fn trailer_value(trailers: Vec<(str, str)>, name: str, at: u64) -> Option<str> {
+    let seen: u64 = 0
+    for h in trailers {
+        if !h.0.eq_ignore_ascii_case(name) { continue }
+        let values: Vec<str> = if name.ends_with("-bin") { h.1.split(",") } else { [h.1.clone()] }
+        for one in values {
+            if seen == at { return if name.ends_with("-bin") && grpc_binary(one.trim()) is .Some(b) { .Some(std.enc.base64_str(b, .Standard)) } else { .Some(one.clone()) } }
+            seen += 1
+        }
+    }
+    .None
+}

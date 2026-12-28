@@ -1,0 +1,125 @@
+/// Маскировка: по значению во всех кодировках, по месту, выученное, границы.
+namespace loadgen
+
+const CANARY: str = "CANARY-7f3a91/+ё\"x"
+
+fn canary() -> Redactor { Redactor.new([CANARY], ["cardNumber", "max_tokens"]) }
+fn masked_body(mut r: Redactor, s: str) -> str { r.body(std.bytes.of_str(s), 1_000_000, true) }
+
+test "a secret is found in every encoding" {
+    let r = canary()
+    let forms = [
+        CANARY, encode_uri_component(CANARY), encode_uri_component(CANARY).replace("%2F", "%2f").replace("%D1", "%d1"), form_encode(CANARY), Val.str(CANARY).json(),
+        "CANARY-7f3a91\\/+\\u0451\\\"x", encode_uri_component(std.enc.base64_str(std.bytes.of_str("user:$CANARY"), .Standard)),
+    ]
+    for f in forms {
+        let out = r.text("before $f after")
+        assert out.starts_with("before ") && out.ends_with(" after") && out.contains("[redacted:") && !out.contains("7f3a91") && !out.contains("7F3A91")
+    }
+    for lead in ["", "a", "ab", "user:"] {
+        let b = std.enc.base64_str(std.bytes.of_str("$lead$CANARY-tail"), .Standard)
+        let out = r.text("x $b y")
+        assert out.contains("[redacted:")
+        assert !out.contains(b[6..16])
+        assert r.text("x ${b.replace("+", "-").replace("/", "_")} y").contains("[redacted:")
+        let hex = std.enc.hex_str(std.bytes.of_str(CANARY))
+        for h in [hex.clone(), hex.upper(), "f$hex", "ff${hex}0"] { assert r.text("x $h y").contains("[redacted:${hex.len()}]") }
+    }
+}
+
+test "places hide values and keep numbers" {
+    let r = canary()
+    assert masked_body(mut r, "{\"access_token\": \"abc.def.ghi\", \"user\": {\"id\": 17}}") == "{\"access_token\": \"[redacted:11]\", \"user\": {\"id\": 17}}"
+    assert masked_body(mut r, "{\"usage\":{\"input_tokens\":100},\"max_tokens\":100}") == "{\"usage\":{\"input_tokens\":100},\"max_tokens\":\"[redacted:3]\"}"
+    assert masked_body(mut r, "{\"cardNumber\":{\"a\":[1,\"}\"]},\"b\":1}") == "{\"cardNumber\":\"[redacted:13]\",\"b\":1}"
+    assert masked_body(mut r, "{\"tokens\":[\"aaa\", \"bbb\"],\"n\":1}") == "{\"tokens\":[\"[redacted:3]\", \"[redacted:3]\"],\"n\":1}"
+    assert masked_body(mut r, "{\"log\":\"{\\\"token\\\":\\\"q1\\\\\\\"w2\\\",\\\"x\\\":1}\"}") == "{\"log\":\"{\\\"token\\\":\\\"[redacted:8]\\\",\\\"x\\\":1}\"}"
+    assert masked_body(mut r, "broken\" ,\"password\":\"hun") == "broken\" ,\"password\":\"[redacted:3]"
+    assert masked_body(mut r, "user=a&password=p%40ss&z=1") == "user=a&password=[redacted:6]&z=1"
+    assert masked_body(mut r, "<input type=hidden name=\"csrf_token\" value='zz9'>") == "<input type=hidden name=\"csrf_token\" value='[redacted:3]'>"
+    assert masked_body(mut r, "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nqwe\r\n--b--") == "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[redacted:3]\r\n--b--"
+    assert r.url("https://u:pw@h.example/p?api_key=1&q=2") == "https://u:[redacted:2]@h.example/p?api_key=[redacted:1]&q=2"
+    assert r.text("Authorization: Bearer abc def") == "Authorization: Bearer [redacted:7]"
+}
+
+test "headers keep the scheme, names and attributes" {
+    let r = canary()
+    let out = r.headers([("Authorization", "Bearer abcdef"), ("Set-Cookie", "sid=0123; Path=/; HttpOnly"), ("Cookie", "a=1; b=22"), ("X-My-Token", "q"), ("Location", "/x?token=zz&a=1"), ("Accept", "*/*")], true)
+    assert out[0].1 == "Bearer [redacted:6]"
+    assert out[1].1 == "sid=[redacted:4]; Path=/; HttpOnly"
+    assert out[2].1 == "a=[redacted:1]; b=[redacted:2]"
+    assert out[3].1 == "[redacted:1]"
+    assert out[4].1 == "/x?token=[redacted:2]&a=1"
+    assert out[5].1 == "*/*"
+}
+
+test "a token of an answer is hidden later until the next iteration" {
+    let r = canary()
+    let _ = masked_body(mut r, "{\"access_token\":\"tok\\/en-123\"}")
+    assert r.url("https://h/orders/tok%2Fen-123/x") == "https://h/orders/[redacted:12]/x"
+    r.forget()
+    assert r.url("https://h/orders/tok%2Fen-123/x") == "https://h/orders/tok%2Fen-123/x"
+}
+
+test "short secrets stay, binary bodies are not shown, the cut does not leak" {
+    let r = Redactor.new(["1"], [])
+    assert masked_body(mut r, "{\"n\":1}") == "{\"n\":1}"
+    assert r.body([1, 0, 2], 100, true).starts_with("[binary: 3 bytes, sha256:")
+    let c = Redactor.new(["SECRETVALUE0123456789"], [])
+    let text = ""
+    for _ in 0..120 { text.push("x") }
+    for at in 0..25 {
+        let out = c.body(std.bytes.of_str("${text[0..80 + at]}SECRETVALUE0123456789 tail"), 100, true)
+        assert !out.contains("SECRET") && !out.contains("012345")
+    }
+    assert redact("a 1 b", one_secret("1")) == "a [redacted] b"
+}
+fn one_secret(v: str) -> Map<str, str> { let m: Map<str, str> = Map.new(); m.insert("A", v.clone()); m }
+
+test "secret slots follow inputs, outputs and answers" {
+    let step = "{\"stepId\":\"a\",\"operationId\":\"a\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[],\"outputs\":{\"id\":\"~response.body#/id\",\"jwt\":\"~response.body#/data/access_token\",\"hdr\":\"~response.header.set-cookie\",\"api_key\":\"~response.body#/k\"}}"
+    let program = "{\"id\":\"main\",\"name\":\"main\",\"inputs\":{\"pw\":{\"kind\":\"secret\",\"name\":\"PASSWORD\"},\"t\":{\"kind\":\"template\",\"parts\":[\"x\",\"~inputs.pw\"]},\"u\":{\"kind\":\"uuid\"}},\"steps\":[$step]}"
+    let e = load_test(Plan.decode(plan_text(program, "\"requires\":[\"debug.redaction\"],\"redact\":[\"u\"]", ""))?)?
+    let .Some(p) = e.scenario("main") else { assert false; return }
+    assert p.secrets.inputs[0] == [true, true, true]
+    assert p.secrets.outputs[0] == [false, true, true, true]
+}
+
+test "a megabyte with fifty secrets is quick" {
+    let r = Redactor.new(["secret-value-$i-of-the-run" for i in 0..50], [])
+    let one = "{\"id\": 17, \"name\": \"item name\", \"price\": 990, \"tags\": [\"a\", \"bb\"], \"url\": \"https:\\/\\/h.example\\/a?b=1\"},\n"
+    let text = ""
+    while text.len() < 1_048_576 { text.push(one) }
+    let bytes = std.bytes.of_str(text)
+    let best = std.u64.MAX
+    provide { std.sys.Host } {
+        for _ in 0..5 {
+            let from = std.sys.Clock.now()
+            assert r.body(bytes, 2_000_000, true).len() == bytes.len()
+            best = std.num.min(best, std.sys.Clock.now() - from)
+        }
+        std.sys.Stdio.eprintln("redact 1 MiB: ${best / 1000} us")
+    }
+}
+
+test "ten thousand secrets: found everywhere, and 4 KiB is quick" {
+    let secrets = ["user-pass-${i * 7919}-x" for i in 0..10_000]
+    let r = Redactor.new(secrets.clone(), [])
+    for i in [0u64, 511, 512, 9_999] {
+        let out = r.text("before ${secrets[i]} after")
+        assert !out.contains(secrets[i]) && out.starts_with("before ") && out.ends_with(" after")
+    }
+    let enc = std.enc.base64_str(std.bytes.of_str("login:${secrets[7777]}"), .Standard)
+    assert !r.text("Basic $enc").contains(enc[12..enc.len() - 2])
+    let text = ""
+    while text.len() < 4096 { text.push("{\"id\": 17, \"name\": \"item name\", \"url\": \"https://h.example/a?b=1\"},\n") }
+    let best = std.u64.MAX
+    provide { std.sys.Host } {
+        for _ in 0..50 {
+            let from = std.sys.Clock.now()
+            assert r.text(text).len() == text.len()
+            best = std.num.min(best, std.sys.Clock.now() - from)
+        }
+        std.sys.Stdio.eprintln("redact 4 KiB, 10000 secrets: ${best / 1000} us")
+    }
+}

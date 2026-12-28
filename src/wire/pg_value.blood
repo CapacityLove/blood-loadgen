@@ -1,0 +1,136 @@
+/// Значения PostgreSQL в текстовой форме протокола: параметры туда и колонки обратно.
+namespace loadgen
+
+/// Номер типа для Parse; 0 — тип выводит сервер.
+pub fn pg_oid(name: str) -> Option<u32> {
+    let array = name.ends_with("[]")
+    let base = if array { name[0..name.len() - 2].clone() } else { name.clone() }
+    let pair: (u32, u32) = match base {
+        "" => (0, 0)
+        "bool" => (16, 1000)
+        "bytea" => (17, 1001)
+        "int8" => (20, 1016)
+        "int2" => (21, 1005)
+        "int4" => (23, 1007)
+        "text" => (25, 1009)
+        "json" => (114, 199)
+        "float4" => (700, 1021)
+        "float8" => (701, 1022)
+        "date" => (1082, 1182)
+        "timestamptz" => (1184, 1185)
+        "numeric" => (1700, 1231)
+        "uuid" => (2950, 2951)
+        "jsonb" => (3802, 3807)
+        _ => return .None
+    }
+    .Some(if array { pair.1 } else { pair.0 })
+}
+
+fn pg_json(oid: u32) -> bool { oid == 114 || oid == 3802 }
+fn pg_json_list(oid: u32) -> bool { oid == 199 || oid == 3807 }
+
+/// `{…}`: всё, кроме NULL и вложенных списков, в кавычках.
+fn pg_array(items: Vec<Val>, oid: u32) -> Option<str> {
+    let parts: Vec<str> = []
+    for x in items {
+        if x is .Null { parts.push("NULL"); continue }
+        if (x is .List { items: inner }) && !pg_json_list(oid) { parts.push(pg_array(inner, oid) ?? return .None); continue }
+        let raw = (pg_text(x, if pg_json_list(oid) { 114 } else { 0 }) ?? return .None) ?? return .None
+        let one = std.text.from_utf8_lossy(raw)
+        parts.push("\"${one.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    }
+    .Some("${std.text.from_utf8_lossy(['{'])}${std.text.join(parts, ",")}${std.text.from_utf8_lossy(['}'])}")
+}
+
+/// Байты параметра; `Some(None)` — NULL, `None` — такого значения быть не может.
+pub fn pg_text(v: Val, oid: u32) -> Option<Option<Vec<u8>>> {
+    if v is .Undefined { return .None }
+    if v is .Null { return .Some(.None) }
+    if pg_json(oid) { return .Some(.Some(std.bytes.of_str(v.json()))) }
+    match v {
+        .List { items } => .Some(.Some(std.bytes.of_str(pg_array(items, oid) ?? return .None)))
+        .Obj { value } => {
+            if value.len() != 1 || (value.keys[0] != "hex" && value.keys[0] != "base64") { return .None }
+            .Some(.Some(std.bytes.of_str("\\x${std.text.to_hex(wire_bytes(v) ?? return .None)}")))
+        }
+        _ => .Some(.Some(std.bytes.of_str(v.js_string())))
+    }
+}
+
+/// Число, если f64 держит его точно; иначе строка: последние цифры не теряем.
+fn pg_number(text: str) -> Val {
+    let n = std.num.parse_f64(text) catch { _ => return Val.Str { value: text.clone() } }
+    if js_number(n) == text { Val.Num { value: n } } else { Val.Str { value: text.clone() } }
+}
+
+/// Колонка ответа.
+pub fn pg_value(b: [u8], oid: u32) -> Val {
+    let text = std.text.from_utf8_lossy(b.to_vec())
+    match oid {
+        16 => Val.Bool { value: text == "t" }
+        20 | 21 | 23 | 26 | 1700 => pg_number(text)
+        700 | 701 => {
+            let n = std.num.parse_f64(text) catch { _ => return Val.Str { value: text } }
+            if std.f64.is_finite(n) { Val.Num { value: n } } else { Val.Str { value: text } }
+        }
+        17 => {
+            if !text.starts_with("\\x") { return Val.Str { value: text } }
+            let raw = std.text.from_hex(text[2..text.len()]) catch { _ => return Val.Str { value: text } }
+            let out = Obj.new()
+            out.set("base64", Val.Str { value: std.enc.base64_str(raw, .Standard) })
+            Val.object(move out)
+        }
+        114 | 3802 => parse_val(text) catch { _ => Val.Str { value: text } }
+        1114 | 1184 => Val.Str { value: pg_time(text, oid == 1184) }
+        1000 => pg_list(text, 16)
+        1005 | 1007 | 1016 | 1231 => pg_list(text, 20)
+        1021 | 1022 => pg_list(text, 701)
+        1001 => pg_list(text, 17)
+        1009 | 1015 | 1182 | 2951 => pg_list(text, 25)
+        1185 => pg_list(text, 1184)
+        199 | 3807 => pg_list(text, 114)
+        _ => Val.Str { value: text }
+    }
+}
+
+/// `2024-01-02 03:04:05+00` → ISO 8601.
+fn pg_time(text: str, zone: bool) -> str {
+    let out = text.replace(" ", "T")
+    if zone && out.len() > 3 && (out.byte(out.len() - 3) == '+' || out.byte(out.len() - 3) == '-') { "$out:00" } else { out }
+}
+
+/// Массив любой вложенности; `[2:3]={…}` — с границами впереди.
+fn pg_list(text: str, oid: u32) -> Val {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != '{' { at += 1 }
+    pg_items(text, mut at, oid) ?? Val.Str { value: text.clone() }
+}
+
+fn pg_items(text: str, mut at: u64, oid: u32) -> Option<Val> {
+    let out: Vec<Val> = []
+    at += 1
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '}' {
+            at += 1
+            return .Some(Val.List { items: out })
+        }
+        if c == ',' { at += 1; continue }
+        if c == '{' { out.push(pg_items(text, mut at, oid) ?? return .None); continue }
+        let item: Vec<u8> = []
+        let quoted = c == '"'
+        if quoted { at += 1 }
+        while at < text.len() {
+            let x = text.byte(at)
+            if quoted && x == '"' { at += 1; break }
+            if !quoted && (x == ',' || x == '}') { break }
+            if x == '\\' { at += 1 }
+            if at < text.len() {
+                item.push(text.byte(at))
+                at += 1
+            }
+        }
+        out.push(if !quoted && std.text.from_utf8_lossy(item.clone()) == "NULL" { Val.Null } else { pg_value(item, oid) })
+    }
+    .None
+}

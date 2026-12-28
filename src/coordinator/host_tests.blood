@@ -1,0 +1,77 @@
+namespace loadgen
+
+priv fn host_of(move weights: Vec<u64>) -> Host {
+    Host.new(HostConfig {
+        run_id: "r", plan: parse_val("{\"schema\":\"capacitylab.load-plan/1\"}") ?? Val.Undefined, weights, join_ms: 60_000, load_ms: 5_000, peak_milli: 1_500_000,
+        engine: "blood 1", secret: "sesame", seed: [1, 2, 3], able: ["auth.basic"],
+    }, 0)
+}
+priv fn knock_body(secret: str, nonce: str, name: str, engine: str = "blood 1", able: str = "\"auth.basic\"") -> str { "{\"secret\":\"$secret\",\"nonce\":\"$nonce\",\"name\":\"$name\",\"engine\":\"$engine\",\"capabilities\":[$able]}" }
+priv fn field_of(a: HostAnswer, path: str) -> str { let v = parse_val(a.body) ?? Val.Undefined; if resolve_pointer(v, path) is .Some(x) { x.json() } else { "" } }
+
+test "вход: повтор с тем же nonce отдаёт те же номер и токен, чужому не говорят ничего" {
+    let h = host_of([2, 1])
+    let refused = h.join(knock_body("guess", "0123456789abcdef", "a"), 1)
+    assert refused.status == 401 && field_of(refused, "/error/code") == "\"bad_code\"" && !refused.body.contains("2") && h.joined() == 0
+    let first = h.join(knock_body("sesame", "0123456789abcdef", "a"), 1)
+    let again = h.join(knock_body("sesame", "0123456789abcdef", "a"), 2)
+    assert first.status == 200 && first.body == again.body && h.joined() == 1 && field_of(first, "/part") == "0"
+    assert field_of(h.join(knock_body("sesame", "1123456789abcdef", "b", "blood 2"), 3), "/error/code") == "\"engine_mismatch\""
+    let poor = h.join(knock_body("sesame", "1123456789abcdef", "b", "blood 1", ""), 3)
+    assert poor.status == 422 && field_of(poor, "/error/code") == "\"unsupported_capability\"" && poor.body.contains("auth.basic")
+    let second = h.join(knock_body("sesame", "1123456789abcdef", "a"), 3)
+    assert second.status == 200 && h.join(knock_body("sesame", "2123456789abcdef", "c"), 4).status == 409
+    let (one, two) = (parse_val(first.body) ?? Val.Undefined, parse_val(second.body) ?? Val.Undefined)
+    assert h.knows(0, row_text(one, "token")) && !h.knows(1, row_text(one, "token")) && !h.knows(0, "") && !h.knows(9, row_text(two, "token"))
+}
+
+test "задание отдаётся повторно, доли по весам; сводка принимается один раз" {
+    let h = host_of([2, 1])
+    let _ = h.join(knock_body("sesame", "0123456789abcdef", "a"), 1)
+    let _ = h.join(knock_body("sesame", "1123456789abcdef", "b"), 1)
+    assert h.job(1).body == h.job(1).body && field_of(h.job(1), "/plan/executionSegment") == "\"2/3:1\"" && field_of(h.job(0), "/plan/executionSegment") == "\"0:2/3\""
+    let sum = "{\"schema\":\"capacitylab.summary/2\",\"requests\":1}"
+    assert h.submit(1, sum, "0", "", 5).status == 200 && h.submit(1, sum, "0", "", 6).status == 200 && h.submit(1, "{}", "0", "", 7).status == 409
+}
+
+test "остановка со сроком: повтор только сокращает" {
+    let c = Coordinator { created_at: 0 }
+    c.parts.push(Member { label: "a", weight: 1, last_seen: 0 })
+    c.status = .Running
+    c.parts[0].status = .Running
+    let _ = c.step(.Stop { grace_ms: .Some(30_000) }, 1_000)
+    let _ = c.step(.Stop { grace_ms: .Some(60_000) }, 2_000)
+    assert c.due() == .Some(34_000) && c.take_commands(0) == "[{\"type\":\"drain\",\"reason\":\"stop\",\"deadline_ms\":33000,\"grace_ms\":30000}]"
+    let _ = c.step(.Stop { grace_ms: .Some(0) }, 5_000)
+    assert c.due() == .Some(10_000) && c.take_commands(0) == "[{\"type\":\"drain\",\"reason\":\"stop\",\"deadline_ms\":5000,\"grace_ms\":0}]"
+    let plain = Coordinator { created_at: 0 }
+    plain.parts.push(Member { label: "a", weight: 1, last_seen: 0 })
+    plain.status = .Running
+    plain.parts[0].status = .Running
+    let _ = plain.step(.Stop { grace_ms: .None }, 1_000)
+    let _ = plain.step(.Stop { grace_ms: .None }, 2_000)
+    assert plain.due() == .Some(6_000) && plain.take_commands(0) == "[{\"type\":\"drain\",\"reason\":\"stop\",\"deadline_ms\":5000}]"
+}
+
+test "код и ключ: туда и обратно, негодный не принят" {
+    let k = CoordinatorKey.generate(Vec.filled(KEY_RANDOM, 7u8), 1_700_000_000)
+    let code = RunCode.parse("${k.code(false)}\n")?
+    assert code.secret == k.secret && code.pin == std.crypto.sha256(k.cert).to_vec() && k.code(false).starts_with("clj1.")
+    let open = RunCode.parse(k.code(true))?
+    assert open.pin.len() == 0 && open.secret == k.secret
+    let back = CoordinatorKey.read(k.file())?
+    assert back.cert == k.cert && back.secret == k.secret
+    for bad in ["", "clj1.x", "clj1.AAAA.secret", "clj2.${b64url(std.crypto.sha256(k.cert)[..])}.s"] { assert (try RunCode.parse(bad)) is .Err(_) }
+    assert same_secret("ab", "ab") && !same_secret("ab", "ac") && !same_secret("ab", "abc") && !same_secret("", "a")
+}
+
+test "сводка ждёт: чужому токену и до конца — отказ, после выдачи — ещё немного" {
+    let h = host_of([1])
+    assert !h.reads_result("sesame") && !h.reads_result("") && h.reads_result(result_token("sesame"))
+    assert h.hand_result(5).status == 409 && !h.handed(100_000)
+    h.result = .Some("{\"schema\":\"s\"}")
+    assert h.hand_result(10).body == "{\"schema\":\"s\"}" && !h.handed(11) && h.hand_result(4_000).status == 200
+    assert h.handed(10 + 5_000)
+    h.result = .Some("")
+    assert h.hand_result(10).status == 410
+}

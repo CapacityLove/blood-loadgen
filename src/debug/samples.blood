@@ -1,0 +1,211 @@
+/// Образцы провалов `capacitylab.failure-samples/1`: первые N запросов каждой причины на шаг целиком, остальное —
+/// счётом. У каждого потока своё хранилище; [[FailureSamples.merge]] оставляет самые ранние.
+namespace loadgen
+
+pub const SAMPLES_SCHEMA: str = "capacitylab.failure-samples/1"
+pub const SAMPLES_MAX_REQUESTS: u64 = 200
+pub const SAMPLES_MAX_BYTES: u64 = 4_194_304
+/// Начала тел запросов в полёте, на процесс.
+pub const SAMPLES_HEADS_BYTES: u64 = 67_108_864
+/// Отложено под первую и последнюю записи; строк `failures` в последней — сколько поместится в половину.
+const SAMPLES_TAIL_BYTES: u64 = 65_536
+/// Пар «шаг — причина»; провалы сверх них в счёт не идут.
+const SAMPLES_REASONS_MAX: u64 = 1_000
+pub const CAPTURE_PER_STEP: u64 = 5
+pub const CAPTURE_PER_STEP_MAX: u64 = 20
+pub const CAPTURE_BYTES: u64 = 16_384
+pub const CAPTURE_BYTES_MAX: u64 = 65_536
+
+/// `steps[].capture` плана; ноль байт — без тел.
+@derive(Copy)
+pub struct FailureCapture { pub per_step: u64, pub max_bytes: u64 }
+
+/// Сколько тела держать, чтобы маскировка видела дальше предела.
+pub fn FailureCapture.ahead(c: FailureCapture) -> u64 { if c.max_bytes == 0 { 0 } else { c.max_bytes + REDACT_AHEAD_BYTES } }
+
+/// Чем провал отличается от другого: у одной причины свой счёт.
+pub struct FailureCause { pub workflow: str, pub step: str, pub reason: str, pub check: str = "" }
+
+priv struct FailureTally { cause: FailureCause, per_step: u64, count: u64 = 0, kept: u64 = 0 }
+
+/// `letters` — переписка сессии перед запросом: время и готовые поля.
+priv struct FailureSample { at: u64, tally: u64, trace_id: str, operation: str, fields: str, letters: Vec<(u64, str)> = [] }
+
+/// Кольцо сообщений держит одна сессия шага с `capture` из стольких, и не больше стольких разом на процесс.
+const RING_SHARE: u64 = 100
+const RINGS_MAX: u64 = 256
+
+pub struct FailureSamples {
+    /// Начала тел, которые держат запросы в полёте, и их предел.
+    pub held: u64 = 0,
+    pub room: u64,
+    /// Сессий с `capture` начато, колец занято и их предел.
+    priv sessions: u64 = 0,
+    priv rings: u64 = 0,
+    priv rings_room: u64,
+    priv tallies: Vec<FailureTally> = [],
+    priv index: Map<str, u64> = Map.new(),
+    priv items: Vec<FailureSample> = [],
+    priv size: u64 = 0,
+    /// Предел прогона кончился: дальше только счёт, чтобы оставшееся было началом по времени.
+    priv full: bool = false,
+}
+
+/// `captured` сводки.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct CapturedTotals { pub requests: u64, pub dropped: u64, pub bytes: u64 }
+
+/// `threads` потоков делят память начал тел поровну.
+pub fn FailureSamples.new(threads: u64) -> FailureSamples { FailureSamples { room: SAMPLES_HEADS_BYTES / std.num.max(threads, 1), rings_room: std.num.max(RINGS_MAX / std.num.max(threads, 1), 1) } }
+
+pub fn FailureSamples.reserve(mut s: FailureSamples, bytes: u64) -> bool {
+    if s.held + bytes > s.room { return false }
+    s.held += bytes
+    true
+}
+
+pub fn FailureSamples.free(mut s: FailureSamples, bytes: u64) { s.held = s.held.saturating_sub(bytes) }
+
+/// Лента новой сессии: кольцо или только счёт.
+pub fn FailureSamples.tape(mut s: FailureSamples, now: u64) -> Tape {
+    let mine = s.sessions % RING_SHARE == 0 && s.rings < s.rings_room
+    s.sessions += 1
+    if mine { s.rings += 1 }
+    Tape.new(if mine { .Ring } else { .Count }, now)
+}
+
+/// Сессия кончилась.
+pub fn FailureSamples.tape_over(mut s: FailureSamples, t: Tape) { if t.mode == .Ring { s.rings = s.rings.saturating_sub(1) } }
+
+priv fn FailureSamples.tally(mut s: FailureSamples, c: FailureCause, per_step: u64) -> Option<u64> {
+    let key = "${c.workflow}\n${c.step}\n${c.check}\n${c.reason}"
+    if s.index.get_cloned(key) is .Some(k) { return .Some(k) }
+    if s.tallies.len() >= SAMPLES_REASONS_MAX { return .None }
+    let k = s.tallies.len()
+    s.tallies.push(FailureTally { cause: c.clone(), per_step })
+    s.index.insert(key, k)
+    .Some(k)
+}
+
+/// Считает провал; ответ — номер счёта, если запрос ещё нужен целиком.
+pub fn FailureSamples.failed(mut s: FailureSamples, c: FailureCause, per_step: u64) -> Option<u64> {
+    let k = s.tally(c, per_step) ?? return .None
+    s.tallies[k].count += 1
+    if s.full || s.tallies[k].kept >= s.tallies[k].per_step { .None } else { .Some(k) }
+}
+
+/// Записывает запрос; `tally` — от [[FailureSamples.failed]].
+pub fn FailureSamples.keep(mut s: FailureSamples, tally: u64, at: u64, trace_id: str, operation: str, fields: Obj, move letters: Vec<(u64, str)>) {
+    s.add(FailureSample { at, tally, trace_id: trace_id.clone(), operation: operation.clone(), fields: Val.object(fields.clone()).json(), letters })
+}
+
+priv fn FailureSamples.add(mut s: FailureSamples, move x: FailureSample) {
+    if s.full || s.tallies[x.tally].kept >= s.tallies[x.tally].per_step { return }
+    // Запас на `type`, `seq` и `t_ms`.
+    let bytes = x.fields.len + 64
+    for l in x.letters { bytes += l.1.len + 64 }
+    if s.items.len() >= SAMPLES_MAX_REQUESTS || s.size + bytes > SAMPLES_MAX_BYTES - SAMPLES_TAIL_BYTES { s.full = true; return }
+    s.size += bytes
+    s.tallies[x.tally].kept += 1
+    s.items.push(move x)
+}
+
+/// Вливает хранилище другого потока.
+pub fn FailureSamples.merge(mut s: FailureSamples, move other: FailureSamples) {
+    let all = std.mem.take(mut s.items)
+    let at: Vec<Option<u64>> = []
+    for t in other.tallies {
+        let k = s.tally(t.cause, t.per_step)
+        if k is .Some(i) { s.tallies[i].count += t.count }
+        at.push(k)
+    }
+    let FailureSamples { items, .. } = move other
+    for x in move items { if at[x.tally] is .Some(k) { x.tally = k; all.push(move x) } }
+    all.sort_by { (a: FailureSample, b: FailureSample) -> Ordering => a.at.cmp(b.at) }
+    s.size = 0
+    s.full = false
+    for i in 0..s.tallies.len() { s.tallies[i].kept = 0 }
+    for x in move all { s.add(move x) }
+}
+
+/// Есть ли запрос итерации среди записанных.
+pub fn FailureSamples.has(s: FailureSamples, trace_id: str, operation: str) -> bool { s.items.any(|x| x.trace_id == trace_id && x.operation == operation) }
+
+pub fn FailureSamples.totals(s: FailureSamples) -> CapturedTotals {
+    let wanted: u64 = 0
+    for t in s.tallies { wanted += std.num.min(t.count, t.per_step) }
+    CapturedTotals { requests: s.items.len(), dropped: wanted - std.num.min(wanted, s.items.len()), bytes: s.items.fold(0) { (n: u64, x: FailureSample) -> u64 => n + x.fields.len + x.letters.fold(0) { (m: u64, l: (u64, str)) -> u64 => m + l.1.len } } }
+}
+
+/// Файл целиком; `start` — монотонное начало, от него `t_ms`.
+pub fn FailureSamples.render(s: FailureSamples, run_id: str, digest: str, started_at: str, start: u64, outcome: str, now: u64) -> str {
+    let out = ""
+    let o = Obj.new()
+    o.set("schema", Val.str(SAMPLES_SCHEMA))
+    o.set("engine", Val.str("blood $ENGINE_VERSION"))
+    o.set("run_id", Val.str(run_id))
+    put_text(mut o, "plan_digest", digest)
+    o.set("started_at", Val.str(started_at))
+    let l = Obj.new()
+    put_count(mut l, "requests", SAMPLES_MAX_REQUESTS)
+    put_count(mut l, "bytes", SAMPLES_MAX_BYTES)
+    o.set("limits", Val.object(move l))
+    out.push(sample_line("journal", 0, 0, Val.object(move o).json()))
+    let seq: u64 = 1
+    for i in 0..s.items.len() {
+        for l in s.items[i].letters { out.push(sample_line("message", seq, l.0.saturating_sub(start), l.1)); seq += 1 }
+        out.push(sample_line("request", seq, s.items[i].at.saturating_sub(start), s.items[i].fields))
+        seq += 1
+    }
+    let total = s.totals()
+    let e = Obj.new()
+    put_count(mut e, "records", seq + 1)
+    put_count(mut e, "dropped", total.dropped)
+    e.set("truncated", Val.boolean(total.dropped > 0))
+    e.set("outcome", Val.str(outcome))
+    let rows: Vec<Val> = []
+    let left = SAMPLES_TAIL_BYTES / 2
+    for t in s.tallies {
+        let x = Obj.new()
+        x.set("workflow", Val.str(t.cause.workflow))
+        x.set("step", Val.str(t.cause.step))
+        x.set("reason", Val.str(t.cause.reason))
+        put_text(mut x, "check", t.cause.check)
+        put_count(mut x, "count", t.count)
+        put_count(mut x, "captured", t.kept)
+        put_count(mut x, "per_step", t.per_step)
+        let row = Val.object(move x)
+        let size = row.json().len + 1
+        if size > left { break }
+        left -= size
+        rows.push(move row)
+    }
+    e.set("failures", Val.List { items: move rows })
+    out.push(sample_line("end", seq, now - std.num.min(start, now), Val.object(move e).json()))
+    out
+}
+
+/// `fields` — готовый непустой объект JSON.
+priv fn sample_line(kind: str, seq: u64, ns: u64, fields: str) -> str {
+    let ms = Val.num(r3(ns.to_f64() / 1e6)).json()
+    "{\"type\":\"$kind\",\"seq\":$seq,\"t_ms\":$ms,${fields[1..]}\n"
+}
+
+/// Выучивает секретные строки значения: по имени поля или целиком, если `secret`.
+pub fn Redactor.learn_value(mut r: Redactor, secret: bool, v: Val) {
+    match v {
+        .Str { value } => if secret { r.know(std.bytes.of_str(value)) }
+        .Num { .. } => if secret { r.know(std.bytes.of_str(v.json())) }
+        .List { items } => { for x in items { r.learn_value(secret, x) } }
+        .Obj { value } => { for i in 0..value.len() { r.learn_value(secret || r.hides(value.keys[i]), value.vals[i]) } }
+        _ => ()
+    }
+}
+
+/// Секреты, которые итерация добыла к этому моменту: входы (среди них выходы setup) и выходы шагов.
+pub fn Redactor.learn_flow(mut r: Redactor, p: Program, f: Flow) {
+    for x in f.frames {
+        for k in 0..x.ins.len() { r.learn_value(p.secrets.input(x.wf, k), x.ins[k]) }
+        for k in 0..x.outs.len() { r.learn_value(p.secrets.output(x.wf, k), x.outs[k]) }
+    }
+}

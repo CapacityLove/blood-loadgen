@@ -1,0 +1,997 @@
+/// Запросы итерации: обычные, потоки и сессии WebSocket поверх `Net`, учёт в сводке, полках и детекторе. Перенос sender.go.
+namespace loadgen
+
+pub struct OpenCall {
+    /// Номер действия `Send` сценария.
+    pub id: u64,
+    /// Запрос сети; у сессии — её чтение.
+    pub net: Option<u64> = .None,
+    pub step: u64,
+    pub sent: u64,
+    /// Начало цепочки переходов; без неё — то же, что `sent`.
+    pub first: u64,
+    /// Что прошлые запросы цепочки потратили на соединения.
+    pub dialed: Option<NetTiming> = .None,
+    /// Плановый момент начала цепочки, если он уже известен.
+    pub planned: Option<u64> = .None,
+    /// Шаг пойдёт дальше сам: поток, что кончился переходом, событий и не обещал.
+    pub follow: bool = false,
+    pub hop: u64 = 1,
+    pub addr: str,
+    pub host: str,
+    /// Окно SLO ждёт этот ответ.
+    /// Адрес цели из нескольких ([[Engine.spot_at]]).
+    pub spot: u64 = NO_STAGE,
+    pub tracked: bool = false,
+    pub counted: bool = false,
+    /// Шаг с `measure: off`: полки и сводка его не видят.
+    pub aside: bool = false,
+    /// Долгая сессия шага; пусто — обычный запрос.
+    pub session: Vec<SessionRun> = [],
+    pub grpc: Option<GrpcCall> = .None,
+    pub upload: Option<UploadCall> = .None,
+    /// Номер потока у полки; 0 — не судится.
+    pub held: u64 = 0,
+    pub fault: Option<NetError> = .None,
+    /// Где был запрос, когда сессия или поток закрыли его сами.
+    pub left_phase: FaultPhase = FaultPhase.Wait,
+    pub left_place: str = "",
+    /// Лишние отправки сессии и всех её переподключений.
+    pub resent: Resent = Resent {},
+    pub traffic: Traffic = Traffic {},
+    /// Прокси сессии: строка [[Net.detour_rows]] + 1.
+    pub detour: u64 = 0,
+    /// HTTP-запрос рядом с сессией в полёте.
+    pub side: Option<u64> = .None,
+    pub side_sent: u64 = 0,
+    /// Сессия уже открывалась.
+    pub reopens: bool = false,
+    pub alarm_at: u64 = 0,
+    /// Сессия кончилась: время ответа — её конец.
+    pub session_over: bool = false,
+    pub queue: SendQueue = SendQueue {},
+    pub span: str = "",
+    pub untraced: bool = false,
+    pub waited: u64 = 0,
+    /// Номер запроса и шаг, открывшие сессию: ими подписаны её сообщения в журнале.
+    pub letters: Option<(u64, str)> = .None,
+    /// Начало адреса и заголовки сессии с медиа: с ними берётся токен.
+    pub origin: str = "",
+    pub asked: Vec<(str, str)> = [],
+    pub name: str = "",
+    /// Имя сессии, которая живёт между шагами; `lives` — её открытие уже отвечено, и сама она никому не ответ.
+    pub named: str = "",
+    pub lives: bool = false,
+    /// Шаги на этой сессии по очереди: первый работает.
+    pub turns: Vec<u64> = [],
+    /// Кому засчитан ждущий ответа ход: время отправки и операция шага.
+    pub owed: Vec<(u64, u64)> = [],
+    /// Шаг на открытой сессии, пока ждёт своей очереди; `shuts` — он её закрывает.
+    pub part: Option<SessionInput> = .None,
+    pub shuts: bool = false,
+    /// Именованная сессия — поток: причину провала шаг несёт в его итоге.
+    pub feed: bool = false,
+    /// Соединение протокола не по HTTP, номер в [[WireHub]].
+    pub line: Option<u64> = .None,
+    /// Запрос занимает место этого помощника.
+    pub helper: Option<u64> = .None,
+}
+
+/// Чей запрос сети в слоте.
+@derive(Copy)
+pub struct CallOwner { pub net: u64 = 0, pub iter: u64 = 0, pub call: u64 = 0, pub side: bool = false, pub page: bool = false }
+
+/// Ответ, который сценарий ещё не учёл.
+pub struct SentInfo {
+    pub id: u64,
+    pub sent: u64,
+    pub at: u64,
+    pub actual: u64,
+    pub intended: u64,
+    pub timing: NetTiming,
+    pub tracked: bool,
+    pub bytes_in: u64,
+    pub unpacked: Option<Unpacked>,
+    pub host: str,
+    pub spot: u64,
+    pub span: str,
+    pub untraced: bool,
+    pub planned: u64,
+    /// Время одного этого запроса, без прошлых переходов.
+    pub own: u64,
+    /// Номер в цепочке переходов, с единицы, и код ответа.
+    pub hop: u64 = 1,
+    pub status: u64 = 0,
+    /// Сколько его держал потолок.
+    pub held: u64 = 0,
+}
+
+/// Запрос, который пропустил потолок: к помощнику — в свою очередь.
+fn Runner.send_turn(mut r: Runner, info: RunInfo, i: u64, id: u64, move call: HttpCall, waited: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if r.helpers.len() == 0 { r.send_now(info, i, id, move call, waited, now); return }
+    let desk: Option<u64> = if r.iters[i].cancelled || !(call.kind is .Plain) { .None } else { info.helper_at(call.operation) }
+    if desk is .Some(h) {
+        if r.helper_gate(i, h, id, move call, waited, now) is .Some(own) { r.send_now(info, i, id, own, waited, now) }
+    } else { r.send_now(info, i, id, move call, waited, now) }
+    r.helper_clock(i, now)
+}
+
+fn RunInfo.helper_at(info: RunInfo, operation: str) -> Option<u64> {
+    if info.step_index.get_cloned(operation) is .Some(k) { info.helper_of[k] } else { .None }
+}
+
+/// Отправляет запрос сценария; `waited` — сколько его держал потолок: это время не его и не цели.
+fn Runner.send_now(mut r: Runner, info: RunInfo, i: u64, id: u64, move call: HttpCall, waited: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let me = iter_ref(r.iters[i].gen, i)
+    let stage = r.iters[i].stage
+    let sc = r.iters[i].scenario
+    let step = info.step_index.get_cloned(call.operation) ?? NO_STAGE
+    let before: Option<SentInfo> = if call.after is .Some(prev) { r.hop_done(i, prev, step, call.aside, now) } else { .None }
+    let hop = call.after is .Some(_)
+    let feed = call.kind is .Part { name, .. } && r.program(info, i) is .Some(prog) && prog.stream_specs.any({ x => x.named == name })
+    if waited > 0 {
+        call.began += waited
+        with_some(mut before) { mut b => { b.sent += waited; b.planned += waited } }
+        if !hop && r.iters[i].sends == 0 { r.iters[i].intended += waited }
+    }
+    let streams_over = r.search_over && (feed || call.kind is .Session { spec, .. } && spec.ends_with_search())
+    if r.iters[i].cancelled || streams_over {
+        if before is .Some(b) && b.tracked { r.col.record_unanswered(stage, b.at, step, info.scenarios[sc].id) }
+        r.todo.push_back(.Flow { iter: me, ev: .Unsent { id } })
+        return
+    }
+    if call.kind is .Wire { .. } && call.refused is .Some(why) {
+        let fault = why.clone()
+        r.iters[i].calls.push(OpenCall { id, step, sent: now, first: now, addr: "", host: "" })
+        r.answered(i, r.iters[i].calls.len() - 1, HttpAnswer { fault: .Some(fault) }, .NoAnswer, NetTiming {}, now)
+        return
+    }
+    if call.kind is .Wire { .. } {
+        r.start_wire(info, i, id, move call, now)
+        return
+    }
+    let url: Option<http.Url> = try { .Some(http.parse_url(ws_url(call.url))?) } catch { _ => .None }
+    let .Some(u) = url else {
+        r.todo.push_back(.Flow { iter: me, ev: .Unsent { id } })
+        return
+    }
+    let counted = stage != NO_STAGE
+    let plain = call.kind is .Plain
+    let watch: Option<u64> = if counted { info.scenarios[sc].watch.lookup(call.step) } else { .None }
+    let aside = watch is .Some(w) && info.watched[w].measure == .Off
+    let tracked = if hop { before is .Some(b) && b.tracked } else { plain && counted && step != NO_STAGE && !aside }
+    if tracked && !hop { r.col.record_sent(stage, now - r.start, step, info.scenarios[sc].id) }
+    if counted {
+        r.requests += 1
+        if !aside && !hop { r.hold.request_sent(stage, now) }
+    }
+    if !call.asks && (!hop || call.aside == .Preflight) && watch is .Some(w) {
+        r.col.record_request(w, if r.col.compares(w) { .Some(request_hash(call)) } else { .None })
+    }
+    let headers = std.mem.take(mut call.header)
+    if call.cookies.len() > 0 {
+        let parts: Vec<str> = []
+        for c in call.cookies { parts.push("${c.0}=${c.1}") }
+        headers.push(("Cookie", std.text.join(parts, "; ")))
+    }
+    if call.kind is .Plain && call.http.compression.on() && header_value(headers, "Accept-Encoding") is .None { headers.push(("Accept-Encoding", call.http.compression.header())) }
+    if call.kind is .Plain && call.has_body && call.http.expect > 0 { headers.push(("Expect", "100-continue")) }
+    let first = if before is .Some(b) { b.sent } else if hop { call.began } else { now }
+    let follow = call.http.redirects.max > 0
+    let oc = OpenCall { id, step, sent: now, first, planned: if before is .Some(b) { .Some(b.planned) } else { .None }, dialed: if before is .Some(b) { .Some(b.timing) } else { .None }, follow, hop: if before is .Some(b) { b.hop + if call.aside == .Preflight || call.aside == .Persisted { 0 } else { 1 } } else { 1 }, addr: "${u.host}:${u.port}", host: u.host.clone(), tracked, counted, aside, span: call.span.clone(), untraced: call.untraced, waited, grpc: call.grpc.clone(), helper: if plain && step != NO_STAGE { info.helper_of[step] } else { .None } }
+    if oc.helper is .Some(h) { r.helper_enter(h, now) }
+    if info.engine.balanced.len() > 0 { oc.spot = info.engine.spot_at(oc.addr) ?? NO_STAGE }
+    let peek = r.trace_send(info, i, id, call, headers)
+    if call.upload { oc.upload = .Some(UploadCall { url: call.url.clone(), host: call.http.host.clone(), step: call.operation.clone(), headers: headers.clone(), sign: call.sign.clone(), certificate: call.certificate, proxy: call.proxy.clone(), detours: call.detours.clone() }) }
+    let signing = std.mem.replace<Option<SignJob>>(mut call.sign, .None)
+    let late = signing is .Some(j) && j.edits_body()
+    let plain = if signing is .Some(j) && j.wants_plain() && j.wants_body() { r.net.whole(call.body) } else { [] }
+    let packs = call.has_body && call.http.pack != .Plain
+    let body = if packs && !late { r.net.packed(call.body, call.http.pack, call.packed) } else { std.mem.take(mut call.body) }
+    if signing is .Some(job) && call.refused is .None {
+        let secure = u.scheme is http.Scheme.Https
+        let seen = SignView {
+            method: call.method.clone(), scheme: if secure { "https" } else { "http" }, target: u.target.clone(), headers: headers.clone(), body_len: body.len,
+            authority: if call.http.host.is_empty() { authority_of(u.host, u.port, secure) } else { call.http.host.clone() },
+            body: if !job.wants_body() { [] } else if job.wants_plain() { move plain } else { r.net.whole(body) },
+        }
+        let marks = job.mark(mut r.aws_keys, seen)
+        if !marks.why.is_empty() { call.refused = .Some(NetFault { code: .SignFailed, phase: .Send, sample: marks.why.clone() }) }
+        // Подпись знает только провод: из журнала и примеров её убирает редактор.
+        if r.trace_at(i, id) is .Some(k) { r.iters[i].traces[k].hide = marks.signature.clone() }
+        for h in marks.headers { put_header(mut headers, h.0, h.1.clone()) }
+        if !marks.target.is_empty() {
+            call.url = retargeted(call.url, marks.target)
+            u.target = marks.target.clone()
+        }
+        if !marks.query.is_empty() {
+            call.url = signed_url(call.url, marks.query)
+            u.target = signed_url(u.target, marks.query)
+        }
+        if marks.body is .Some(bytes) {
+            body = NetBody.of(bytes.clone())
+            if packs { body = r.net.packed(body, call.http.pack, .None) }
+        }
+    }
+    if call.refused is .Some(why) {
+        let fault = why.clone()
+        let last = r.iters[i].calls.len()
+        r.iters[i].calls.push(oc)
+        r.answered(i, last, HttpAnswer { fault: .Some(fault) }, .NoAnswer, NetTiming {}, now)
+        return
+    }
+    let mode = net_mode(if sc == NO_STAGE { "" } else { info.scenarios[sc].connections })
+    let version = info.engine.version_at(u.host, u.port, call.http.version)
+    if version == .One { mode = .Http1 }
+    // Начало второго сообщения тоже нужно: одиночному вызову оно — ошибка.
+    let limit = if call.grpc is .Some(g) { g.limit + 2 * GRPC_PREFIX } else if step == NO_STAGE { DEFAULT_BODY_LIMIT } else { info.body_limit[step] }
+    let .Some(prog) = r.program(info, i) else { return }
+    let timeout = call.patience()
+    // Срок обрыва идёт от начала всей цепочки переходов.
+    let left = if call.abort == 0 { 0 } else if hop { std.num.max((call.began + call.abort).saturating_sub(now), 1) } else { call.abort }
+    let quits = left > 0 && left < timeout
+    if quits { timeout = left }
+    let lent = if call.kind is .Session { spec: .Mcp { .. }, .. } { call.detours.clone() } else { [] }
+    if call.detours.len() > 0 { r.net.lend_detours(r.iters[i].lease, std.mem.take(mut call.detours)) }
+    match move call.kind {
+        .Plain => {
+            let sink: BodySink = if call.read_body { .Keep } else { .Discard }
+            r.iters[i].calls.push(oc)
+            r.dispatch(i, id, NetCall { method: call.method, url: call.url, headers, body, counted, mode, sink, body_limit: limit, quits, shape: call.shape, expect_ns: if call.has_body { call.http.expect } else { 0 }, quiet: call.quiet_statuses.clone(), count_all: call.count_body, sums: call.sums, timeout_ns: timeout, peek, limits: call.http.limits, follow, h2_only: call.grpc is .Some(_) || version == .Two, grpc: call.grpc is .Some(_), frame_limit: if call.grpc is .Some(g) { g.limit } else { 0 }, proxy: call.proxy, certificate: call.certificate, unpack: call.http.compression.on(), lenient: call.http.compression.lenient, authority: if call.grpc is .Some(g) && !g.authority.is_empty() { g.authority.clone() } else { call.http.host.clone() } }, .Some(u), false, now)
+        }
+        .Part { name, spec, values } => {
+            oc.shuts = spec is .None
+            oc.feed = feed
+            oc.part = .Some(if spec is .Some(at) { .Script { at, values, body: std.text.from_utf8_lossy(body.flat([])) } } else { .Shut { wait: if call.timeout > 0 { call.timeout } else { SESSION_CLOSE_WAIT } } })
+            r.iters[i].calls.push(oc)
+            r.join_session(info, i, id, name, now)
+        }
+        .Session { spec, values, seat, hold } => {
+            oc.named = spec.named(prog)
+            if !oc.named.is_empty() {
+                oc.feed = spec is .Stream { .. }
+                if r.named_call(i, oc.named) is .Some(_) {
+                    r.iters[i].calls.push(oc)
+                    r.part_failed(i, id, END_ALREADY_OPEN, 0, now)
+                    return
+                }
+                r.iters[i].gone.retain({ x => x != oc.named })
+            }
+            let secure = u.scheme is http.Scheme.Https
+            let authority = if call.http.host.is_empty() { authority_of(u.host, u.port, secure) } else { call.http.host.clone() }
+            if spec.media(prog) is .Some(_) {
+                oc.asked = headers.clone()
+                oc.name = call.step.clone()
+                oc.origin = "${if secure { "https" } else { "http" }}://$authority"
+            }
+            if spec.times_first() && counted && step != NO_STAGE && !aside { oc.held = r.hold.stream_start(stage, step, first) }
+            let link: Option<McpLink> = .None
+            if spec is .Mcp { at } && prog.mcp_specs[at].version != MCP_SESSIONLESS { link = r.mcp_link(i, call.url, lent) }
+            let env = SessionEnv { limit, link,
+                call: NetCall { method: call.method, url: ws_url(call.url), headers, body, counted, mode, peek, limits: call.http.limits, h2_only: version == .Two && !(spec is .Socket { .. }), authority: call.http.host.clone(), proxy: call.proxy, certificate: call.certificate }, authority, target: u.target.clone(), values, seat, hold,
+                timeout: call.timeout, expected: call.expected_statuses, base_url: call.base_url,
+                reply_bound: if step == NO_STAGE { 0 } else { r.col.reply_bound(step) }, observe: counted, seed: if r.iters[i].flow.len() > 0 { r.iters[i].flow[0].start.seed ^ id } else { trace_word(r.iters[i].trace[8..16]) ^ id },
+                tape: if r.traces() && spec.tapes() { r.tape(info, i, id, now) } else { [] },
+            }
+            let out: Vec<SessionAct> = []
+            oc.session.push(SessionRun.start(prog, spec, move env, first, mut out))
+            r.iters[i].calls.push(oc)
+            r.session_acts(info, i, id, move out, now)
+        }
+        .Wire { .. } => ()
+    }
+}
+
+/// Тела ответа рядом с сессией больше этого не хранят.
+const SIDE_BODY: u64 = 65_536
+
+/// Сколько закрывающий шаг без своего срока ждёт встречного кадра.
+const SESSION_CLOSE_WAIT: u64 = 10_000_000_000
+
+priv fn Runner.named_call(r: Runner, i: u64, name: str) -> Option<u64> {
+    for c in 0..r.iters[i].calls.len() { if r.iters[i].calls[c].named == name { return .Some(c) } }
+    .None
+}
+
+/// Шаг `id` встаёт в очередь к сессии `name`.
+priv fn Runner.join_session(mut r: Runner, info: RunInfo, i: u64, id: u64, name: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.named_call(i, name) else {
+        r.part_failed(i, id, if r.iters[i].gone.contains(name) { END_SESSION_CLOSED } else { END_NOT_OPEN }, 0, now)
+        return
+    }
+    r.iters[i].calls[c].turns.push(id)
+    if r.iters[i].calls[c].lives && r.iters[i].calls[c].turns.len() == 1 { r.next_turn(info, i, r.iters[i].calls[c].id, now) }
+}
+
+/// Сессия свободна: начинает первый в очереди, его время — отсюда.
+priv fn Runner.next_turn(mut r: Runner, info: RunInfo, i: u64, session: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(s) = r.call_at(i, session) else { return }
+    if r.iters[i].calls[s].turns.len() == 0 { return }
+    let .Some(c) = r.call_at(i, r.iters[i].calls[s].turns[0]) else { return }
+    r.iters[i].calls[c].sent = now
+    r.iters[i].calls[c].first = now
+    let part = std.mem.replace<Option<SessionInput>>(mut r.iters[i].calls[c].part, .None)
+    if move part is .Some(ev) { r.session_input(info, i, session, move ev, now) }
+}
+
+/// Шаг на сессии провалился без неё; закрывающему её конец (`done` и статус сессии) — успех.
+priv fn Runner.part_failed(mut r: Runner, i: u64, id: u64, end: str, status: u64, now: u64) needs { std.sys.Stdio } {
+    let .Some(c) = r.call_at(i, id) else { return }
+    r.iters[i].calls[c].session_over = true
+    let took = now - r.iters[i].calls[c].first
+    let shown = if end == END_DONE { status } else { 0 }
+    let result = SessionResult { end: end.clone(), status: shown, took, reached: true }
+    if r.iters[i].calls[c].feed { result.stream = .Some(StreamResult { end: end.clone(), part: .Used }) } else { result.websocket = .Some(WsResult { status: shown, end: end.clone(), part: .Used }) }
+    r.answered(i, c, HttpAnswer { status, duration: took, session: .Some(Box.new(result)) }, .Answered, NetTiming {}, now)
+}
+
+/// Шаг кончил свой сценарий, сессия `id` живёт дальше.
+priv fn Runner.part_done(mut r: Runner, info: RunInfo, i: u64, id: u64, end: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, id) else { return }
+    let .Some(prog) = r.program(info, i) else { return }
+    if r.traces() { r.tape_flush(i, c, false, true) }
+    let result = r.iters[i].calls[c].session[0].take_part(prog, end, now)
+    if result.own_trouble() is .Some(told) { r.tell_encode(info, told) }
+    let traffic = result.traffic(Traffic {})
+    let answer = HttpAnswer { status: result.status, header: std.mem.replace<Vec<(str, str)>>(mut result.header, []), duration: result.took, session: .Some(Box.new(result)) }
+    if r.iters[i].calls[c].lives {
+        let user = r.iters[i].calls[c].turns[0]
+        r.iters[i].calls[c].turns.drop_front(1)
+        if r.call_at(i, user) is .Some(u) {
+            r.iters[i].calls[u].session_over = true
+            r.answered(i, u, answer, .Answered, NetTiming { traffic }, now)
+        }
+    } else {
+        // Отвечает открытие, а запись с соединением остаётся сессией.
+        r.iters[i].calls[c].lives = true
+        let o: view OpenCall = r.iters[i].calls[c]
+        let oc = OpenCall { id, step: o.step, sent: o.sent, first: o.first, planned: o.planned, hop: o.hop, addr: o.addr.clone(), host: o.host.clone(), spot: o.spot, counted: o.counted, aside: o.aside, session_over: true, span: o.span.clone() }
+        r.iters[i].calls[c].counted = false
+        r.answered_by(i, oc, answer, .Answered, NetTiming { traffic }, now)
+    }
+    // Что пришло вместе с последним сообщением шага — уже не его: следующие сообщения и конец сессии.
+    r.session_input(info, i, id, .Data { bytes: std.bytes.Bytes.new() }, now)
+    r.rearm(info, i, id)
+    r.next_turn(info, i, id, now)
+}
+
+/// Именованная сессия кончилась: её итог — в сводку, ждущим шагам — ответ.
+priv fn Runner.session_ended(mut r: Runner, i: u64, c: u64, move result: SessionResult, now: u64) needs { std.sys.Stdio } {
+    let oc = r.take_call(i, c)
+    r.close_call(oc, now)
+    let cancelled = r.iters[i].cancelled || result.end == END_ABORTED
+    if cancelled && (result.end == "" || result.end == END_ABORTED) { result.cut(r.cut_end(i)) }
+    let end = result.end.clone()
+    let status = result.status
+    let stage = if oc.aside { NO_STAGE } else { r.iters[i].stage }
+    if result.media_shortage() is .Some(code) { r.col.record_own_fault(now.saturating_sub(r.start), code) }
+    if stage != NO_STAGE && oc.step != NO_STAGE {
+        r.col.record_traffic(stage, oc.step, result.traffic(oc.traffic))
+        if oc.held != 0 { r.hold.stream_end(stage, oc.step, oc.held, result.has_first(), cancelled) }
+        if cancelled { r.col.record_aborted(stage, oc.step, move result) } else { r.col.record_session_end(stage, oc.step, result) }
+    }
+    if end != END_DONE { r.iters[i].gone.push(oc.named.clone()) }
+    r.release_turns(i, oc.turns, end, status, cancelled, now)
+}
+
+/// Шаги, которых сессия уже не дождётся. Закрывающему её конец и есть ответ.
+priv fn Runner.release_turns(mut r: Runner, i: u64, turns: Vec<u64>, end: str, status: u64, cancelled: bool, now: u64) needs { std.sys.Stdio } {
+    for id in turns {
+        let .Some(c) = r.call_at(i, id) else { continue }
+        if cancelled {
+            let oc = r.take_call(i, c)
+            r.close_call(oc, now)
+            r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Unsent { id } })
+            continue
+        }
+        let running = r.iters[i].calls[c].part is .None
+        let own = running && (r.iters[i].calls[c].shuts || end == END_BACKLOG)
+        r.part_failed(i, id, if own { end } else { END_SESSION_CLOSED }, status, now)
+    }
+}
+
+/// `ws://` и `wss://` клиент знает как http и https.
+fn ws_url(url: str) -> str {
+    if url.starts_with("ws://") { "http://${url[5..]}" } else if url.starts_with("wss://") { "https://${url[6..]}" } else { url.clone() }
+}
+
+fn Runner.call_at(r: Runner, i: u64, id: u64) -> Option<u64> {
+    for c in 0..r.iters[i].calls.len() { if r.iters[i].calls[c].id == id { return .Some(c) } }
+    .None
+}
+
+/// Отдаёт запрос сети и запоминает владельца.
+/// `url` — уже разобранный адрес запроса; нет его — разберёт сеть.
+priv fn Runner.dispatch(mut r: Runner, i: u64, id: u64, move req: NetCall, move url: Option<http.Url>, side: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.iters[i].renew && !r.iters[i].calls.any(|c| c.net is .Some(_) || c.side is .Some(_)) {
+        r.iters[i].renew = false
+        r.net.renew(r.iters[i].lease)
+    }
+    let net = if url is .Some(_) { r.net.send_to(r.iters[i].lease, move req, move url, now) } else { r.net.send(r.iters[i].lease, move req, now) }
+    let slot = net & 0xffff_ffff
+    while r.owners.len() <= slot { r.owners.push(CallOwner {}) }
+    r.owners[slot] = CallOwner { net, iter: iter_ref(r.iters[i].gen, i), call: id, side }
+    if r.call_at(i, id) is .Some(c) {
+        if side { r.iters[i].calls[c].side = .Some(net) } else { r.iters[i].calls[c].net = .Some(net) }
+    }
+}
+
+pub fn Runner.net_event(mut r: Runner, info: RunInfo, move e: NetEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let net = match e { .Done { call, .. } => call, .Head { call, .. } => call, .Data { call, .. } => call, .End { call, .. } => call, .Datagram { .. } => return }
+    let slot = net & 0xffff_ffff
+    if slot >= r.owners.len() || r.owners[slot].net != net { return }
+    let own = r.owners[slot]
+    let .Some(i) = r.iter_of(own.iter) else { return }
+    if own.page {
+        if e is .Done { reply, at, .. } { r.page_event(i, own.call, net, reply, at) }
+        return
+    }
+    let .Some(c) = r.call_at(i, own.call) else { return }
+    if r.traces() { r.trace_event(i, own.call, e) }
+    if own.side {
+        if e is .Done { reply, at, .. } { r.side_done(info, i, own.call, reply, at) }
+        return
+    }
+    match move e {
+        .Done { reply, at, .. } => r.plain_done(i, c, move reply, at)
+        .Head { status, h2, headers, at, .. } => {
+            r.iters[i].calls[c].detour = r.net.detour_row(net)
+            r.session_input(info, i, own.call, .Opened { status: status.to_u64(), h2, headers }, at)
+        }
+        .Data { bytes, at, .. } => r.session_input(info, i, own.call, .Data { bytes }, at)
+        .End { error, timing, trailers, at, .. } => {
+            r.iters[i].calls[c].net = .None
+            r.iters[i].calls[c].detour = timing.detour
+            r.iters[i].calls[c].resent = r.iters[i].calls[c].resent.plus(timing.resent)
+            r.iters[i].calls[c].traffic = r.iters[i].calls[c].traffic.plus(timing.traffic)
+            let why: Option<str> = if error is .Some(x) { .Some(x.detail.clone()) } else { .None }
+            r.iters[i].calls[c].fault = move error
+            r.session_input(info, i, own.call, .Closed { error: why, trailers }, at)
+        }
+        .Datagram { .. } => {}
+    }
+}
+
+/// Событие сессии запроса `id`; у обычного запроса её нет.
+priv fn Runner.session_input(mut r: Runner, info: RunInfo, i: u64, id: u64, move ev: SessionInput, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, id) else { return }
+    if r.iters[i].calls[c].session.len() == 0 { return }
+    let .Some(prog) = r.program(info, i) else { return }
+    let out: Vec<SessionAct> = []
+    r.iters[i].calls[c].session[0].input(prog, move ev, now, mut out)
+    r.session_acts(info, i, id, move out, now)
+}
+
+priv fn Runner.plain_done(mut r: Runner, i: u64, c: u64, move reply: NetReply, at: u64) needs { std.sys.Stdio } {
+    let NetReply { status, headers, body, bytes_in, unpacked, truncated, sums, error, timing, trailers } = move reply
+    let code = status.to_u64()
+    let timed_out = if error is .Some(e) { e.kind == .Timeout } else { false }
+    // Успешный статус, но тело оборвалось: ответа шаг не получил, хотя цель отвечает. Ответ с ошибкой судит его статус.
+    let cut = error is .Some(e) && e.kind != .Encoding && !truncated && code > 0 && code < 400
+    let unread = error is .Some(e) && e.kind == .Encoding && code < 400
+    let answered = code > 0
+    let grpc: Option<GrpcEnd> = if r.iters[i].calls[c].grpc is .Some(g) { grpc_unary_end(g, if cut { 0 } else { code }, timed_out, truncated, headers, trailers, body.view_of()) } else { .None }
+    let result: StopResult = if grpc is .Some(end) && end.unreachable() { .NoAnswer } else if answered { .Answered } else { stop_result(error) }
+    let answer = HttpAnswer {
+        status: if cut { 0 } else { code }, header: if cut { [] } else { headers }, body: if cut { [] } else { body.into_vec() },
+        timed_out: (cut || !answered) && timed_out, fault: if (cut || unread || !answered) && error is .Some(e) { .Some(e.fault(code)) } else { .None }, duration: at - r.iters[i].calls[c].first, first_byte: at - r.iters[i].calls[c].first - std.num.min(timing.download, at - r.iters[i].calls[c].first), bytes_in, unpacked, sums, non_retryable: !answered && (result is .CertError || error is .Some(e) && e.code == .HttpVersion), trailers, grpc: move grpc, link: if r.links { .Some(r.net.facts(timing)) } else { .None },
+    }
+    r.answered(i, c, move answer, result, timing, at)
+}
+
+/// Сбой сети сессии или потока. Полученный статус ошибки говорит сам за себя: закрытие соединения после него — не сбой.
+priv fn OpenCall.trouble(oc: OpenCall, status: u64, ran_out: bool) -> Option<NetFault> {
+    if status >= 300 { return .None }
+    if oc.fault is .Some(e) { return .Some(e.fault(status)) }
+    if !ran_out { return .None }
+    .Some(NetError { kind: .Timeout, detail: "timeout", code: .Timeout, phase: oc.left_phase, place: oc.left_place.clone() }.fault(status))
+}
+
+/// Чем неудачный запрос был для детектора: чужой сертификат и запрещённый адрес считаются вместе.
+fn stop_result(error: Option<NetError>) -> StopResult {
+    if error is .Some(e) && (e.kind == .Cert || e.kind == .Forbidden) { .CertError } else { .NoAnswer }
+}
+
+/// Ответ готов: детектор, учёт времени и событие сценарию. Запрос с итерации снят.
+fn Runner.answered(mut r: Runner, i: u64, c: u64, move answer: HttpAnswer, result: StopResult, timing: NetTiming, at: u64) needs { std.sys.Stdio } {
+    let oc = r.take_call(i, c)
+    r.answered_by(i, oc, move answer, result, timing, at)
+}
+
+priv fn Runner.answered_by(mut r: Runner, i: u64, move oc: OpenCall, move answer: HttpAnswer, result: StopResult, timing: NetTiming, at: u64) needs { std.sys.Stdio } {
+    r.close_call(oc, at)
+    r.helper_clock(i, at)
+    let timing = if oc.dialed is .Some(d) { timing.after(d) } else { timing }
+    if r.traces() { r.trace_answer(i, oc.id, answer, timing, oc.session_over) }
+    // Своя ошибка о цели ничего не говорит.
+    if oc.helper is .None && (r.iters[i].role == "" || r.iters[i].scenario != NO_STAGE) && answer.own_fault() is .None && !(answer.fault is .Some(x) && (x.code.unsent() || x.code == .ClientAbort)) { r.observe(oc.addr, result, oc.sent, at) }
+    r.iters[i].status = answer.status
+    if oc.upload is .Some(u) && answer.status == 200 { r.upload_answer(iter_ref(r.iters[i].gen, i), u, answer.body) }
+    let detour = std.num.max(timing.detour, oc.detour)
+    if detour > 0 {
+        let (rule, place) = r.net.detour_rows[detour - 1].clone()
+        let lost = answer.own_fault() is .Some(code) && code.of_proxy()
+        if r.iters[i].role == "" { r.col.record_proxy(place, 1, if lost { 1 } else { 0 }) }
+        if lost || answer.own_fault() is .None { r.observe("$PROXY_ADDRESS$rule", if lost { .NoAnswer } else { .Answered }, oc.sent, at) }
+    }
+    if r.iters[i].role == "" || r.raw.len() > 0 {
+        let session = oc.session_over
+        // Первый запрос итерации: intended — от планового момента тика, ожидание слота входит.
+        let end = oc.first + answer.duration
+        let planned = oc.planned ?? if r.iters[i].sends == 0 { r.iters[i].intended + r.iters[i].helper_ns } else { oc.first }
+        let intended = end - std.num.min(planned, end)
+        if oc.planned is .None && oc.helper is .None { r.iters[i].sends += 1 }
+        r.iters[i].sent.push(SentInfo {
+            id: oc.id, sent: oc.first, planned, own: at - oc.sent, at: std.u64.saturating_sub(if session { at } else { oc.first }, r.start), actual: answer.duration - std.num.min(timing.added, answer.duration), intended: intended - std.num.min(timing.added, intended), timing,
+            tracked: oc.tracked, bytes_in: answer.bytes_in, unpacked: answer.unpacked.clone(), host: oc.host, spot: oc.spot, span: oc.span, untraced: oc.untraced, hop: oc.hop, status: answer.status, held: oc.waited,
+        })
+    }
+    answer.explain = (r.traces() && r.trace_at(i, oc.id) is .Some(_)) || r.iters[i].role == "" && !oc.aside && r.col.explains(r.iters[i].stage, oc.step)
+    if r.iters[i].role == "" && !oc.aside {
+        answer.noted = r.col.noted(r.iters[i].stage, oc.step, answer.duration)
+        if r.col.cfg.notes && r.tel.len() > 0 { answer.noted = NoteWant { any: answer.noted.any || r.tel.any({ x => x.wants_span(r.iters[i].trace, answer.duration) }), failed: true } }
+    }
+    r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Answer { id: oc.id, answer: Box.new(move answer) } })
+}
+
+priv fn Runner.take_call(mut r: Runner, i: u64, c: u64) -> OpenCall { take_at(mut r.iters[i].calls, c) }
+
+/// Вынимает элемент, порядок остальных не важен; номер всегда внутри.
+fn take_at<T>(mut v: Vec<T>, i: u64) -> T {
+    let last = v.len() - 1
+    v.swap(i, last)
+    v.pop() ?? take_at(mut v, i)
+}
+
+priv fn Runner.close_call(mut r: Runner, c: OpenCall, now: u64) {
+    if c.counted { r.requests -= 1 }
+    if c.helper is .Some(h) { r.helper_leave(h, now) }
+}
+
+fn Runner.observe(mut r: Runner, addr: str, result: StopResult, sent: u64, ended: u64) needs { std.sys.Stdio } {
+    // Серию молчания считает главный: на малой частоте своей доли потока не хватило бы. Ответы — не чаще раза в секунду.
+    if r.shard > 0 && r.search.len() == 0 {
+        if result is .Answered {
+            if r.answered.lookup(addr) is .Some(t) && ended < t + SECOND_NS { return }
+            r.answered.insert(addr.clone(), ended)
+        }
+        r.heard.push(StopSeen { addr: addr.clone(), result, sent, ended })
+        return
+    }
+    if addr.starts_with(PROXY_ADDRESS) {
+        if r.far.observe(addr, result, sent, ended) is .None || r.halted is .Some(_) { return }
+        let at = ended.saturating_sub(r.start) / SECOND_NS
+        let seconds = std.num.min(NO_RESPONSE_SPAN_NS / SECOND_NS, at)
+        r.proxy_stop = .Some(GeneratorStop { reason: PROXY_DOWN.clone(), cause: r.col.proxy_cause(), from_s: at - seconds, seconds })
+        r.halt(PROXY_DOWN, ended)
+        return
+    }
+    let fired = r.det.observe(addr, result, sent, ended)
+    let .Some(reason) = fired else { return }
+    if reason is .NoResponse && r.search.len() > 0 {
+        let fx = r.search[0].target_stop(mut r.hold, ended)
+        r.apply(fx, ended)
+        return
+    }
+    r.halt("target_stop: ${reason.text()}", ended)
+}
+
+/// Учёт запроса, который сценарий признал удачным, неудачным или отказом.
+pub fn Runner.record(mut r: Runner, info: RunInfo, i: u64, move rec: CallRecord, now: u64) needs { std.sys.Stdio } {
+    if r.traces() { r.trace_record(info, i, rec, now) }
+    if r.iters[i].role != "" {
+        let asked = info.step_index.get_cloned(rec.operation) ?? NO_STAGE
+        if r.raw.len() > 0 && asked != NO_STAGE && r.iters[i].sent.find_index({ s => s.id == rec.id }) is .Some(k) {
+            let s = take_at(mut r.iters[i].sent, k)
+            r.raw_row(info, i, asked, s, rec, r.iters[i].role.clone(), now)
+        }
+        if r.iters[i].role == USER_SETUP { r.col.record_user_request(info.scenarios[r.iters[i].scenario].id, rec.failed) }
+        r.iters[i].too_large = move rec.output_limit
+        return
+    }
+    let at = NO_STAGE
+    for k in 0..r.iters[i].sent.len() { if r.iters[i].sent[k].id == rec.id { at = k } }
+    let step = info.step_index.get_cloned(rec.operation) ?? NO_STAGE
+    if at == NO_STAGE { return }
+    let s = take_at(mut r.iters[i].sent, at)
+    r.request_bar(i, s, rec)
+    if step == NO_STAGE { return }
+    if rec.failed { r.iters[i].helper_broke = info.helper_of[step] is .Some(_) }
+    if info.helper_of[step] is .Some(h) { r.col.record_helper(h, rec.failed, s.actual); return }
+    let sc = info.scenarios[r.iters[i].scenario].id.clone()
+    if rec.answer.own_fault() is .Some(code) {
+        r.col.record_own_fault(s.at, code, if rec.answer.fault is .Some(x) { x.sample } else { "" })
+        // Запрос цели не посылали: он не в счёте запросов, ошибок и SLO.
+        if s.tracked { r.col.record_unanswered(r.iters[i].stage, s.at, step, sc) }
+        r.hold.own_fault(r.iters[i].stage, code, now)
+        return
+    }
+    if rec.answer.fault is .Some(x) && x.code == .ClientAbort {
+        if s.tracked { r.col.record_unanswered(r.iters[i].stage, s.at, step, sc) }
+        r.col.record_client_abort(r.iters[i].stage, s.at, step, s.timing.traffic)
+        r.hold.request_answered(r.iters[i].stage, now)
+        return
+    }
+    if info.scenarios[r.iters[i].scenario].renew.contains(rec.answer.status) { r.iters[i].renews = true }
+    let watch = info.scenarios[r.iters[i].scenario].watch.lookup(rec.step)
+    if watch is .Some(w) && info.watched[w].measure == .Off {
+        if rec.answer.status > 0 { r.col.record_check(w, rec.unmet, rec.answer.charset_unknown) }
+        r.raw_row(info, i, step, s, rec, "unmeasured", now)
+        r.col.record_aside(w, rec.failed, rec.reason, rec.answer.status)
+        return
+    }
+    if info.scenarios[r.iters[i].scenario].background {
+        r.raw_row(info, i, step, s, rec, "background", now)
+        r.col.record_background(sc, s.actual, rec.failed)
+        return
+    }
+    let stage = r.iters[i].stage
+    r.raw_row(info, i, step, s, rec, "", now)
+    if s.spot != NO_STAGE {
+        let met = r.iters[i].spots.contains(s.spot)
+        if !met { r.iters[i].spots.push(s.spot) }
+        r.col.record_spot(s.spot, !met, rec.failed, s.actual)
+    }
+    let t = s.timing
+    let limit: Option<SummaryOutputLimit> = if rec.output_limit is .Some(l) { .Some(SummaryOutputLimit { step: l.step.clone(), output: l.output.clone(), bytes: l.bytes, limit: l.limit }) } else { .None }
+    let CallRecord { failed, reason, refused, attempt, unmet, checks, blamed, detail, error_text, misses, largest, redirects, graphql, answer, labels, group, records, metadata, .. } = move rec
+    let HttpAnswer { status, header, session, voice, fault, grpc, wire, charset_unknown, .. } = move answer
+    let req = SummaryRequest {
+        stage, step, workflow: sc, at: s.at, intended: s.intended, actual: s.actual, status, failed, reason, output_limit: limit, fault: if failed { fault } else { .None },
+        timing: NetTiming { blocked: t.blocked, early: t.early, dns: t.dns, connect: t.connect, tls: t.tls, send: t.send, ttfb: t.ttfb, download: t.download, resent: t.resent, traffic: t.traffic, reused: t.reused, got_conn: t.got_conn, spot: t.spot, cipher: t.cipher, remote: t.remote, version: t.version, shape: t.shape, added: t.added },
+        trace_id: r.iters[i].trace, sampled: r.iters[i].sampled, untraced: s.untraced, sent: s.tracked, bytes_in: s.bytes_in, unpacked: s.unpacked.clone(), attempt, checks, blamed, detail, error_text, misses, largest, redirects, graphql, group,
+        grpc: if grpc is .Some(end) { .Some(end.mark()) } else { .None },
+    }
+    if move wire is .Some(w) {
+        // Статус у таких шагов — только признак ответа; карта статусов — для HTTP.
+        req.status = 0
+        req.wire = .Some(w.tally())
+    }
+    if status > 0 && watch is .Some(w) {
+        r.col.record_check(w, unmet, charset_unknown)
+        if (info.watched[w].coded || (info.watched[w].aws && status == 403)) && header_value(header, "date") is .Some(date) { r.col.record_clock(w, date, (r.wall(r.start + s.actual) / 1_000_000).to_i64()) }
+        if info.watched[w].server_timing { r.col.record_server_timing(step, server_timing(header)) }
+    }
+    if info.sets.step_sets[step] is .Some(k) { req.labels = labels_in_order(info.sets.specs[k].names, labels) }
+    if metadata.len() > 0 { req.note = .Some(ExemplarNote { metadata, iteration: r.iters[i].number, user: if r.iters[i].user is .Some(_) { .Some(r.iters[i].who) } else { .None } }) }
+    for m in records {
+        let named = if info.sets.metrics[m.metric].slice is .Some(k) { labels_in_order(info.sets.specs[k].names, m.labels) } else { [] }
+        r.col.record_metric(stage, m.metric, now - r.start, m.value, named)
+        if m.value is .Some(v) { req.metrics.push((m.metric, v)) }
+        if m.value is .Some(v) { for k in 0..r.tel.len() { r.tel[k].metric(info.sets.metrics[m.metric], req.workflow, info.plan.operations[step].id, r.col.stages()[stage].id, m.labels, v) } }
+    }
+    if s.hop > 1 { r.col.record_hop(step, s.hop, false, status, s.own) }
+    r.hold.request_answered(stage, now)
+    // Объявленный отказ — запрос со своим временем, без потока, сессии и кеша.
+    if !refused {
+        req.cache = cache_source(header)
+        if move session is .Some(s) { req.take_session(s.take()) }
+        req.voice = voice
+    }
+    r.col.record(req)
+    r.hold.record(req, s.sent)
+    r.export(info, i, req, s, labels)
+    if r.searched_room(i) is .Some(_) { r.room_news(.Record { failed }, now) }
+}
+
+/// Отказ в разрешении CORS: вопрос — служебный запрос, а провал шага учтёт его запись.
+fn Runner.preflight_refused(mut r: Runner, info: RunInfo, i: u64, id: u64, operation: str, why: str) {
+    let .Some(step) = info.step_index.get_cloned(operation) else { return }
+    if r.iters[i].stage == NO_STAGE { return }
+    for s in r.iters[i].sent { if s.id == id { r.col.record_auxiliary(.Preflight, step, s.own, s.bytes_in, why); if why.starts_with("cors_") { r.col.preflights.refused += 1 } } }
+}
+
+/// Ответ был переходом или вызовом входа: он уходит в `auxiliary`, а начало цепочки достаётся следующему запросу.
+fn Runner.hop_done(mut r: Runner, i: u64, prev: u64, step: u64, purpose: Purpose, now: u64) -> Option<SentInfo> {
+    for k in 0..r.iters[i].sent.len() {
+        if r.iters[i].sent[k].id != prev { continue }
+        let s = take_at(mut r.iters[i].sent, k)
+        if r.iters[i].stage != NO_STAGE && step != NO_STAGE {
+            r.col.record_auxiliary(purpose, step, s.own, s.bytes_in, "")
+            if purpose == .Hop || purpose == .Auth { r.col.record_hop(step, s.hop, purpose == .Auth, s.status, s.own) }
+        }
+        r.hop_span(i, s, purpose, now)
+        return .Some(move s)
+    }
+    .None
+}
+
+/// Одинаковость запросов судят по методу, адресу и телу: заголовки движок меняет сам.
+priv fn request_hash(call: HttpCall) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(call.method) { h = fnv_step(h, b) }
+    for b in std.bytes.of_str(call.url) { h = fnv_step(h, b) }
+    call.body.hash(h)
+}
+
+/// Номер комнаты поиска, в которой сидит итерация.
+priv fn Runner.searched_room(r: Runner, i: u64) -> Option<u64> {
+    let k = r.iters[i].room ?? return .None
+    r.room_runs[k].searched
+}
+
+/// Запрос рядом с сессией ответил.
+priv fn Runner.side_done(mut r: Runner, info: RunInfo, i: u64, id: u64, reply: NetReply, at: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, id) else { return }
+    r.iters[i].calls[c].side = .None
+    if reply.status == 0 { r.iters[i].calls[c].fault = reply.error.clone() }
+    let result = if reply.status > 0 { StopResult.Answered } else { stop_result(reply.error) }
+    if r.iters[i].role == "" || r.iters[i].scenario != NO_STAGE { r.observe(r.iters[i].calls[c].addr.clone(), result, r.iters[i].calls[c].side_sent, at) }
+    let plain = r.iters[i].calls[c].session.len() == 0 || !(r.iters[i].calls[c].session[0].spec() is .Socket { .. })
+    r.session_input(info, i, id, .Side { status: reply.status.to_u64(), headers: if plain { [] } else { reply.headers.clone() }, body: if plain { "" } else { std.text.from_utf8_lossy(reply.body.view_of()) } }, at)
+}
+
+/// Комнату отменил провал соседа — `cancelled`, остальное — `aborted`.
+priv fn Runner.cut_end(r: Runner, i: u64) -> str {
+    let k = r.iters[i].room ?? return END_ABORTED
+    if r.room_runs[k].state.len() > 0 && r.room_runs[k].state[0].stop is .Some(why) && !(why is .Run) { END_CANCELLED } else { END_ABORTED }
+}
+
+/// Исполняет действия сессии; кончилась — отдаёт ответ сценарию.
+priv fn Runner.session_acts(mut r: Runner, info: RunInfo, i: u64, id: u64, move out: Vec<SessionAct>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, id) else { return }
+    if r.traces() && r.iters[i].calls[c].session.len() > 0 { r.tape_flush(i, c, r.iters[i].calls[c].session[0].finished(), false) }
+    let stage = if r.iters[i].calls[c].aside { NO_STAGE } else { r.iters[i].stage }
+    let step = r.iters[i].calls[c].step
+    let placed = stage != NO_STAGE && step != NO_STAGE
+    let held = r.iters[i].calls[c].held
+    let room = r.searched_room(i)
+    let in_room = placed && r.iters[i].room is .Some(_)
+    let full = false
+    let part_end: Option<str> = .None
+    // Ход засчитан операции шага, который его начал, а не той, что открыла сессию.
+    let mover = step
+    let begun = r.iters[i].calls[c].sent
+    if r.iters[i].calls[c].turns.len() > 0 && r.iters[i].calls[c].lives && r.call_at(i, r.iters[i].calls[c].turns[0]) is .Some(u) { mover = r.iters[i].calls[u].step; begun = r.iters[i].calls[u].sent }
+    for a in move out {
+        match move a {
+            .Open { call } => {
+                // Команда рядом с потоком переживает его переподключение.
+                let side = std.mem.replace<Option<u64>>(mut r.iters[i].calls[c].side, .None)
+                // Первое открытие уже дождалось маркера; переподключение берёт свой в долг.
+                if r.iters[i].calls[c].reopens { r.throttle_debit(info, i, r.iters[i].calls[c].host, now) }
+                r.iters[i].calls[c].reopens = true
+                r.drop_net(i, c, now)
+                r.iters[i].calls[c].side = side
+                // Сокет открывается снова: прежний обрыв — уже не итог.
+                if r.iters[i].calls[c].session.len() > 0 && r.iters[i].calls[c].session[0].spec() is .Socket { .. } { r.iters[i].calls[c].fault = .None }
+                r.dispatch(i, id, call, .None, false, now)
+            }
+            .Write { bytes, end } => if r.iters[i].calls[c].net is .Some(net) {
+                let before = r.net.unsent(net)
+                match r.net.write(net, bytes, end, now) {
+                    .Sent => r.iters[i].calls[c].queue.wrote(before, 0)
+                    .Queued { bytes: left } => r.iters[i].calls[c].queue.wrote(before, left)
+                    .Full => full = true
+                    // Конец соединения придёт своим событием.
+                    .Gone => {}
+                }
+            }
+            .Side { call } => {
+                let body = if call.body is .Some(b) { NetBody.text(b) } else { NetBody {} }
+                r.iters[i].calls[c].side_sent = now
+                // Ответа на прошлую команду уже никто не ждёт.
+                if r.iters[i].calls[c].side is .Some(old) { r.net.cancel(old, now) }
+                r.throttle_debit(info, i, r.iters[i].calls[c].host, now)
+                r.dispatch(i, id, NetCall { method: call.method, url: call.url, headers: call.headers, body, counted: r.iters[i].calls[c].counted, sink: if call.keep { .Keep } else { .Discard }, body_limit: SIDE_BODY, proxy: call.proxy, certificate: call.certificate, mode: call.mode, authority: call.authority, timeout_ns: call.timeout_ns }, .None, true, now)
+            }
+            .Close => r.drop_net(i, c, now)
+            .Barrier { name } => r.todo.push_back(.Barrier { iter: iter_ref(r.iters[i].gen, i), call: id, name })
+            .Media { path } => r.start_media(info, i, id, c, path, now)
+            .FirstEvent { took } => if held != 0 { r.hold.first_event(stage, step, held, took) }
+            .FirstText { took } => if held != 0 { r.hold.first_output(.FirstText, stage, step, took) }
+            .FirstTool { took } => if held != 0 { r.hold.first_output(.FirstTool, stage, step, took) }
+            .CommandReply { took } => if placed { r.hold.stream_reply(stage, mover, begun, took) }
+            .Opened => if room is .Some(k) { r.room_news(.Opened { room: k }, now) }
+            .Part { end } => part_end = .Some(end)
+            .Received => if in_room { r.col.record_message(now - r.start) }
+            .Aside { name, took, why } => if placed { r.col.record_session(name, took, why) }
+            .Sent { name, sent } => if placed {
+                r.hold.ws_sent(stage, mover, sent)
+                if !r.iters[i].calls[c].named.is_empty() { r.iters[i].calls[c].owed.push((sent, mover)) }
+                if in_room { r.col.record_move_sent(name, now - r.start) }
+            }
+            .Reply { name, sent, took } => if placed {
+                r.hold.ws_reply(stage, r.iters[i].calls[c].mover_of(sent, step), sent, took)
+                if room is .Some(k) { r.room_news(.Reply { room: k, sent, took }, now) }
+                if in_room { r.col.record_move_reply(name, sent - r.start, took) }
+            }
+            .Unanswered { sent } => if placed {
+                r.hold.ws_unanswered(stage, r.iters[i].calls[c].mover_of(sent, step), sent)
+                if room is .Some(k) { r.room_news(.Unanswered { room: k, sent }, now) }
+            }
+            .Abandoned { sent } => if placed { r.hold.ws_abandoned(stage, r.iters[i].calls[c].mover_of(sent, step), sent) }
+        }
+    }
+    if full {
+        r.session_input(info, i, id, .Unsent, now)
+        return
+    }
+    // Медиа могло сорваться сразу и закончить сессию из вложенного вызова.
+    let .Some(c) = r.call_at(i, id) else { return }
+    if r.iters[i].calls[c].session.len() == 0 { return }
+    if !r.iters[i].calls[c].session[0].finished() {
+        if part_end is .Some(end) { r.part_done(info, i, id, end, now) } else { r.rearm(info, i, id) }
+        return
+    }
+    r.drop_net(i, c, now)
+    r.end_media(info, i, id, now)
+    let runs = std.mem.replace<Vec<SessionRun>>(mut r.iters[i].calls[c].session, [])
+    let run = take_at(mut runs, 0)
+    r.iters[i].calls[c].session_over = true
+    let spec = run.spec()
+    let result = run.into_result()
+    if r.program(info, i) is .Some(prog) { result.measured(prog, spec, r.iters[i].calls[c].queue) }
+    if result.own_trouble() is .Some(told) { r.tell_encode(info, told) }
+    if r.iters[i].calls[c].lives {
+        r.session_ended(i, c, move result, now)
+        return
+    }
+    let cancelled = r.iters[i].cancelled || result.end == END_ABORTED || (r.search_over && spec.ends_with_search())
+    if placed && spec.times_first() { r.hold.stream_end(stage, step, held, result.has_first(), cancelled || (r.iters[i].calls[c].follow && is_redirect(result.status, result.header))) }
+    if cancelled {
+        // Исход, до которого сессия дошла сама, остаётся; обрыв чтения — от остановки.
+        if result.end == "" || result.end == END_BROKEN || result.end == END_ABORTED { result.cut(r.cut_end(i)) }
+        let oc = r.take_call(i, c)
+        r.close_call(oc, now)
+        r.release_turns(i, oc.turns, result.end, 0, true, now)
+        if stage != NO_STAGE {
+            r.col.record_traffic(stage, step, result.traffic(oc.traffic))
+            r.col.record_aborted(stage, step, move result)
+        }
+        r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Unsent { id } })
+        return
+    }
+    let body = r.mcp_done(i, c, mut result)
+    let status = result.status
+    let traffic = result.traffic(r.iters[i].calls[c].traffic)
+    let outcome = if result.reached { StopResult.Answered } else { stop_result(r.iters[i].calls[c].fault) }
+    let ran_out = result.end == END_TIMEOUT && status == 0
+    let grpc: Option<GrpcEnd> = if result.grpc is .Some(g) { g.grpc.clone() } else { .None }
+    // Медиа не открылось из-за своей нехватки: сессия кончилась не по вине цели.
+    let fault: Option<NetFault> = if result.media_shortage() is .Some(code) { .Some(NetFault { code, phase: .Connect, sample: "" }) } else if result.mismatch() is .Some(f) { .Some(f) } else { r.iters[i].calls[c].trouble(status, ran_out) }
+    let answer = HttpAnswer {
+        status, header: std.mem.replace<Vec<(str, str)>>(mut result.header, []), duration: result.took, timed_out: ran_out,
+        fault, non_retryable: outcome is .CertError, bytes_in: body.len(), body, grpc: move grpc, session: .Some(Box.new(result)),
+    }
+    let turns = std.mem.take(mut r.iters[i].calls[c].turns)
+    r.release_turns(i, turns, "", 0, false, now)
+    let .Some(c) = r.call_at(i, id) else { return }
+    r.answered(i, c, answer, outcome, NetTiming { resent: r.iters[i].calls[c].resent, traffic }, now)
+}
+
+/// Чей это ход: ответ судят у операции, которая его отправила.
+priv fn OpenCall.mover_of(mut oc: OpenCall, sent: u64, own: u64) -> u64 {
+    let .Some(k) = oc.owed.find_index({ x => x.0 == sent }) else { return own }
+    take_at(mut oc.owed, k).1
+}
+
+/// Медиа сессии сорвалось: сессии конец.
+fn Runner.media_failed(mut r: Runner, info: RunInfo, i: u64, id: u64, why: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    r.session_input(info, i, id, .MediaFailed { why: why.clone() }, now)
+}
+
+/// Барьер: участник дошёл (`name`) или барьер открылся (пустое имя).
+pub fn Runner.barrier_reached(mut r: Runner, i: u64, call: u64, name: str, now: u64) needs { std.sys.Stdio } {
+    let .Some(k) = r.iters[i].room else {
+        r.todo.push_back(.Barrier { iter: iter_ref(r.iters[i].gen, i), call, name: "" })
+        return
+    }
+    let w = r.waiter(.Pass { iter: iter_ref(r.iters[i].gen, i), call })
+    if r.iters[i].calls.len() > 0 && r.call_at(i, call) is .Some(c) { r.iters[i].calls[c].span = name.clone() }
+    let fx = r.room_runs[k].state[0].barrier(w, name)
+    r.room_effects(k, move fx, now)
+}
+
+pub fn Runner.barrier_open(mut r: Runner, info: RunInfo, i: u64, call: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, call) else { return }
+    // Имя ждущего барьера лежит в `span` до его открытия: у сессии span запроса не экспортируется.
+    let name = r.iters[i].calls[c].span.clone()
+    r.session_input(info, i, call, .Barrier { name }, now)
+}
+
+/// Будильник сессии или потока: заводится, только если срок стал ближе прежнего.
+priv fn Runner.rearm(mut r: Runner, info: RunInfo, i: u64, id: u64) {
+    let .Some(c) = r.call_at(i, id) else { return }
+    let .Some(prog) = r.program(info, i) else { return }
+    let .Some(t) = r.iters[i].calls[c].session[0].wake_at(prog) else { return }
+    let armed = r.iters[i].calls[c].alarm_at
+    if armed != 0 && armed <= t { return }
+    r.iters[i].calls[c].alarm_at = t
+    r.alarm(t, .Call { iter: iter_ref(r.iters[i].gen, i), call: id })
+}
+
+pub fn Runner.wake_call(mut r: Runner, info: RunInfo, i: u64, id: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(c) = r.call_at(i, id) else { return }
+    if r.iters[i].calls[c].alarm_at > now { return }
+    r.iters[i].calls[c].alarm_at = 0
+    r.session_input(info, i, id, .Wake, now)
+}
+
+/// Закрывает соединение запроса, если оно ещё его.
+priv fn Runner.drop_net(mut r: Runner, i: u64, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.iters[i].calls[c].net is .Some(net) {
+        let (phase, place) = r.net.whereabouts(net)
+        r.iters[i].calls[c].left_phase = phase
+        r.iters[i].calls[c].left_place = place
+        r.iters[i].calls[c].resent = r.iters[i].calls[c].resent.plus(r.net.resent(net))
+        r.iters[i].calls[c].traffic = r.iters[i].calls[c].traffic.plus(r.net.traffic(net))
+        r.net.cancel(net, now)
+    }
+    if r.iters[i].calls[c].side is .Some(net) { r.net.cancel(net, now) }
+    r.iters[i].calls[c].net = .None
+    r.iters[i].calls[c].side = .None
+}
+
+/// Обрывает запросы остановленной итерации: потоки и сессии — всегда, обычные — при `hard`.
+pub fn Runner.abort_calls(mut r: Runner, info: RunInfo, i: u64, hard: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    for id in r.helper_forget(i) { r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Unsent { id } }) }
+    r.abort_voice(info, i, now)
+    if r.iters[i].held.len() > 0 && r.iters[i].cancelled { r.drop_held(info, i, true, now) }
+    if hard { for id in r.drop_pages(i, now) { r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Unsent { id } }) } }
+    let ids: Vec<u64> = []
+    for c in r.iters[i].calls { ids.push(c.id) }
+    for id in ids {
+        let .Some(c) = r.call_at(i, id) else { continue }
+        if r.iters[i].calls[c].session.len() > 0 {
+            r.session_input(info, i, id, .Cancel, now)
+        } else if hard {
+            r.unanswered(info, i, c, now)
+            r.todo.push_back(.Flow { iter: iter_ref(r.iters[i].gen, i), ev: .Unsent { id } })
+        }
+    }
+}
+
+pub fn Runner.end_streams(mut r: Runner, info: RunInfo, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let ids: Vec<u64> = []
+    for c in r.iters[i].calls { if c.session.len() > 0 && c.session[0].spec().ends_with_search() { ids.push(c.id) } }
+    for id in ids { r.session_input(info, i, id, .Cancel, now) }
+}
+
+priv fn Runner.unanswered(mut r: Runner, info: RunInfo, i: u64, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.iters[i].calls[c].line is .Some(_) { r.wire_forget(info, i, r.iters[i].calls[c].id, now) }
+    r.end_media(info, i, r.iters[i].calls[c].id, now)
+    r.drop_net(i, c, now)
+    let oc = r.take_call(i, c)
+    r.close_call(oc, now)
+    r.helper_clock(i, now)
+    if oc.tracked { r.col.record_unanswered(r.iters[i].stage, oc.first - r.start, oc.step, info.scenarios[r.iters[i].scenario].id) }
+}
+
+/// Сценарий кончился раньше своих запросов.
+pub fn Runner.drop_calls(mut r: Runner, info: RunInfo, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if r.iters[i].held.len() > 0 { r.drop_held(info, i, false, now) }
+    let _ = r.drop_pages(i, now)
+    let _ = r.helper_forget(i)
+    let ids = [c.id for c in r.iters[i].calls if c.lives]
+    for id in ids { r.session_input(info, i, id, .Forget, now) }
+    while r.iters[i].calls.len() > 0 { r.unanswered(info, i, 0, now) }
+}

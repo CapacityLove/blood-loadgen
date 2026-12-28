@@ -1,0 +1,48 @@
+/// Приёмники OTLP прогона: их корни и сертификаты, соединения и проверка до setup. Обязательный, но негодный прогон
+/// отменяет.
+namespace loadgen
+
+/// Корни и сертификат генератора для каждого приёмника. `tls.ca` прибавляется к системным корням вместо `--ca-cert`.
+pub fn receiver_tls(info: RunInfo, secrets: Map<str, str>, system: vtls.TrustStore, wall_s: i64) -> Vec<(Option<vtls.TrustStore>, Option<vtls.ClientIdentity>)> fails { BadPlan } {
+    let out: Vec<(Option<vtls.TrustStore>, Option<vtls.ClientIdentity>)> = []
+    for t in info.plan.receivers() {
+        let at = if t.name == "" { "telemetry.otlp" } else { "telemetry ${t.name}" }
+        let own = TargetTls { host: "", port: 0, ca: if t.otlp.ca == "" { [] } else { [slot_text(secrets, t.otlp.ca)] }, cert: slot_text(secrets, t.otlp.cert), key: slot_text(secrets, t.otlp.key) }
+        out.push((own.trust(system) catch { e => fail BadPlan { detail: "$at: ${e.detail}" } }, own.client(wall_s) catch { e => fail BadPlan { detail: "$at: ${e.detail}" } }))
+    }
+    out
+}
+
+priv fn slot_text(secrets: Map<str, str>, slot: str) -> str { secrets.get_cloned(slot) ?? "" }
+
+/// Экспорт плана и его соединения.
+fn Runner.open_receivers(mut r: Runner, info: RunInfo, secrets: Map<str, str>, at: Place, keys: Vec<(Option<vtls.TrustStore>, Option<vtls.ClientIdentity>)>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let all = info.plan.receivers()
+    for i in 0..all.len() {
+        r.tel.push(exporter_of(info, all[i], secrets, r.wall(now), at))
+        let pool = r.net.add_receiver(keys[i].0.clone(), if keys[i].1 is .Some(id) { .Some(id.duplicate()) } else { .None }, if all[i].otlp.private == .Some(false) { .Public } else { .Receiver })
+        r.tel_leases.push(r.net.acquire(pool, now))
+    }
+    r.keep.threads = std.num.max(info.shard_count, 1)
+    r.open_herald(info, secrets, keys, now)
+}
+
+/// Проверяет приёмники или берёт готовую проверку; `Some` — нагрузки не будет.
+fn Runner.receivers_first(mut r: Runner, info: RunInfo, kind: LoadKind, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Fs, SockSys } fails { std.sys.IoError }
+{
+    if r.tel.len() == 0 || kind == .Setup || kind == .Teardown { return .None }
+    let now = std.sys.Clock.now()
+    if r.receivers.len() > 0 || r.shard > 0 {
+        for i in 0..r.receivers.len() { r.tel[i].adopt(r.receivers[i], now) }
+        return .None
+    }
+    for i in 0..r.tel.len() { r.tel[i].check(now) }
+    r.telemetry_step(now)
+    while r.tel.any({ x => x.checking() }) && !r.stop_asked && !r.expired { r.turn(info, desk, crew, signals)? }
+    r.telemetry_step(std.sys.Clock.now())
+    if r.stop_asked || r.expired { return .None }
+    r.receivers = [e.verdict() for e in r.tel]
+    for x in r.tel { if x.refusal() is .Some(why) { return .Some(why) } }
+    .None
+}

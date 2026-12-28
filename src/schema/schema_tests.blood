@@ -1,0 +1,63 @@
+namespace loadgen
+
+fn object_of(move pairs: Vec<(str, Val)>) -> Val {
+    let o = Obj.new()
+    for p in pairs { o.set(p.0, p.1.clone()) }
+    Val.object(move o)
+}
+
+test "input schema: shared corpus" {
+    provide { std.sys.Host } {
+        let corpus = parse_val(go_testdata("golden/input-schema.json")?)?
+        let .Some(.List { items: checked }) = corpus.field("checked") else { assert false; return }
+        let n: u64 = 0
+        for c in checked {
+            let .Some(schema) = c.field("schema") else { assert false; return }
+            let defs: Val = if c.field("defs") is .Some(d) { d.to_owned() } else { Val.Null }
+            let root = object_of([("properties", object_of([("v", schema.to_owned())])), ("$$defs", move defs)])
+            let patterns = check_schema_patterns("w", root)?
+            for want in [true, false] {
+                let .Some(.List { items: values }) = c.field(if want { "accepts" } else { "refuses" }) else { assert false; return }
+                assert values.len() > 0
+                for v in values {
+                    let value = object_of([("v", v.clone())])
+                    assert "${text_of(c, "keyword")} ${v.json()} ${input_values_valid(root, value)}" == "${text_of(c, "keyword")} ${v.json()} $want"
+                    assert input_values_valid_with(patterns, root, value) == want
+                    n += 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("input schema: ${checked.len()} schemas, $n values")
+        let .Some(annotations) = corpus.field("annotations") else { assert false; return }
+        let annotated = object_of([("properties", object_of([("v", annotations.to_owned())]))])
+        assert check_schema_patterns("w", annotated)?.compiled.len() == 0
+        assert input_values_valid(annotated, object_of([("v", Val.num(1.0))]))
+    }
+}
+
+fn ref_to(name: str) -> Val { object_of([("$$ref", Val.str("#/$$defs/$name"))]) }
+
+test "input schema: long reference chains, deep values and loops" {
+    let defs: Vec<(str, Val)> = [("Tree", object_of([("type", Val.str("object")), ("properties", object_of([("next", ref_to("Tree"))]))])),
+        ("loop", ref_to("loop")), ("d40", object_of([("type", Val.str("string"))]))]
+    for i in 0..40 { defs.push(("d$i", ref_to("d${i + 1}"))) }
+    let all = object_of(move defs)
+    let tree = Val.object(Obj.new())
+    let broken = Val.num(1.0)
+    for _i in 0..40 {
+        tree = object_of([("next", move tree)])
+        broken = object_of([("next", move broken)])
+    }
+    let cases: Vec<(str, Val, bool)> = [("d0", Val.str("x"), true), ("d0", Val.num(1.0), false), ("Tree", move tree, true),
+        ("Tree", move broken, false), ("loop", Val.str("x"), false)]
+    for c in cases {
+        let root = object_of([("$$defs", all.clone()), ("properties", object_of([("v", ref_to(c.0))]))])
+        assert input_values_valid(root, object_of([("v", c.1.clone())])) == c.2
+    }
+}
+
+test "input schema: a pattern outside RE2 refuses the plan" {
+    let bad = parse_val("{\"properties\":{\"v\":{\"pattern\":\"^(?!x)\"}}}")?
+    assert (try check_schema_patterns("w", bad)) is .Err(e) && e.detail.starts_with("w input schema: regular expression \"^(?!x)\" is not supported")
+    assert !input_values_valid(bad, parse_val("{\"v\":\"a\"}")?)
+}

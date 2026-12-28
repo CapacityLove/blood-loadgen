@@ -1,0 +1,196 @@
+/// Узкое подмножество XPath, `//tag[@a='v']/@attr`, над сырым HTML.
+namespace loadgen
+
+pub struct XPath { priv tag: str, priv predicates: Vec<(str, str)>, priv attribute: str }
+
+const XPATH_MAX_CHARS: u64 = 512
+const XPATH_MAX_PREDICATES: u64 = 4
+const XPATH_MAX_VALUE: u64 = 256
+const XPATH_MAX_NAME: u64 = 64
+
+/// `None` — запрос вне подмножества.
+pub fn XPath.parse(s: str) -> Option<XPath> {
+    if s.is_empty() || utf16_len(s) > XPATH_MAX_CHARS || !s.starts_with("//") { return .None }
+    let at: u64 = 2
+    let tag = xpath_name(s, mut at) ?? return .None
+    let predicates: Vec<(str, str)> = []
+    while s.matches_at(at, "[@") {
+        at += 2
+        let name = xpath_name(s, mut at) ?? return .None
+        if at + 1 >= s.len() || s.byte(at) != '=' || (s.byte(at + 1) != '\'' && s.byte(at + 1) != '"') { return .None }
+        let from = at + 2
+        let quote = s.byte(at + 1)
+        at = from
+        while at < s.len() && s.byte(at) != quote { at += 1 }
+        if !s.matches_at(at + 1, "]") { return .None }
+        if utf16_len(s[from..at]) > XPATH_MAX_VALUE { return .None }
+        predicates.push((move name, s[from..at].clone()))
+        at += 2
+    }
+    if predicates.is_empty() || predicates.len() > XPATH_MAX_PREDICATES || !s.matches_at(at, "/@") { return .None }
+    at += 2
+    let attribute = xpath_name(s, mut at) ?? return .None
+    if at != s.len() { return .None }
+    .Some(XPath { tag: move tag, predicates: move predicates, attribute: move attribute })
+}
+
+priv fn xpath_name(s: str, mut at: u64) -> Option<str> {
+    let from = at
+    if at >= s.len() || !std.text.is_ascii_alpha(s.byte(at)) { return .None }
+    while at < s.len() && is_name_byte(s.byte(at)) { at += 1 }
+    if at - from > XPATH_MAX_NAME { return .None }
+    let raw = s[from..at].clone()
+    .Some(raw.ascii_lower_str())
+}
+
+/// Символ имени входа, шага или выхода.
+pub fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+priv fn tag_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0c }
+
+priv fn raw_text(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "textarea" | "title" | "noscript" | "iframe" | "xmp" | "noembed" | "noframes" => true
+        _ => false
+    }
+}
+
+/// Значение атрибута первого подходящего тега; `None` — тега нет или атрибут пуст.
+pub fn XPath.find(q: XPath, html: str) -> Option<str> {
+    let found: Vec<str> = []
+    q.scan(html, 1, mut found)
+    let first = found.try_remove(0) ?? return .None
+    if first.is_empty() { .None } else { .Some(first) }
+}
+
+/// Непустые значения всех подходящих тегов.
+pub fn XPath.find_all(q: XPath, html: str) -> Vec<str> {
+    let found: Vec<str> = []
+    q.scan(html, std.u64.MAX, mut found)
+    found.retain(|v| !v.is_empty())
+    found
+}
+
+/// `<base href>` страницы.
+pub fn base_href(html: str) -> Option<str> { XPath { tag: "base", predicates: [], attribute: "href" }.find(html) }
+
+/// Значения первых `most` подходящих тегов, вместе с пустыми.
+priv fn XPath.scan(q: XPath, html: str, most: u64, mut out: Vec<str>) {
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let open = find_at(html, "<", i) ?? return
+        if html.matches_at(open, "<!--") {
+            i = if html.matches_at(open + 4, ">") { open + 5 }
+                else if html.matches_at(open + 4, "->") { open + 6 }
+                else { (find_at(html, "-->", open + 4) ?? return) + 3 }
+            continue
+        }
+        if open + 1 >= n { return }
+        let first = html.byte(open + 1)
+        if first == '!' || first == '?' || first == '/' {
+            i = (find_at(html, ">", open + 2) ?? return) + 1
+            continue
+        }
+        if !std.text.is_ascii_alpha(first) { i = open + 1; continue }
+        let j = open + 1
+        while j < n && !tag_space(html.byte(j)) && html.byte(j) != '/' && html.byte(j) != '>' { j += 1 }
+        let tag = html[open + 1..j].lower()
+        let attrs: Vec<(str, str)> = []
+        let closed = false
+        while j < n {
+            while j < n && (tag_space(html.byte(j)) || html.byte(j) == '/') { j += 1 }
+            if j >= n { break }
+            if html.byte(j) == '>' { j += 1; closed = true; break }
+            let name_at = j
+            j += 1
+            while j < n && !tag_space(html.byte(j)) && html.byte(j) != '/' && html.byte(j) != '>' && html.byte(j) != '=' { j += 1 }
+            let name = html[name_at..j].lower()
+            while j < n && tag_space(html.byte(j)) { j += 1 }
+            let from = j
+            let to = j
+            if j < n && html.byte(j) == '=' {
+                j += 1
+                while j < n && tag_space(html.byte(j)) { j += 1 }
+                if j < n && (html.byte(j) == '"' || html.byte(j) == '\'') {
+                    from = j + 1
+                    to = find_at(html, if html.byte(j) == '"' { "\"" } else { "'" }, from) ?? return
+                    j = to + 1
+                } else {
+                    from = j
+                    while j < n && !tag_space(html.byte(j)) && html.byte(j) != '>' { j += 1 }
+                    to = j
+                }
+            }
+            if tag == q.tag && attr_of(attrs, name) is .None { attrs.push((move name, decode_entities(html[from..to]))) }
+        }
+        if !closed { return }
+        if tag == q.tag && attr_of(attrs, q.attribute) is .Some(v) {
+            let fits = true
+            for p in q.predicates { fits = fits && (if attr_of(attrs, p.0) is .Some(x) { x == p.1 } else { false }) }
+            if fits {
+                out.push(v.to_owned())
+                if out.len() >= most { return }
+            }
+        }
+        if tag == "plaintext" { return }
+        i = if raw_text(tag) { raw_text_end(html, tag, j) ?? return } else { j }
+    }
+}
+
+pub fn find_at(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    if (try s.find_from(needle, from)) is .Ok(i) { .Some(i) } else { .None }
+}
+
+priv fn attr_of(attrs: Vec<(str, str)>, name: str) -> Option<view str> {
+    for i in 0..attrs.len() { if attrs[i].0 == name { return .Some(attrs[i].1) } }
+    .None
+}
+
+priv fn raw_text_end(html: str, tag: str, from: u64) -> Option<u64> {
+    let at = find_at(html, "</", from) ?? return .None
+    while true {
+        let end = at + 2 + tag.len()
+        if end <= html.len() && html.is_char_boundary(end) && html[at + 2..end].eq_ignore_ascii_case(tag) &&
+            (end == html.len() || html.byte(end) == '>' || html.byte(end) == '/' || tag_space(html.byte(end))) { return .Some(at) }
+        at = find_at(html, "</", at + 2) ?? return .None
+    }
+    .None
+}
+
+priv fn decode_entities(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let amp = find_at(s, "&", i) ?? s.len()
+        out.push(s[i..amp])
+        if amp == s.len() { break }
+        i = amp + 1
+        let end = i
+        if s.matches_at(i, "#") {
+            let hex = i + 1 < s.len() && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X')
+            let from = if hex { i + 2 } else { i + 1 }
+            end = from
+            let code: u64 = 0
+            while end < s.len() && end - from < (if hex { 6 } else { 7 }) {
+                let c = s.byte(end)
+                let digit = std.enc.hex_nibble(c) ?? break
+                if !hex && !std.text.is_ascii_digit(c) { break }
+                code = code * (if hex { 16 } else { 10 }) + digit.to_u64()
+                end += 1
+            }
+            if end == from { out.push("&"); continue }
+            let valid = code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+            out.push_scalar(if valid { code.to_u32() } else { 0xfffd })
+        } else {
+            let known = false
+            for e in [("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}")] {
+                if !known && s.matches_at(i, e.0) { known = true; out.push(e.1); end = i + e.0.len() }
+            }
+            if !known { out.push("&"); continue }
+        }
+        i = if s.matches_at(end, ";") { end + 1 } else { end }
+    }
+    out
+}

@@ -1,0 +1,107 @@
+/// Экспоненциальная гистограмма OTel, scale 7: корзина i содержит (base^i, base^(i+1)], base = 2^(2^-7).
+/// Перенос internal/histogram; значения — микросекунды.
+namespace loadgen
+
+const BUCKETS_PER_OCTAVE: i64 = 128
+/// 128 / ln 2.
+const SCALE_FACTOR: f64 = 184.6649652337873
+
+@derive(std.Default)
+pub struct Histogram {
+    pub count: u64 = 0,
+    pub zero_count: u64 = 0,
+    pub sum: f64 = 0.0,
+    pub min: f64 = 0.0,
+    pub max: f64 = 0.0,
+    pub offset: i64 = 0,
+    pub buckets: Vec<u64> = [],
+}
+
+/// Номер корзины нормального `v > 0`. Логарифм берётся только от мантиссы.
+pub fn bucket_index(v: f64) -> i64 {
+    let bits = v.to_bits()
+    let exp = ((bits >> 52) & 0x7ff).to_i64() - 1022
+    let mantissa = bits & 0xf_ffff_ffff_ffff
+    let lo = (exp - 1) * BUCKETS_PER_OCTAVE - 1
+    // Точная степень двойки лежит на верхней границе корзины.
+    if mantissa == 0 { return lo }
+    let doubled = std.f64.from_bits(mantissa | 0x3ff0_0000_0000_0000)
+    let i = lo + std.f64.ceil(std.f64.log2(doubled) * 128.0).to_i64()
+    std.num.clamp(i, lo, exp * BUCKETS_PER_OCTAVE - 1)
+}
+
+priv fn lower_bound(i: i64) -> f64 { std.f64.exp(i.to_f64() / SCALE_FACTOR) }
+
+/// Замер с посчитанной корзиной: один ответ ложится сразу в несколько гистограмм, логарифм считается один раз.
+@derive(Copy)
+pub struct HistValue { pub us: f64, pub bucket: i64 }
+
+pub fn HistValue.of_us(us: f64) -> HistValue { HistValue { us, bucket: if us > 0.0 { bucket_index(us) } else { 0 } } }
+pub fn HistValue.of_ns(ns: u64) -> HistValue { HistValue.of_us(ns.to_f64() / 1000.0) }
+
+pub fn Histogram.record_ns(mut h: Histogram, ns: u64) { h.put(HistValue.of_ns(ns)) }
+
+/// Микросекунды; бесконечность и NaN — не время и пропускаются.
+pub fn Histogram.record_us(mut h: Histogram, us: f64) { if std.f64.is_finite(us) { h.put(HistValue.of_us(us)) } }
+
+pub fn Histogram.put(mut h: Histogram, v: HistValue) {
+    if h.count == 0 || v.us < h.min { h.min = v.us }
+    if h.count == 0 || v.us > h.max { h.max = v.us }
+    h.count += 1
+    h.sum += v.us
+    if v.us > 0.0 { h.cover(v.bucket, 1); h.buckets[(v.bucket - h.offset).to_u64()] += 1 } else { h.zero_count += 1 }
+}
+
+/// Раздвигает плотный срез так, чтобы в нём были корзины `from .. from + n`.
+priv fn Histogram.cover(mut h: Histogram, from: i64, n: u64) {
+    if h.buckets.len() == 0 { h.offset = from }
+    if from < h.offset {
+        let grown = Vec.with_capacity<u64>((h.offset - from).to_u64() + h.buckets.len())
+        for _ in 0..(h.offset - from).to_u64() { grown.push(0) }
+        for x in h.buckets { grown.push(x) }
+        h.buckets = move grown
+        h.offset = from
+    }
+    let end = (from - h.offset).to_u64() + n
+    while h.buckets.len() < end { h.buckets.push(0) }
+}
+
+/// Добавляет другую гистограмму: части прогона, секунды, потоки исполнения.
+pub fn Histogram.merge(mut h: Histogram, o: Histogram) {
+    if o.count == 0 { return }
+    if h.count == 0 || o.min < h.min { h.min = o.min }
+    if h.count == 0 || o.max > h.max { h.max = o.max }
+    h.count += o.count
+    h.zero_count += o.zero_count
+    h.sum += o.sum
+    if o.buckets.len() == 0 { return }
+    h.cover(o.offset, o.buckets.len())
+    let shift = (o.offset - h.offset).to_u64()
+    for i in 0..o.buckets.len() { h.buckets[shift + i] += o.buckets[i] }
+}
+
+/// Сколько значений больше `v`, с точностью до корзины.
+pub fn Histogram.above(h: Histogram, v: f64) -> u64 {
+    if v <= 0.0 { return h.count }
+    let from = std.num.max<i64>(bucket_index(v) - h.offset + 1, 0).to_u64()
+    let n: u64 = 0
+    for k in from..std.num.max(h.buckets.len(), from) { n += h.buckets[k] }
+    n
+}
+
+/// Оценка q-квантиля: геометрическая середина корзины, зажатая в [min, max]; у пустой — 0.
+pub fn Histogram.quantile(h: Histogram, q: f64) -> f64 {
+    if h.count == 0 { return 0.0 }
+    let rank = std.num.max<u64>(std.f64.ceil(std.f64.clamp(q, 0.0, 1.0) * h.count.to_f64()).to_u64(), 1)
+    if rank <= h.zero_count { return 0.0 }
+    let seen = h.zero_count
+    for k in 0..h.buckets.len() {
+        seen += h.buckets[k]
+        if seen >= rank {
+            let i = h.offset + k.to_i64()
+            let mid = std.f64.sqrt(lower_bound(i) * lower_bound(i + 1))
+            return if mid < h.min { h.min } else if mid > h.max { h.max } else { mid }
+        }
+    }
+    h.max
+}

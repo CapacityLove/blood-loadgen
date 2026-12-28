@@ -1,0 +1,153 @@
+/// Своё слово шага (`log`) и переменные сценария для журнала отладки.
+namespace loadgen
+
+/// Длина шаблона сообщения в плане.
+const MESSAGE_TEMPLATE_CHARS: u64 = 1024
+/// Дальше этого сообщение не собирается: напечатан будет только 1 КиБ.
+const MESSAGE_WORK_BYTES: u64 = 8192
+/// Столько сообщений шага печатается за прогон, остальные только считаются.
+pub const MESSAGES_SHOWN: u64 = 20
+pub const MESSAGE_SHOWN_BYTES: u64 = 1024
+/// Чего прочесть не удалось.
+const MESSAGE_GAP: str = "<none>"
+
+/// `no` — номер среди сообщений плана, см. `Engine.messages`.
+pub struct StepMessage { pub no: u64 = 0, pub parts: Vec<ExprPart>, pub tail: str }
+
+fn compile_message(mut l: Layout, site: ExprSite, text: str) -> Option<StepMessage> fails { BadPlan } {
+    if text.is_empty() { return .None }
+    if utf16_len(text) > MESSAGE_TEMPLATE_CHARS { fail site.bad("log is at most $MESSAGE_TEMPLATE_CHARS characters") }
+    let seen = site.placed(site.step, "log")
+    seen.answer = true
+    match Expr.compile(mut l, seen, Val.str(text))? {
+        .Literal { .. } => .Some(StepMessage { parts: [], tail: text.clone() })
+        .Template { parts, tail, broken } => {
+            if broken { fail site.bad("log: the template is not closed") }
+            .Some(StepMessage { parts, tail })
+        }
+        value => .Some(StepMessage { parts: [ExprPart { before: "", value }], tail: "" })
+    }
+}
+
+/// Нумерует сообщения всех программ.
+fn Engine.name_messages(mut e: Engine) {
+    for i in 0..e.programs.len() {
+        for w in 0..e.programs[i].wfs.len() {
+            for n in 0..e.programs[i].wfs[w].nodes.len() {
+                let label = e.programs[i].step_label(w, n)
+                let took = std.mem.replace<Option<StepRequest>>(mut e.programs[i].wfs[w].nodes[n].request, .None)
+                let .Some(r) = move took else { continue }
+                if std.mem.replace<Option<StepMessage>>(mut r.message, .None) is .Some(m) {
+                    r.message = .Some(StepMessage { no: e.messages.len(), ..m })
+                    e.messages.push(move label)
+                }
+                e.programs[i].wfs[w].nodes[n].request = .Some(move r)
+            }
+        }
+    }
+}
+
+/// У маски 64 места: сообщения дальше делят последнее.
+pub fn message_bit(no: u64) -> u64 { 1 << std.num.min(no, 63) }
+
+/// Сообщение шага после его выходов. Ошибка в нём шагу не мешает; лишнее не вычисляется.
+fn Flow.say_message(mut f: Flow, e: Engine, p: Program, frame: u64, r: StepRequest) {
+    let .Some(m) = r.message else { return }
+    if !f.start.traced && (f.start.hushed & message_bit(m.no)) != 0 { f.out.push(.Say { no: m.no, text: .None }); return }
+    let need = std.mem.replace<Option<(str, str)>>(mut f.room_need, .None)
+    let out = ""
+    for x in m.parts {
+        if out.len() > MESSAGE_WORK_BYTES { break }
+        out.push(x.before)
+        let v = f.eval(e, p, frame, x.value) catch { _ => Val.Undefined }
+        if v.is_undefined() { out.push(MESSAGE_GAP); continue }
+        out.push(e.redactor.value(e.redactor.expr_hides(p.secrets, p, f.frames[frame].wf, .None, x.value), v))
+    }
+    out.push(m.tail)
+    f.room_need = move need
+    f.out.push(.Say { no: m.no, text: .Some(move out) })
+}
+
+/// Одна строка терминала: управляющие символы — как в JSON.
+pub fn terminal_line(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 0x20 && !(c >= 0x7f && c < 0xa0) && c != 0x2028 && c != 0x2029 { out.push(std.text.from_scalar(c)); continue }
+        out.push(match c { 0x0a => "\\n", 0x0d => "\\r", 0x09 => "\\t", _ => "\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}" })
+    }
+    out
+}
+
+/// Переменная сценария, как её видит журнал.
+pub struct TracedVar { pub name: str, pub secret: bool, pub value: Val, pub origin: str, pub row: Option<u64> = .None }
+/// Прежнее значение: по нему видно, что изменилось.
+pub struct NotedVar { name: str, text: str }
+
+/// Вид генератора входа для журнала.
+priv fn GenKind.origin(g: GenKind) -> str {
+    match g {
+        .Iteration => "iteration", .User | .UserIteration => "user", .Uuid => "uuid", .Random { .. } => "random", .Date { .. } => "date"
+        .Secret { .. } => "secret", .Row { .. } | .Rows { .. } => "row", .Setup { .. } => "setup", .Pick { .. } => "pick", .Join { .. } => "template"
+        .Counter { .. } => "counter", .Decimal { .. } => "random", .Chars { .. } => "string", .Bytes { .. } => "bytes", .Choice { .. } => "choice", .Totp { .. } => "totp", .Pkce => "pkce", .Fake { .. } => "fake", .Naughty { .. } => "naughty", .Store { .. } => "store", .Unavailable => "argument"
+    }
+}
+
+/// Всё, что видит шаг в этом кадре. Входы создаются при первом чтении: журнал их не торопит.
+priv fn Flow.variables(f: Flow, p: Program, frame: u64) -> Vec<TracedVar> {
+    let out: Vec<TracedVar> = []
+    let root = f.frames[frame].wf
+    let w = p.wfs[root]
+    for k in 0..w.input_names.len() {
+        let at = f.input_frame(frame, k) ?? continue
+        let row: Option<u64> = .None
+        for x in f.frames[at].picked { if x.0 == k { row = .Some(x.1 + 1) } }
+        out.push(TracedVar {
+            name: "$$inputs.${w.input_names[k]}", secret: p.secrets.input(root, k), value: f.frames[at].ins[k].clone(),
+            origin: if w.inputs[k] is .Some(g) { g.kind.origin() } else { "argument" }, row,
+        })
+    }
+    for q in p.wfs {
+        if q.root != root { continue }
+        for n in q.nodes {
+            for s in n.slots {
+                let v = f.frames[f.output_frame(frame, s.1)].outs[s.1]
+                if v.is_undefined() { continue }
+                let filled = n.request is .Some(r) && f.defaulted.contains("${r.name}\n${s.0}")
+                out.push(TracedVar { name: "$$steps.${n.id}.outputs.${s.0}", secret: p.secrets.output(root, s.1), value: v.clone(), origin: if filled { "default" } else { "output" } })
+            }
+        }
+    }
+    if f.user.len() > 0 && p.user.len() > 0 {
+        for k in 0..p.user[0].names.len() {
+            out.push(TracedVar { name: "$$user.${p.user[0].names[k]}", secret: p.secrets.user(k), value: f.user[0].values[k].clone(), origin: "memory" })
+        }
+    }
+    for c in f.jar.pairs(f.wall_ms()) { out.push(TracedVar { name: "$$cookies.${c.0}", secret: true, value: Val.str(c.1), origin: "cookie" }) }
+    if !f.start.room_id.is_empty() {
+        out.push(TracedVar { name: "$$room.id", secret: false, value: Val.str(f.start.room_id), origin: "room" })
+        out.push(TracedVar { name: "$$room.seat", secret: false, value: Val.num(f.start.seat.to_f64()), origin: "room" })
+    }
+    out
+}
+
+/// Что изменилось с прошлого раза; `step` пуст в начале итерации — тогда запись есть всегда.
+fn Flow.trace_vars(mut f: Flow, p: Program, step: str, frame: u64) {
+    if !f.start.traced || frame >= f.frames.len() { return }
+    let now = f.variables(p, frame)
+    let base = f.frames[frame].base
+    let was = std.mem.take(mut f.frames[base].noted)
+    let next: Vec<NotedVar> = []
+    let set: Vec<TracedVar> = []
+    for v in move now {
+        // Одно имя у двух значений бывает у cookie разных путей: в журнале — последнее.
+        let text = "${v.row ?? 0} ${v.origin} ${v.value.json()}"
+        let same = was.any(|x| x.name == v.name && x.text == text)
+        next.retain(|x| x.name != v.name)
+        next.push(NotedVar { name: v.name.clone(), text: move text })
+        set.retain(|x| x.name != v.name)
+        if !same { set.push(move v) }
+    }
+    let unset = [x.name.clone() for x in was if !next.any(|y| y.name == x.name)]
+    f.frames[base].noted = move next
+    if step.is_empty() || set.len() > 0 || unset.len() > 0 { f.out.push(.Trace { fact: .Vars { step: step.clone(), set, unset } }) }
+}

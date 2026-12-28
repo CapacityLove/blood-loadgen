@@ -1,0 +1,231 @@
+/// Переходы 3xx: куда идти дальше, что с собой взять и чего нельзя.
+namespace loadgen
+
+/// Чей это адрес: цель плана, хост из `allowHosts` или чужой.
+@derive(Copy, std.Eq, std.Show)
+pub enum Allowed { Target, Host, Forbidden }
+
+/// Источник: схема, имя в нижнем регистре и порт.
+@derive(std.Eq)
+pub struct Origin { pub https: bool, pub host: str, pub port: u16 }
+
+pub fn Origin.of(u: http.Url) -> Origin { Origin { https: u.scheme is http.Scheme.Https, host: u.host.clone(), port: u.port } }
+pub fn Origin.key(o: Origin) -> str { "${if o.https { "https" } else { "http" }}://${o.host}:${o.port}" }
+pub fn same_origin(a: str, b: str) -> bool {
+    let x = http.parse_url(a) catch { _ => return false }
+    let y = http.parse_url(b) catch { _ => return false }
+    Origin.of(x) == Origin.of(y)
+}
+pub fn Origin.site(o: Origin) -> Site { Site { https: o.https, host: o.host.clone() } }
+
+/// Строка `allowHosts`: `host` или `host:port`; без порта — порт схемы запроса.
+pub struct AllowedHost { pub host: str, pub port: Option<u16> }
+
+pub fn AllowedHost.of(raw: str) -> AllowedHost fails { BadPlan } {
+    let bad = BadPlan { detail: "plan: allowHosts: ${quoted(raw)} must be a host or host:port" }
+    for i in 0..raw.len() { if raw.byte(i) <= ' ' || raw.byte(i) >= 0x7f || one_of(raw.byte(i), "/?#@*\\,\"") { fail bad } }
+    let u = http.parse_url("http://$raw") catch { _ => fail bad }
+    AllowedHost { host: u.host.clone(), port: if raw.lower() == u.host { .None } else { .Some(u.port) } }
+}
+
+pub fn Engine.allowed(e: Engine, o: Origin) -> Allowed {
+    if e.origins.contains(o) { return .Target }
+    if e.allow_hosts.any(|h| h.covers(o)) { .Host } else { .Forbidden }
+}
+
+pub fn AllowedHost.covers(h: AllowedHost, o: Origin) -> bool { h.host == o.host && (h.port ?? http.default_port(if o.https { http.Scheme.Https } else { http.Scheme.Http })) == o.port }
+
+/// Версия HTTP для адреса: своя у цели, иначе `own` — та, что у шага.
+pub fn Engine.version_at(e: Engine, host: str, port: u16, own: HttpVersion) -> HttpVersion {
+    for v in e.versions { if v.port == port && v.host == host { return v.version } }
+    own
+}
+
+/// Настройки шага для запроса по адресу `url`: дальше по переходам идёт версия HTTP этой цели.
+pub fn Engine.http_for(e: Engine, own: StepHttp, url: str) -> StepHttp {
+    if e.versions.len() == 0 { return own.clone() }
+    let u = http.parse_url(url) catch { _ => return own.clone() }
+    StepHttp { version: e.version_at(u.host, u.port, .Auto), ..own.clone() }
+}
+
+/// Шаг с чужим `host`: имя должно быть среди целей или `allowHosts`, на каком угодно порту.
+fn Engine.step_host(e: Engine, http: StepHttp) -> StepHttp fails { BadPlan } {
+    if http.host.is_empty() { return http.clone() }
+    let at = AllowedHost.of(http.host)?
+    if !e.origins.any(|o| o.host == at.host) && !e.allow_hosts.any(|h| h.host == at.host) { fail BadPlan { detail: "plan: http.host: ${quoted(http.host)} is neither a target nor in allowHosts" } }
+    StepHttp { host: http.host.lower(), ..http.clone() }
+}
+
+/// Источник, за который себя выдаёт запрос: адрес с именем из `host`.
+fn StepHttp.origin(h: StepHttp, own: Origin) -> Origin {
+    if h.host.is_empty() { return own.clone() }
+    let u = http.parse_url("${if own.https { "https" } else { "http" }}://${h.host}") catch { _ => return own.clone() }
+    Origin.of(u)
+}
+
+/// Схема и хост с портом адреса: `https://a:1/b` → `https://a:1`.
+priv fn url_base(url: str) -> str { url[0..find_at(url, "/", (find_at(url, "://", 0) ?? 0) + 3) ?? url.len()].clone() }
+
+/// Цепочка одной попытки шага.
+pub struct HopChain {
+    /// Последний отправленный запрос: из него получается следующий.
+    call: HttpCall,
+    /// Cookie, которые шаг задал сам; банка подбирает остальные заново.
+    manual: Vec<(str, str)>,
+    origin: Origin,
+    /// Шаг с `host`: его источник и настоящий адрес соединения.
+    home: Option<(Origin, str)> = .None,
+    /// Адрес без фрагмента; фрагмент наследуется, пока новый адрес не назвал свой.
+    url: str,
+    fragment: str,
+    /// Метод, адрес и cookie каждого запроса: повтор — это цикл.
+    seen: Vec<str>,
+    deadline: u64,
+    began: u64,
+    pub hops: u64 = 0,
+}
+
+pub struct HopFail { pub reason: str, pub code: FaultCode, pub host: str }
+
+pub fn is_redirect(status: u64, headers: Vec<(str, str)>) -> bool {
+    (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && header_value(headers, "location") is .Some(to) && !to.trim().is_empty()
+}
+
+priv fn hop_key(method: str, url: str, cookies: Vec<(str, str)>) -> str { "$method $url ${std.text.join([ "${c.0}=${c.1}" for c in cookies ], ";")}" }
+
+/// `None` — шаг по переходам не ходит.
+pub fn HopChain.start(call: HttpCall, manual: Vec<(str, str)>, now: u64) -> Option<Box<HopChain>> {
+    if call.http.redirects.max == 0 || (call.kind is .Session { spec, .. } && spec is .Socket { .. }) { return .None }
+    let u = http.parse_url(call.url) catch { _ => return .None }
+    let cut = find_at(call.url, "#", 0) ?? call.url.len()
+    let own = call.clone()
+    let origin = call.http.origin(Origin.of(u))
+    let url = call.url[0..cut].clone()
+    let base = url_base(url)
+    if !call.http.host.is_empty() { url = "${if origin.https { "https" } else { "http" }}://${call.http.host}${url[base.len()..url.len()]}" }
+    .Some(Box.new(HopChain {
+        seen: [hop_key(call.method, url, call.cookies)], home: if call.http.host.is_empty() { .None } else { .Some((origin.clone(), base)) }, origin, url, fragment: "",
+        deadline: now + own.patience(), began: now, call: move own, manual: manual.clone(),
+    }))
+}
+
+/// Адрес ответа с фрагментом.
+pub fn HopChain.address(c: HopChain) -> str { if c.fragment.is_empty() { c.url.clone() } else { "${c.url}#${c.fragment}" } }
+/// Путь с запросом последнего адреса.
+pub fn HopChain.path(c: HopChain) -> str {
+    let from = find_at(c.url, "/", (find_at(c.url, "://", 0) ?? 0) + 3) ?? return "/"
+    c.url[from..c.url.len()].clone()
+}
+
+/// Байты, которых в адресе быть не может: пробелы и не-ASCII кодируются, как у браузеров; управляющие — `None`.
+fn clean_location(raw: str) -> Option<str> {
+    let out = ""
+    let t = raw.trim()
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < ' ' || c == 0x7f { return .None }
+        if c >= 0x80 || one_of(c, " \"<>\\^`{|}") { push_percent(mut out, c) } else { out.push_byte(c & 127) }
+    }
+    .Some(move out)
+}
+
+/// Адрес без фрагмента, каким он уйдёт: проценты и точки в пути не трогаются. `None` — это не адрес HTTP.
+fn UriParts.wire_url(p: UriParts) -> Option<(str, http.Url)> {
+    let authority = p.authority ?? return .None
+    let scheme = (p.scheme ?? "").lower()
+    if scheme != "http" && scheme != "https" { return .None }
+    for i in 0..authority.len() { if !std.text.is_ascii_alnum(authority.byte(i)) && !one_of(authority.byte(i), ".-_:[]") { return .None } }
+    let url = "$scheme://${authority.lower()}${if p.path.is_empty() { "/" } else { p.path.clone() }}${if p.query is .Some(q) { "?$q" } else { "" }}"
+    let u = http.parse_url(url) catch { _ => return .None }
+    .Some((move url, move u))
+}
+
+/// Оставляет заголовки, которые можно показать чужому источнику.
+fn Engine.keep_public(e: Engine, mut headers: Vec<(str, str)>, secret: Vec<str>) {
+    headers.retain(|h| !secret_name(h.0) && !secret.contains(h.0.lower()) && !e.secret_values.any(|s| h.1.contains(s)))
+}
+
+const ANSWER_URL_MAX_BYTES: u64 = 8192
+
+/// Адрес из ответа, готовый к отправке.
+pub struct AnswerUrl {
+    pub url: str,
+    /// Путь с запросом.
+    pub target: str,
+    pub origin: Origin,
+    /// Источник — не цель шага: секреты туда не идут.
+    pub foreign: bool,
+}
+
+/// Куда ведёт `raw`, если смотреть с адреса `from`; ошибка — почему туда нельзя.
+pub fn Engine.answer_url(e: Engine, raw: str, from: str, home: str) -> Result<AnswerUrl, NetFault> {
+    let invalid = NetFault { code: .UrlInvalid, phase: .Send, sample: "" }
+    if raw.len() > ANSWER_URL_MAX_BYTES { return .Err(invalid) }
+    let ref = clean_location(raw) ?? return .Err(invalid)
+    let parts = split_uri(ref)
+    if parts.scheme is .None {
+        let base = split_uri(from)
+        // Путь от корня и дальше берётся как написан; остальное считается от каталога.
+        if parts.authority is .None {
+            if !parts.path.starts_with("/") { parts = split_uri(resolve_reference(from, ref)) }
+            parts.authority = base.authority.clone()
+        }
+        parts.scheme = base.scheme.clone()
+    }
+    let (url, u) = parts.wire_url() ?? return .Err(invalid)
+    let origin = Origin.of(u)
+    if e.allowed(origin) == .Forbidden { return .Err(NetFault { code: .ForbiddenTarget, phase: .Send, sample: origin.host.clone() }) }
+    .Ok(AnswerUrl { url: move url, target: u.target.clone(), foreign: !same_origin(home, "${origin.key()}/"), origin: move origin })
+}
+
+/// Заголовок описывает тело: без тела он лжёт.
+fn body_header(name: str) -> bool { let n = name.lower(); n == "content-type" || n == "content-encoding" || n == "content-length" }
+
+/// Запрос перехода по ответу `answer` или причина, по которой его не будет.
+pub fn HopChain.next(mut c: HopChain, e: Engine, status: u64, headers: Vec<(str, str)>, jar: CookieJar, now: u64, wall_ms: i64) -> Result<HttpCall, HopFail> {
+    let rule = c.call.http.redirects
+    let invalid = HopFail { reason: "redirect_invalid", code: .RedirectInvalid, host: c.origin.host.clone() }
+    let to = clean_location(header_value(headers, "location") ?? "") ?? return .Err(invalid)
+    let parts = split_uri(resolve_reference(c.address(), to))
+    if parts.authority is .Some(a) && a.contains("@") { return .Err(HopFail { reason: "redirect_forbidden", code: .RedirectForbidden, host: a[(a.rfind("@") ?? 0) + 1..a.len()].clone() }) }
+    let (url, u) = parts.wire_url() ?? return .Err(invalid)
+    let origin = Origin.of(u)
+    if (c.origin.https && !origin.https && !rule.downgrade) || (e.allowed(origin) == .Forbidden && !(c.home is .Some(h) && h.0 == origin)) { return .Err(HopFail { reason: "redirect_forbidden", code: .RedirectForbidden, host: origin.host.clone() }) }
+    let limit = HopFail { reason: "redirect_limit", code: .RedirectLimit, host: origin.host.clone() }
+    if c.hops >= rule.max { return .Err(limit) }
+
+    let bare = (status == 303 && c.call.method != "HEAD") || ((status == 301 || status == 302) && c.call.method == "POST" && !rule.keep_method)
+    if bare {
+        c.call.method = "GET"
+        c.call.body = NetBody {}
+        c.call.has_body = false
+        c.call.header.retain(|h| !body_header(h.0))
+    }
+    if origin != c.origin {
+        // Снятое не возвращается, даже если цепочка вернётся на первый источник.
+        c.manual = []
+        c.call.sign = .None
+        e.keep_public(mut c.call.header, c.call.secret_headers)
+    }
+    // Как и секреты, трасса, снятая на чужом хосте, не возвращается.
+    if c.call.trace_hosts is .Some(hosts) && !e.traces_to(hosts, origin) { c.call.header.retain(|h| !trace_header(h.0)) }
+    c.origin = move origin
+    c.call.cookies = jar.matching(c.origin.site(), u.target, wall_ms)
+    for x in c.manual { set_pair(mut c.call.cookies, x.0, x.1.clone()) }
+    let key = hop_key(c.call.method, url, c.call.cookies)
+    if c.seen.contains(key) { return .Err(limit) }
+    c.seen.push(move key)
+    c.url = url.clone()
+    c.fragment = parts.fragment ?? c.fragment.clone()
+    c.hops += 1
+    c.call.url = url.clone()
+    c.call.http.host = ""
+    if c.home is .Some(h) && h.0 == c.origin {
+        c.call.http.host = url_base(url)[(find_at(url, "://", 0) ?? 0) + 3..url_base(url).len()].clone()
+        c.call.url = "${h.1}${url[url_base(url).len()..url.len()]}"
+    }
+    c.call.began = c.began
+    let next = c.call.clone()
+    if next.kind is .Plain { next.timeout = std.num.max(c.deadline.saturating_sub(now), 1_000_000) }
+    .Ok(move next)
+}

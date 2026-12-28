@@ -1,0 +1,30 @@
+namespace loadgen
+
+priv fn sent(html: str, pick: Val) -> str {
+    let want = FormPick.of(pick, "t") catch { BadPlan { detail } => return detail }
+    let page = page_of(html, false) catch { Fault { code } => return code }
+    let rng = Pcg.new(1, 2)
+    match page.form(want, mut rng) { .Ok(f) => "${f.method} ${f.action ?? "-"} ${form_text(f.pairs)}", .Err(why) => why }
+}
+
+priv fn picked(selector: str, more: Vec<(str, str)>) -> Val {
+    let o = Obj.new()
+    o.set("selector", Val.str(selector))
+    for x in more { o.set(x.0, Val.str(x.1)) }
+    Val.object(move o)
+}
+
+test "a page form sends what the pressed button and the marked fields give" {
+    let html = "<form id=f method=post action=/a><input type=hidden name=t value='a b*~'><select name=s size=3><option>1<option>2</select><input type=radio name=r value=x><button name=go value=1 formaction=/b>"
+    assert sent(html, picked("#f", [])) == "POST /a t=a+b*%7E"
+    assert sent(html, picked("#f", [("submit", "button"), ("choose", "first")])) == "POST /b t=a+b*%7E&s=1&r=x&go=1"
+    assert sent(html, picked("#g", [])) == "no form #g; forms of the page (1): form#f action=/a"
+    assert sent(html, picked("#f", [("submit", ".x")])) == "no button .x in the form #f"
+    assert sent(html, picked("#f", [("choose", "all")])) == "t: choose is first or random"
+}
+
+test "an address has to fit the path of the operation" {
+    for x in [("/p/{id}", "/p/7", true), ("/p/{id}", "/p/", false), ("/p/{id}", "/p/7/x", false), ("/p/{id}.html", "/p/a.html", true), ("/p/{id}.html", "/p/.html", false), ("/p", "/p", true), ("/p", "/P", false), ("/p?x=1", "/p", true)] {
+        assert address_fits(x.0, x.1) == x.2
+    }
+}

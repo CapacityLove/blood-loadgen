@@ -1,0 +1,226 @@
+/// Метрики текущего окна экспорта: гистограммы движка (scale 7) в секундах, без второй агрегации.
+namespace loadgen
+
+/// Рядов запросов и своих метрик за окно не больше этого: коды ответа цели план не ограничивает.
+const OTLP_SERIES_MAX: u64 = 2000
+const OTLP_REQUEST: str = "http.client.request.duration"
+const OTLP_INTENDED: str = "capacitylab.request.intended_duration"
+
+/// Ответ цели для экспорта. Время — unix ns, длительности — ns.
+pub struct OtlpRequest {
+    pub method: str,
+    pub host: str,
+    pub template: str,
+    pub workflow: str,
+    pub step: str,
+    pub stage: str = "",
+    /// 0 — ответа не было.
+    pub status: u64 = 0,
+    pub failed: bool = false,
+    pub error_type: str = "",
+    pub start: u64,
+    pub duration: u64,
+    pub intended: u64 = 0,
+    pub blocked: u64 = 0,
+    pub dns: u64 = 0,
+    pub connect: u64 = 0,
+    pub tls: u64 = 0,
+    pub send: u64 = 0,
+    pub ttfb: u64 = 0,
+    /// Лишние отправки: только в span, ряду метрик этот атрибут не положен.
+    pub resent: u64 = 0,
+    pub trace: [u8; 16],
+    pub span: [u8; 8],
+    pub labels: Vec<(str, str)> = [],
+    /// Только в span.
+    pub metadata: Vec<(str, str)> = [],
+}
+
+/// Атрибуты по соглашениям HTTP-клиента OTel и свои `capacitylab.*`. `totals` — без шага, шаблона и ступени.
+pub fn OtlpRequest.attrs(r: OtlpRequest, totals: bool = false) -> Vec<OtlpAttr> {
+    let out: Vec<OtlpAttr> = [OtlpAttr.str("http.request.method", r.method), OtlpAttr.str("server.address", r.host)]
+    if !totals { out.push(OtlpAttr.str("url.template", r.template)) }
+    for x in place_attrs(r.workflow, r.step, r.stage, totals) { out.push(x.clone()) }
+    if r.status > 0 { out.push(OtlpAttr.int("http.response.status_code", r.status.to_i64())) }
+    if r.failed { out.push(OtlpAttr.str("error.type", r.error_type)) }
+    for x in r.labels { out.push(OtlpAttr.str("capacitylab.label.${x.0}", x.1)) }
+    out
+}
+
+/// Место запроса в прогоне.
+priv fn place_attrs(workflow: str, step: str, stage: str, totals: bool) -> Vec<OtlpAttr> {
+    if totals { return [OtlpAttr.str("capacitylab.workflow", workflow)] }
+    [OtlpAttr.str("capacitylab.workflow", workflow), OtlpAttr.str("capacitylab.step", step), OtlpAttr.str("capacitylab.stage", stage)]
+}
+
+priv struct OtlpSeries { attrs: Vec<OtlpAttr>, hist: Histogram = Histogram {}, exemplar: Option<OtlpExemplar> = .None }
+priv struct OtlpGroup { attrs: Vec<OtlpAttr>, duration: Histogram = Histogram {}, response: Histogram = Histogram {} }
+priv struct OtlpCustom { kind: str, name: str, unit: str, attrs: Vec<OtlpAttr>, n: u64 = 0, sum: f64 = 0.0, last: f64 = 0.0, hist: Histogram = Histogram {} }
+priv struct OtlpHost { host: str, dns: Histogram = Histogram {}, connection: Histogram = Histogram {} }
+
+pub struct OtlpStore {
+    priv start: u64,
+    /// Что из метрик нужно приёмнику.
+    priv select: OtlpSelect = OtlpSelect {},
+    priv request_at: Map<str, u64> = Map.new(),
+    priv requests: Vec<OtlpSeries> = [],
+    priv intended_at: Map<str, u64> = Map.new(),
+    priv intended: Vec<OtlpSeries> = [],
+    priv host_at: Map<str, u64> = Map.new(),
+    priv hosts: Vec<OtlpHost> = [],
+    priv group_at: Map<str, u64> = Map.new(),
+    priv groups: Vec<OtlpGroup> = [],
+    priv custom_at: Map<str, u64> = Map.new(),
+    priv custom: Vec<OtlpCustom> = [],
+    priv iterations: Map<str, u64> = Map.new(),
+    priv dispatch: Histogram = Histogram {},
+    priv slot_wait: Histogram = Histogram {},
+    /// Доля CPU 0…1, RSS MB, p99 планировщика ms, итераций в полёте.
+    priv self_: Vec<f64> = [],
+}
+
+/// Гистограмма не знает единиц: здесь в ней секунды.
+priv fn put_seconds(mut h: Histogram, ns: u64) { h.record_us(ns_to_s(ns)) }
+
+/// `false` — рядов слишком много, запрос в метрики не попал. `exported` — span запроса ушёл: он может стать exemplar.
+pub fn OtlpStore.request(mut s: OtlpStore, r: OtlpRequest, exported: bool) -> bool {
+    let totals = s.select.totals
+    let place = if totals { r.workflow.clone() } else { "${r.workflow}\n${r.step}\n${r.stage}" }
+    if s.select.step(r.step) {
+        if s.select.metric(OTLP_REQUEST) {
+            let key = "$place\n${r.method}\n${r.host}\n${if totals { "" } else { r.template }}\n${r.status}\n${if r.failed { r.error_type } else { "" }}"
+            for x in r.labels { key.push("\n"); key.push(x.0); key.push("="); key.push(x.1) }
+            let k = s.request_at.lookup(key) ?? s.requests.len()
+            if k == s.requests.len() {
+                if k + s.custom.len() >= OTLP_SERIES_MAX { return false }
+                s.request_at.insert(move key, k)
+                s.requests.push(OtlpSeries { attrs: r.attrs(totals) })
+            }
+            put_seconds(mut s.requests[k].hist, r.duration)
+            let value_s = ns_to_s(r.duration)
+            if exported && (s.requests[k].exemplar is .None || (s.requests[k].exemplar is .Some(e) && value_s > e.value_s)) {
+                s.requests[k].exemplar = .Some(OtlpExemplar { at: r.start + r.duration, value_s, trace: r.trace, span: r.span })
+            }
+        }
+        if s.select.metric(OTLP_INTENDED) {
+            let i = s.intended_at.lookup(place) ?? s.intended.len()
+            if i == s.intended.len() {
+                s.intended_at.insert(move place, i)
+                s.intended.push(OtlpSeries { attrs: place_attrs(r.workflow, r.step, r.stage, totals) })
+            }
+            put_seconds(mut s.intended[i].hist, r.intended)
+        }
+    }
+    if r.dns == 0 && r.connect == 0 { return true }
+    let h = s.host_at.lookup(r.host) ?? s.hosts.len()
+    if h == s.hosts.len() {
+        s.host_at.insert(r.host.clone(), h)
+        s.hosts.push(OtlpHost { host: r.host.clone() })
+    }
+    if r.dns > 0 { put_seconds(mut s.hosts[h].dns, r.dns) }
+    if r.connect > 0 { put_seconds(mut s.hosts[h].connection, r.connect + r.tls) }
+    true
+}
+
+/// Законченный проход группы шагов; `response` — время, когда ждали ответов. Рядов — не больше путей плана на исходы.
+pub fn OtlpStore.group(mut s: OtlpStore, workflow: str, path: str, outcome: str, took: u64, response: Option<u64>) {
+    let key = "$workflow\n$path\n$outcome"
+    let i = s.group_at.lookup(key) ?? s.groups.len()
+    if i == s.groups.len() {
+        s.group_at.insert(move key, i)
+        s.groups.push(OtlpGroup { attrs: [OtlpAttr.str("capacitylab.workflow", workflow), OtlpAttr.str("capacitylab.group", path), OtlpAttr.str("capacitylab.outcome", outcome)] })
+    }
+    put_seconds(mut s.groups[i].duration, took)
+    if response is .Some(ns) { put_seconds(mut s.groups[i].response, ns) }
+}
+
+/// Запись своей метрики; `false` — рядов слишком много.
+pub fn OtlpStore.metric(mut s: OtlpStore, m: MetricSpec, workflow: str, step: str, stage: str, labels: Vec<(str, str)>, v: f64) -> bool {
+    if !s.select.step(step) || !s.select.metric("custom.${m.name}") { return true }
+    let totals = s.select.totals
+    let key = if totals { "${m.name}\n$workflow" } else { "${m.name}\n$workflow\n$step\n$stage" }
+    for x in labels { key.push("\n"); key.push(x.0); key.push("="); key.push(x.1) }
+    let i = s.custom_at.lookup(key) ?? s.custom.len()
+    if i == s.custom.len() {
+        if i + s.requests.len() >= OTLP_SERIES_MAX { return false }
+        s.custom_at.insert(move key, i)
+        let attrs = place_attrs(workflow, step, stage, totals)
+        for x in labels { attrs.push(OtlpAttr.str("capacitylab.label.${x.0}", x.1)) }
+        s.custom.push(OtlpCustom { kind: m.kind.clone(), name: s.select.own_name(m.name), unit: if m.unit.is_empty() { "1" } else { m.unit.clone() }, attrs })
+    }
+    s.custom[i].n += 1
+    s.custom[i].sum += v
+    s.custom[i].last = v
+    if m.kind == "histogram" { s.custom[i].hist.record_us(v) }
+    true
+}
+
+pub fn OtlpStore.tick(mut s: OtlpStore, stage: str, dispatch_delay: u64, slot_wait: u64) {
+    bump(mut s.iterations, if s.select.totals { "" } else { stage }, 1)
+    put_seconds(mut s.dispatch, dispatch_delay)
+    if slot_wait > 0 { put_seconds(mut s.slot_wait, slot_wait) }
+}
+
+/// Отдаёт окно с прошлого вызова и начинает новое: его начало и метрики, у которых есть точки.
+pub fn OtlpStore.window(mut s: OtlpStore, now: u64) -> (u64, Vec<OtlpMetric>) {
+    let fresh = OtlpStore { start: now, select: std.mem.take(mut s.select) }
+    let old = std.mem.replace<OtlpStore>(mut s, move fresh)
+    let out: Vec<OtlpMetric> = []
+    let requests: Vec<OtlpPoint> = [OtlpPoint { attrs: x.attrs.clone(), hist: x.hist.clone(), exemplar: x.exemplar } for x in old.requests]
+    out.push(OtlpMetric { name: OTLP_REQUEST, unit: "s", desc: "Duration of HTTP client requests.", kind: .Hist, open: true, points: move requests })
+    let intended: Vec<OtlpPoint> = [OtlpPoint { attrs: x.attrs.clone(), hist: x.hist.clone() } for x in old.intended]
+    out.push(seconds_metric(OTLP_INTENDED, "Time from the scheduled moment of the request to its response.", move intended))
+    let (dns, connection): (Vec<OtlpPoint>, Vec<OtlpPoint>) = ([], [])
+    for h in old.hosts {
+        if h.dns.count > 0 { dns.push(OtlpPoint { attrs: [OtlpAttr.str("server.address", h.host)], hist: h.dns.clone() }) }
+        if h.connection.count > 0 { connection.push(OtlpPoint { attrs: [OtlpAttr.str("server.address", h.host)], hist: h.connection.clone() }) }
+    }
+    out.push(seconds_metric("dns.lookup.duration", "DNS lookups of new connections.", move dns))
+    out.push(seconds_metric("http.client.connection.duration", "Opening new connections: connect and TLS.", move connection))
+    let (whole, answers): (Vec<OtlpPoint>, Vec<OtlpPoint>) = ([], [])
+    for g in old.groups {
+        whole.push(OtlpPoint { attrs: g.attrs.clone(), hist: g.duration.clone() })
+        if g.response.count > 0 { answers.push(OtlpPoint { attrs: g.attrs.clone(), hist: g.response.clone() }) }
+    }
+    out.push(seconds_metric("capacitylab.group.duration", "One pass of a group of steps, pauses included.", move whole))
+    out.push(seconds_metric("capacitylab.group.response", "The part of a group's pass spent waiting for answers.", move answers))
+    let (dispatch, slot): (Vec<OtlpPoint>, Vec<OtlpPoint>) = ([], [])
+    if old.dispatch.count > 0 { dispatch.push(OtlpPoint { hist: old.dispatch.clone() }) }
+    if old.slot_wait.count > 0 { slot.push(OtlpPoint { hist: old.slot_wait.clone() }) }
+    out.push(seconds_metric("capacitylab.dispatch.delay", "Delay of sending a planned iteration (generator lateness).", move dispatch))
+    out.push(seconds_metric("capacitylab.slot.wait", "Wait for a free in-flight slot.", move slot))
+    own_metrics(mut out, old.custom)
+    let begun: Vec<OtlpPoint> = [OtlpPoint { attrs: if s.select.totals { [] } else { [OtlpAttr.str("capacitylab.stage", e.0)] }, whole: e.1.to_i64() } for e in old.iterations.entries()]
+    out.push(OtlpMetric { name: "capacitylab.iterations", unit: "{iteration}", desc: "Iterations started.", kind: .Count, points: move begun })
+    if old.self_.len() == 4 {
+        out.push(gauge_metric("capacitylab.generator.cpu", "1", "CPU utilization of the whole generator machine, 0 to 1.", old.self_[0]))
+        out.push(gauge_metric("capacitylab.generator.memory", "MiBy", "Resident memory of the generator.", old.self_[1]))
+        out.push(gauge_metric("capacitylab.generator.sched_p99", "ms", "p99 of the Go scheduler latency.", old.self_[2]))
+        out.push(gauge_metric("capacitylab.in_flight", "{iteration}", "Iterations in flight.", old.self_[3]))
+    }
+    let kept: Vec<OtlpMetric> = []
+    // Свои метрики и запросы отобраны при записи: по новому имени правило их уже не узнает.
+    for m in move out { if m.points.len() > 0 && (m.open || s.select.metric(m.name)) { kept.push(m) } }
+    (old.start, kept)
+}
+
+priv fn seconds_metric(name: str, desc: str, move points: Vec<OtlpPoint>) -> OtlpMetric { OtlpMetric { name: name.clone(), unit: "s", desc: desc.clone(), kind: .Hist, points: move points } }
+priv fn gauge_metric(name: str, unit: str, desc: str, v: f64) -> OtlpMetric { OtlpMetric { name: name.clone(), unit: unit.clone(), desc: desc.clone(), kind: .Now, points: [OtlpPoint { value: v }] } }
+
+/// Свои метрики; доля — двумя суммами, `<имя>` и `<имя>.true`.
+priv fn own_metrics(mut out: Vec<OtlpMetric>, rows: Vec<OtlpCustom>) {
+    let names: Vec<str> = []
+    for r in rows { if !names.contains(r.name) { names.push(r.name.clone()) } }
+    for name in names {
+        let own = rows.filter { r => r.name == name }
+        let (kind, unit) = (own[0].kind.clone(), own[0].unit.clone())
+        let (points, held): (Vec<OtlpPoint>, Vec<OtlpPoint>) = ([], [])
+        for r in own {
+            points.push(OtlpPoint { attrs: r.attrs.clone(), hist: r.hist.clone(), value: match kind { "gauge" => r.last, "rate" => r.n.to_f64(), _ => r.sum } })
+            if kind == "rate" { held.push(OtlpPoint { attrs: r.attrs.clone(), value: r.sum }) }
+        }
+        let shape: OtlpKind = match kind { "histogram" => .Hist, "gauge" => .Gauge, _ => .Sum }
+        out.push(OtlpMetric { name: name.clone(), unit: unit.clone(), desc: "Metric of the scenario.", kind: shape, open: true, points: move points })
+        if kind == "rate" { out.push(OtlpMetric { name: "$name.true", unit, desc: "Records of the metric that held.", kind: .Sum, open: true, points: move held }) }
+    }
+}

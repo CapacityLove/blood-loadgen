@@ -1,0 +1,462 @@
+/// Генератор нагрузки CapacityLab на Blood. `run --plan plan.json --summary summary.json` — офлайн-вход, как у движка
+/// на Go: снимки строками в stdout, сводка в файл, SIGTERM или SIGINT — остановка со сводкой.
+/// `simulate`, `probe` и `replay-coordinator` — проверка диспетчера и клиента HTTP против Go, координатора — против edge.
+namespace loadgen
+
+const USAGE: str = "usage: capacitylab-engine run [--plan FILE --summary FILE [--secrets FILE] [--secrets-dir DIR] [--data-dir DIR] [--targets FILE] [--allow-target HOST[:PORT]]… [--run-id ID] [--allow-parallel] [--no-proxy] [--control SOCKET] [--stop-grace 0s–120s] [--ca-cert PEM] [--source-addresses LIST] [--response-memory BYTES] [--tls-keylog FILE] [--profile-self FILE] [--failures FILE] [--captures DIR|PREFIX] [--detail FILE] [--samples FILE.jsonl|csv[.gz|.zst] [--overwrite]] [--fail-on-slo] [--log-level LEVELS] [--log-format text|json] [--log-file FILE] [--debug-journal FILE [--branch STEP/BRANCH]... [--all-branches]] [--save-setup-outputs FILE | --no-setup [--setup-outputs FILE] | --only-teardown [--setup-outputs FILE]]] | control SOCKET rate N [--over D] | control SOCKET pause|resume|hold|next | merge --out FILE PART... | ceiling --plan FILE --target http://127.0.0.1:PORT [--threads N] [--json] | sink [--port N] [--threads N] | coordinate … | join ADDR:PORT … | coordinate-key … | fetch-result ADDR:PORT … | version | capabilities | functions | extract | check [--plan FILE [--targets FILE] [--allow-target HOST[:PORT]]…]"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0].starts_with("run") || args[0] == "ceiling" || args[0] == "sink" || args[0] == "join" || args[0] == "coordinate") { provide { LimitSys } { raise_files() } }
+    try {
+        if args.len() == 2 && args[0] == "simulate" {
+            let plan = std.json.decode<ToyPlan>(std.sys.Fs.read_text(args[1])?)?
+            for s in simulate(plan, plan.target)? { std.sys.Stdio.write_out("${std.json.encode(s)}\n")? }
+            return 0
+        }
+        if args.len() >= 5 && args[0] == "probe" {
+            net_probe(args[1], args[2], std.num.parse_u64(args[3])?, args[4..].to_vec())?
+            return 0
+        }
+        if args.len() == 2 && args[0] == "replay-coordinator" {
+            let (done, bad) = replay_coordinator(std.sys.Fs.read_text(args[1])?)
+            for w in bad { std.sys.Stdio.write_out("$w\n")? }
+            std.sys.Stdio.write_out("cases $done, different ${bad.len()}\n")?
+            return if bad.len() == 0 { OFFLINE_OK } else { OFFLINE_ABORTED }
+        }
+        if args.len() == 1 && args[0] == "version" {
+            std.sys.Stdio.write_out("capacitylab-engine $ENGINE_VERSION (blood${if ENGINE_COMMIT == "" { "" } else { " $ENGINE_COMMIT" }})\n")?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "capabilities" {
+            std.sys.Stdio.write_out("${capabilities_report()}\n")?
+            return 0
+        }
+        if args.len() > 0 && args[0] == "control" { return control_command(args[1..].to_vec()) }
+        if args.len() == 1 && args[0] == "functions" {
+            std.sys.Stdio.write_out("${functions_json()}\n")?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "extract" {
+            let input = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut input)? > 0 { if input.len() > TRY_INPUT_MAX { return refuse("extract: the input is larger than $TRY_INPUT_MAX bytes") } }
+            let done = try_selector(input.view_of())
+            std.sys.Stdio.write_out("${done.0.json()}\n")?
+            return done.1
+        }
+        if args.len() > 0 && args[0] == "merge" {
+            let done = merge_files(args[1..].to_vec())
+            for w in done.log { std.sys.Stdio.eprintln(w) }
+            if done.line != "" { std.sys.Stdio.write_out("${done.line}\n")? }
+            return done.code
+        }
+        if args.len() > 0 && args[0] == "coordinate" { return provide { std.tasks.PoolTasks } { coordinate(args[1..].to_vec()) } }
+        if args.len() > 0 && args[0] == "coordinate-key" { return write_key(args[1..].to_vec()) }
+        if args.len() > 0 && args[0] == "fetch-result" { return provide { std.tasks.PoolTasks, SockSys } { fetch_result(args[1..].to_vec()) } }
+        if args.len() > 0 && args[0] == "join" { return provide { std.tasks.PoolTasks, SockSys } { join_run(args[1..].to_vec()) } }
+        if args.len() > 0 && args[0] == "check" { return check_command(args[1..].to_vec())? }
+        if args.len() > 0 && (args[0] == "ceiling" || args[0] == "sink") {
+            return provide { std.tasks.PoolTasks, SockSys } { measure_command(args[0], args[1..].to_vec())? }
+        }
+        // `run-local-target` — тот же облачный вход, но цель на этой же машине: только для сквозных тестов сервиса.
+        if args.len() == 1 && (args[0] == "run" || args[0] == "run-local-target") {
+            let config = CloudConfig.from_env({ name => std.sys.Env.var(name) ?? "" }) catch { e => {
+                std.sys.Stdio.eprintln("run: ${e.detail}")
+                return OFFLINE_ABORTED
+            } }
+            return provide { std.tasks.PoolTasks, SockSys } { run_cloud(config, CloudOptions { policy: if args[0] == "run" { .Public } else { .Any } }) }
+        }
+        if args.len() < 2 || args[0] != "run" { return refuse(USAGE) }
+        if (std.sys.Env.var("JOB_URL") ?? "") != "" || (std.sys.Env.var("RUN_TOKEN") ?? "") != "" {
+            return refuse("run: --plan is the offline entry; JOB_URL or RUN_TOKEN is set, so this is a cloud machine: use `run` without flags")
+        }
+        let cfg = OfflineConfig {}
+        let log = LogRules {}
+        let ca = ""
+        let cert = ""
+        let key = ""
+        let from = ""
+        let targets = ""
+        let allowed: Vec<str> = []
+        let together = false
+        let proxies = true
+        let grace = STOP_GRACE_COMMAND
+        let i: u64 = 1
+        while i < args.len() {
+            // Как у flag в Go: `-plan x`, `--plan x` и `--plan=x`.
+            let name = args[i].clone()
+            while name.starts_with("-") { name = name[1..].clone() }
+            let value = ""
+            if name == "fail-on-slo" || name == "no-setup" || name == "only-teardown" || name == "all-branches" || name == "allow-parallel" || name == "overwrite" || name == "no-proxy" {
+                match name { "overwrite" => cfg.overwrite = true, "no-proxy" => proxies = false, "allow-parallel" => together = true, "no-setup" => cfg.setup.skip = true, "only-teardown" => cfg.setup.only_teardown = true, "all-branches" => cfg.all_branches = true, _ => cfg.fail_on_slo = true }
+                i += 1
+                continue
+            }
+            let eq = name.find("=") ?? name.len
+            if eq < name.len {
+                value = name[eq + 1..].clone()
+                name = name[..eq].clone()
+            } else {
+                i += 1
+                if i == args.len() { return refuse(USAGE) }
+                value = args[i].clone()
+            }
+            i += 1
+            match name {
+                "plan" => cfg.plan_path = value.clone()
+                "summary" => cfg.summary_path = value.clone()
+                "secrets" => cfg.secrets_path = value.clone()
+                "control" => cfg.control_path = value.clone()
+                "tls-keylog" => cfg.keylog_path = value.clone()
+                "profile-self" => cfg.profile_path = value.clone()
+                "debug-journal" => cfg.journal_path = value.clone()
+                "branch" => cfg.branches.push(value.clone())
+                "failures" => cfg.failures_path = value.clone()
+                "captures" => cfg.captures_to = value.clone()
+                "detail" => cfg.detail_path = value.clone()
+                "samples" => cfg.samples_path = value.clone()
+                "setup-outputs" => cfg.setup.from = value.clone()
+                "save-setup-outputs" => cfg.setup.save = value.clone()
+                "source-addresses" => from = value.clone()
+                "response-memory" => {
+                    cfg.response_memory = std.num.parse_u64(value) catch { _ => 0 }
+                    if cfg.response_memory < 1_048_576 { return refuse("run: response-memory: at least 1048576 bytes") }
+                }
+                "run-id" => cfg.run_id = value.clone()
+                "targets" => targets = value.clone()
+                "allow-target" => allowed.push(value.clone())
+                "data-dir" => cfg.data_dir = value.clone()
+                "secrets-dir" => cfg.secrets_dir = value.clone()
+                "ca-cert" => ca = value.clone()
+                "log-level" => if log.set_levels(value) is .Some(why) { return refuse("run: log-level: $why") }
+                "log-format" => {
+                    if value != "text" && value != "json" { return refuse("run: log-format: use text or json") }
+                    log.json = value == "json"
+                    log.plain = false
+                }
+                "log-file" => {
+                    log.file = value.clone()
+                    log.plain = false
+                }
+                "client-cert" => cert = value.clone()
+                "client-key" => key = value.clone()
+                "stop-grace" => grace = (Flags.read(["--stop-grace", value], ["stop-grace"], []).stop_grace(0) catch { e => return refuse("run: ${e.detail}") }) * 1_000_000
+                _ => return refuse(USAGE)
+            }
+        }
+        if cfg.plan_path == "" || cfg.summary_path == "" { return refuse(USAGE) }
+        if cfg.setup.only_teardown && cfg.fail_on_slo { return refuse("run: --only-teardown measures nothing: --fail-on-slo does not go with it") }
+        if proxies { cfg.proxy_env = proxy_env() }
+        if cfg.keylog_path == "" { cfg.keylog_path = std.sys.Env.var("SSLKEYLOGFILE") ?? "" }
+        let sources: Vec<std.sys.IpAddr> = []
+        if from != "" { sources = provide { IfaceSys } { source_addresses(from) catch { e => return refuse(e.detail) } } }
+        let lock = take_run_lock(together) catch { e => return refuse("run: ${e.detail}") }
+        let code = provide { std.tasks.PoolTasks, SockSys } { (try run_plan(cfg, ca, cert, key, sources, targets, allowed, lock.crowd, log, grace)) }
+        RunLock.release(move lock)
+        code?
+    } catch { _ => refuse("loadgen: the command failed") }
+}
+
+/// Прогон из файлов: проверка входов, нагрузка, сводка.
+priv fn run_plan(cfg: OfflineConfig, ca: str, cert: str, key: str, sources: Vec<std.sys.IpAddr>, targets: str, allowed: Vec<str>, crowd: RunCrowd, log: LogRules, grace: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, SockSys } fails { std.sys.IoError } {
+    let tls = tls_inputs(ca, cert, key) catch { e => return refuse("run: ${e.detail}") }
+    let ready = cfg.prepare() catch { e => return refuse(e.detail) }
+    if log.create() is .Some(why) { return refuse(why) }
+    for w in ready.warnings { log.tell(.Warn, .Run, w) }
+    let guard = machine_guard(targets, allowed) catch { e => return refuse("run: ${e.detail}") }
+    // Негодный план — отказ до нагрузки, тот же, что у `check --plan`.
+    let data = DataTables.take(mut ready.job) catch { e => return refuse("run: ${redact(e.detail, ready.job.secrets)}") }
+    data.read(cfg.data_dir, data_memory_mb()) catch { e => return refuse("run: ${e.detail}") }
+    let info = RunInfo.prepare(ready.job, "", data) catch { e => return refuse("run: ${redact(e.detail, ready.job.secrets)}") }
+    if info.guard_refusal(guard) is .Some(why) { return refuse("run: $why") }
+    if info.plan.start_wait_s > 0 { return refuse("run: $START_NEEDS_SERVICE") }
+    if cfg.control_path != "" && info.steer_refusal() != "" { return refuse("run: control: this run cannot be controlled: ${info.steer_refusal()}") }
+    if info.engine.detours.on() && ready.job.plan.field("proxies") is .None { for x in info.engine.detours.rules { log.tell(.Info, .Run, "run: proxy of the environment: ${x.servers[0].place()} (--no-proxy turns it off)") } }
+    let door = ControlDoor.open(cfg.control_path) catch { e => return refuse("run: control: ${e.detail}") }
+    // До потока сокета: он наследует маску, иначе SIGTERM снимет процесс без сводки.
+    let masked = std.sys.Signals.open([.Term, .Int]) catch { _ => { door.close(); return refuse("run: cannot watch signals") } }
+    let desk = RunDesk.new()
+    let over = std.sync.Atomic.new<u64>(0)
+    let ran = scope {
+        let watch = fork { door.serve(desk, over) }
+        let ran = (try run_job(ready.job, data, RunOptions { policy: .Any, roots: tls.roots, identity: tls.identity, guard, crowd, journal_path: cfg.journal_path.clone(), detail_path: ready.detail.clone(), raw_path: ready.samples.clone(), log: log.clone(), kind: if cfg.setup.only_teardown { .Teardown } else { .Whole }, outputs: ready.outputs.clone(), no_setup: cfg.setup.skip, defer_teardown: cfg.setup.save != "", sources: sources.clone(), keylog: cfg.keylog_path.clone(), profile: cfg.profile_path.clone(), response_memory: cfg.response_memory, stop_grace: grace, system: tls.system }, desk))
+        over.store(1, .Release)
+        std.tasks.Task.join_ok(move watch)
+        move ran
+    }
+    std.sys.Signals.close(move masked) ?? ()
+    door.close()
+    if cfg.keylog_path != "" { std.sys.Stdio.eprintln(cfg.keylog_warning()) }
+    desk.release()
+    let end = match ran { .Ok(x) => x, .Err(_) => aborted(log, "the machine's network failed") }
+    if end.outcome == .Stopped && end.summary == "" { return 130 }
+    let lost = cfg.write_failures(end.samples)
+    if lost != "" { log.tell(.Warn, .Run, lost) }
+    let unwritten = cfg.write_captures(end.files)
+    for w in unwritten { log.tell(.Warn, .Run, w.1) }
+    let unsaved = cfg.setup.keep(ready.job.plan, ready.job.run_id, end.outputs)
+    if unsaved != "" { log.tell(.Warn, .Run, unsaved) }
+    let conditions = if cfg.fail_on_slo { plan_conditions(ready.job.plan) } else { [] }
+    let last = cfg.finish(ready.job.run_id, with_capture_errors(end.summary, unwritten), end.outcome, end.reason, conditions)
+    if last.log != "" { log.tell(.Error, .Run, last.log) }
+    std.sys.Stdio.write_out("${last.line}\n")?
+    last.code
+}
+
+/// `ceiling` и `sink`: флаги и запуск.
+priv fn measure_command(name: str, args: Vec<str>) -> u8 needs { SockSys, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let plan_path = ""
+    let target = ""
+    let threads: u64 = 0
+    let port: u64 = 9000
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        if name == "ceiling" && args[i] == "--json" { json = true; i += 1; continue }
+        if i + 1 >= args.len() { return refuse(USAGE) }
+        let value = args[i + 1].clone()
+        i += 2
+        match args[i - 2] {
+            "--plan" if name == "ceiling" => plan_path = value
+            "--target" if name == "ceiling" => target = value
+            "--port" if name == "sink" => port = std.num.parse_u64(value) catch { _ => return refuse(USAGE) }
+            "--threads" => threads = std.num.parse_u64(value) catch { _ => return refuse(USAGE) }
+            _ => return refuse(USAGE)
+        }
+    }
+    if threads > 256 || port > 65535 { return refuse(USAGE) }
+    if name == "sink" {
+        try { sink_run(port, if threads == 0 { 2 } else { threads })? } catch { _ => return refuse("sink: cannot listen on 127.0.0.1:$port") }
+        return 0
+    }
+    if plan_path == "" || target == "" { return refuse(USAGE) }
+    if !ceiling_local(target) { return refuse("ceiling: --target is this computer only (http://127.0.0.1:PORT): start `loadgen sink` and use its address") }
+    let text = std.sys.Fs.read(plan_path) catch { _ => return refuse("ceiling: cannot read $plan_path") }
+    let plan = parse_val_bytes(text) catch { _ => return refuse("ceiling: $plan_path is not JSON") }
+    let asks = ceiling_plan_rate(plan)
+    if asks <= 0.0 { return refuse("ceiling: the plan has no rate (a smoke run): compile it with --rps or a profile") }
+    // Значения секретов для замера не нужны: цель их не сверяет.
+    let secrets: Map<str, str> = Map.new()
+    if plan.field("requiredSecretEnv") is .Some(.List { items }) { for x in items { if x.as_str() is .Some(s) { secrets.insert(s.to_owned(), blank_secret(plan, s.to_owned(), "ceiling")) } } }
+    let own = if threads == 0 { machine_limits().threads() } else { threads }
+    let out = CeilingResult { threads: own, plan_iterations_per_s: r3(asks) }
+    let calm: Option<Rung> = .None
+    let rate = FIRST_RATE
+    let bad = 0.0
+    // Чужая работа на машине портит отдельную ступень: провал верен, когда повторился.
+    let again = false
+    while true {
+        let step = ceiling_plan(plan, target, rate)
+        let job = JobPayload { run_id: "ceiling", plan: move step, secrets: secrets.clone() }
+        let data = DataTables.take(mut job) catch { e => return refuse("ceiling: ${e.detail}") }
+        let desk = RunDesk.new()
+        let before = cpu_seconds(PROCESS_STAT)
+        let ran = (try run_job(job, data, RunOptions { policy: .Loopback, roots: vtls.TrustStore.new(), snapshots: false, threads: own }, desk))
+        desk.release()
+        let end = match ran { .Ok(x) => x, .Err(_) => return refuse("ceiling: the machine's network failed") }
+        if end.outcome == .Stopped { return EXIT_INTERRUPTED }
+        // Разобран ли план, видно по первой же ступени; причина уже в stderr.
+        let s = std.json.decode<Summary>(end.summary) catch { _ => return refuse("ceiling: the step at $rate iterations/s did not run: ${end.reason}") }
+        let r = Rung.of(s, rate, cpu_seconds(PROCESS_STAT) - before) ?? return refuse("ceiling: the step at $rate iterations/s did not run: ${end.reason}")
+        let why = r.limit(calm ?? r)
+        std.sys.Stdio.eprintln("ceiling: $rate iterations/s: ${r.rps} requests/s, CPU ${r.cpu_pct}%, starts late ${r.late_ms} ms, answers ${r.med_ms} ms${if why is .Some(w) { ", failed: $w" } else { "" }}")
+        if why is .Some(w) {
+            if !again { again = true; continue }
+            again = false
+            out.limited_by = w
+            bad = rate
+            rate = next_rung(out.iterations_per_s, bad) ?? break
+            continue
+        }
+        again = false
+        if calm is .None { calm = .Some(r) }
+        out.rps = r.rps
+        out.iterations_per_s = rate
+        out.cpu_us_per_request = r.cpu_us
+        rate = next_rung(rate, bad) ?? break
+    }
+    std.sys.Stdio.write_out("${if json { go_json(out) } else { out.text() }}\n")?
+    if out.rps == 0.0 { OFFLINE_ABORTED } else { OFFLINE_OK }
+}
+
+/// Условия плана; план уже прошёл разбор перед прогоном, иначе прогон оборван и судить нечего.
+fn plan_conditions(plan: Val) -> Vec<StopCondition> {
+    let v = plan_raw(plan, "stopConditions")
+    if v.is_absent() { return [] }
+    (parse_stop_conditions(v.json()) catch { _ => .None }).map { move s => s.conditions } ?? []
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    OFFLINE_USAGE
+}
+
+/// Прогон задания: поток DNS рядом с циклом событий.
+pub fn run_job(job: JobPayload, data: DataTables, move opts: RunOptions, desk: RunDesk) -> RunEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Dns, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let kind = opts.kind
+    let outputs = opts.outputs.clone()
+    let log = opts.log.clone()
+    let coordinated = opts.cloud && kind != .Whole
+    let leads = opts.leads
+    let salt = hex_text(std.sys.Random.bytes(TRACE_SALT_BYTES) ?? [])
+    let info = RunInfo.prepare(job, salt, data, coordinated, leads) catch { e => return aborted(log, redact(e.detail, job.secrets)) }
+    if kind == .Whole && info.plan.start_wait_s > 0 { return aborted(log, START_NEEDS_SERVICE.clone()) }
+    let local = if opts.cloud { wire_cloud_refusal(info.plan) } else { "" }
+    if local != "" { return aborted(log, local) }
+    if opts.cloud && info.plan.detail { return aborted(log, "detail: the file of details is written only by a run on your machine") }
+    if opts.cloud && info.plan.samples is .Some(_) { return aborted(log, "samples: the file of requests is written only by a run on your machine") }
+    let at = Place.here()
+    at.node = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "machine" }).trim().clone()
+    let forced = if opts.threads > 0 { opts.threads } else { std.num.parse_u64(std.sys.Env.var("LOADGEN_THREADS") ?? "") ?? 0 }
+    let own = machine_limits()
+    let journal_path = opts.journal_path.clone()
+    let traced = info.plan.debug is .Some(_) && (opts.cloud || journal_path != "")
+    let threads = if info.plan.debug is .Some(_) { 1 } else if kind == .Whole || kind == .Body { info.shards(forced, own.threads()) } else { 1 }
+    let served = info.helper_threads(threads)
+    if served < threads { log.tell(.Info, .Run, "engine: a helper takes $served requests at once: the run uses $served threads instead of $threads") }
+    threads = served
+    // Предел соединений делится между потоками поровну: потоков не больше, чем соединений.
+    if opts.guard.max_connections > 0 { threads = std.num.min(threads, opts.guard.max_connections) }
+    let limit: Option<MachineLimit> = try open_files_limit()
+    let files = if limit is .Some(x) { x.soft } else { 0xffff_ffff_ffff_ffff }
+    let cautions: Vec<str> = []
+    if kind == .Whole || kind == .Body {
+        let needs = info.demand(info.call_addresses())
+        if needs.files_refusal(files, own.memory_mb > 0.0 || own.source != "machine") is .Some(why) { return aborted(log, why) }
+        for w in needs.warnings(own, port_range() * std.num.max(opts.sources.len(), 1)) {
+            log.tell(.Warn, .Run, "engine: $w")
+            cautions.push(w.clone())
+        }
+    }
+    if threads > 1 { info = RunInfo.prepare(job, salt, data, coordinated, leads, 0, threads) catch { e => return aborted(log, redact(e.detail, job.secrets)) } }
+    if opts.policy == .Public && info.plan.receivers().any({ t => t.otlp.private == .Some(true) }) { return aborted(log, "telemetry.otlp.allowPrivateAddress: a cloud machine reaches public addresses only") }
+    let system = if opts.system is .Some(s) { s.clone() } else { opts.roots.clone() }
+    let receiver_keys = receiver_tls(info, job.secrets, system, std.sys.Clock.wall().ns / 1_000_000_000) catch { e => return aborted(log, redact(e.detail, job.secrets)) }
+    let policy = opts.policy
+    let roots = opts.roots.clone()
+    let identity = opts.identity.clone()
+    let sources = opts.sources.clone()
+    let keylog = opts.keylog.clone()
+    let profile = opts.profile.clone()
+    let response_memory = opts.response_memory
+    let guard = opts.guard.clone()
+    // До потоков: они наследуют маску, а поток с открытым сигналом убил бы процесс без сводки.
+    // Облачную машину останавливает Worker командой; сигнал убивает процесс, как у движка на Go.
+    let signals = std.sys.Signals.open(if opts.cloud { [] } else { [.Term, .Int] })?
+    let r = Runner.new(info, move opts, std.sys.Clock.now()) catch {
+        BadPlan { detail } => {
+            let _ = (try std.sys.Signals.close(move signals))
+            return aborted(log, redact(detail, job.secrets))
+        }
+        std.sys.IoError { .. } => {
+            let _ = (try std.sys.Signals.close(move signals))
+            return aborted(log, "cannot open sockets")
+        }
+    }
+    for w in cautions { r.happened("preflight", std.sys.Clock.now(), w) }
+    r.narrates = !coordinated || leads
+    if traced && info.plan.debug is .Some(d) {
+        let at = std.sys.Clock.now()
+        let j = d.journal(at)
+        j.begin(info.run_id, info.plan.load_plan_digest, r.utc(at))
+        r.journal = [move j]
+    }
+    if kind == .Whole || kind == .Body || kind == .Check { r.open_receivers(info, job.secrets, at, receiver_keys, std.sys.Clock.now()) }
+    let given = body_files(info.engine, job.plan) catch { e => {
+        let _ = (try std.sys.Signals.close(move signals))
+        let Runner { net, .. } = move r
+        Net.close(move net)
+        return aborted(log, e.detail)
+    } }
+    let lent = std.sync.Shared.new<Vec<Vec<u8>>>(move given)
+    r.net.lend_files(lent)
+    let crew = Crew.new(threads, profile)
+    r.net.prof = LoopProfile.new(profile, 0, std.sys.Clock.now())
+    let end = scope {
+        let written: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if !log.plain { written.push(fork { write_log(crew.log, log) }) }
+        let rest: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(threads)
+        for i in 1..threads { rest.push(fork { shard_job(job, data, salt, coordinated, i, threads, policy, roots, identity, guard, lent, crew, at, sources, keylog, response_memory, log, system) }) }
+        let end = (try r.guarded(mut info, kind, move outputs, journal_path, log, desk, crew, signals))
+        // Главный мог уйти с ошибкой сети: остальные не ждут его приказов вечно.
+        if crew.stop.load(.Acquire) == 0 { crew.stop.store(CREW_STOP, .Release) }
+        // Setup не прошёл или сеть машины отказала: потоки, что ждут старта, уходят.
+        crew.begin.close()
+        for t in move rest { std.tasks.Task.join_ok(move t) }
+        let _ = crew.log.send("")
+        for t in move written { std.tasks.Task.join_ok(move t) }
+        end
+    }
+    let _ = (try std.sys.Signals.close(move signals))
+    crew.release()
+    std.sync.Shared.release<Vec<Vec<u8>>>(move lent)
+    let Runner { net, .. } = move r
+    Net.close(move net)
+    match end { .Ok(x) => x, .Err(_) => aborted(log, "the machine's network failed") }
+}
+
+/// Цикл событий рядом с потоком DNS; поток закрывается на любом выходе.
+fn Runner.guarded(mut r: Runner, mut info: RunInfo, kind: LoadKind, move outputs: Option<Obj>, journal_path: str, log: LogRules, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> RunEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let waker = r.net.waker()?
+    let files = std.mem.take(mut r.bulk)
+    let servers = info.plan.dns_servers.clone()
+    let out = scope {
+        // Медленное имя не держит остальные. Потоков ОС у пула 64 на весь прогон.
+        let askers = std.num.clamp<u64>(48 / r.shard_count, 1, 4)
+        let dns: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..askers { dns.push(fork { resolve_names(desk.asks, desk.answers, waker, crew.flights, servers) }) }
+        let keep: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+        if r.journal.len() > 0 { keep.push(fork { write_journal(desk.journal, journal_path, log) }) }
+        let bulk: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if files.len() > 0 { bulk.push(fork { write_bulk(crew.bulk, files, log) }) }
+        let end = (try r.execute(mut info, kind, move outputs, desk, crew, signals))
+        if bulk.len() > 0 { let _ = crew.bulk.offer(.Quit) }
+        for t in move bulk { std.tasks.Task.join_ok(move t) }
+        if r.journal.len() > 0 {
+            let now = std.sys.Clock.now()
+            r.journal[0].end(if end is .Ok(x) { x.outcome.text() } else { "aborted" }, now)
+            r.journal_flush(desk, now, true)
+        }
+        let _ = desk.journal.send("")
+        let journal = ""
+        for t in move keep { journal = std.tasks.Task.join_ok(move t) }
+        r.log_flush(crew)
+        r.tell_service(desk)
+        // Пустое имя — конец потока: очередь ещё понадобится следующей части прогона.
+        for _ in 0..askers { let _ = desk.asks.send("") }
+        for t in move dns { std.tasks.Task.join_ok(move t) }
+        (move end, move journal)
+    }
+    std.sys.Waker.release(move waker)
+    let (end, journal) = move out
+    r.save_keys()
+    match move end {
+        .Ok(x) => {
+            x.journal = move journal
+            if r.saved.len() > 0 { x.files = r.saved[0].take() }
+            if r.samples.len() > 0 && r.shard == 0 { x.samples = r.samples[0].render(info.run_id, info.plan.load_plan_digest, r.utc(r.made_at), r.made_at, x.outcome.text(), std.sys.Clock.now()) }
+            x
+        }
+        .Err(e) => fail e
+    }
+}
+
+fn aborted(log: LogRules, move why: str) -> RunEnd needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    log.tell(.Error, .Run, "engine: $why")
+    RunEnd { summary: roles_summary(.None, .None), outcome: .Aborted, reason: why }
+}
+
+/// Поток DNS: имя → адреса; пустой список — имени нет.
+priv fn resolve_names(asks: std.sync.Channel<str>, answers: std.sync.Channel<DnsAnswer>, waker: std.sys.Waker, flights: std.sync.SingleFlight<str, DnsAnswer, str>, servers: Vec<std.sys.SocketAddr>) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while true {
+        let host = asks.recv() catch { _ => return }
+        if host == "" { return }
+        let got = std.sync.SingleFlight.run_cloned(flights, host.clone(), { => .Ok(look_up_at(host, servers)) }) catch { _ => return }
+        let _ = answers.send(match got { .Ok(a) => a.clone(), .Err(_) => DnsAnswer { host: host.clone(), addrs: [] } })
+        waker.wake()
+    }
+}

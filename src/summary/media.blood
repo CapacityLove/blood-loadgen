@@ -1,0 +1,135 @@
+/// Учёт голосовых шагов и участников LiveKit. Перенос summary/voice.go и summary/media.go.
+namespace loadgen
+
+struct VoiceStat {
+    turns: u64 = 0,
+    completed: u64 = 0,
+    no_audio: u64 = 0,
+    timeout: u64 = 0,
+    turn: Histogram = Histogram {},
+    speech: Histogram = Histogram {},
+    failed: Map<str, u64> = Map.new(),
+}
+
+fn VoiceStat.add(mut s: VoiceStat, r: VoiceResult) {
+    s.turns += r.turns
+    s.completed += r.completed
+    s.no_audio += r.no_audio
+    s.timeout += r.timeout
+    for ms in r.turn_ms { s.turn.record_us(ms * 1000.0) }
+    for ms in r.speech_ms { s.speech.record_us(ms * 1000.0) }
+    if r.fail_reason != "" { bump(mut s.failed, r.fail_reason, 1) }
+}
+
+fn VoiceStat.merge(mut s: VoiceStat, o: VoiceStat) {
+    s.turns += o.turns
+    s.completed += o.completed
+    s.no_audio += o.no_audio
+    s.timeout += o.timeout
+    s.turn.merge(o.turn)
+    s.speech.merge(o.speech)
+    bump_all(mut s.failed, o.failed)
+}
+
+/// `None` — звонков не было.
+fn VoiceStat.build(s: VoiceStat, scale: i64) -> Option<VoiceSummary> {
+    if s.turns == 0 && s.completed == 0 && s.no_audio == 0 && s.timeout == 0 && s.failed.len() == 0 { return .None }
+    .Some(VoiceSummary {
+        clip_set: CLIP_SET, turns: s.turns, completed: s.completed, no_audio: s.no_audio, timeout: s.timeout, turn_ms: s.turn.triple(),
+        turn_hist: s.turn.encode(scale), agent_speech_ms: s.speech.triple(), failed: sorted_map(s.failed),
+    })
+}
+
+/// Участники одной ступени или всего прогона.
+struct MediaStat {
+    step: str = "",
+    participants: u64 = 0,
+    cancelled: u64 = 0,
+    connect: Histogram = Histogram {},
+    first: Histogram = Histogram {},
+    jitter: Histogram = Histogram {},
+    rtt: Histogram = Histogram {},
+    packets: u64 = 0,
+    lost: u64 = 0,
+    video_packets: u64 = 0,
+    video_lost: u64 = 0,
+    in_kbps: f64 = 0.0,
+    out_kbps: f64 = 0.0,
+    video_kbps: f64 = 0.0,
+    /// Участников с ненулевым временем соединения: на них делится битрейт.
+    timed: u64 = 0,
+    expected: u64 = 0,
+    received: u64 = 0,
+    failed: Map<str, u64> = Map.new(),
+}
+
+fn kbps(bytes: u64, seconds: f64) -> f64 { if seconds > 0.0 { bytes.to_f64() * 8.0 / seconds / 1000.0 } else { 0.0 } }
+
+fn MediaStat.add(mut s: MediaStat, r: MediaResult) {
+    if s.step == "" { s.step = r.step.clone() }
+    s.participants += 1
+    if r.cancelled { s.cancelled += 1 }
+    if r.fail_reason != "" { bump(mut s.failed, r.fail_reason, 1) }
+    if !r.connected { return }
+    s.connect.record_us(r.connect_ms * 1000.0)
+    if r.first_ms >= 0.0 { s.first.record_us(r.first_ms * 1000.0) }
+    if r.tracks_received > 0 { s.jitter.record_us(r.jitter_ms * 1000.0) }
+    if r.rtt_ms > 0.0 { s.rtt.record_us(r.rtt_ms * 1000.0) }
+    s.packets += r.packets
+    s.lost += r.lost
+    s.video_packets += r.video_packets
+    s.video_lost += r.video_lost
+    if r.seconds > 0.0 {
+        s.timed += 1
+        s.in_kbps += kbps(r.bytes_in, r.seconds)
+        s.out_kbps += kbps(r.bytes_out, r.seconds)
+        s.video_kbps += kbps(r.video_bytes_in, r.seconds)
+    }
+    s.expected += r.tracks_expected
+    s.received += r.tracks_received
+}
+
+fn MediaStat.merge(mut s: MediaStat, o: MediaStat) {
+    if s.step == "" { s.step = o.step.clone() }
+    s.participants += o.participants
+    s.cancelled += o.cancelled
+    s.connect.merge(o.connect)
+    s.first.merge(o.first)
+    s.jitter.merge(o.jitter)
+    s.rtt.merge(o.rtt)
+    s.packets += o.packets
+    s.lost += o.lost
+    s.video_packets += o.video_packets
+    s.video_lost += o.video_lost
+    s.in_kbps += o.in_kbps
+    s.out_kbps += o.out_kbps
+    s.video_kbps += o.video_kbps
+    s.timed += o.timed
+    s.expected += o.expected
+    s.received += o.received
+    bump_all(mut s.failed, o.failed)
+}
+
+fn r6(v: f64) -> f64 { (v * 1e6 + 0.5).to_u64().to_f64() / 1e6 }
+
+fn MediaStat.build(s: MediaStat) -> Option<MediaSummary> {
+    if s.participants == 0 { return .None }
+    let per = if s.timed > 0 { s.timed.to_f64() } else { 1.0 }
+    .Some(MediaSummary {
+        step: s.step.clone(), participants: s.participants, cancelled: s.cancelled, connect_ms: s.connect.triple(), first_ms: s.first.triple(),
+        packets: s.packets, loss: r6(ratio_of(s.lost, s.packets + s.lost)), jitter_ms: s.jitter.quantile_ms(0.95),
+        rtt_ms: if s.rtt.count > 0 { .Some(s.rtt.quantile_ms(0.95)) } else { .None }, in_kbps: r3(s.in_kbps / per), out_kbps: r3(s.out_kbps / per),
+        tracks: MediaTrackCounts { expected: s.expected, received: s.received }, failed: sorted_map(s.failed),
+        video: if s.video_packets > 0 {
+            .Some(MediaVideo { packets: s.video_packets, loss: r6(ratio_of(s.video_lost, s.video_packets + s.video_lost)), in_kbps: r3(s.video_kbps / per) })
+        } else { .None },
+    })
+}
+
+fn ratio_of(n: u64, all: u64) -> f64 { if all > 0 { n.to_f64() / all.to_f64() } else { 0.0 } }
+
+/// Итог участника; ступень вне плана входит только в счёт прогона.
+pub fn Collector.record_media(mut c: Collector, stage: u64, r: MediaResult) {
+    c.media.add(r)
+    if stage < c.stage_media.len() { c.stage_media[stage].add(r) }
+}

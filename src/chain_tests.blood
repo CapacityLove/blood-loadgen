@@ -1,0 +1,32 @@
+namespace loadgen
+
+fn chain_of(on: Vec<Option<u64>>, threads: u64) -> ScenarioChain {
+    ScenarioChain.new(on.map { x => ChainLink { on: x, max_wait: 3 * SECOND_NS, length: 10 * SECOND_NS } }, threads, 100 * SECOND_NS)
+}
+
+test "следующий ждёт последний поток, дерево начинается разом" {
+    let c = chain_of([.None, .Some(0), .Some(0), .Some(1)], 2)
+    assert c.over(0, 105 * SECOND_NS) == []
+    let at = 106 * SECOND_NS + CHAIN_LEAD
+    assert c.over(0, 106 * SECOND_NS) == [ChainAct.Begin { sc: 1, at }, .Begin { sc: 2, at }]
+    assert c.expire(1000 * SECOND_NS).len() == 1
+    let rows = c.rows(["a", "b", "c", "d"], 100 * SECOND_NS)
+    assert rows.map({ r => r.started_at_s }) == [Option<f64>.Some(6.02), .Some(6.02), .None]
+    assert rows[2].not_started == "after_timeout"
+}
+
+test "терпение считается от конца расписания, за сценарием не начинаются и его ждущие" {
+    let c = chain_of([.None, .Some(0), .Some(1)], 1)
+    assert c.expire(113 * SECOND_NS - 1) == []
+    assert c.expire(113 * SECOND_NS) == [ChainAct.Drop { sc: 1 }, .Drop { sc: 2 }]
+    assert c.over(0, 114 * SECOND_NS) == []
+    assert c.rows(["a", "b", "c"], 0).map({ r => r.not_started.clone() }) == ["after_timeout", "after_dropped"]
+}
+
+test "остановка отменяет ждущих, а начатых не трогает" {
+    let c = chain_of([.None, .Some(0), .Some(1)], 1)
+    let _ = c.over(0, 101 * SECOND_NS)
+    c.stop()
+    assert c.over(1, 102 * SECOND_NS) == []
+    assert c.rows(["a", "b", "c"], 100 * SECOND_NS).map({ r => r.not_started.clone() }) == ["", "stopped"]
+}

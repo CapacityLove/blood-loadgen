@@ -1,0 +1,12 @@
+blood-loadgen
+Copyright 2026 CapacityLab
+
+Parts under other licences:
+
+- vendor/ (except the two below): from https://github.com/CapacityLove/blood-rtc, MIT, vendor/LICENSE
+- vendor/vtls: from the TLS package of Blood, MIT, Copyright (c) 2026 Anomaly, vendor/vtls/LICENSE
+- vendor/opus: a port of libopus, BSD, vendor/opus/COPYING
+- testdata/golden/json-schema-suite.json: from https://github.com/json-schema-org/JSON-Schema-Test-Suite, MIT,
+  Copyright (c) 2012 Julian Berman; the licence is in the file
+- testdata/golden/jmespath-suite.json: from https://github.com/jmespath/jmespath.test, MIT
+- src/media/clip_data.blood: phrases from LibriVox recordings, public domain; the readers are named in the file

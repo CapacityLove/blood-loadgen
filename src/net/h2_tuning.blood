@@ -1,0 +1,45 @@
+/// Настройки HTTP/2 к целям: `pool.http2` плана.
+namespace loadgen
+
+/// Меньше окна по умолчанию протокол объявить может, но держать его обязаны обе стороны: такого клиента не бывает.
+const H2_WINDOW_MIN: u64 = 65_535
+const H2_WINDOW_MAX: u64 = 2_147_483_647
+const H2_STREAMS_MAX: u64 = 1000
+
+@derive(Copy, std.Eq, std.Show)
+pub struct H2Tuning {
+    pub stream_window: u32 = http.H2_STREAM_WINDOW,
+    pub connection_window: u32 = http.H2_CONNECTION_WINDOW,
+    /// Запросов разом на одном соединении; сверх — второе соединение.
+    pub max_streams: u32 = 256,
+    /// Ждать открываемое соединение и тогда, когда про цель ещё не известно, что она говорит по HTTP/2.
+    pub prior: bool = false,
+}
+
+/// Окна заданы планом.
+fn H2Tuning.tuned(t: H2Tuning) -> bool {
+    let usual = H2Tuning {}
+    t.stream_window != usual.stream_window || t.connection_window != usual.connection_window
+}
+
+fn H2Tuning.config(t: H2Tuning) -> http.H2Config {
+    http.H2Config { max_streams: t.max_streams, initial_stream_window: t.stream_window, connection_window: t.connection_window, ..http.H2Config.streaming() }
+}
+
+fn plan_http2(v: Val) -> H2Tuning fails { BadPlan } {
+    plan_struct(v, "http2", ["streamWindow", "connectionWindow", "maxConcurrentStreams", "prior"])?
+    let usual = H2Tuning {}
+    H2Tuning {
+        stream_window: plan_within(v, "streamWindow", H2_WINDOW_MIN, H2_WINDOW_MAX, usual.stream_window.to_u64())?.to_u32(),
+        connection_window: plan_within(v, "connectionWindow", H2_WINDOW_MIN, H2_WINDOW_MAX, usual.connection_window.to_u64())?.to_u32(),
+        max_streams: plan_within(v, "maxConcurrentStreams", 1, H2_STREAMS_MAX, usual.max_streams.to_u64())?.to_u32(),
+        prior: plan_bool(v, "prior", false)?,
+    }
+}
+
+fn plan_within(v: Val, key: str, least: u64, most: u64, usual: u64) -> u64 fails { BadPlan } {
+    if v.field(key) is .None { return usual }
+    let n = plan_count(v, key)?
+    if n < least || n > most { fail plan_type_error(key, "a number from $least to $most") }
+    n
+}

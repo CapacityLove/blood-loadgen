@@ -1,0 +1,311 @@
+/// Ряды по секундам: транзакции и операции (live-series), игра (game-series).
+namespace loadgen
+
+pub const SERIES_WORKFLOWS_MAX: u64 = 8
+pub const SERIES_STEPS_MAX: u64 = 16
+/// Ходов с именем в рядах игры: первые по времени, остальные — только в общем p95.
+pub const GAME_MOVES_MAX: u64 = 8
+/// Самое длинное имя в рядах: длиннее схема Worker отбросит.
+const MAX_NAME_LEN: u64 = 120
+
+/// Секунд в кольце недавних гистограмм: окно снимка (5 s) и запас на поздние ответы.
+const RECENT_RING: u64 = 8
+/// Блоков по `2^k` секунд на ряд; больше — соседние пары сливаются.
+const MAX_BLOCKS: u64 = 600
+
+/// Время ответа рядов по секунде отправки: блоки на весь прогон и кольцо последних секунд.
+struct RowHists {
+    block_len: u64 = 1,
+    blocks: Vec<Span<Histogram>> = [],
+    /// Секунда + 1, которую держит слот; 0 — пусто.
+    ring_sec: Vec<u64>,
+    ring: Vec<Vec<Histogram>>,
+}
+
+fn RowHists.new(rows: u64) -> RowHists { 
+    RowHists {
+        blocks: Vec.from_fn(rows) { _i => Span<Histogram> {} },
+        ring_sec: Vec.filled(RECENT_RING, 0),
+        ring: Vec.from_fn(RECENT_RING) { _i => [] },
+    }
+ }
+
+/// Ряды части учёта; см. [[Span]].
+fn RowHists.float(mut r: RowHists) { for i in 0..r.blocks.len() { r.blocks[i].floating = true } }
+
+fn hist_at(mut v: Vec<Histogram>, i: u64) { while v.len() <= i { v.push(Histogram {}) } }
+
+fn RowHists.record(mut r: RowHists, row: u64, sec: u64, v: HistValue) {
+    while sec / r.block_len >= MAX_BLOCKS { r.halve() }
+    let b = sec / r.block_len
+    let i = r.blocks[row].reach(b)
+    r.blocks[row].items[i].put(v)
+    let slot = sec % RECENT_RING
+    // Ответ старше кольца в окно снимка уже не попадёт.
+    if r.ring_sec[slot] > sec + 1 { return }
+    if r.ring_sec[slot] < sec + 1 {
+        r.ring_sec[slot] = sec + 1
+        r.ring[slot].clear()
+    }
+    hist_at(mut r.ring[slot], row)
+    r.ring[slot][row].put(v)
+}
+
+/// Длина блока удваивается.
+fn RowHists.halve(mut r: RowHists) {
+    for row in 0..r.blocks.len() {
+        let half = Span<Histogram> { floating: r.blocks[row].floating }
+        for i in 0..r.blocks[row].items.len() {
+            let k = half.reach((r.blocks[row].from + i) / 2)
+            half.items[k].merge(r.blocks[row].items[i])
+        }
+        r.blocks[row] = move half
+    }
+    r.block_len *= 2
+}
+
+/// p95 по блокам, пересекающимся с секундами `from .. to`.
+fn RowHists.p95(r: RowHists, row: u64, from: u64, to: u64) -> f64 {
+    let h = Histogram {}
+    let b = from / r.block_len
+    while b < r.blocks[row].items.len() && b * r.block_len < to {
+        h.merge(r.blocks[row].items[b])
+        b += 1
+    }
+    h.quantile_ms(0.95)
+}
+
+/// Медиана и p95 ряда за секунды `from .. to`; замеров нет — пусто.
+fn RowHists.med_p95(r: RowHists, row: u64, from: u64, to: u64) -> Vec<f64> {
+    let h = Histogram {}
+    let b = from / r.block_len
+    while b < r.blocks[row].items.len() && b * r.block_len < to {
+        h.merge(r.blocks[row].items[b])
+        b += 1
+    }
+    if h.count == 0 { [] } else { [h.quantile_ms(0.5), h.quantile_ms(0.95)] }
+}
+
+/// p95 ответов, отправленных в `recent` секунд до `sec`.
+fn RowHists.recent_p95(r: RowHists, row: u64, sec: u64, recent: u64) -> f64 {
+    let h = Histogram {}
+    for slot in 0..RECENT_RING {
+        let end = r.ring_sec[slot]
+        if end > 0 && end <= sec && end + recent > sec && row < r.ring[slot].len() { h.merge(r.ring[slot][row]) }
+    }
+    h.quantile_ms(0.95)
+}
+
+/// `rows[i]` — место ряда `i` из `o`.
+fn RowHists.merge(mut r: RowHists, move o: RowHists, rows: Vec<u64>) {
+    while r.block_len < o.block_len { r.halve() }
+    while o.block_len < r.block_len { o.halve() }
+    for i in 0..rows.len() {
+        for b in 0..o.blocks[i].items.len() {
+            let k = r.blocks[rows[i]].reach(o.blocks[i].from + b)
+            r.blocks[rows[i]].items[k].merge(o.blocks[i].items[b])
+        }
+    }
+    for slot in 0..RECENT_RING {
+        if o.ring_sec[slot] < r.ring_sec[slot] { continue }
+        if o.ring_sec[slot] > r.ring_sec[slot] {
+            r.ring_sec[slot] = o.ring_sec[slot]
+            r.ring[slot].clear()
+        }
+        for i in 0..o.ring[slot].len() {
+            hist_at(mut r.ring[slot], rows[i])
+            r.ring[slot][rows[i]].merge(o.ring[slot][i])
+        }
+    }
+}
+
+/// Счёты каждой секунды одной строкой: столбцы операций (запросы, ошибки), транзакций и всех итераций.
+struct Series {
+    /// Место шага в рядах операций.
+    pos: Vec<Option<u64>>,
+    ops: Vec<u64>,
+    workflows: Vec<str>,
+    counts: Span<Vec<u64>> = Span<Vec<u64>> {},
+    hists: RowHists,
+}
+
+fn Series.new(cfg: SummaryConfig, workflows: Vec<str>) -> Series {
+    let pos = Vec.filled(cfg.steps.len(), Option<u64>.None)
+    let ops: Vec<u64> = []
+    for step in cfg.series_steps {
+        if step >= pos.len() || pos[step] is .Some(_) || ops.len() == SERIES_STEPS_MAX { continue }
+        if cfg.steps[step].name.len() > MAX_NAME_LEN { continue }
+        pos[step] = .Some(ops.len())
+        ops.push(step)
+    }
+    let shown = workflows.clone()
+    shown.truncate(SERIES_WORKFLOWS_MAX)
+    Series { pos, hists: RowHists.new(ops.len()), ops, workflows: shown }
+}
+
+fn Series.width(s: Series) -> u64 { 2 * s.ops.len() + s.workflows.len() + 1 }
+fn Series.seconds(s: Series) -> u64 { s.counts.items.len() }
+
+fn Series.count(mut s: Series, sec: u64, column: u64) {
+    let i = s.counts.reach(sec)
+    if s.counts.items[i].len() == 0 { s.counts.items[i] = Vec.filled(s.width(), 0) }
+    s.counts.items[i][column] += 1
+}
+
+fn Series.sum(s: Series, column: u64, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for t in from..std.num.max(from, std.num.min(to, s.seconds())) { if s.counts.items[t].len() > 0 { n += s.counts.items[t][column] } }
+    n
+}
+
+fn Series.record(mut s: Series, step: u64, sec: u64, v: HistValue, failed: bool) {
+    let .Some(k) = s.pos[step] else { return }
+    s.count(sec, k)
+    if failed { s.count(sec, s.ops.len() + k) }
+    s.hists.record(k, sec, v)
+}
+
+/// Итерация нагрузочного workflow завершилась; `workflow` — его место в строках сводки.
+fn Series.finished(mut s: Series, workflow: Option<u64>, sec: u64) {
+    let first = 2 * s.ops.len()
+    s.count(sec, first + s.workflows.len())
+    if workflow is .Some(k) && k < s.workflows.len() { s.count(sec, first + k) }
+}
+
+fn Series.merge(mut s: Series, move o: Series) {
+    for i in 0..o.counts.items.len() {
+        let k = s.counts.reach(o.counts.from + i)
+        if s.counts.items[k].len() == 0 { s.counts.items[k] = o.counts.items[i].clone() }
+        else { for j in 0..o.counts.items[i].len() { s.counts.items[k][j] += o.counts.items[i][j] } }
+    }
+    s.hists.merge(move o.hists, Vec.from_fn(s.ops.len()) { i => i })
+}
+
+/// Последняя точка забирает и секунды после себя: итерации кончаются позже последнего запроса.
+fn point_range(points: Vec<TimelinePoint>, i: u64, seconds: u64) -> (u64, u64) {
+    let from = points[i].t_s.to_u64()
+    let to = from + points[i].seconds.to_u64();
+    (from, if i + 1 == points.len() { std.num.max(to, seconds) } else { to })
+}
+
+/// Дописывает ряды в точки и возвращает их списки; `None` — рядов нет.
+fn Series.timeline(s: Series, mut points: Vec<TimelinePoint>, steps: Vec<SummaryStep>) -> Option<TimelineSeries> {
+    let ops = s.ops.len()
+    let wf = s.workflows.len()
+    if points.len() == 0 || ops + wf == 0 { return .None }
+    for i in 0..points.len() {
+        let (from, to) = point_range(points, i, s.seconds())
+        points[i].tx_total = .Some(s.sum(2 * ops + wf, from, to))
+        points[i].tx = Vec.from_fn(wf) { k => s.sum(2 * ops + k, from, to) }
+        points[i].op_sent = Vec.from_fn(ops) { k => s.sum(k, from, to) }
+        points[i].op_failed = Vec.from_fn(ops) { k => s.sum(ops + k, from, to) }
+        points[i].op_p95_ms = Vec.from_fn(ops) { k => s.hists.p95(k, from, to) }
+    }
+    .Some(TimelineSeries { workflows: s.workflows.clone(), operations: s.ops.map { step => steps[step].name.clone() } })
+}
+
+/// Счёты игры одной секунды; комнаты и участники — наибольшие за секунду.
+@derive(Copy, std.Default)
+struct GameSecond { rooms: u64 = 0, players: u64 = 0, sent: u64 = 0, messages: u64 = 0 }
+
+/// `first` — момент первого хода: по нему ряды разных потоков исполнения встают в общий порядок.
+struct GameMove { name: str, first: u64, sent: u64 = 0 }
+
+/// Имён ходов в плане немного, поэтому копятся все, а предел применяется на выходе: иначе слияние теряло бы ходы.
+/// Ряд 0 — все ответы, ряд k + 1 — ход k.
+struct Game {
+    seconds: Span<GameSecond> = Span<GameSecond> {},
+    moves: Vec<GameMove> = [],
+    hists: RowHists = RowHists.new(1),
+}
+
+fn Game.second(mut g: Game, at: u64) -> u64 {
+    g.seconds.reach(at / SECOND_NS)
+}
+
+fn Game.move_at(mut g: Game, name: str, at: u64) -> Option<u64> {
+    if name == "" || name.len() > MAX_NAME_LEN { return .None }
+    for k in 0..g.moves.len() { if g.moves[k].name == name { return .Some(k) } }
+    g.moves.push(GameMove { name: name.clone(), first: at })
+    g.hists.blocks.push(Span<Histogram> { floating: g.seconds.floating })
+    .Some(g.moves.len() - 1)
+}
+
+/// Ходы рядов: первые по времени.
+fn Game.shown(g: Game) -> Vec<u64> {
+    let order = Vec.from_fn(g.moves.len()) { i => i }
+    order.sort_by { (a: u64, b: u64) -> Ordering => g.moves[a].first.cmp(g.moves[b].first) }
+    order.truncate(GAME_MOVES_MAX)
+    order
+}
+
+fn Game.merge(mut g: Game, move o: Game) {
+    for i in 0..o.seconds.items.len() {
+        let k = g.seconds.reach(o.seconds.from + i)
+        let (a, b) = (g.seconds.items[k], o.seconds.items[i])
+        g.seconds.items[k] = GameSecond {
+            rooms: std.num.max(a.rooms, b.rooms),
+            players: std.num.max(a.players, b.players),
+            sent: a.sent + b.sent,
+            messages: a.messages + b.messages,
+        }
+    }
+    let rows: Vec<u64> = [0]
+    for m in o.moves {
+        let .Some(k) = g.move_at(m.name, m.first) else { continue }
+        g.moves[k].first = std.num.min(g.moves[k].first, m.first)
+        g.moves[k].sent += m.sent
+        rows.push(k + 1)
+    }
+    g.hists.merge(move o.hists, rows)
+}
+
+/// Дописывает ряды игры в точки и возвращает имена ходов; `None` — прогон без комнат.
+fn Game.timeline(g: Game, mut points: Vec<TimelinePoint>) -> Option<Vec<str>> {
+    if g.seconds.items.len() == 0 || points.len() == 0 { return .None }
+    let shown = g.shown()
+    for i in 0..points.len() {
+        let (from, to) = point_range(points, i, g.seconds.items.len())
+        let x = GameSecond {}
+        for t in from..std.num.max(from, std.num.min(to, g.seconds.items.len())) {
+            let s = g.seconds.items[t]
+            x.rooms = std.num.max(x.rooms, s.rooms)
+            x.players = std.num.max(x.players, s.players)
+            x.sent += s.sent
+            x.messages += s.messages
+        }
+        points[i].rooms = .Some(x.rooms)
+        points[i].players = .Some(x.players)
+        points[i].moves_sent = .Some(x.sent)
+        points[i].messages = .Some(x.messages)
+        points[i].reply_p95_ms = .Some(g.hists.p95(0, from, to))
+        points[i].move_p95_ms = shown.map { k => g.hists.p95(k + 1, from, to) }
+    }
+    .Some(shown.map { k => g.moves[k].name.clone() })
+}
+
+/// Ряды игры снимка: ходы и сообщения с начала нагрузки, p95 ответа за последние секунды.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LiveGame {
+    pub rooms: u64 = 0,
+    pub players: u64 = 0,
+    pub moves_sent: u64 = 0,
+    pub messages: u64 = 0,
+    pub reply_p95_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub moves: Vec<LiveGameMove> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LiveGameMove { pub name: str = "", pub sent: u64 = 0, pub reply_p95_ms: f64 = 0.0 }
+
+fn Game.live(g: Game, sec: u64, recent: u64) -> Option<LiveGame> {
+    if g.seconds.items.len() == 0 { return .None }
+    .Some(LiveGame {
+        moves_sent: g.seconds.items.fold(0) { n, s => n + s.sent },
+        messages: g.seconds.items.fold(0) { n, s => n + s.messages },
+        reply_p95_ms: g.hists.recent_p95(0, sec, recent),
+        moves: g.shown().map { k => LiveGameMove {
+            name: g.moves[k].name.clone(), sent: g.moves[k].sent, reply_p95_ms: g.hists.recent_p95(k + 1, sec, recent),
+        } },
+    })
+}

@@ -1,0 +1,80 @@
+namespace loadgen
+
+test "transform: RFC 3986 references" {
+    // Раздел 5.4: обычные и необычные примеры для http://a/b/c/d;p?q.
+    let cases: [(str, str); 41] = [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"), ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"), ("#s", "http://a/b/c/d;p?q#s"), ("g#s", "http://a/b/c/g#s"),
+        ("g?y#s", "http://a/b/c/g?y#s"), (";x", "http://a/b/c/;x"), ("g;x", "http://a/b/c/g;x"), ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+        ("", "http://a/b/c/d;p?q"), (".", "http://a/b/c/"), ("./", "http://a/b/c/"), ("..", "http://a/b/"), ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"), ("../..", "http://a/"), ("../../", "http://a/"), ("../../g", "http://a/g"),
+        ("../../../g", "http://a/g"), ("../../../../g", "http://a/g"), ("/./g", "http://a/g"), ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g.."), ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"), ("g/./h", "http://a/b/c/g/h"), ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/./y", "http://a/b/c/g;x=1/y"), ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/./x", "http://a/b/c/g?y/./x"), ("g?y/../x", "http://a/b/c/g?y/../x"), ("g#s/./x", "http://a/b/c/g#s/./x"), ("http:g", "http:g"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, resolve_reference("http://a/b/c/d;p?q", c.0), c.1) }
+    std.test.assert_eq("no path", resolve_reference("http://a", "g"), "http://a/g")
+}
+
+/// Значение `value` после преобразований: `исход|значение`.
+fn changed(value: str, steps: str, more: str) -> str fails { BadPlan } {
+    sent_value("{\"context\":\"~response.body#/v\",\"type\":\"value\",\"transform\":$steps$more}", json_answer(200, "{\"v\":$value}"), "1")?
+}
+
+test "transform: each step" {
+    let cases: Vec<(str, str, str)> = [
+        ("\" 1 299,00 \"", "[\"trim\",{\"replace\":[\" \",\"\"]},{\"replace\":[\",\",\".\"]},\"number\"]", "1299"),
+        ("\"\u{a0}Ab\\n\"", "[\"trim\",\"lower\"]", "\"ab\""), ("\"éя\"", "[\"upper\"]", "\"ÉЯ\""),
+        ("\"a b/я\"", "[\"url_encode\"]", "\"a%20b%2F%D1%8F\""), ("\"a%20b\"", "[\"url_decode\"]", "\"a b\""),
+        ("\"0J/RgNC40LLQtdGC\"", "[\"base64_decode\"]", "\"Привет\""), ("\"hi\"", "[\"base64_encode\"]", "\"aGk=\""),
+        ("\"&lt;a&gt; &eacute;\"", "[\"html_unescape\"]", "\"<a> é\""), ("\"{\\\"a\\\":1}\"", "[\"parse_json\"]", "{\"a\":1}"),
+        ("\"привет\"", "[{\"slice\":[1,3]}]", "\"ри\""), ("\"привет\"", "[{\"slice\":[-2]}]", "\"ет\""), ("[1,2,3]", "[{\"slice\":[0,-1]}]", "[1,2]"),
+        ("[\"a\",2,true]", "[{\"join\":\"-\"}]", "\"a-2-true\""), ("[null,\"\",\"x\"]", "[\"first_nonempty\"]", "\"x\""),
+        ("[\" a\",\"b \"]", "[\"trim\",\"upper\"]", "[\"A\",\"B\"]"),
+        ("\"2026-12-25\"", "[{\"replace\":[\"(?P<y>[0-9]+)-([0-9]+)-([0-9]+)\",\"~3.~{2}.~y ~~\"]}]", "\"25.12.2026 ~\"".replace("~", "$$")),
+        ("\"abc\"", "[{\"replace\":[\"x*\",\"-\"]}]", "\"-a-b-c-\""), ("\"7\"", "[\"integer\"]", "7"), ("\"true\"", "[\"boolean\"]", "true"), ("7", "[\"string\"]", "\"7\""),
+    ]
+    for c in cases { std.test.assert_eq(c.1, changed(c.0, c.1, "")?, "completed|${c.2}") }
+    assert changed("\"abc\"", "[\"number\"]", ",\"default\":1")? == "failed|-"
+    assert changed("[\"\"]", "[\"first_nonempty\",\"upper\"]", ",\"default\":\"d\"")? == "completed|\"d\""
+    assert changed("5", "[\"trim\"]", "")? == "failed|-"
+    for bad in ["[\"rot13\"]", "[{\"replace\":[\"(a)\",\"~2\"]}]", "[{\"replace\":[\"(?=a)\",\"\"]}]", "[{\"slice\":[0.5]}]", "{}"] {
+        assert load_error(simple_plan(simple_step("\"outputs\":{\"v\":{\"context\":\"~response.body\",\"type\":\"value\",\"transform\":$bad}}"), "")?).contains("transform")
+    }
+}
+
+/// Части адреса из ссылки на странице: запрос ушёл на `https://…/a/c/d`.
+fn link_part(ref: str, base: str, part: str) -> Val {
+    let from = PageAddress { base: if base.is_empty() { "https://shop.test/a/c/d" } else { resolve_reference("https://shop.test/a/c/d", base) } }
+    let e = load_test(simple_plan(simple_step("\"outputs\":{}"), "") catch { BadPlan { .. } => return Val.Null }) catch { BadPlan { .. } => return Val.Null }
+    let host = ""
+    for t in e.targets.values() { host = t.site.host.clone() }
+    let own = PageAddress { base: from.base.replace("shop.test", host) }
+    let steps = transforms_of(parse_val("{\"transform\":[{\"url\":$part}]}") catch { _ => return Val.Null }, "x") catch { BadPlan { .. } => return Val.Null }
+    if steps[0] is .Url { part: what, name } { own.part(e, ref, what, name) } else { Val.Null }
+}
+
+test "transform: parts of a link" {
+    assert link_part("../b?x=1#h", "", "\"path\"").json() == "\"/a/b\""
+    assert link_part("../b?x=1#h", "", "{\"param\":\"x\"}").json() == "\"1\""
+    assert link_part("../b?x=1#h", "", "\"hash\"").json() == "\"h\""
+    assert link_part("../b?x=1#h", "", "\"query\"").json() == "\"x=1\""
+    assert link_part("../b?x=1#h", "/z/", "\"path\"").json() == "\"/b\""
+    assert link_part("//evil.example/x", "", "\"path\"").is_undefined()
+    assert link_part("https://user@evil.example/x", "", "\"path\"").is_undefined()
+    assert link_part("javascript:alert(1)", "", "\"path\"").is_undefined()
+    assert link_part("b?a+b=%D1%8F+1&x=2", "", "{\"param\":\"a b\"}").json() == "\"я 1\""
+    assert link_part("b", "", "\"hash\"").is_undefined() && link_part("b", "", "{\"param\":\"q\"}").is_undefined()
+}
+
+test "transform: cookies of this answer and of an operation's address" {
+    let set = HttpAnswer { status: 200, header: [("Set-Cookie", "XSRF-TOKEN=a%3Db; HttpOnly"), ("Set-Cookie", "old=1; Max-Age=0"), ("Set-Cookie", "far=2; Path=/nowhere/else")], body: bytes_of("ok") }
+    assert sent_value("{\"context\":\"~cookies.XSRF-TOKEN\",\"type\":\"value\",\"transform\":[\"url_decode\"]}", set, "1")? == "completed|\"a=b\""
+    assert sent_value("{\"context\":\"~cookies.XSRF-TOKEN\",\"type\":\"value\",\"operation\":\"g\"}", set, "1")? == "completed|\"a%3Db\""
+    assert sent_value("\"~cookies.old\"", set, "1")? == "failed|-"
+    assert sent_value("\"~cookies.far\"", set, "1")? == "failed|-"
+    assert sent_value("\"~response.cookie.far\"", set, "1")? == "completed|\"2\""
+    assert (try sent_value("{\"context\":\"~cookies.far\",\"type\":\"value\",\"operation\":\"none\"}", set, "1")) is .Err(_)
+}

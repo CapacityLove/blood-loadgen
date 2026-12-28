@@ -1,0 +1,53 @@
+/// Строки таблиц: перестановка, расход и отказы.
+namespace loadgen
+
+test "rows: a shuffle is a permutation, new every round" {
+    for n in [1u64, 2, 3, 7, 64, 1000] {
+        let seen = Vec.filled(n, 0u64)
+        for x in 0..n { seen[shuffled(n, 5, 0, x)] += 1 }
+        assert seen.all { k => k == 1 }
+    }
+    let a = [shuffled(1000, 5, 0, x) for x in 0..1000u64]
+    let b = [shuffled(1000, 5, 1, x) for x in 0..1000u64]
+    assert a != b && a != [shuffled(1000, 6, 0, x) for x in 0..1000u64] && a == [shuffled(1000, 5, 0, x) for x in 0..1000u64]
+}
+
+fn rows_engine(def: str, no_user: bool = false) -> str {
+    let table = "[{\"id\":\"a\",\"o\":\"x\"},{\"id\":\"b\",\"o\":\"y\"},{\"id\":\"c\",\"o\":\"x\"},{\"id\":\"d\",\"o\":\"y\"},{\"id\":\"e\",\"o\":\"z\"}]"
+    let plan = plan_text("{\"id\":\"main\",\"name\":\"main\",\"inputs\":{\"r\":{\"kind\":\"row\",\"data\":\"t\",$def}},\"steps\":[{\"stepId\":\"x\",\"operationId\":\"a\",\"parameters\":[],\"replacements\":[],\"successCriteria\":[],\"outputs\":{}}]}", "\"data\":{\"t\":$table}", "")
+    let job = JobPayload { run_id: "run", plan: parse_val(plan) ?? Val.Undefined, secrets: Map.new() }
+    let data = DataTables.take(mut job) catch { e => return e.detail.clone() }
+    let r = try { Engine.load(Plan.from_val(job.plan)?, EngineOptions { load_run_id: "run" }, data)? }
+    match r {
+        .Err(e) => e.detail
+        .Ok(e) => {
+            let .Some(p) = e.scenario("main") else { return "no workflow" }
+            let .Some(g) = p.wfs[0].inputs[0] else { return "no input" }
+            let .Rows { plan } = g.kind else { return "plain" }
+            let out = ""
+            let rng = Pcg.new(1, 2)
+            for k in 0..3u64 { out.push("${plan.picks(plan.turn(k, (2, k), 0), mut rng)} ") }
+            "$out${if plan.limit() is .Some(n) { "$n" } else { "-" }}"
+        }
+    }
+}
+
+test "rows: turns, limits and refusals" {
+    assert rows_engine("\"order\":\"once\"") == "[0] [1] [2] 5"
+    assert rows_engine("\"order\":\"sequential\",\"count\":2") == "[0, 1] [2, 3] [4, 0] -"
+    assert rows_engine("\"order\":\"once\",\"count\":2") == "[0, 1] [2, 3] [4, 0] 2"
+    assert rows_engine("\"order\":\"sequential\",\"groupBy\":\"o\",\"onExhausted\":\"skip\"") == "[0] [1] [2] 3"
+    assert rows_engine("\"order\":\"sequential\"") == "plain"
+    for (def, why) in [
+        ("\"order\":\"once\",\"count\":6", "more than 5 rows"), ("\"order\":\"random\",\"block\":2", "needs scope user"),
+        ("\"order\":\"once\",\"scope\":\"step\"", "cannot run out"), ("\"order\":\"up\",\"count\":2", "order"), ("\"order\":\"random\",\"count\":0", "1 to 100"),
+    ] { assert rows_engine(def).contains(why) }
+}
+
+test "rows: tables leave the plan once and keep their names" {
+    let job = JobPayload { run_id: "run", plan: parse_val("{\"title\":\"x\",\"data\":{\"t\":[{\"a\":1},{\"a\":2}],\"empty\":null,\"bad\":5}}")?, secrets: Map.new() }
+    let data = DataTables.take(mut job)?
+    assert job.plan.json() == "{\"title\":\"x\",\"data\":{\"t\":[],\"empty\":[],\"bad\":5}}"
+    let .Some(t) = data.get("t") else { assert false; return }
+    assert t.len() == 2 && (t.row(1) ?? Val.Undefined).json() == "{\"a\":2}" && data.get("bad") is .None
+}

@@ -1,0 +1,128 @@
+/// Одна комната: выходы шагов, которых ждут другие места, барьеры и отмена по первому провалу.
+/// Ожидающий называет себя номером `waiter`, своим у каждого ожидания; ответы на уже брошенное ожидание не важны.
+namespace loadgen
+
+/// Сколько участник ждёт выход шага другого места (load-rooms).
+const ROOM_WAIT: u64 = 60 * SECOND_NS
+
+/// Чем остановлена комната. У `Member` и `Slot` сессии и потоки мест кончаются `cancelled`, у `Run` — `aborted`.
+@derive(Copy, std.Eq, std.Show)
+pub enum RoomStop { Member, Slot, Run }
+
+pub enum RoomEffect {
+    /// Ответ на `RoomState.output`; `None` — выхода нет или его не дождались.
+    Output { waiter: u64, value: Option<Val> }
+    /// Барьер пройден.
+    Pass { waiter: u64 }
+    /// До барьера дошло последнее место: у комнаты поиска отсюда идёт прогрев (`RoomSearch.barrier_open`).
+    BarrierOpen
+    /// Разбудить комнату (`RoomState.wake`) в этот момент.
+    WakeRoom { at: u64 }
+    /// Отменить все места, которые ещё идут.
+    CancelSeats
+}
+
+struct RoomWaiter { waiter: u64, step: str, name: str, until: u64 }
+struct RoomBarrier { left: u64, waiters: Vec<u64> = [] }
+
+pub struct RoomState {
+    pub id: str,
+    /// Первая причина остановки; `None` — комната идёт.
+    pub stop: Option<RoomStop> = .None,
+    /// Остановлена извне (прогон, ступень, слот): итерация не довезена, даже если до того упал участник.
+    pub interrupted: bool = false,
+    /// Комнату провалил участник.
+    pub failed: bool = false,
+    /// Сколько раз не дождались выхода другого места: столько провалов `room_wait` пишет раннер по концу комнаты.
+    pub waited_out: u64 = 0,
+    /// Мест ещё идёт; 0 — комната кончилась.
+    pub seats_left: u64,
+    priv expected: Map<str, u64>,
+    priv outputs: Map<str, Obj> = Map.new(),
+    priv waiting: Vec<RoomWaiter> = [],
+    priv barriers: Map<str, RoomBarrier> = Map.new(),
+}
+
+/// `expected` — сколько мест проходит каждый барьер.
+pub fn RoomState.new(id: str, seats: u64, expected: Map<str, u64>) -> RoomState {
+    RoomState { id: id.clone(), seats_left: seats, expected: expected.clone() }
+}
+
+priv fn output_of(outputs: Obj, name: str) -> Option<Val> {
+    if outputs.get(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Место опубликовало выходы шага: первая публикация остаётся.
+pub fn RoomState.publish(mut r: RoomState, step: str, move outputs: Obj) -> Vec<RoomEffect> {
+    let out: Vec<RoomEffect> = []
+    if r.outputs.contains(step) { return out }
+    for w in r.waiting { if w.step == step { out.push(.Output { waiter: w.waiter, value: output_of(outputs, w.name) }) } }
+    r.waiting.retain { w => w.step != step }
+    r.outputs.insert(step.clone(), move outputs)
+    out
+}
+
+/// Выход `name` шага `step`: сразу, если он есть, иначе придёт эффектом `Output` не позже чем через 60 с.
+pub fn RoomState.output(mut r: RoomState, waiter: u64, step: str, name: str, now: u64) -> Vec<RoomEffect> {
+    if r.outputs.get_view(step) is .Some(outputs) { return [.Output { waiter, value: output_of(outputs, name) }] }
+    if r.stop is .Some(_) { return [.Output { waiter, value: .None }] }
+    let until = now + ROOM_WAIT
+    r.waiting.push(RoomWaiter { waiter, step: step.clone(), name: name.clone(), until })
+    [.WakeRoom { at: until }]
+}
+
+/// Срок ожиданий, которые не дождались выхода.
+pub fn RoomState.wake(mut r: RoomState, now: u64) -> Vec<RoomEffect> {
+    let out: Vec<RoomEffect> = []
+    for w in r.waiting { if w.until <= now { out.push(.Output { waiter: w.waiter, value: .None }) } }
+    r.waited_out += out.len()
+    r.waiting.retain { w => w.until > now }
+    out
+}
+
+/// Место дошло до барьера; проходят все, когда дойдёт последнее, а опоздавшие — сразу.
+pub fn RoomState.barrier(mut r: RoomState, waiter: u64, name: str) -> Vec<RoomEffect> {
+    let b = r.barriers.remove(name) ?? RoomBarrier { left: std.num.max(r.expected.lookup(name) ?? 1, 1) }
+    let out: Vec<RoomEffect> = []
+    if b.left <= 1 {
+        for w in b.waiters { out.push(.Pass { waiter: w }) }
+        out.push(.Pass { waiter })
+        if b.left == 1 { out.push(.BarrierOpen) }
+        b = RoomBarrier { left: 0 }
+    } else {
+        b.left -= 1
+        b.waiters.push(waiter)
+    }
+    r.barriers.insert(name.clone(), move b)
+    out
+}
+
+/// Место кончилось. Первый провал отменяет остальных; их отмена — уже не провал.
+pub fn RoomState.seat_done(mut r: RoomState, completed: bool) -> Vec<RoomEffect> {
+    r.seats_left -= 1
+    if completed || r.stop is .Some(_) { return [] }
+    r.failed = true
+    r.halt(.Member)
+}
+
+/// Комнату остановили извне: причина — `Slot` или `Run`.
+pub fn RoomState.cancel(mut r: RoomState, why: RoomStop) -> Vec<RoomEffect> {
+    r.interrupted = true
+    if r.stop is .Some(_) { return [] }
+    r.halt(why)
+}
+
+priv fn RoomState.halt(mut r: RoomState, why: RoomStop) -> Vec<RoomEffect> {
+    r.stop = .Some(why)
+    r.waiting.clear()
+    [.CancelSeats]
+}
+
+/// UUID комнаты (`$room.id`) из соли трасс прогона, сценария и номера итерации.
+pub fn room_id(salt: str, scenario: str, num: u64) -> str {
+    let sum = std.crypto.sha256("$salt:room:$scenario:$num")
+    sum[6] = (sum[6] & 0x0f) | 0x40
+    sum[8] = (sum[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(sum[0..16])
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

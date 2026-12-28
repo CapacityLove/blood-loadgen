@@ -1,0 +1,45 @@
+namespace loadgen
+
+/// Адреса запросов после нагрузки, если на журнал сервис отвечает `code`.
+priv fn journal_calls(journal: str, code: u64, samples: str = "") -> (Vec<str>, u8) {
+    let at = RunTime { now: 1, wall_ms: 0 }
+    let r = CloudRun.new(CloudConfig { job_url: "https://e.test/runs/1/job", result_url: "https://e.test/runs/1/result", progress_url: "", run_token: "tok-1", max_seconds: 60 })
+    r.tick(at)
+    let urls: Vec<str> = []
+    for _turn in 0..20u64 {
+        for a in r.take_actions() {
+            match a {
+                .Call { call } => {
+                    urls.push("${call.method} ${call.url}")
+                    let answer = if call.url.ends_with("/debug") { assert call.body == journal; code } else if call.url.ends_with("failures") { assert call.body == samples; code } else { 200 }
+                    r.answer(call.id, ServiceAnswer.Status { code: answer, body: "{}" }, at)
+                }
+                .Load { kind, .. } => r.loaded(kind, LoadResult { summary: "{}", outcome: .Completed, journal: journal.clone(), samples: samples.clone() }, at)
+                .Exit { code: end } => return (urls, end)
+                _ => {}
+            }
+        }
+    }
+    (urls, 255)
+}
+
+test "журнал уходит раньше сводки: приняв её, сервис уничтожает машину" {
+    let (urls, code) = journal_calls("{}\n", 200)
+    assert urls == ["GET https://e.test/runs/1/job", "PUT https://e.test/runs/1/debug", "PUT https://e.test/runs/1/result"]
+    assert code == 0
+}
+
+test "отвергнутый журнал не меняет исход, без журнала запроса нет" {
+    let (urls, code) = journal_calls("{}\n", 413)
+    assert urls.len() == 3 && code == 0
+    let (plain, _) = journal_calls("", 200)
+    assert plain == ["GET https://e.test/runs/1/job", "PUT https://e.test/runs/1/result"]
+}
+
+test "образцы провалов идут вслед за журналом и тоже раньше сводки" {
+    let (urls, code) = journal_calls("{}\n", 413, "[]\n")
+    assert urls == ["GET https://e.test/runs/1/job", "PUT https://e.test/runs/1/debug", "PUT https://e.test/runs/1/debug?kind=failures", "PUT https://e.test/runs/1/result"]
+    assert code == 0
+    let (own, _) = journal_calls("", 200, "[]\n")
+    assert own.len() == 3
+}

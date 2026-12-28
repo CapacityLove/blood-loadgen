@@ -1,0 +1,54 @@
+/// Ответ SOAP: Fault бывает и со статусом 200, а префикс у сервера свой — конверт узнаётся по пространству имён.
+namespace loadgen
+
+const SOAP_FAULT: str = "soap_fault"
+const SOAP_REASON: str = "soap_fault:"
+const SOAP_CODE_CHARS: u64 = 64
+
+/// Где искать конверт, Fault и его код у версий 1.1 и 1.2.
+pub struct SoapRule { pub expect: bool, priv versions: Vec<SoapPlaces> }
+priv struct SoapPlaces { envelope: XPathPick, fault: XPathPick, code: XPathPick }
+
+priv fn soap_place(space: str, path: str) -> XPathPick fails { BadPlan } {
+    let v = Obj.new()
+    v.set("selector", Val.str(path))
+    v.set("parse", Val.str("xml"))
+    v.set("namespaces", Val.object(Obj { keys: ["e"], vals: [Val.str(space)] }))
+    XPathPick.of(Val.object(v), "soap")?
+}
+priv fn soap_places(space: str, code: str) -> SoapPlaces fails { BadPlan } {
+    SoapPlaces { envelope: soap_place(space, "/e:Envelope/e:Body")?, fault: soap_place(space, "/e:Envelope/e:Body/e:Fault")?, code: soap_place(space, "/e:Envelope/e:Body/e:Fault/$code")? }
+}
+
+/// Правило операции; пусто — операция не SOAP.
+pub fn soap_rule(mode: str) -> Option<SoapRule> fails { BadPlan } {
+    if mode.is_empty() { return .None }
+    .Some(SoapRule { expect: mode == "expect", versions: [
+        soap_places("http://schemas.xmlsoap.org/soap/envelope/", "faultcode")?,
+        soap_places("http://www.w3.org/2003/05/soap-envelope", "e:Code/e:Value")?,
+    ] })
+}
+
+/// Причина провала; "" — успех. `faultstring` в отчёт не идёт: там бывают данные.
+pub fn StepAnswer.soap(mut a: StepAnswer, rule: SoapRule) -> str {
+    if a.too_long() { return "soap_not_xml" }
+    let at = a.build_tree(true) catch { Fault { .. } => return "soap_not_xml" }
+    for v in rule.versions {
+        if !soap_has(v.envelope, a.page[at]) { continue }
+        if !soap_has(v.fault, a.page[at]) { return if rule.expect { "soap_no_fault" } else { "" } }
+        if rule.expect { return "" }
+        let codes = v.code.values(a.page[at]) catch { Fault { .. } => return SOAP_FAULT.clone() }
+        return if codes.len() > 0 && codes[0].as_str() is .Some(s) { soap_reason(s) } else { SOAP_FAULT.clone() }
+    }
+    "soap_not_xml"
+}
+fn soap_has(x: XPathPick, page: HtmlPage) -> bool { (x.values(page) catch { Fault { .. } => return false }).len() > 0 }
+
+/// Код без префикса; длинный или со странными знаками в отчёт не идёт.
+fn soap_reason(text: str) -> str {
+    let own = text.trim()
+    if find_at(own, ":", 0) is .Some(k) { own = own[k + 1..].clone() }
+    if own.is_empty() || own.len() > SOAP_CODE_CHARS { return SOAP_FAULT.clone() }
+    for b in std.bytes.of_str(own) { if !(is_name_byte(b) || b == '.') { return SOAP_FAULT.clone() } }
+    "$SOAP_REASON$own"
+}

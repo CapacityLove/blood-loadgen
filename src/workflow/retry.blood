@@ -1,0 +1,85 @@
+/// Клиентское поведение шага: повторы, задержки и паузы из детерминированной выборки.
+namespace loadgen
+
+priv fn retry_token_ok(t: str) -> bool {
+    if t == "5xx" || t == "network" || t == "timeout" { return true }
+    if t.len() != 3 { return false }
+    let status = std.num.parse_u64(t) ?? return false
+    status >= 100 && status <= 599
+}
+
+/// Что не так в политике повторов; "" — всё верно.
+pub fn retry_policy_error(r: ClientRetry) -> str {
+    if r.max_attempts < 2 || r.max_attempts > 10 { return "maxAttempts must be 2..10" }
+    if r.on is .Some(on) {
+        if on.len() < 1 || on.len() > 8 { return "on must have 1..8 conditions" }
+        for i in 0..on.len() {
+            if !retry_token_ok(on[i]) || (on.index_of(on[i]) ?? i) < i { return "on has invalid or duplicate condition ${quoted(on[i])}" }
+        }
+    }
+    if r.backoff != "" && r.backoff != "fixed" && r.backoff != "exponential" { return "backoff must be fixed or exponential" }
+    if r.jitter != "" && r.jitter != "none" && r.jitter != "full" { return "jitter must be none or full" }
+    if r.delay_ms < 0 || r.delay_ms > 10000 { return "delayMs must be 0..10000" }
+    if r.max_delay_ms < 0 || r.max_delay_ms > 60000 { return "maxDelayMs must be 0..60000" }
+    if r.max_delay_ms < r.delay_ms { return "maxDelayMs must be at least delayMs" }
+    ""
+}
+
+priv fn ClientRetry.has(r: ClientRetry, token: str) -> bool {
+    if r.on is .Some(on) { return on.contains(token) }
+    token == "429" || token == "5xx" || token == "network" || token == "timeout"
+}
+
+/// Повторять ли по статусу или отсутствию ответа (не по причине провала).
+pub fn ClientRetry.matches(r: ClientRetry, a: HttpAnswer) -> bool {
+    if a.grpc is .Some(end) { return end.unreachable() && r.has(if end.code == GRPC_DEADLINE { "timeout" } else { "network" }) }
+    if a.status == 0 {
+        if a.timed_out { return r.has("timeout") }
+        return !a.non_retryable && r.has("network")
+    }
+    r.has("${a.status}") || (a.status >= 500 && a.status <= 599 && r.has("5xx"))
+}
+
+/// Retry-After в мс: секунды или HTTP-дата.
+priv fn retry_after_ms(headers: Vec<(str, str)>, wall_ms: i64) -> Option<i64> {
+    for h in headers {
+        if !h.0.eq_ignore_ascii_case("retry-after") { continue }
+        let text = h.1.trim()
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(secs) { return .Some(std.i64.saturating_mul(std.num.max(secs, 0), 1000)) }
+        if http.parse_date(text) is .Some(t) { return .Some(std.num.max(t.ns / 1_000_000 - wall_ms, 0)) }
+    }
+    .None
+}
+
+/// Равномерное целое в [min, max] из первых 8 байт SHA-256 частей засева с длинами.
+pub fn sample_ms(parts: Vec<str>, min: i64, max: i64) -> i64 {
+    if max <= min { return min }
+    min + (sample_bits(parts) % ((max - min).to_u64() + 1)).to_i64()
+}
+
+/// Доля из [0, 1) того же засева.
+pub fn sample_unit(parts: Vec<str>) -> f64 { (sample_bits(parts) >> 11).to_f64() / 9007199254740992.0 }
+
+priv fn sample_bits(parts: Vec<str>) -> u64 {
+    let h = std.crypto.Sha256.new()
+    for p in parts {
+        let n = p.len()
+        h.update([(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
+        h.update(p)
+    }
+    let sum = h.finish()
+    let x: u64 = 0
+    for i in 0..8 { x = (x << 8) | sum[i].to_u64() }
+    x
+}
+
+/// Задержка перед попыткой `attempt + 1`, нс; `seed` — части засева джиттера.
+pub fn ClientRetry.delay(r: ClientRetry, attempt: u64, a: HttpAnswer, seed: Vec<str>, wall_ms: i64) -> u64 {
+    let d = r.delay_ms
+    if r.backoff != "fixed" { for _ in 1..attempt { d = std.num.min(d * 2, r.max_delay_ms) } }
+    d = std.num.min(d, r.max_delay_ms)
+    if r.jitter == "full" { d = sample_ms(seed, 0, d) }
+    if r.respect_retry_after && retry_after_ms(a.header, wall_ms) is .Some(after) { d = std.num.min(std.num.max(d, after), r.max_delay_ms) }
+    d.to_u64() * 1_000_000
+}

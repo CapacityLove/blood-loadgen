@@ -1,0 +1,216 @@
+/// Раскодирование ответа до проверок (`decode`): base64, сжатие, protobuf, токен. Результат встаёт на место значения,
+/// дальше его читают проверки, критерии и выходы.
+namespace loadgen
+
+/// Вход не того вида: слово отчёта, без содержимого ответа.
+const DECODE_MALFORMED: str = "decode_malformed"
+const DECODE_RULES: u64 = 8
+const DECODE_STEPS: u64 = 8
+/// Предел, если операция своего не назвала: столько же читает сеть.
+const DECODE_LIMIT: u64 = 10_485_760
+/// Полей у `urlencoded`: поиск ключа идёт по порядку.
+const DECODE_FIELDS: u64 = 4096
+
+pub enum DecodeStep { Base64, Base64Url, Hex, Gunzip, Inflate, UrlEncoded, JsonString, JwtPayload, Protobuf { schema: str, message: str } }
+
+/// `at` пустой — тело целиком.
+pub struct DecodeRule { pub at: str, pub steps: Vec<DecodeStep> }
+
+/// Что вышло после очередного преобразования.
+priv enum Decoded { Raw { data: Vec<u8> }, Ready { value: Val } }
+
+/// Какое правило и какое преобразование не вышло.
+pub struct DecodeFault { pub rule: u64, pub at: str, pub step: str, pub why: str }
+
+pub fn DecodeStep.name(s: DecodeStep) -> str {
+    match s {
+        .Base64 => "base64", .Base64Url => "base64url", .Hex => "hex", .Gunzip => "gunzip", .Inflate => "inflate",
+        .UrlEncoded => "urlencoded", .JsonString => "json_string", .JwtPayload => "jwt_payload", .Protobuf { .. } => "protobuf",
+    }
+}
+
+pub fn decode_rules(v: Val, protobufs: Map<str, ProtobufSchema>) -> Vec<DecodeRule> fails { BadPlan } {
+    if v.is_absent() { return [] }
+    let .Some(list) = v.as_list() else { fail plan_type_error("decode", "a list") }
+    if list.len() == 0 || list.len() > DECODE_RULES { fail plan_type_error("decode", "1..$DECODE_RULES rules") }
+    let out: Vec<DecodeRule> = []
+    for x in list {
+        plan_struct(x, "decode", ["at", "as"])?
+        let at = field_str(x, "at")
+        if !at.is_empty() && !at.starts_with("/") { fail plan_type_error("decode.at", "a JSON Pointer") }
+        let steps: Vec<DecodeStep> = []
+        for one in plan_items(x, "as")? { steps.push(decode_step(one, protobufs)?) }
+        if steps.len() == 0 || steps.len() > DECODE_STEPS { fail plan_type_error("decode.as", "1..$DECODE_STEPS transforms") }
+        out.push(DecodeRule { at, steps })
+    }
+    out
+}
+
+priv fn decode_step(v: Val, protobufs: Map<str, ProtobufSchema>) -> DecodeStep fails { BadPlan } {
+    if v.as_str() is .Some(name) {
+        return match name {
+            "base64" => .Base64
+            "base64url" => .Base64Url
+            "hex" => .Hex
+            "gunzip" => .Gunzip
+            "inflate" => .Inflate
+            "urlencoded" => .UrlEncoded
+            "json_string" => .JsonString
+            "jwt_payload" => .JwtPayload
+            _ => fail plan_type_error("decode.as", "a known transform")
+        }
+    }
+    plan_struct(v, "decode.as", ["protobuf"])?
+    let .Some(p) = v.field("protobuf") else { fail plan_type_error("decode.as", "a name or {protobuf}") }
+    plan_struct(p, "decode.protobuf", ["schema", "message"])?
+    let schema = field_str(p, "schema")
+    let message = field_str(p, "message")
+    let .Some(known) = protobufs.get_view_str(schema) else { fail BadPlan { detail: "plan: decode: no protobuf schema ${quoted(schema)} in the plan" } }
+    if !known.has(message) { fail BadPlan { detail: "plan: decode: $message is not a message of the protobuf schema ${quoted(schema)}" } }
+    .Protobuf { schema, message }
+}
+
+/// Внутри раскодированного есть что скрывать; `kept` — подписи и токены итерации.
+priv fn holds_secret(e: Engine, kept: Vec<str>, text: str) -> bool { e.redactor.text(text) != text || kept.any(|k| text.contains(k)) }
+
+/// Выполняет правила по порядку. `hidden` — исходный вид значений, внутри которых нашлось что скрывать, и на полпути до
+/// ошибки тоже: примеры провалов показывают тело как пришло.
+pub fn StepAnswer.decode(mut a: StepAnswer, e: Engine, rules: Vec<DecodeRule>, limit: u64, learn: bool, kept: Vec<str>, mut hidden: Vec<str>) -> Option<DecodeFault> {
+    let most = if limit > 0 { limit } else { DECODE_LIMIT }
+    let sent = a.body.clone()
+    let changed = false
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        let start: Vec<u8> = []
+        if rule.at.is_empty() {
+            if changed { a.body = std.bytes.of_str(a.doc.json()); changed = false }
+            if a.too_long() { return .Some(DecodeFault { rule: i + 1, at: "", step: "", why: "unread" }) }
+            start = std.mem.take(mut a.body)
+        } else {
+            a.parse()
+            if a.bad { return .Some(DecodeFault { rule: i + 1, at: rule.at.clone(), step: "", why: "unparsable" }) }
+            let .Some(v) = resolve_pointer(a.doc, rule.at) else { return .Some(DecodeFault { rule: i + 1, at: rule.at.clone(), step: "", why: "not_found" }) }
+            let .Some(s) = v.as_str() else { return .Some(DecodeFault { rule: i + 1, at: rule.at.clone(), step: "", why: "decode_not_string" }) }
+            start = std.bytes.of_str(s)
+        }
+        let text = if learn { std.text.from_utf8_lossy(start) } else { "" }
+        let half: Vec<u8> = []
+        let now = Decoded.Raw { data: move start }
+        for k in 0..rule.steps.len() {
+            let s = rule.steps[k]
+            if learn && k > 0 { half = match now { .Raw { data } => data.clone(), .Ready { value } => std.bytes.of_str(value.json()) } }
+            match decode_once(e, s, move now, most, mut half) {
+                .Ok(next) => { now = move next }
+                .Err(why) => {
+                    if learn && holds_secret(e, kept, std.text.from_utf8_lossy(half)) { hidden.push(text) }
+                    return .Some(DecodeFault { rule: i + 1, at: rule.at.clone(), step: s.name(), why })
+                }
+            }
+        }
+        // Итог — JSON, если он разбирается, иначе текст.
+        let body: Vec<u8> = []
+        let value = match move now {
+            .Ready { value } => value
+            .Raw { data } => {
+                if (try std.text.from_utf8_slice(data)) is .Err(_) {
+                    if learn && holds_secret(e, kept, std.text.from_utf8_lossy(data)) { hidden.push(text) }
+                    return .Some(DecodeFault { rule: i + 1, at: rule.at.clone(), step: rule.steps[rule.steps.len() - 1].name(), why: "decode_not_text" })
+                }
+                let got = parse_val_bytes(data) catch { _ => Val.Undefined }
+                if got.is_undefined() && !rule.at.is_empty() { got = Val.str(std.text.from_utf8_lossy(data)) }
+                if rule.at.is_empty() { body = move data }
+                got
+            }
+        }
+        if learn && holds_secret(e, kept, if value.is_undefined() { std.text.from_utf8_lossy(body) } else { value.json() }) { hidden.push(text) }
+        if rule.at.is_empty() {
+            a.body = if body.len() > 0 || value.is_undefined() { move body } else { std.bytes.of_str(value.json()) }
+            a.bad = value.is_undefined()
+            a.doc = move value
+            a.parsed = true
+        } else {
+            set_pointer_in(mut a.doc, rule.at, move value) catch { _ => {} }
+            changed = true
+        }
+    }
+    if changed { a.body = std.bytes.of_str(a.doc.json()) }
+    // Размер и хеш считаются по тому, что прислала цель.
+    if a.raw.len() == 0 { a.raw = move sent }
+    .None
+}
+
+/// Одно преобразование; ошибка — слово отчёта. В `half` остаётся то, что распаковалось до неё.
+priv fn decode_once(e: Engine, s: DecodeStep, move from: Decoded, most: u64, mut half: Vec<u8>) -> Result<Decoded, str> {
+    let data: Vec<u8> = match move from {
+        .Raw { data } => data
+        .Ready { value } => std.bytes.of_str(value.as_str() ?? return .Err("decode_not_string"))
+    }
+    let out: Vec<u8> = match s {
+        .Base64 | .Base64Url => decode_base64(std.text.from_utf8_lossy(data), s is .Base64Url) ?? return .Err(DECODE_MALFORMED.clone())
+        .Hex => std.enc.hex_decode_vec(std.text.from_utf8_lossy(data)) catch { _ => return .Err(DECODE_MALFORMED.clone()) }
+        .Gunzip | .Inflate => {
+            if data.len() == 0 { return .Err(DECODE_MALFORMED.clone()) }
+            let d = BodyDecoder.new(if s is .Gunzip { "gzip" } else { "deflate" }, most, false, false)
+            let got = std.bytes.Bytes.new()
+            let _ = d.feed(data[..], mut got)
+            d.finish(mut got)
+            if d.over || !d.why.is_empty() {
+                half = got.into_vec()
+                return .Err(if d.over { "decode_limit" } else { DECODE_MALFORMED.clone() })
+            }
+            got.into_vec()
+        }
+        .UrlEncoded => return if decode_form(std.text.from_utf8_lossy(data)) is .Some(v) { .Ok(.Ready { value: v }) } else { .Err(DECODE_MALFORMED.clone()) }
+        .JsonString => {
+            let v = parse_val_bytes(data) catch { _ => return .Err(DECODE_MALFORMED.clone()) }
+            return .Ok(.Ready { value: v })
+        }
+        .JwtPayload => {
+            let parts: Vec<str> = std.text.from_utf8_lossy(data).split(".")
+            if parts.len() != 3 { return .Err(DECODE_MALFORMED.clone()) }
+            decode_base64(parts[1], true) ?? return .Err(DECODE_MALFORMED.clone())
+        }
+        .Protobuf { schema, message } => {
+            let .Some(types) = e.protobufs.get_view_str(schema) else { return .Err(DECODE_MALFORMED.clone()) }
+            let v = types.decode(message, data) catch { _ => return .Err(DECODE_MALFORMED.clone()) }
+            if v.json().len() > most { return .Err("decode_limit") }
+            return .Ok(.Ready { value: v })
+        }
+    }
+    if out.len() > most { return .Err("decode_limit") }
+    .Ok(.Raw { data: out })
+}
+
+/// Переводы строк внутри допустимы, как в почте; выравнивание `base64url` необязательно.
+priv fn decode_base64(s: str, url: bool) -> Option<Vec<u8>> {
+    let text = if s.contains("\n") || s.contains("\r") { s.replace("\r", "").replace("\n", "") } else { s.clone() }
+    let end = text.len()
+    if url && end % 4 == 0 { while end > 0 && text.len() - end < 2 && text.byte(end - 1) == '=' { end -= 1 } }
+    let out: Vec<u8> = std.enc.base64_decode_vec(text[0..end], if url { .UrlNoPad } else { .Standard }) catch { _ => return .None }
+    .Some(out)
+}
+
+/// Объект; повтор ключа — список.
+priv fn decode_form(s: str) -> Option<Val> {
+    let pairs: Vec<str> = s.split("&")
+    if pairs.len() > DECODE_FIELDS { return .None }
+    let at: Map<str, u64> = Map.new()
+    let found: Vec<(str, Vec<Val>)> = []
+    for pair in pairs {
+        if pair.is_empty() { continue }
+        let eq = find_at(pair, "=", 0) ?? pair.len()
+        let left = pair[0..eq].clone().replace("+", " ").clone()
+        let right = pair[std.num.min(eq + 1, pair.len())..pair.len()].clone().replace("+", " ").clone()
+        let key = decode_uri_component(left) ?? return .None
+        let value = decode_uri_component(right) ?? return .None
+        if at.get_cloned(key) is .Some(k) { found[k].1.push(Val.str(value)); continue }
+        at.insert(key.clone(), found.len())
+        found.push((key, [Val.str(value)]))
+    }
+    let out = Obj.new()
+    for x in move found {
+        let (key, values) = move x
+        out.set(key, if values.len() == 1 { values[0].clone() } else { Val.List { items: move values } })
+    }
+    .Some(Val.object(move out))
+}

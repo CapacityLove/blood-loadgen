@@ -1,0 +1,332 @@
+/// Общий с Go корпус: workflows.json, expressions.json, leaf-ids.json.
+namespace loadgen
+
+const TEST_NOW: u64 = 5_000_000_000
+const CORPUS_WALL_MS: u64 = 1_800_000_000_000
+
+/// Что увидел драйвер за одну итерацию.
+struct TestRun {
+    calls: Vec<HttpCall> = [],
+    records: Vec<CallRecord> = [],
+    slept: Vec<u64> = [],
+    shifted: Vec<u64> = [],
+    voices: Vec<VoiceCall> = [],
+    counted: Vec<str> = [], stops: Vec<str> = [],
+    facts: Vec<TraceFact> = [],
+    said: Vec<str> = [],
+    tokens: Vec<JwtToken> = [],
+    peak: u64 = 0,
+    outcome: IterationOutcome = IterationOutcome { outcome: "stuck" },
+}
+
+/// Драйвер теста: ответы сразу, потом паузы. Часы стоят, но каждый ответ занимает `took`; `cut_sleep` — на первой же
+/// паузе итерацию останавливают.
+fn drive_flow(e: Engine, p: Program, move it: IterationStart, took: u64, cut_sleep: bool, reply: |HttpCall, u64| -> HttpAnswer) -> TestRun {
+    let run = TestRun {}
+    let now = TEST_NOW
+    let out: Vec<FlowAction> = []
+    let answers: std.VecDeque<(u64, HttpAnswer)> = std.VecDeque.new()
+    let sleeps: std.VecDeque<u64> = std.VecDeque.new()
+    let stores = Stores.new(e.stores, 1)
+    let f = Flow.start(e, p, move it, now, mut out)
+    while true {
+        out.reverse()
+        while move out.try_pop() is .Some(a) {
+            match move a {
+                .Send { id, call: held } => {
+                    let call = held.take()
+                    answers.push_back((id, reply(call, run.calls.len())))
+                    run.calls.push(move call)
+                }
+                .Sleep { id, until } => {
+                    run.slept.push(until - now)
+                    sleeps.push_back(id)
+                }
+                .Record { record } => run.records.push(record.take())
+                .ShiftIntended { by } => run.shifted.push(by)
+                .RoomOutput { id, step, name } => f.resume(e, p, .RoomOutput { id, value: .Some(Val.str("$step.$name")) }, now, mut out)
+                .RoomPublish { .. } => {}
+                .Gather { id, .. } => f.resume(e, p, .Woke { id }, now, mut out)
+                .ClaimBlock { id, .. } => f.resume(e, p, .Claimed { id, go: true, values: [] }, now, mut out)
+                .BlockDone { .. } | .LeaveTransaction { .. } => {}
+                .FindToken { id, .. } => f.resume(e, p, .Token { id, text: .None, why: "" }, now, mut out)
+                .FindLogin { id, bad, .. } => f.resume(e, p, .Token { id, text: if bad == "tok-2" { .None } else if bad.is_empty() { .Some("tok-1") } else { .Some("tok-2") }, why: "400 invalid_client" }, now, mut out)
+                .KeepToken { token } => run.tokens.push(move token)
+                .NodeCount { step, what, n, .. } => run.counted.push("$step ${what.name()} $n")
+                .Group { .. } | .Save { .. } => {}
+                .Store { id, store, ask } => {
+                    stores.handle(StoreLetter { store, shard: 0, ticket: id, ask: move ask }, now)
+                    for x in move stores.replies() { f.resume(e, p, .Stored { id: x.ticket, store: x.store, got: move x.got }, now, mut out) }
+                }
+                .StopRun { call: c } => run.stops.push("${c.workflow}/${c.step}/${c.action} ${c.mode.name()} ${c.after} ${c.inconclusive} ${c.reason}")
+                .Page { id, .. } => f.resume(e, p, .Page { id, failed: 0, answers: [] }, now, mut out)
+                .Cache { .. } => {}
+                .Voice { id, call: held } => {
+                    let call = held.take()
+                    let broken = if call.token == "breaks" { VOICE_NO_AUDIO.clone() } else if call.token == "no-files" { "generator_files" } else { "" }
+                    run.voices.push(move call)
+                    f.resume(e, p, .Voice { id, result: VoiceResult { turns: 1, completed: 1, turn_ms: [5.0], fail_reason: broken } }, now, mut out)
+                }
+                .RenewConnections => {}
+                .Trace { fact } => run.facts.push(move fact)
+                .Stood { .. } => {}
+                .Say { text, .. } => run.said.push(text ?? "(skipped)")
+                .PreflightKept => ()
+                .PreflightRefused { .. } => ()
+                .Done { outcome } => { run.outcome = move outcome }
+            }
+        }
+        if f.is_done() { return run }
+        run.peak = std.num.max(run.peak, answers.len())
+        if move answers.pop_front() is .Some(next) {
+            now += took
+            f.resume(e, p, .Answer { id: next.0, answer: Box.new(move next.1) }, now, mut out)
+        } else if sleeps.pop_front() is .Some(id) {
+            if cut_sleep { f.resume(e, p, .Cancel, now, mut out) } else { f.resume(e, p, .Woke { id }, now, mut out) }
+        } else { return run }
+    }
+    run
+}
+
+fn header_of(call: HttpCall, name: str) -> str {
+    for h in call.header { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(s)
+    b
+}
+
+fn items_of(v: Val, key: str) -> Vec<Val> { if v.field(key) is .Some(.List { items }) { items.clone() } else { [] } }
+fn count_of(v: Val, key: str) -> u64 { if v.field(key) is .Some(.Num { value }) { value.to_u64() } else { 0 } }
+
+fn corpus_answer(answers: Vec<Val>, n: u64) -> HttpAnswer {
+    if n >= answers.len() { return HttpAnswer {} }
+    let r = answers[n]
+    let header: Vec<(str, str)> = []
+    if r.field("headers") is .Some(.Obj { value: h }) { for i in 0..h.len() { header.push((h.keys[i].clone(), h.vals[i].js_string())) } }
+    HttpAnswer { status: count_of(r, "status"), timed_out: count_of(r, "error_code") == 1050, header: move header, body: bytes_of(text_of(r, "body")) }
+}
+
+fn corpus_plan(c: Val) -> str { if c.field("plan") is .Some(p) { p.json() } else { "" } }
+
+fn corpus_case(name: str) -> Val needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadJson } {
+    for c in items_of(parse_val(go_testdata("golden/workflows.json")?)?, "cases") { if text_of(c, "name") == name { return c.clone() } }
+    Val.Null
+}
+
+struct CorpusRun { got: Val, run: TestRun }
+
+/// Прогон случая, как runCaseSleeping в corpus_test.go.
+fn run_case(c: Val, plan_text: str) -> CorpusRun fails { BadPlan } {
+    let secrets: Map<str, str> = Map.new()
+    if c.field("secrets") is .Some(.Obj { value: o }) { for i in 0..o.len() { secrets.insert(o.keys[i].clone(), o.vals[i].js_string()) } }
+    let job = JobPayload { run_id: text_of(c, "loadRunId"), plan: parse_val(plan_text) catch { _ => fail BadPlan { detail: "plan: not JSON" } }, secrets: move secrets }
+    let data = DataTables.take(mut job)?
+    let e = Engine.load(Plan.from_val(job.plan)?, EngineOptions { load_run_id: job.run_id.clone(), secrets: job.secrets.clone() }, data)?
+    if c.field("setupOutputs") is .Some(.Obj { value: o }) { e.set_setup_outputs(o.clone()) }
+    let which = text_of(c, "run")
+    let role = if which == "setup" || which == "teardown" { which.clone() } else { "" }
+    let program = (if which == "setup" { e.setup() } else if which == "teardown" { e.teardown() } else { e.scenario(which) }) ?? fail BadPlan { detail: "no program" }
+    let digest = field_str(job.plan, "loadPlanDigest")
+    let seed = if role.is_empty() { "$digest:$which:${count_of(c, "iteration")}" } else { "$digest:$role" }
+    let trace = std.enc.hex_32(std.crypto.sha256(seed))
+    let start = IterationStart {
+        iteration: count_of(c, "iteration"), iteration_in_instance: count_of(c, "iterationInInstance"), role: role.clone(),
+        trace_id: trace[0..32].clone(), trace_seed: move seed, wall_ms: CORPUS_WALL_MS,
+    }
+    let answers = items_of(c, "responses")
+    let run = drive_flow(e, program, move start, 0, false) { _call, n => corpus_answer(answers, n) }
+    let requests: Vec<Val> = []
+    for call in run.calls {
+        let o = Obj.new()
+        o.set("method", Val.str(call.method))
+        o.set("url", Val.str(call.url))
+        let headers = Obj.new()
+        for h in call.header { if h.0 != "traceparent" { headers.set(h.0, Val.str(h.1)) } }
+        o.set("headers", Val.object(move headers))
+        if call.cookies.len() > 0 {
+            let cookies = Obj.new()
+            for k in call.cookies { cookies.set(k.0, Val.str(k.1)) }
+            o.set("cookies", Val.object(move cookies))
+        }
+        o.set("body", if call.has_body { Val.Str { value: std.text.from_utf8_lossy(call.body.flat([])) } } else { Val.Null })
+        if call.timeout > 0 { o.set("timeout", Val.str("${call.timeout / 1_000_000}ms")) }
+        requests.push(Val.object(move o))
+    }
+    let records: Vec<Val> = []
+    for r in run.records {
+        let o = Obj.new()
+        o.set("operation", Val.str(r.operation))
+        if r.refused { o.set("refused", Val.boolean(true)) }
+        else if r.failed {
+            o.set("failed", Val.boolean(true))
+            o.set("reason", Val.str(r.reason))
+        }
+        records.push(Val.object(move o))
+    }
+    let got = Obj.new()
+    got.set("requests", Val.List { items: move requests })
+    got.set("records", Val.List { items: move records })
+    let done = run.outcome
+    if done.interrupted { got.set("error", Val.str(done.error)) }
+    else {
+        let o = Obj.new()
+        o.set("outcome", Val.str(done.outcome))
+        o.set("breakingStep", Val.str(done.breaking_step))
+        if !done.failure_scope.is_empty() { o.set("failureScope", Val.str(done.failure_scope)) }
+        got.set("outcome", Val.object(move o))
+        if !role.is_empty() { got.set("outputs", Val.object(done.outputs.clone())) }
+    }
+    CorpusRun { got: Val.object(move got), run: move run }
+}
+
+test "flow: workflows.json" {
+    provide { std.sys.Host } {
+        let cases = items_of(parse_val(go_testdata("golden/workflows.json")?)?, "cases")
+        let passed: u64 = 0
+        for c in cases {
+            let name = text_of(c, "name")
+            let done = try run_case(c, corpus_plan(c))
+            if done is .Err(x) { std.sys.Stdio.eprintln("$name: load: ${x.detail}"); continue }
+            let .Ok(r) = done else { continue }
+            // Намеренное отличие от движка Go (1.59): тело целиком, если оно не JSON, — текст, а не провал шага.
+            if name == "non-json-body-output" {
+                assert r.run.outcome.outcome == "completed"
+                passed += 1
+                continue
+            }
+            let want: Val = if c.field("expect") is .Some(w) { w.to_owned() } else { Val.Undefined }
+            if r.got.equal(want) && r.run.calls.len() == items_of(c, "responses").len() { passed += 1 }
+            else { std.sys.Stdio.eprintln("$name:\n got ${r.got.json()}\nwant ${want.json()}") }
+        }
+        std.sys.Stdio.eprintln("workflows: $passed of ${cases.len()}")
+        assert passed == cases.len() && cases.len() == 35
+    }
+}
+
+test "flow: a misspelled name fails the load" {
+    provide { std.sys.Host } {
+        let typos: Vec<(str, str, str)> = [("chain-token-and-row", "$$steps.login.outputs.token", "$$steps.login.outputs.tokn"),
+            ("structured-nested-workflow", "$$steps.auth.outputs.session", "$$steps.auth.outputs.sesion"),
+            ("json-replacements-and-literals", "$$inputs.", "$$inputs.x")]
+        for t in typos {
+            let text = corpus_plan(corpus_case(t.0)?)
+            let at = find_at(text, t.1, 0) ?? 0
+            assert at > 0
+            let bad = "${text[0..at]}${t.2}${text[at + t.1.len()..text.len()]}"
+            let loaded = try Engine.load(Plan.decode(bad)?, EngineOptions { load_run_id: "r" })
+            assert loaded is .Err(_)
+        }
+    }
+}
+
+test "flow: step pauses are timers and change nothing else" {
+    provide { std.sys.Host } {
+        let c = corpus_case("structured-nested-workflow")?
+        let text = corpus_plan(c)
+        let a = find_at(text, "\"beforeSeconds\":0", 0) ?? 0
+        text = "${text[0..a]}\"beforeSeconds\":0.25${text[a + 17..text.len()]}"
+        let b = find_at(text, "\"afterSeconds\":0", 0) ?? 0
+        text = "${text[0..b]}\"afterSeconds\":2${text[b + 16..text.len()]}"
+        let r = run_case(c, text)?
+        assert c.field("expect") is .Some(want) && r.got.equal(want)
+        assert r.run.slept == [250_000_000, 2_000_000_000]
+    }
+}
+
+test "flow: cookie deletion and path" {
+    provide { std.sys.Host } {
+        let c = corpus_case("csrf-form-login-cookies")?
+        set_pointer_in(mut c, "/responses/0/headers", parse_val("{\"Content-Type\":\"text/html\",\"Set-Cookie\":\"csrftoken=c1; Path=/\",\"set-cookie\":\"scoped=1; Path=/elsewhere\"}")?)?
+        set_pointer_in(mut c, "/responses/1/headers", parse_val("{\"Set-Cookie\":\"sessionid=s9; Path=/\",\"set-cookie\":\"csrftoken=; Max-Age=0; Path=/\",\"SET-COOKIE\":\"seen=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT\"}")?)?
+        let r = run_case(c, corpus_plan(c))?
+        assert r.run.calls[1].cookies == [("csrftoken", "c1")]
+        assert r.run.calls[2].cookies == [("sessionid", "s9")]
+    }
+}
+
+test "flow: leaf-ids.json" {
+    provide { std.sys.Host } {
+        let cases = items_of(parse_val(go_testdata("golden/leaf-ids.json")?)?, "cases")
+        for c in cases { assert leaf_id(text_of(c, "workflow"), text_of(c, "step")) == text_of(c, "leaf") }
+        std.sys.Stdio.eprintln("leaf ids: ${cases.len()}")
+        assert cases.len() > 0
+    }
+}
+
+fn golden_result(v: Val) -> str { if v.is_undefined() { "absent" } else { "value ${v.json()}" } }
+
+fn eval_text(mut f: Flow, e: Engine, p: Program, at: u64, x: Expr) -> str {
+    let v = f.eval(e, p, at, x) catch { Fault { code, .. } => return "error $code" }
+    golden_result(v)
+}
+
+fn compare_text(left: Val, op: str, right: Val, deep: bool) -> str {
+    let ok = compare_condition(left, op, right, deep) catch { Fault { code, .. } => return "error $code" }
+    "value $ok"
+}
+
+fn golden_want(c: Val) -> str {
+    if c.field("absent") is .Some(_) { return "absent" }
+    if c.field("error") is .Some(e) { return "error ${e.js_string()}" }
+    if c.field("value") is .Some(v) { "value ${v.json()}" } else { "" }
+}
+
+fn obj_of(v: Val, key: str) -> Obj { if v.field(key) is .Some(.Obj { value }) { value.clone() } else { Obj.new() } }
+
+fn golden_view(response: Val, request: Option<view Val>) -> StepAnswer {
+    let a = StepAnswer { present: true, status: count_of(response, "status"), body: bytes_of(text_of(response, "body")) }
+    if response.field("headers") is .Some(.Obj { value: h }) { for i in 0..h.len() { a.header.push((h.keys[i].clone(), h.vals[i].js_string())) } }
+    if request is .Some(r) {
+        a.request = SentRequest { url: text_of(r, "url"), method: text_of(r, "method"), path: obj_of(r, "path"), query: obj_of(r, "query"),
+            header: obj_of(r, "header"), body: if r.field("body") is .Some(b) { b.to_owned() } else { Val.Undefined } }
+    }
+    a
+}
+
+test "flow: expressions.json" {
+    provide { std.sys.Host } {
+        let corpus = parse_val(go_testdata("golden/expressions.json")?)?
+        // Программа нужна лишь ради предела в 64 байта.
+        let e = Engine.load(graph_plan([node("a", "a", "[]", "", "")], "\"maxValueBytes\":64")?, EngineOptions { load_run_id: "r" })?
+        let .Some(p) = e.scenario("main") else { assert false; return }
+        let ignored: Vec<FlowAction> = []
+        let f = Flow.start(e, p, IterationStart { trace_id: "", trace_seed: "" }, 0, mut ignored)
+        let at = f.new_frame(p, p.entry, .None)
+        let n: u64 = 0
+        let bad: u64 = 0
+        for kind in ["selectors", "htmlSelectors"] {
+            let response: Val = if corpus.field(if kind == "selectors" { "response" } else { "html" }) is .Some(r) { r.to_owned() } else { Val.Null }
+            for c in items_of(corpus, kind) {
+                f.frames[at].answer = golden_view(response, if kind == "selectors" { corpus.field("request") } else { .None })
+                let l = Layout {}
+                let x = Expr.compile_answer(mut l, ExprSite { at_where: "step a", workflow: false, current: .None }, c.field("selector") ?? Val.Null)?
+                let got = eval_text(mut f, e, p, at, x)
+                n += 1
+                if got != golden_want(c) { bad += 1; std.sys.Stdio.eprintln("$kind ${c.json()}: $got") }
+            }
+        }
+        for c in items_of(corpus, "comparisons") {
+            let got = compare_text(c.field("left") ?? Val.Undefined, text_of(c, "op"), c.field("right") ?? Val.Undefined, true)
+            n += 1
+            if got != golden_want(c) { bad += 1; std.sys.Stdio.eprintln("comparison ${c.json()}: $got") }
+        }
+        // Go подставляет из словаря; здесь те же значения лежат в `$$outputs`.
+        if corpus.field("scope") is .Some(.Obj { value: scope }) {
+            for i in 0..scope.len() { f.frames[at].current.set(scope.keys[i].replace("$$inputs.", ""), scope.vals[i].clone()) }
+        }
+        let site = ExprSite { at_where: "step a", workflow: true, current: .Some(["n", "s", "b", "o", "z", "missing"]) }
+        for c in items_of(corpus, "interpolations") {
+            let l = Layout {}
+            let x = Expr.compile(mut l, site, Val.str(text_of(c, "text").replace("$$inputs.", "$$outputs.")))?
+            let got = eval_text(mut f, e, p, at, x)
+            n += 1
+            if got != golden_want(c) { bad += 1; std.sys.Stdio.eprintln("interpolation ${c.json()}: $got") }
+        }
+        std.sys.Stdio.eprintln("expressions: ${n - bad} of $n")
+        assert bad == 0 && n == 574
+    }
+}

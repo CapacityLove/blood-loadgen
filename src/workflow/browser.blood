@@ -1,0 +1,234 @@
+/// Запросы, как их слал бы скрипт страницы: `Referer`, `Origin` и разрешение CORS (`http.browser-headers`, `http.cors-preflight`).
+/// За образец взят `fetch` Chromium; `mode` у него `cors`, поэтому `Origin` от политики ссылок не зависит.
+namespace loadgen
+
+/// Срок разрешения без `Access-Control-Max-Age` и предел того, что назвал сервер: как у Chromium.
+const GRANT_SECONDS: i64 = 5
+const GRANT_SECONDS_MAX: i64 = 7200
+const GRANTS_MAX: u64 = 64
+const REFERER_MAX_BYTES: u64 = 4096
+/// Значение простого заголовка не длиннее.
+const SIMPLE_VALUE_MAX: u64 = 128
+
+@derive(Copy, std.Eq)
+pub enum CorsCredentials { Omit, SameOrigin, Include }
+
+pub struct CorsRules { origin: Origin, credentials: CorsCredentials }
+/// `headers` — слать `Referer` и `Origin`; `cors` — страница открыта с этого источника, чужим адресам нужно разрешение.
+pub struct BrowserRules { headers: bool, cors: Option<CorsRules> }
+
+/// Последняя страница HTML и её политика ссылок; пусто — политика обычная.
+pub struct PageRef { url: str, policy: str }
+
+pub struct CorsGrant { url: str, methods: Vec<str>, headers: Vec<str>, until_ms: i64 }
+
+/// Что помнит вкладка между запросами; с `user` — и между итерациями.
+pub struct BrowserTab { page: Option<PageRef> = .None, grants: Vec<CorsGrant> = [] }
+
+/// Заголовки, которые шаг задал сам, политика, откуда считается `Referer` и адрес текущей попытки; `tainted` — переход увёл её с чужого адреса на третий.
+struct BrowserLook { own_referer: bool = false, own_origin: bool = false, policy: str = "", from: Option<str> = .None, url: str = "", tainted: bool = false }
+
+pub fn BrowserRules.of(w: Workflow) -> Option<BrowserRules> fails { BadPlan } {
+    let .Some(b) = w.browser else { return .None }
+    let cors: Option<CorsRules> = .None
+    if b.cors is .Some(c) {
+        let bad = BadPlan { detail: "plan: workflow ${w.id}: browser.cors.origin ${quoted(c.origin)} must be a scheme, a host and a port only" }
+        if Site.origin(c.origin) is .None { fail bad }
+        let u = http.parse_url("${c.origin}/") catch { _ => fail bad }
+        cors = .Some(CorsRules { origin: Origin.of(u), credentials: match c.credentials { "omit" => .Omit, "include" => .Include, _ => .SameOrigin } })
+    }
+    .Some(BrowserRules { headers: b.headers, cors })
+}
+
+/// Источник так, как его пишет браузер: порт схемы не называется.
+fn Origin.text(o: Origin) -> str {
+    let plain = http.default_port(if o.https { http.Scheme.Https } else { http.Scheme.Http }) == o.port
+    "${if o.https { "https" } else { "http" }}://${o.host}${if plain { "" } else { ":${o.port}" }}"
+}
+
+priv fn origin_at(url: str) -> Option<Origin> {
+    let u = http.parse_url(url) catch { _ => return .None }
+    .Some(Origin.of(u))
+}
+
+/// Адресу верят без шифрования: он на этой же машине.
+priv fn Origin.trusted(o: Origin) -> bool { o.https || o.host == "localhost" || o.host.ends_with(".localhost") || o.host.starts_with("127.") || o.host == "[::1]" || o.host == "::1" }
+
+priv const POLICIES: [str; 8] = ["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"]
+
+/// Последняя знакомая политика заголовка `Referrer-Policy`; нет её — прежняя.
+fn referrer_policy(headers: Vec<(str, str)>, was: str) -> str {
+    let out = was.clone()
+    for h in headers {
+        if !h.0.eq_ignore_ascii_case("referrer-policy") { continue }
+        for part in h.1.split(",") { let x = part.trim().lower(); if POLICIES.any(|p| p == x) { out = move x } }
+    }
+    out
+}
+
+/// `Referer` запроса на `to` со страницы `page`; `None` — не слать.
+fn referrer(policy: str, page: str, to: str) -> Option<str> {
+    let from = origin_at(page) ?? return .None
+    let target = origin_at(to) ?? return .None
+    let near = from == target
+    let down = from.trusted() && !target.trusted()
+    let full = page[0..find_at(page, "#", 0) ?? page.len()].clone()
+    let root = "${from.text()}/"
+    if full.len() > REFERER_MAX_BYTES { full = root.clone() }
+    match policy {
+        "no-referrer" => .None
+        "unsafe-url" => .Some(full)
+        "origin" => .Some(root)
+        "strict-origin" => if down { .None } else { .Some(root) }
+        "same-origin" => if near { .Some(full) } else { .None }
+        "origin-when-cross-origin" => .Some(if near { full } else { root })
+        "no-referrer-when-downgrade" => if down { .None } else { .Some(full) }
+        _ => if near { .Some(full) } else if down { .None } else { .Some(root) }
+    }
+}
+
+/// Дописывает запросу попытки заголовки браузера; `answer` — заголовки ответа, который сюда перевёл.
+fn Flow.dress(mut f: Flow, p: Program, mut look: BrowserLook, mut call: HttpCall, manual: Vec<(str, str)>, answer: Option<Vec<(str, str)>>) {
+    let .Some(b) = p.browser else { return }
+    if !(call.kind is .Plain) || call.grpc is .Some(_) { return }
+    let to = origin_at(call.url) ?? return
+    let page: Option<str> = if f.tab.page is .Some(x) { .Some(x.url.clone()) } else if b.cors is .Some(c) { .Some("${c.origin.text()}/") } else { .None }
+    let ours: Option<Origin> = if b.cors is .Some(c) { .Some(c.origin.clone()) } else if page is .Some(url) { origin_at(url) } else { .None }
+    if answer is .Some(headers) {
+        look.policy = referrer_policy(headers, look.policy)
+        if ours is .Some(o) && origin_at(look.url) is .Some(last) && last != to && last != o { look.tainted = true }
+    } else {
+        look = BrowserLook { own_referer: header_value(call.header, "referer") is .Some(_), own_origin: header_value(call.header, "origin") is .Some(_), policy: if f.tab.page is .Some(x) { x.policy.clone() } else { "" }, from: page.clone() }
+    }
+    look.url = call.url.clone()
+    // Пустое значение шага — заголовка нет вовсе.
+    call.header.retain(|h| !((h.0.eq_ignore_ascii_case("referer") && (!look.own_referer || h.1.is_empty())) || (h.0.eq_ignore_ascii_case("origin") && (!look.own_origin || h.1.is_empty()))))
+    // Урезанное на прошлом переходе не возвращается: следующий считается от того, что ушло.
+    look.from = if look.from is .Some(url) { referrer(look.policy, url, call.url) } else { .None }
+    if b.headers && !look.own_referer && look.from is .Some(from) { call.header.push(("Referer", from.clone())) }
+    let away = ours is .Some(o) && (o != to || look.tainted)
+    let writes = call.method != "GET" && call.method != "HEAD"
+    if !look.own_origin && ((away && (b.headers || b.cors is .Some(_))) || (writes && b.headers)) {
+        call.header.push(("Origin", if look.tainted { "null" } else if ours is .Some(o) { o.text() } else { to.text() }))
+    }
+    if b.cors is .Some(c) && (if away { c.credentials != .Include } else { c.credentials == .Omit }) { call.cookies.retain(|x| manual.any(|m| m.0 == x.0)) }
+}
+
+/// Ушёл ли запрос на чужой для страницы адрес: тогда ответ судят правила CORS.
+fn BrowserLook.away(look: BrowserLook, c: CorsRules) -> bool { look.tainted || !(origin_at(look.url) == .Some(c.origin.clone())) }
+
+/// Берёт ли браузер из этого ответа cookie.
+fn Flow.takes_cookies(f: Flow, p: Program, look: BrowserLook) -> bool {
+    let .Some(b) = p.browser else { return true }
+    let .Some(c) = b.cors else { return true }
+    if look.url.is_empty() || c.credentials == .Include { return true }
+    c.credentials == .SameOrigin && !look.away(c)
+}
+
+priv fn plain_type(value: str) -> bool {
+    let kind = value[0..find_at(value, ";", 0) ?? value.len()].trim().lower()
+    kind == "application/x-www-form-urlencoded" || kind == "multipart/form-data" || kind == "text/plain"
+}
+
+/// Заголовок, о котором цель не спрашивают: простой, самого браузера или замера.
+priv fn asks_nothing(name: str, value: str, run_header: str) -> bool {
+    let n = name.lower()
+    if n == run_header.lower() || trace_header(n) || n.starts_with("sec-") || n.starts_with("proxy-") { return true }
+    match n {
+        "referer" | "origin" | "cookie" | "host" | "accept-encoding" | "accept-charset" | "connection" | "content-length" | "date" | "dnt" | "expect" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via" | "user-agent" => true
+        "accept" | "accept-language" | "content-language" => value.len() <= SIMPLE_VALUE_MAX
+        "content-type" => value.len() <= SIMPLE_VALUE_MAX && plain_type(value)
+        _ => false
+    }
+}
+
+/// Заголовки, на которые нужно разрешение: в нижнем регистре, по алфавиту, без повторов.
+fn asked_headers(e: Engine, headers: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers { if !asks_nothing(h.0, h.1, e.run_header) && !out.contains(h.0.lower()) { out.push(h.0.lower()) } }
+    out.sort_by(|a, b| std.text.cmp(a, b))
+    out
+}
+
+priv fn simple_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" }
+
+/// Что уйдёт первым: сам запрос или OPTIONS перед ним; тогда запрос ждёт в `run.ahead`.
+fn Flow.ahead(mut f: Flow, e: Engine, p: Program, mut run: RequestRun, move call: HttpCall) -> HttpCall {
+    run.ahead = []
+    let .Some(b) = p.browser else { return call }
+    let .Some(c) = b.cors else { return call }
+    if !(call.kind is .Plain) || call.grpc is .Some(_) || call.refused is .Some(_) || !run.look.away(c) { return call }
+    let asked = asked_headers(e, call.header)
+    if simple_method(call.method) && asked.len() == 0 { return call }
+    let now = f.wall_ms()
+    f.tab.grants.retain(|g| g.until_ms > now)
+    if f.tab.grants.any(|g| g.url == call.url && g.allows(call.method, asked, c.credentials != .Include) is .None) {
+        f.out.push(.PreflightKept)
+        return call
+    }
+    let headers: Vec<(str, str)> = [("Accept", "*/*"), ("Access-Control-Request-Method", call.method.clone())]
+    if asked.len() > 0 { headers.push(("Access-Control-Request-Headers", std.text.join(asked, ","))) }
+    // Номер прогона и трасса есть у каждого запроса движка: по ним цель узнаёт нагрузку.
+    for h in call.header { if h.0.eq_ignore_ascii_case("origin") || h.0.eq_ignore_ascii_case("referer") || h.0.eq_ignore_ascii_case(e.run_header) || trace_header(h.0) { headers.push(h.clone()) } }
+    let first = HttpCall {
+        method: "OPTIONS", url: call.url.clone(), header: move headers, timeout: call.timeout, own_timeout: call.own_timeout, http: call.http.clone(), proxy: call.proxy.clone(), operation: call.operation.clone(), step: call.step.clone(),
+        base_url: call.base_url.clone(), after: call.after, began: call.began, aside: call.aside, span: call.span.clone(), untraced: call.untraced, trace_hosts: call.trace_hosts.clone(), asks: true,
+    }
+    run.ahead.push(move call)
+    run.ahead_at = f.now
+    first
+}
+
+priv fn grant_names(headers: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers { if h.0.eq_ignore_ascii_case(name) { for x in h.1.split(",") { if !x.trim().is_empty() { out.push(x.trim()) } } } }
+    out
+}
+
+/// Чего разрешению не хватает; `open` — без учётных данных, и `*` разрешает всё.
+priv fn CorsGrant.allows(g: CorsGrant, method: str, asked: Vec<str>, open: bool) -> Option<NetFault> {
+    if !simple_method(method) && !g.methods.contains(method) && !(open && g.methods.contains("*")) { return .Some(NetFault { code: .CorsMethod, phase: .Receive, sample: method.clone() }) }
+    for name in asked { if !g.headers.contains(name) && !(open && g.headers.contains("*")) { return .Some(NetFault { code: .CorsHeader, phase: .Receive, sample: name.clone() }) } }
+    .None
+}
+
+/// Пускает ли ответ нашу страницу к себе.
+priv fn CorsRules.admits(c: CorsRules, look: BrowserLook, headers: Vec<(str, str)>) -> Option<NetFault> {
+    let said = header_value(headers, "access-control-allow-origin") ?? ""
+    let me = if look.tainted { "null" } else { c.origin.text() }
+    let with = c.credentials == .Include
+    if said == "*" && !with { return .None }
+    if said == "*" { return .Some(NetFault { code: .CorsCredentials, phase: .Receive, sample: "*" }) }
+    if said != me { return .Some(NetFault { code: .CorsOrigin, phase: .Receive, sample: said }) }
+    if with && header_value(headers, "access-control-allow-credentials") != .Some("true") { return .Some(NetFault { code: .CorsCredentials, phase: .Receive, sample: "" }) }
+    .None
+}
+
+/// Разбирает ответ на OPTIONS; `None` — запрос разрешён, и разрешение запомнено.
+fn Flow.preflight_answer(mut f: Flow, e: Engine, p: Program, look: BrowserLook, call: HttpCall, a: HttpAnswer) -> Option<NetFault> {
+    if a.fault is .Some(x) { return .Some(x.clone()) }
+    let .Some(b) = p.browser else { return .None }
+    let .Some(c) = b.cors else { return .None }
+    if a.status < 200 || a.status > 299 { return .Some(NetFault { code: .CorsPreflightStatus, phase: .Receive, sample: "${a.status}" }) }
+    if c.admits(look, a.header) is .Some(why) { return .Some(why) }
+    let seconds = GRANT_SECONDS
+    if header_value(a.header, "access-control-max-age") is .Some(s) { seconds = std.num.min(std.num.parse_i64(s.trim()) catch { _ => GRANT_SECONDS }, GRANT_SECONDS_MAX) }
+    let grant = CorsGrant { url: call.url.clone(), methods: grant_names(a.header, "access-control-allow-methods"), headers: grant_names(a.header, "access-control-allow-headers").map { x => x.lower() }, until_ms: f.wall_ms() + seconds * 1000 }
+    if grant.allows(call.method, asked_headers(e, call.header), c.credentials != .Include) is .Some(why) { return .Some(why) }
+    if seconds > 0 {
+        if f.tab.grants.len() == GRANTS_MAX { let _ = take_at(mut f.tab.grants, 0) }
+        f.tab.grants.push(move grant)
+    }
+    .None
+}
+
+/// Ответ шага: страница запоминается, а чужой ответ без разрешения браузер скрипту не отдал бы.
+fn Flow.browser_answer(mut f: Flow, p: Program, look: BrowserLook, mut answer: HttpAnswer) {
+    let .Some(b) = p.browser else { return }
+    if answer.status == 0 || look.url.is_empty() { return }
+    if answer.fault is .None && b.cors is .Some(c) && look.away(c) && c.admits(look, answer.header) is .Some(why) { answer.fault = .Some(why); return }
+    let kind = header_value(answer.header, "content-type") ?? ""
+    if answer.status >= 200 && answer.status < 300 && kind[0..find_at(kind, ";", 0) ?? kind.len()].trim().lower() == "text/html" {
+        f.tab.page = .Some(PageRef { url: look.url[0..find_at(look.url, "#", 0) ?? look.url.len()].clone(), policy: referrer_policy(answer.header, "") })
+    }
+}

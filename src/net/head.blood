@@ -1,0 +1,118 @@
+/// Заголовок запроса HTTP/1.1 и разбор заголовка ответа, без ввода-вывода.
+namespace loadgen
+
+const NET_AGENT: str = "capacitylab-engine-blood/0.1"
+const HEAD_MAX: u64 = 1_048_576
+
+/// Первое значение заголовка без учёта регистра.
+pub fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+priv fn write_head(mut out: std.bytes.Bytes, method: str, target: str, authority: str, headers: Vec<(str, str)>, body_len: u64) {
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\n")
+    if header_value(headers, "User-Agent") is .None {
+        out.push_str("User-Agent: ")
+        out.push_str(NET_AGENT)
+        out.push_str("\r\n")
+    }
+    if body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        out.push_str("Content-Length: ")
+        out.push_u64(body_len)
+        out.push_str("\r\n")
+    }
+    for h in headers {
+        if skipped_header(h.0) { continue }
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+/// Заголовки собранного запроса HTTP/1.1 парами, в порядке провода.
+fn head_pairs(head: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let end = std.bytes.find(head, 0, head.len, "\r\n\r\n")
+    let at = std.bytes.find(head, 0, end, "\r\n") + 2
+    while at < end {
+        let stop = std.bytes.find(head, at, end, "\r\n")
+        let colon = std.bytes.find_byte(head, at, stop, ':')
+        out.push((std.text.from_utf8_lossy(head[at..colon]), std.text.from_utf8_lossy(head[std.num.min(colon + 2, stop)..stop])))
+        at = stop + 2
+    }
+    out
+}
+
+/// Host, длину и кодирование тела ставит сам клиент, как net/http.
+priv fn skipped_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "Host") || std.text.eq_ignore_ascii_case(name, "Content-Length")
+        || std.text.eq_ignore_ascii_case(name, "Transfer-Encoding")
+}
+
+pub struct ReplyStart {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    /// Байт заголовка вместе с пустой строкой.
+    pub size: u64,
+    pub keep_alive: bool,
+    pub chunked: bool,
+    pub length: Option<u64>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BadHead { pub detail: str }
+
+/// `None` — заголовок пришёл не весь.
+priv fn parse_reply_start(rx: [u8]) -> Option<ReplyStart> fails { BadHead } {
+    let end = std.bytes.find(rx, 0, rx.len, "\r\n\r\n")
+    if end == rx.len {
+        if rx.len > HEAD_MAX { fail BadHead { detail: "response head is too long" } }
+        return .None
+    }
+    let line_end = std.bytes.find(rx, 0, end, "\r\n")
+    let line = rx[0..line_end]
+    if line.len < 12 || !std.bytes.starts_with(line, "HTTP/1.") { fail BadHead { detail: "malformed HTTP status line" } }
+    let status: u64 = 0
+    for i in 9..12 {
+        if line[i] < '0' || line[i] > '9' { fail BadHead { detail: "malformed HTTP status code" } }
+        status = status * 10 + (line[i] - '0').to_u64()
+    }
+    let out = ReplyStart { status: status.to_u16(), headers: [], size: end + 4, keep_alive: line[7] != '0', chunked: false, length: .None }
+    let at = line_end + 2
+    while at < end {
+        let stop = std.bytes.find(rx, at, end, "\r\n")
+        let colon = std.bytes.find_byte(rx, at, stop, ':')
+        if colon == stop || colon == at { fail BadHead { detail: "malformed response header" } }
+        let from = colon + 1
+        let to = stop
+        while from < to && (rx[from] == ' ' || rx[from] == '\t') { from += 1 }
+        while to > from && (rx[to - 1] == ' ' || rx[to - 1] == '\t') { to -= 1 }
+        let name = std.text.from_utf8_lossy(rx[at..colon])
+        let value = std.text.from_utf8_lossy(rx[from..to])
+        at = stop + 2
+        if std.text.eq_ignore_ascii_case(name, "Transfer-Encoding") {
+            out.chunked = std.text.eq_ignore_ascii_case(value, "chunked")
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(name, "Content-Length") {
+            out.length = .Some(std.num.parse_u64(value) catch { _ => fail BadHead { detail: "bad Content-Length" } })
+        }
+        if std.text.eq_ignore_ascii_case(name, "Connection") {
+            if std.text.eq_ignore_ascii_case(value, "close") { out.keep_alive = false }
+            if std.text.eq_ignore_ascii_case(value, "keep-alive") { out.keep_alive = true }
+        }
+        out.headers.push((name, value))
+    }
+    if out.chunked { out.length = .None }
+    .Some(out)
+}

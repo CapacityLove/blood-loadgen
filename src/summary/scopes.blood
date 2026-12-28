@@ -1,0 +1,508 @@
+/// Строки условий: замеры только для названных в них сценариев, операций, групп, меток и пределов. Без таких условий
+/// учёт пуст и на запрос стоит одну проверку длины.
+namespace loadgen
+
+struct ScopeRow { cond: u64, workflow: str, operation: str }
+
+/// Условие строк: пределы в порядке замеров и метки.
+struct ScopeCond { label: str, limits: Vec<ScopeLimit>, group: str, labels: Map<str, str>, each: Option<Each>, severity: Severity,
+    /// Первые пределы — прежние границы: окно их судит само.
+    bounds: u64 }
+
+/// Строка у шага и где в метках его запроса стоят метки условия.
+struct ScopeStep { row: u64, labels: Vec<(u64, str)> }
+
+pub struct ScopePlan {
+    priv conds: Vec<ScopeCond> = [],
+    pub rows: Vec<ScopeRow> = [],
+    /// По шагу.
+    priv by_step: Vec<Vec<ScopeStep>> = [],
+    /// Своя метрика сценария по номеру.
+    priv metrics: Vec<MetricSpec> = [],
+}
+
+/// Замер одного предела. Счётчики — тоже сумма: у запросов и итераций это их число, у доли — число попаданий из `n`.
+@derive(std.Default)
+pub struct ScopeMark {
+    pub stat: CustomStat = CustomStat {},
+    /// Неответы: в `n`, сумме и максимуме они есть, в гистограмме — нет.
+    pub missed: u64 = 0,
+    /// Неуспешные итерации: в замеры не вошли.
+    pub left_out: u64 = 0,
+}
+
+@derive(std.Default)
+pub struct ScopeCell {
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub slot: u64 = 0,
+    /// Пусто — замеров ещё не было.
+    pub marks: Vec<ScopeMark> = [],
+}
+
+fn ScopeMark.merge(mut m: ScopeMark, o: ScopeMark) {
+    m.stat.merge(o.stat)
+    m.missed += o.missed
+    m.left_out += o.left_out
+}
+
+pub fn ScopeCell.is_empty(c: ScopeCell) -> bool { c.requests == 0 && c.slot == 0 && c.marks.len() == 0 }
+
+pub fn ScopeCell.merge(mut c: ScopeCell, o: ScopeCell) {
+    c.requests += o.requests
+    c.failed += o.failed
+    c.slot += o.slot
+    while c.marks.len() < o.marks.len() { c.marks.push(ScopeMark {}) }
+    for i in 0..o.marks.len() { c.marks[i].merge(o.marks[i]) }
+}
+
+pub fn merge_scope_cells(mut to: Vec<ScopeCell>, from: Vec<ScopeCell>) {
+    while to.len() < from.len() { to.push(ScopeCell {}) }
+    for i in 0..from.len() { if !from[i].is_empty() { to[i].merge(from[i]) } }
+}
+
+/// `label_names` — имена меток шага в порядке его запросов.
+pub fn ScopePlan.new(conds: Vec<StopCondition>, steps: Vec<str>, label_names: Vec<Vec<str>>, metrics: Vec<MetricSpec>) -> ScopePlan {
+    let p = ScopePlan {}
+    if !conds.any({ c => c.scoped() }) { return p }
+    p.metrics = metrics.clone()
+    p.by_step = Vec.from_fn(steps.len()) { _i => Vec<ScopeStep>.new() }
+    // Место сперва тем, кому без строк нельзя.
+    let left = SCOPE_ROWS_MAX
+    for c in conds { if c.scoped() && !c.only_workflows() { left = left.saturating_sub(c.scope_names().len()) } }
+    let named: Vec<str> = []
+    for c in conds {
+        if !c.scoped() { continue }
+        if c.only_workflows() {
+            let n = c.scope_names().len()
+            if n > left || named.any({ x => x == c.label }) { continue }
+            left -= n
+        }
+        named.push(c.label.clone())
+        let cond = p.conds.len()
+        p.conds.push(ScopeCond { label: c.label.clone(), limits: c.scope_limits(), group: c.group.clone(), labels: c.labels.clone(), each: c.each, severity: c.severity, bounds: if c.narrow() { c.bounds.len() } else { 0 } })
+        for x in c.scope_names() {
+            let row = p.rows.len()
+            p.rows.push(ScopeRow { cond, workflow: x.0.clone(), operation: x.1.clone() })
+            for i in 0..steps.len() {
+                if x.1 != "" && x.1 != steps[i] { continue }
+                let labels: Vec<(u64, str)> = []
+                for (name, value) in c.labels.entries() { if label_names[i].find_index({ x => x == name }) is .Some(k) { labels.push((k, value.clone())) } }
+                if labels.len() == c.labels.len() { p.by_step[i].push(ScopeStep { row, labels }) }
+            }
+        }
+    }
+    p
+}
+
+pub fn ScopePlan.idle(p: ScopePlan) -> bool { p.rows.len() == 0 }
+
+priv fn ScopeStep.takes(s: ScopeStep, row: ScopeRow, c: ScopeCond, workflow: str, group: str, labels: Vec<str>) -> bool {
+    if row.workflow != "" && row.workflow != workflow { return false }
+    if c.group != "" && !in_group(group, c.group) { return false }
+    for x in s.labels { if x.0 >= labels.len() || labels[x.0] != x.1 { return false } }
+    true
+}
+
+/// Входит ли запрос в условие `label`: сценарий, операция, группа и метки.
+fn ScopePlan.covers(p: ScopePlan, label: str, r: SummaryRequest) -> bool {
+    if r.step >= p.by_step.len() { return false }
+    p.by_step[r.step].any { s => p.conds[p.rows[s.row].cond].label == label && s.takes(p.rows[s.row], p.conds[p.rows[s.row].cond], r.workflow, r.group, r.labels) }
+}
+
+/// Лежит ли место `path` в группе `name`: это её имя или путь — вся группа вместе со вложенными.
+fn in_group(path: str, name: str) -> bool {
+    if path == "" { return false }
+    let whole = "/$path/"
+    whole.contains("/$name/")
+}
+
+/// Группа называет себя саму: её длительность — не длительность вложенной.
+fn is_group(path: str, name: str) -> bool { path == name || path.ends_with("/$name") }
+
+/// Клетка строки `row` на отрезке с `base`; заводит замеры при первом обращении.
+priv fn open_cell(mut cells: Vec<ScopeCell>, at: u64, n: u64) {
+    while cells.len() <= at { cells.push(ScopeCell {}) }
+    if cells[at].marks.len() == 0 { cells[at].marks = Vec.from_fn(n) { _i => ScopeMark {} } }
+}
+
+priv fn ScopeMark.put(mut m: ScopeMark, l: ScopeLimit, v: f64, at: u64) { m.stat.put(if l.stat is .Percentile { .. } { "histogram" } else { "gauge" }, v, at) }
+priv fn ScopeMark.time(mut m: ScopeMark, l: ScopeLimit, ns: u64, at: u64) { m.put(l, ns.to_f64() / 1e6, at) }
+/// Неответ, который ждали `ns`.
+priv fn ScopeMark.miss(mut m: ScopeMark, ns: u64, n: u64, at: u64) {
+    m.missed += n
+    for _ in 0..n { m.stat.put("gauge", ns.to_f64() / 1e6, at) }
+}
+
+/// Учитывает законченный запрос в строках шага; `base` — место первой строки.
+pub fn ScopePlan.request(p: ScopePlan, mut cells: Vec<ScopeCell>, base: u64, r: SummaryRequest) {
+    if r.step >= p.by_step.len() { return }
+    for s in p.by_step[r.step] {
+        let row = p.rows[s.row]
+        let c = p.conds[row.cond]
+        if !s.takes(row, c, r.workflow, r.group, r.labels) { continue }
+        let at = base + s.row
+        open_cell(mut cells, at, c.limits.len())
+        cells[at].requests += 1
+        if r.failed { cells[at].failed += 1 }
+        for k in 0..c.limits.len() { cells[at].marks[k].take(c.limits[k], r, row.operation != "" && r.step == 0, p.metrics) }
+    }
+}
+
+/// `planned` — время от планового старта: у строки первой операции, как у её вердикта.
+priv fn ScopeMark.take(mut m: ScopeMark, l: ScopeLimit, r: SummaryRequest, planned: bool, metrics: Vec<MetricSpec>) {
+    let at = r.at
+    let t = r.timing
+    let http = t.got_conn && r.stream is .None && r.ws is .None
+    match l.source {
+        .Time { metric } => m.take_time(l, metric, r, planned)
+        .Dns => if http && !t.reused { m.time(l, t.dns, at) }
+        .Connect => if http && !t.reused { m.time(l, t.connect, at) }
+        .Tls => if http && !t.reused { m.time(l, t.tls, at) }
+        .Blocked => if http { m.time(l, t.blocked, at) }
+        .Send => if http && t.send is .Some(ns) { m.time(l, ns, at) }
+        .Wait => if http && !t.early { m.time(l, t.ttfb, at) }
+        .Receive => if http { m.time(l, t.download, at) }
+        .FirstMessage => if r.grpc_stream is .Some(g) && g.end != END_ABORTED && g.end != END_CANCELLED {
+            if g.first is .Some(ns) { m.time(l, ns, at) } else { m.miss(r.actual, 1, at) }
+        }
+        .GrpcMessage => if r.grpc_stream is .Some(g) { m.stat.merge(CustomStat.of_times(g.times, at)) }
+        .WsPing => if r.ws is .Some(ws) {
+            for d in ws.pings { m.time(l, d, at) }
+            if ws.ping_lost > 0 { m.miss(ws.ping_bound, ws.ping_lost, at) }
+        }
+        .BodyIn => m.put(l, r.bytes_in.to_f64(), at)
+        .BodyOut => m.put(l, t.traffic.body_out.to_f64(), at)
+        .Requests => m.put(l, 1.0, at)
+        .Errors => m.put(l, if r.failed { 1.0 } else { 0.0 }, at)
+        .Tally { name } => {
+            if r.wire is .Some(w) { for x in w.counts { if x.0 == name { m.put(l, x.1.to_f64(), at) } } }
+            if r.ws is .Some(ws) && ws.tally.lookup(name) is .Some(n) { m.put(l, n.to_f64(), at) }
+            if r.stream is .Some(st) && st.tally.lookup(name) is .Some(n) { m.put(l, n.to_f64(), at) }
+        }
+        .Custom { name } => for x in r.metrics { if metrics[x.0].name == name { m.put(l, x.1, at) } }
+        .SlotWait | .Iteration { .. } | .Group { .. } | .Delivery { .. } | .Iterations | .UnsentSlot => ()
+    }
+}
+
+priv fn ScopeMark.take_time(mut m: ScopeMark, l: ScopeLimit, metric: Metric, r: SummaryRequest, planned: bool) {
+    let at = r.at
+    match metric {
+        .Latency => if r.timed() { m.time(l, if planned { r.intended } else { r.actual }, at) }
+        .Turn => if r.voice is .Some(v) {
+            for ms in v.turn_ms { m.put(l, ms, at) }
+            m.miss(r.actual, v.no_audio + v.timeout, at)
+        }
+        .Reply => {
+            if r.stream is .Some(st) { for d in st.replies { m.time(l, d, at) }; m.miss(r.actual, st.reply_unanswered, at) }
+            if r.ws is .Some(ws) { for d in ws.replies { m.time(l, d, at) }; m.miss(r.actual, ws.answer_unanswered, at) }
+            if r.grpc_stream is .Some(g) { for d in g.talk.replies { m.time(l, d, at) }; m.miss(r.actual, g.talk.unanswered, at) }
+        }
+        _ => {
+            let .Some(st) = r.stream else { return }
+            match metric {
+                .FirstEvent => if st.has_first { m.time(l, st.first_event, at) } else { m.miss(r.actual, 1, at) }
+                .FirstText => if st.has_first_text { m.time(l, st.first_text, at) }
+                .FirstTool => if st.tool_calls > 0 && st.has_first_tool { m.time(l, st.first_tool, at) }
+                _ => { if st.has_tpot { m.time(l, st.tpot, at) }; if st.no_tpot { m.miss(r.actual, 1, at) } }
+            }
+        }
+    }
+}
+
+/// Что случилось с итерацией: её длительность, время запросов и цела ли она. `group` — это проход группы.
+pub struct ScopePass { pub workflow: str, pub group: str = "", pub full: u64, pub active: u64, pub ok: bool, pub at: u64,
+    /// Бизнес-отказ: не успех и не нарушение.
+    pub refused: bool = false,
+    /// Был ли внутри хоть один запрос: без них `active` — не замер.
+    pub asked: bool = true }
+
+/// Проход группы. Проваленный нарушает перцентиль, как неответ; у среднего и наибольшего его время ничего не говорит о
+/// цели (быстрый отказ их только улучшит), и он считается в стороне.
+priv fn ScopeMark.group(mut m: ScopeMark, l: ScopeLimit, response: bool, x: ScopePass) {
+    let took = if response { x.active } else { x.full }
+    if x.refused || (x.ok && response && !x.asked) { return }
+    if x.ok { m.time(l, took, x.at) } else if l.stat is .Percentile { .. } { m.miss(took, 1, x.at) } else { m.left_out += 1 }
+}
+
+pub fn ScopePlan.pass(p: ScopePlan, mut cells: Vec<ScopeCell>, base: u64, x: ScopePass) {
+    for i in 0..p.rows.len() {
+        let c = p.conds[p.rows[i].cond]
+        if p.rows[i].workflow != "" && p.rows[i].workflow != x.workflow { continue }
+        let whole = if c.group == "" { x.group == "" } else { is_group(x.group, c.group) }
+        for k in 0..c.limits.len() {
+            if c.limits[k].source is .Group { response } {
+                if x.group == "" || !c.limits[k].groups.contains(x.group) { continue }
+                open_cell(mut cells, base + i, c.limits.len())
+                cells[base + i].marks[k].group(c.limits[k], response, x)
+                continue
+            }
+            if !whole { continue }
+            match c.limits[k].source {
+                .Iteration { active } => {
+                    open_cell(mut cells, base + i, c.limits.len())
+                    if x.ok { cells[base + i].marks[k].time(c.limits[k], if active { x.active } else { x.full }, x.at) } else { cells[base + i].marks[k].left_out += 1 }
+                }
+                .Iterations => {
+                    open_cell(mut cells, base + i, c.limits.len())
+                    cells[base + i].marks[k].put(c.limits[k], 1.0, x.at)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Исход доставки. Потерянная нарушает перцентиль, как неответ.
+pub fn ScopePlan.delivery(p: ScopePlan, mut cells: Vec<ScopeCell>, base: u64, name: str, took: u64, lost: bool, at: u64) {
+    for i in 0..p.rows.len() {
+        let c = p.conds[p.rows[i].cond]
+        for k in 0..c.limits.len() {
+            if !(c.limits[k].source is .Delivery { name: own }) || own != name { continue }
+            open_cell(mut cells, base + i, c.limits.len())
+            if c.limits[k].stat == .Share { cells[base + i].marks[k].put(c.limits[k], if lost { 1.0 } else { 0.0 }, at) }
+            else if !lost { cells[base + i].marks[k].time(c.limits[k], took, at) }
+            else if c.limits[k].stat is .Percentile { .. } { cells[base + i].marks[k].miss(took, 1, at) } else { cells[base + i].marks[k].left_out += 1 }
+        }
+    }
+}
+
+/// `sent` стартов сценария, ждавших слота `wait`, и `lost` не получивших его.
+pub fn ScopePlan.slots(p: ScopePlan, mut cells: Vec<ScopeCell>, base: u64, workflow: str, sent: u64, wait: u64, lost: u64, at: u64) {
+    for i in 0..p.rows.len() {
+        let c = p.conds[p.rows[i].cond]
+        if p.rows[i].workflow != "" && p.rows[i].workflow != workflow || c.group != "" || c.labels.len() > 0 { continue }
+        // Как у прежних условий: старт без слота — нарушение всех запросов и первой операции.
+        let first = p.rows[i].operation == "" || (p.by_step.len() > 0 && p.by_step[0].any({ s => s.row == i }))
+        if lost > 0 && first { open_cell(mut cells, base + i, c.limits.len()); cells[base + i].slot += lost }
+        for k in 0..c.limits.len() {
+            match c.limits[k].source {
+                .SlotWait => if sent > 0 { open_cell(mut cells, base + i, c.limits.len()); cells[base + i].marks[k].time(c.limits[k], wait, at) }
+                .UnsentSlot => {
+                    open_cell(mut cells, base + i, c.limits.len())
+                    for _ in 0..sent { cells[base + i].marks[k].put(c.limits[k], 0.0, at) }
+                    for _ in 0..lost { cells[base + i].marks[k].put(c.limits[k], 1.0, at) }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Замер предела в сводке. `n` — все замеры вместе с `missed`; у счётчиков `sum` — их значение, `so_far` — с начала прогона.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LimitRow {
+    pub metric: str = "",
+    pub stat: str = "",
+    pub n: u64 = 0,
+    @std.Json(omit_empty: true) pub sum: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub min: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub max: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub last: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub last_at_s: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub so_far: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub missed: Option<u64> = .None,
+    /// Неуспешные итерации и проходы группы.
+    @std.Json(omit_empty: true) pub left_out: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub value_hist: Option<Hist> = .None,
+}
+
+/// Строка условия в ступени: сочетание, названное в условии, и замеры его пределов по порядку.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScopeSummary {
+    pub condition: str = "",
+    @std.Json(omit_empty: true) pub workflow: str = "",
+    @std.Json(omit_empty: true) pub operation: str = "",
+    @std.Json(omit_empty: true) pub group: str = "",
+    @std.Json(omit_empty: true) pub labels: Map<str, str> = Map.new(),
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    @std.Json(omit_empty: true) pub unsent_slot: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub limits: Vec<LimitRow> = [],
+}
+
+fn ScopeMark.row(m: ScopeMark, l: ScopeLimit, before: f64, scale: i64) -> LimitRow {
+    let x = m.stat
+    let out = LimitRow { metric: l.metric.clone(), stat: l.stat_name.clone(), n: x.n, missed: nonzero(m.missed), left_out: nonzero(m.left_out) }
+    if l.adds() || l.stat is .Avg | .Share { out.sum = .Some(fine(x.sum)) }
+    if l.total() { out.so_far = .Some(fine(before + x.sum)) }
+    if x.n == 0 { return out }
+    if l.stat == .Min { out.min = .Some(fine(x.min)) }
+    if l.stat == .Max { out.max = .Some(fine(x.max)) }
+    if l.stat == .Last { out.last = .Some(fine(x.last)); out.last_at_s = .Some(r3(ns_to_s(x.last_at))) }
+    if l.stat is .Percentile { .. } { out.value_hist = x.hist.encode(scale) }
+    out
+}
+
+/// Строки ступени по её клеткам с места `base`; `before` — счёт прошлых ступеней по строке и пределу.
+pub fn ScopePlan.summary(p: ScopePlan, cells: Vec<ScopeCell>, base: u64, mut before: Vec<Vec<f64>>, scale: i64, counted: bool = true) -> Vec<ScopeSummary> {
+    let empty = ScopeCell {}
+    let blank = ScopeMark {}
+    let out: Vec<ScopeSummary> = []
+    for i in 0..p.rows.len() {
+        let c = p.conds[p.rows[i].cond]
+        let x = if base + i < cells.len() { cells[base + i] } else { empty }
+        while before.len() <= i { before.push([]) }
+        let limits: Vec<LimitRow> = []
+        for k in 0..c.limits.len() {
+            let m = if k < x.marks.len() { x.marks[k] } else { blank }
+            while before[i].len() <= k { before[i].push(0.0) }
+            limits.push(m.row(c.limits[k], if counted { before[i][k] } else { 0.0 - m.stat.sum }, scale))
+            if counted { before[i][k] += m.stat.sum }
+        }
+        out.push(ScopeSummary {
+            condition: c.label.clone(), workflow: p.rows[i].workflow.clone(), operation: p.rows[i].operation.clone(), group: c.group.clone(), labels: sorted_map(c.labels),
+            requests: x.requests, failed: x.failed, unsent_slot: nonzero(x.slot), limits,
+        })
+    }
+    out
+}
+
+/// Чем окно длиной `width` секунд нарушает пределы условия `label`; строки складываются, у `each` — по его имени.
+fn ScopePlan.window_breach(p: ScopePlan, cells: Vec<ScopeCell>, label: str, name: str, min_samples: u64, width: f64) -> Option<str> {
+    let .Some(at) = p.conds.find_index({ c => c.label == label }) else { return .None }
+    let c = p.conds[at]
+    let sum = ScopeCell {}
+    for i in 0..std.num.min(p.rows.len(), cells.len()) {
+        if p.rows[i].cond != at || (c.each == .Some(.Operation) && p.rows[i].operation != name) || (c.each == .Some(.Workflow) && p.rows[i].workflow != name) { continue }
+        sum.merge(cells[i])
+    }
+    for k in c.bounds..sum.marks.len() {
+        let l = c.limits[k]
+        let m = sum.marks[k]
+        // Штуки считаются с начала прогона, а «не меньше в секунду» — только в конце ступени.
+        if l.total() || (l.stat == .Rate && l.floors()) || m.stat.n == 0 || m.stat.n < min_samples { continue }
+        if c.each is .Some(_) && m.stat.n < l.needed() { continue }
+        // Проваленный проход короче предела, но это не успех: его длительность с пределом не сравнить.
+        if l.source is .Group { .. } && l.caps() && l.stat is .Percentile { share } && share * m.stat.n.to_f64() > (m.stat.n - m.missed).to_f64() {
+            return .Some("${l.title()} ${m.missed} of ${m.stat.n} passes failed")
+        }
+        let v = m.window_value(l, width)
+        if !l.holds(v) { return .Some(l.broken(v)) }
+    }
+    .None
+}
+
+priv fn ScopeMark.window_value(m: ScopeMark, l: ScopeLimit, width: f64) -> f64 {
+    let x = m.stat
+    match l.stat {
+        .Percentile { share } => {
+            // Неответы — выше любого порога: ранг среди всех замеров.
+            let q = share * x.n.to_f64() / std.f64.max(x.hist.count.to_f64(), 1.0)
+            if q > 1.0 || x.hist.count == 0 { x.max } else { fine(x.hist.quantile(q) / 1000.0) }
+        }
+        .Avg => x.sum / x.n.to_f64()
+        .Min => x.min
+        .Max => x.max
+        .Last => x.last
+        .Share => x.sum / x.n.to_f64()
+        .Rate => x.sum / width
+        .Count | .Sum => x.sum
+    }
+}
+
+/// Сколько замеров нужно пределу, чтобы он мог пройти.
+fn ScopeLimit.needed(l: ScopeLimit) -> u64 {
+    match l.stat {
+        .Percentile { share } => std.num.max(if l.caps() { min_sample(share) } else { 1 }, if l.floors() { min_sample(1.0 - share) } else { 1 })
+        .Share => {
+            let top = if l.op == .Between { l.high } else { l.value }
+            std.num.max(if l.caps() && top > 0.0 { min_sample(1.0 - top) } else { 1 }, if l.floors() && l.value < 1.0 { min_sample(l.value) } else { 1 })
+        }
+        .Avg => LIMIT_AVG_MIN
+        _ => 1
+    }
+}
+
+const LIMIT_AVG_MIN: u64 = 30
+
+/// Счёт с начала прогона по каждому штучному пределу подряд: его складывают части прогона. `counted` — идёт ли ступень в счёт.
+pub fn ScopePlan.totals(p: ScopePlan, cells: Vec<ScopeCell>, counted: (u64) -> bool) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = p.rows.len()
+    for i in 0..n {
+        let c = p.conds[p.rows[i].cond]
+        for k in 0..c.limits.len() {
+            if !c.limits[k].total() || !c.limits[k].caps() { continue }
+            let sum = 0.0
+            for s in 0..(cells.len() + n - 1) / n { if counted(s) && s * n + i < cells.len() && k < cells[s * n + i].marks.len() { sum += cells[s * n + i].marks[k].stat.sum } }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+/// Штучные пределы, которые уже превышены: условие, предупреждение ли это, и чем.
+pub fn ScopePlan.over(p: ScopePlan, totals: Vec<f64>) -> Vec<(str, bool, str)> {
+    let out: Vec<(str, bool, str)> = []
+    for at in 0..p.conds.len() {
+        let c = p.conds[at]
+        for k in 0..c.limits.len() {
+            let l = c.limits[k]
+            if !l.total() || !l.caps() { continue }
+            let names: Vec<str> = []
+            let sums: Vec<f64> = []
+            let j: u64 = 0
+            for i in 0..p.rows.len() {
+                let o = p.conds[p.rows[i].cond]
+                for m in 0..o.limits.len() {
+                    if !o.limits[m].total() || !o.limits[m].caps() { continue }
+                    if p.rows[i].cond == at && m == k && j < totals.len() {
+                        let name = match c.each { .Some(.Operation) => p.rows[i].operation.clone(), .Some(.Workflow) => p.rows[i].workflow.clone(), .None => "" }
+                        let n = names.index_of(name) ?? names.len()
+                        if n == names.len() { names.push(name); sums.push(0.0) }
+                        sums[n] += totals[j]
+                    }
+                    j += 1
+                }
+            }
+            for n in 0..names.len() {
+                let top = if l.op == .Between { l.high } else { l.value }
+                let broken = if l.op == .Lt { sums[n] >= top } else { sums[n] > top }
+                if broken { out.push((if names[n] == "" { c.label.clone() } else { "${c.label} (${names[n]})" }, c.severity == .Warn, l.broken(sums[n]))) }
+            }
+        }
+    }
+    out
+}
+
+// Провод части прогона.
+
+priv fn ScopeMark.to_val(m: ScopeMark) -> Val {
+    let o = Obj.new()
+    let x = m.stat
+    if x.n > 0 {
+        o.set("n", Val.num(x.n.to_f64()))
+        o.set("s", Val.num(x.sum))
+        o.set("lo", Val.num(x.min))
+        o.set("hi", Val.num(x.max))
+        o.set("l", Val.num(x.last))
+        o.set("at", Val.num(x.last_at.to_f64()))
+    }
+    if x.hist.count > 0 { o.set("h", x.hist.to_val()) }
+    if m.missed > 0 { o.set("m", Val.num(m.missed.to_f64())) }
+    if m.left_out > 0 { o.set("x", Val.num(m.left_out.to_f64())) }
+    Val.object(move o)
+}
+
+pub fn ScopeCell.to_val(c: ScopeCell) -> Val {
+    let o = Obj.new()
+    if c.requests > 0 { o.set("r", Val.num(c.requests.to_f64())) }
+    if c.failed > 0 { o.set("f", Val.num(c.failed.to_f64())) }
+    if c.slot > 0 { o.set("u", Val.num(c.slot.to_f64())) }
+    if c.marks.len() > 0 { o.set("k", Val.List { items: c.marks.map { m => m.to_val() } }) }
+    Val.object(move o)
+}
+
+pub fn ScopeCell.of_val(v: Val) -> ScopeCell {
+    let c = ScopeCell { requests: v.count("r"), failed: v.count("f"), slot: v.count("u") }
+    if v.field("k") is .Some(k) && k.as_list() is .Some(items) {
+        for x in items {
+            c.marks.push(ScopeMark {
+                stat: CustomStat { n: x.count("n"), sum: x.real("s"), min: x.real("lo"), max: x.real("hi"), last: x.real("l"), last_at: x.count("at"), hist: x.hist("h") },
+                missed: x.count("m"), left_out: x.count("x"),
+            })
+        }
+    }
+    c
+}

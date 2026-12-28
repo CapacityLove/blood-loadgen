@@ -1,0 +1,80 @@
+namespace loadgen
+
+fn cap_of(move scope: CapScope, rows: Vec<(u64, u64, u64)>, queue: u64 = 1000) -> RequestCap {
+    RequestCap { scope, queue, phases: rows.map { x => Phase { id: "c", duration_s: x.0, start_rate_milli: x.1 * 1000, rate_milli: x.2 * 1000 } } }
+}
+
+/// Приход каждые `every` нс в течение `seconds`; моменты проходов.
+fn pushed(mut t: Throttle, mask: u64, every: u64, seconds: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let came: u64 = 0
+    while came < seconds * SECOND_NS {
+        let due = t.next_due() ?? std.u64.MAX
+        if due <= came {
+            for _ in t.release(due) { out.push(due) }
+            continue
+        }
+        if t.take(mask, came) { out.push(came) } else { let _ = t.park(mask, came) }
+        came += every
+    }
+    out
+}
+fn widest(at: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    let from: u64 = 0
+    for i in 0..at.len() {
+        while at[i] - at[from] >= SECOND_NS { from += 1 }
+        best = std.num.max(best, i - from + 1)
+    }
+    best
+}
+
+fn passed_in(at: Vec<u64>, a: u64, b: u64) -> u64 { at.filter({ x => x >= a * SECOND_NS && x < b * SECOND_NS }).len() }
+
+test "потолок: 800 в секунду под 500" {
+    let t = Throttle.new([cap_of(.Run, [(1, 500, 500)], 100_000)], 1.0, 0)
+    t.begin(0, 0)
+    let at = pushed(mut t, t.mask("", ""), SECOND_NS / 800, 5)
+    assert at.len() >= 2499 && at.len() <= 2526
+    assert widest(at) <= 525
+}
+
+test "потолок: частота по ступеням и после них" {
+    let t = Throttle.new([cap_of(.Run, [(5, 100, 100), (10, 100, 200)], 100_000)], 0.5, 0)
+    t.begin(0, 0)
+    let at = pushed(mut t, 1, SECOND_NS / 400, 20)
+    assert passed_in(at, 0, 5) >= 250 && passed_in(at, 0, 5) <= 256
+    assert passed_in(at, 5, 15) >= 748 && passed_in(at, 5, 15) <= 752
+    assert passed_in(at, 15, 20) >= 499 && passed_in(at, 15, 20) <= 501
+}
+
+test "потолок: ждущий хост не держит маркеров прогона" {
+    let t = Throttle.new([cap_of(.Run, [(1, 500, 500)]), cap_of(.Host { id: "api" }, [(1, 10, 10)])], 1.0, 0)
+    t.begin(0, 0)
+    let slow = t.mask("", "api")
+    let fast = t.mask("", "web")
+    assert slow == 3 && fast == 1
+    assert t.take(slow, 0) && !t.take(slow, 0)
+    let _ = t.park(slow, 0)
+    let _ = t.park(slow, 0)
+    let passed: u64 = 0
+    for i in 0..24 { if t.take(fast, i) { passed += 1 } }
+    assert passed == 24
+    assert t.release(99_000_000).len() == 0
+    assert t.release(100_000_001).len() == 1 && t.next_due() is .Some(x) && x > 190_000_000
+}
+
+test "потолок: по приходу, полная очередь и уход" {
+    let t = Throttle.new([cap_of(.Run, [(1, 10, 10)], 3)], 1.0, 0)
+    t.begin(0, 0)
+    assert t.take(1, 0) && !t.take(1, 0)
+    let got: Vec<u64> = []
+    for _ in 0..3 { if t.park(1, 0) is .Waits { ticket, .. } { got.push(ticket) } }
+    assert got.len() == 3 && t.park(1, 0) is .Full { cap: 0 }
+    t.forget(got[0])
+    assert t.park(1, 0) is .Waits { .. }
+    // Маркер готов, но он — первого в очереди.
+    assert !t.take(1, 100_000_001)
+    let out = t.release(100_000_001)
+    assert out.len() == 1 && out[0].ticket == got[1] && out[0].waited == 100_000_001
+}

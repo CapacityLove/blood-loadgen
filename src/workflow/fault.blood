@@ -1,0 +1,23 @@
+/// Отказы исполнения: обычный (итерация обрывается ошибкой), отказ программы и исчерпанный бюджет.
+namespace loadgen
+
+@derive(Copy, Eq, std.Show)
+pub enum FaultKind {
+    Plain
+    Exec
+    Budget
+    /// Выражение не вычислилось: проваливается шаг, а не вся итерация.
+    Step
+    /// Не ошибка: выражению нужен ещё не полученный выход другого места комнаты.
+    Room
+    /// Не ошибка: кеш потока ещё не сказал, есть ли токен.
+    Token
+}
+
+@derive(Eq, std.Show)
+pub struct Fault { pub kind: FaultKind, pub code: str }
+
+pub fn plain_fault(code: str) -> Fault { Fault { kind: .Plain, code: code.clone() } }
+pub fn exec_fault(code: str) -> Fault { Fault { kind: .Exec, code: code.clone() } }
+pub fn budget_fault(code: str) -> Fault { Fault { kind: .Budget, code: code.clone() } }
+pub fn Fault.is_budget(f: Fault) -> bool { f.kind == .Budget }

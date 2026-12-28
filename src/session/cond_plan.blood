@@ -1,0 +1,133 @@
+/// Разбор условий на сообщения: один на сокет, поток событий и gRPC. Незнакомый ключ — отказ: пропущенное условие
+/// было бы всегда истинным.
+namespace loadgen
+
+/// Вложенность `any` и `not`; условий на правило; символов выражения.
+const COND_DEPTH: u64 = 4
+const COND_LIMIT: u64 = 32
+const COND_PATTERN_CHARS: u64 = 1024
+const COND_ANY_MIN: u64 = 2
+const COND_ANY_MAX: u64 = 16
+
+/// Вид условия и ключи, которые он принимает рядом.
+const COND_KINDS: [(str, str); 10] = [
+    ("pointer", "equals in present gt gte lt lte length contains"), ("contains", ""), ("exactly", ""), ("matches", ""), ("jsonpath", ""), ("bytes", ""), ("not", ""), ("any", ""), ("event", ""),
+    ("session", "equals in"),
+]
+
+priv fn cond_bad(text: str) -> BadPlan { BadPlan { detail: "websocket: match $text" } }
+
+/// `events` — у сообщений есть имя события (SSE).
+pub fn condition_of(v: Val, events: bool = false) -> Condition fails { BadPlan } {
+    let left = COND_LIMIT
+    condition_at(v, events, 0, mut left)?
+}
+
+/// Условие или список условий, которые все должны выполняться.
+fn match_of(v: Val) -> Vec<Condition> fails { BadPlan } {
+    let left = COND_LIMIT
+    let .Some(items) = v.as_list() else { return [condition_at(v, false, 0, mut left)?] }
+    if items.len() == 0 { fail BadPlan { detail: "websocket: an empty match" } }
+    let out: Vec<Condition> = []
+    for x in items { out.push(condition_at(x, false, 0, mut left)?) }
+    out
+}
+
+priv fn condition_at(v: Val, events: bool, depth: u64, mut left: u64) -> Condition fails { BadPlan } {
+    let .Obj { value: o } = v else { fail cond_bad("is not an object") }
+    if left == 0 { fail cond_bad("has more than $COND_LIMIT conditions") }
+    left -= 1
+    for kind in COND_KINDS {
+        if !o.has(kind.0) { continue }
+        let beside = kind.1.split(" ")
+        for k in o.keys { if k != kind.0 && !beside.contains(k) { fail cond_bad("has an unknown key ${quoted(k)} next to ${kind.0}") } }
+        return condition_named(kind.0, v, events, depth, mut left)?
+    }
+    fail cond_bad("needs contains, exactly, matches, jsonpath, bytes, not, any, pointer or session")
+}
+
+priv fn condition_named(kind: str, v: Val, events: bool, depth: u64, mut left: u64) -> Condition fails { BadPlan } {
+    match kind {
+        "contains" => .Contains { text: field_str(v, kind) }
+        "exactly" => .Exactly { text: field_str(v, kind) }
+        "event" => {
+            if !events { fail BadPlan { detail: "stream: event matching applies only to format: sse" } }
+            let name = field_str(v, kind)
+            if name.is_empty() { fail BadPlan { detail: "stream: event must be a non-empty string" } }
+            .Event { name }
+        }
+        "matches" => {
+            let text = field_str(v, kind)
+            if text.is_empty() || char_count(text) > COND_PATTERN_CHARS { fail cond_bad("matches takes 1 to $COND_PATTERN_CHARS characters") }
+            .Matches { re: re2_compile(text) ?? fail BadPlan { detail: regex_error("websocket: match", text) } }
+        }
+        "jsonpath" => .JsonPath { path: JsonPath.compile(field_str(v, kind)) catch { BadPath { detail } => fail cond_bad("jsonpath: $detail") } }
+        "bytes" => .Bytes { want: bytes_test(v.field(kind) ?? Val.Undefined)? }
+        "not" => {
+            if depth >= COND_DEPTH { fail cond_bad("nests deeper than $COND_DEPTH") }
+            .Not { of: [condition_at(v.field(kind) ?? Val.Undefined, events, depth + 1, mut left)?] }
+        }
+        "any" => {
+            if depth >= COND_DEPTH { fail cond_bad("nests deeper than $COND_DEPTH") }
+            let items = field_list(v, kind) ?? fail cond_bad("any is a list")
+            if items.len() < COND_ANY_MIN || items.len() > COND_ANY_MAX { fail cond_bad("any takes $COND_ANY_MIN to $COND_ANY_MAX conditions") }
+            let of: Vec<Condition> = []
+            for x in items { of.push(condition_at(x, events, depth + 1, mut left)?) }
+            .Any { of }
+        }
+        "pointer" => .Pointer { at: field_str(v, kind), want: value_test(v)? }
+        _ => {
+            if v.field("equals") is .None && v.field("in") is .None { fail BadPlan { detail: "websocket: a session condition needs equals or in" } }
+            .Session { name: field_str(v, "session"), want: value_test(v)? }
+        }
+    }
+}
+
+/// Проверка значения; указатель без неё ждёт `null`, как в движке на Go.
+priv fn value_test(v: Val) -> CondTest fails { BadPlan } {
+    let bounds = (cond_number(v, "gt")?, cond_number(v, "gte")?, cond_number(v, "lt")?, cond_number(v, "lte")?)
+    let ranged = bounds.0 is .Some(_) || bounds.1 is .Some(_) || bounds.2 is .Some(_) || bounds.3 is .Some(_)
+    let kinds: u64 = if ranged { 1 } else { 0 }
+    for k in ["equals", "in", "present", "length", "contains"] { if v.field(k) is .Some(_) { kinds += 1 } }
+    if kinds > 1 { fail cond_bad("takes one of equals, in, present, length, contains or bounds") }
+    if ranged { return .Range { gt: bounds.0, gte: bounds.1, lt: bounds.2, lte: bounds.3 } }
+    if v.field("present") is .Some(p) { return .Present { yes: p.as_bool() ?? fail BadPlan { detail: "websocket: present is a boolean of a pointer condition" } } }
+    if v.field("contains") is .Some(x) { return .Contains { text: (x.as_str() ?? fail cond_bad("contains is a text")).to_owned() } }
+    if v.field("in") is .Some(x) { return .In { values: (x.as_list() ?? fail BadPlan { detail: "websocket: in is a list" }).to_vec() } }
+    if v.field("length") is .Some(x) {
+        plan_struct(x, "length", ["min", "max"])?
+        let min = cond_number(x, "min")?
+        let max = cond_number(x, "max")?
+        if min is .None && max is .None { fail cond_bad("length needs min or max") }
+        return .Length { min: min ?? 0.0, max: max ?? 1e15 }
+    }
+    if v.field("equals") is .Some(x) { return .Equals { value: x.to_owned() } }
+    .Equals { value: Val.Null }
+}
+
+priv fn cond_number(v: Val, key: str) -> Option<f64> fails { BadPlan } {
+    let .Some(x) = v.field(key) else { return .None }
+    .Some(x.as_num() ?? fail cond_bad("$key is a number"))
+}
+
+priv fn cond_bytes(v: Val, key: str) -> Vec<u8> fails { BadPlan } {
+    if v.field(key) is .None { return [] }
+    let out = std.text.from_hex(field_str(v, key)) ?? []
+    if out.len() == 0 { fail cond_bad("bytes.$key is bytes in hex") }
+    out
+}
+
+priv fn bytes_test(v: Val) -> BytesTest fails { BadPlan } {
+    plan_struct(v, "bytes", ["equals", "prefix", "length", "minLength", "maxLength", "at"])?
+    let out = BytesTest { equals: cond_bytes(v, "equals")?, prefix: cond_bytes(v, "prefix")? }
+    if cond_number(v, "minLength")? is .Some(n) { out.min = n.to_u64() }
+    if cond_number(v, "maxLength")? is .Some(n) { out.max = n.to_u64() }
+    if cond_number(v, "length")? is .Some(n) { out.min = n.to_u64(); out.max = out.min }
+    if v.field("at") is .Some(at) {
+        plan_struct(at, "at", ["offset", "hex"])?
+        out.offset = (cond_number(at, "offset")? ?? 0.0).to_u64()
+        out.piece = cond_bytes(at, "hex")?
+    }
+    if (out == BytesTest {}) { fail cond_bad("bytes needs a test") }
+    out
+}

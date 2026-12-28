@@ -1,0 +1,13 @@
+namespace loadgen
+
+priv fn rule(host: str, port: Option<u16>, mask: bool) -> HostRule { HostRule { host: host.clone(), port, mask, text: host.clone(), to: [] } }
+
+test "hosts: the exact name with a port wins, a mask covers one level" {
+    let rules: Vec<HostRule> = [rule("shop.example.com", .None, true), rule("a.shop.example.com", .None, false), rule("a.shop.example.com", .Some(443), false), rule("shop.example.com", .Some(443), true)]
+    assert find_route(rules, "a.shop.example.com", 443) == .Some(2)
+    assert find_route(rules, "a.shop.example.com", 80) == .Some(1)
+    assert find_route(rules, "b.shop.example.com", 80) == .Some(0)
+    assert find_route(rules, "b.shop.example.com", 443) == .Some(3)
+    assert find_route(rules, "x.y.shop.example.com", 443) == .None
+    assert find_route(rules, "shop.example.com", 443) == .None
+}

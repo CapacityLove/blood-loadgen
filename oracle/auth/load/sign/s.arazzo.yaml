@@ -1,0 +1,27 @@
+arazzo: "1.1.0"
+info: {title: shop, version: "1"}
+sourceDescriptions:
+  - {name: shop, url: ./a.yaml, type: openapi}
+workflows:
+  - workflowId: buy
+    summary: buy
+    steps:
+      - stepId: cart
+        operationPath: "{$sourceDescriptions.shop.url}#/paths/~1cart/post"
+        requestBody: {contentType: application/json, payload: {sku: чай, n: 2}}
+        successCriteria: [{condition: "$statusCode == 200"}]
+        x-capacitylab-load:
+          sign:
+            algorithm: hmac-sha256
+            key: {secret: PARTNER_KEY}
+            message: "{$request.method}\n{$request.path}\n{$sign.unix}\n{$request.body_sha256}"
+            encoding: hex
+            into: [{header: X-Timestamp, value: $sign.unix}, {header: X-Signature, value: "v1={$sign.signature}"}]
+x-capacitylab-load:
+  schema: capacitylab.workload-arazzo/1
+  model: {kind: open, nominalRate: 2}
+  mix: {buy: 1}
+  objective: {kind: none}
+  units: {buy: {one: order, many: orders}}
+  secrets: [PARTNER_KEY]
+  correlation: {loadRunIdHeader: x-capacitylab-load-run-id, profile: capacitylab_target_telemetry, traceContext: w3c}

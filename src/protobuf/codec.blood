@@ -1,0 +1,624 @@
+/// Кодек кадров WebSocket по описанию схемы из плана (codec.protobuf шага), порт internal/protobuf.
+/// JSON: имена полей из .proto, enum — имя, 64-битные — десятичной строкой, bytes — base64; скаляры без
+/// явного присутствия — нулём, repeated — массивом, прочее — только если пришло.
+namespace loadgen
+
+const PROTOBUF_MAX_DEPTH: u64 = 64
+/// Наибольшее целое, до которого число JSON точно.
+const EXACT_NUMBER: u64 = 1 << 53
+
+@derive(Eq, std.Show)
+pub struct ProtobufError {
+    pub detail: str,
+    /// Путь поля, чьё значение не годится (`items/3/quantity`); `encode` ставит его в `detail`.
+    priv path: str = "",
+    /// Путь ещё собирается: `detail` продолжает «field ПУТЬ …».
+    nested: bool = false,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum ProtobufKind {
+    Int32, Int64, Uint32, Uint64, Sint32, Sint64, Bool, Enum
+    Fixed64, Sfixed64, Double, String, Bytes, Message
+    Fixed32, Sfixed32, Float
+}
+
+pub struct ProtobufField {
+    pub name: str,
+    pub number: u64,
+    pub kind: ProtobufKind,
+    pub repeated: bool,
+    pub packed: bool,
+    /// Видно, что поле пришло: `optional` в proto3, любое одиночное поле proto2.
+    pub optional: bool,
+    /// Сообщение `link` — пара key и value.
+    pub map: bool,
+    /// proto2.
+    pub required: bool,
+    /// Имя сообщения или enum.
+    pub link: str,
+    /// Пусто — поле вне oneof.
+    pub oneof: str,
+    camel: str,
+}
+
+/// Поля — в порядке номеров.
+pub struct ProtobufMessage { pub fields: Vec<ProtobufField> }
+
+priv struct ProtobufEnum { names: Vec<str>, numbers: Vec<i32> }
+
+/// Сообщения и enum, достижимые из `send` и `receive`.
+pub struct ProtobufSchema {
+    pub send: str,
+    pub receive: str,
+    pub messages: Map<str, ProtobufMessage>,
+    priv enums: Map<str, ProtobufEnum>,
+}
+
+fn protobuf_bad(detail: str) -> ProtobufError { ProtobufError { detail: "protobuf: $detail" } }
+
+const PROTOBUF_KINDS: [(str, ProtobufKind); 17] = [("int32", .Int32), ("int64", .Int64), ("uint32", .Uint32), ("uint64", .Uint64),
+    ("sint32", .Sint32), ("sint64", .Sint64), ("bool", .Bool), ("enum", .Enum), ("fixed64", .Fixed64), ("sfixed64", .Sfixed64),
+    ("double", .Double), ("string", .String), ("bytes", .Bytes), ("message", .Message), ("fixed32", .Fixed32), ("sfixed32", .Sfixed32),
+    ("float", .Float)]
+
+priv fn ProtobufKind.parse(name: str) -> Option<ProtobufKind> {
+    for k in PROTOBUF_KINDS { if k.0 == name { return .Some(k.1) } }
+    .None
+}
+
+priv fn ProtobufKind.name(kind: ProtobufKind) -> str {
+    for k in PROTOBUF_KINDS { if k.1 == kind { return k.0.clone() } }
+    ""
+}
+
+/// Типы провода: 0 — varint, 1 — 64 бита, 2 — с длиной, 5 — 32 бита.
+fn ProtobufKind.wire(kind: ProtobufKind) -> u64 {
+    match kind {
+        .Fixed64 | .Sfixed64 | .Double => 1
+        .String | .Bytes | .Message => 2
+        .Fixed32 | .Sfixed32 | .Float => 5
+        _ => 0
+    }
+}
+
+priv fn ProtobufKind.is_64(kind: ProtobufKind) -> bool {
+    kind == .Int64 || kind == .Uint64 || kind == .Sint64 || kind == .Fixed64 || kind == .Sfixed64
+}
+
+fn ProtobufKind.is_float(kind: ProtobufKind) -> bool { kind == .Double || kind == .Float }
+
+/// Видно ли, что поле пришло; у прочих отсутствие — нуль.
+priv fn ProtobufField.has_presence(f: ProtobufField) -> bool { f.kind == .Message || !f.oneof.is_empty() || f.optional || f.required }
+
+fn text_field(o: Val, key: str) -> str { if o.field(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+priv fn flag_field(o: Val, key: str) -> bool { o.field(key) is .Some(.Bool { value }) && value }
+priv fn number_field(o: Val, key: str) -> f64 { if o.field(key) is .Some(.Num { value }) { value } else { 0.0 } }
+
+/// Разбирает `codec.protobuf` шага плана: описание внутри или имя `schema` из `protobuf` плана.
+pub fn ProtobufSchema.parse(codec: Val, shared: Val = Val.Undefined) -> ProtobufSchema fails { ProtobufError } {
+    if !(codec is .Obj { .. }) { fail protobuf_bad("codec is not an object") }
+    let s = match codec.field("schema") {
+        .Some(.Str { value }) => ProtobufSchema.types(shared.field(value) ?? fail protobuf_bad("no schema $value in the plan"))?
+        _ => ProtobufSchema.types(codec)?
+    }
+    s.send = text_field(codec, "send")
+    s.receive = text_field(codec, "receive")
+    if !s.has(s.send) || !s.has(s.receive) { fail protobuf_bad("send or receive is not a described message") }
+    s
+}
+
+pub fn ProtobufSchema.has(s: ProtobufSchema, name: str) -> bool { s.messages.contains(name) || known_type(name) is .Some(_) }
+
+/// Сообщения и enum описания; `send` и `receive` пусты.
+pub fn ProtobufSchema.types(codec: Val) -> ProtobufSchema fails { ProtobufError } {
+    let enums: Map<str, ProtobufEnum> = Map.new()
+    if codec.field("enums") is .Some(v) && !(v is .Null) {
+        let .Obj { value: list } = v else { fail protobuf_bad("enums is not an object") }
+        for i in 0..list.len() {
+            let .Obj { value: values } = list.vals[i] else { fail protobuf_bad("enum ${list.keys[i]} is not an object") }
+            let numbers: Vec<i32> = []
+            for n in values.vals { numbers.push((n.as_num() ?? 0.0).to_i32()) }
+            enums.insert(list.keys[i].clone(), ProtobufEnum { names: values.keys.clone(), numbers: move numbers })
+        }
+    }
+    let .Some(.Obj { value: list }) = codec.field("messages") else { fail protobuf_bad("messages is not an object") }
+    let messages: Map<str, ProtobufMessage> = Map.new()
+    for i in 0..list.len() { messages.insert(list.keys[i].clone(), parse_protobuf_message(list.keys[i], list.vals[i])?) }
+    for name in list.keys {
+        let .Some(m) = messages.get_view(name) else { continue }
+        for f in m.fields {
+            if f.kind == .Message && !messages.contains(f.link) && known_type(f.link) is .None { fail protobuf_bad("$name.${f.name} names unknown message ${f.link}") }
+            if f.kind == .Enum && !enums.contains(f.link) { fail protobuf_bad("$name.${f.name} names unknown enum ${f.link}") }
+        }
+    }
+    ProtobufSchema { send: "", receive: "", messages: move messages, enums: move enums }
+}
+
+priv fn parse_protobuf_message(name: str, raw: Val) -> ProtobufMessage fails { ProtobufError } {
+    if !(raw is .Obj { .. }) { fail protobuf_bad("message $name is not an object") }
+    let fields: Vec<ProtobufField> = []
+    if raw.field("fields") is .Some(.List { items }) {
+        for x in items {
+            if !(x is .Obj { .. }) { fail protobuf_bad("a field of $name is not an object") }
+            let own = text_field(x, "name")
+            let number = number_field(x, "number").to_u64()
+            let kind_name = text_field(x, "type")
+            let kind = ProtobufKind.parse(kind_name)
+            if kind is .Some(k) && !own.is_empty() && number != 0 {
+                fields.push(ProtobufField {
+                    camel: camel_case(own), name: own, number, kind: k,
+                    repeated: flag_field(x, "repeated"), packed: flag_field(x, "packed"), optional: flag_field(x, "optional"),
+                    map: flag_field(x, "map"), required: flag_field(x, "required"),
+                    link: text_field(x, if k == .Enum { "enum" } else { "message" }), oneof: text_field(x, "oneof"),
+                })
+            } else { fail protobuf_bad("field $name.$own has type \"$kind_name\" or number $number") }
+        }
+    }
+    fields.sort_by { (a: ProtobufField, b: ProtobufField) -> Ordering => a.number.cmp(b.number) }
+    ProtobufMessage { fields: move fields }
+}
+
+/// lowerCamelCase имени поля, как в JSON protobuf.
+fn camel_case(name: str) -> str {
+    let out = ""
+    let up = false
+    for c in name.chars() {
+        if c == '_' { up = true; continue }
+        std.text.push_scalar(mut out, if up && c >= 'a' && c <= 'z' { c - 32 } else { c })
+        up = false
+    }
+    out
+}
+
+// ---- раскодирование ----
+
+/// Значение провода: биты числа (0, 1, 5) или границы байтов (2).
+@derive(Copy)
+struct ProtobufRaw { bits: u64, from: u64, to: u64 }
+
+/// Раскодирует кадр как сообщение `name`.
+pub fn ProtobufSchema.decode(s: ProtobufSchema, name: str, frame: [u8]) -> Val fails { ProtobufError } { s.decode_at(name, frame, 0)? }
+
+priv fn ProtobufSchema.message(s: ProtobufSchema, name: str) -> view ProtobufMessage fails { ProtobufError } {
+    if s.messages.get_view(name) is .Some(m) { return m }
+    fail protobuf_bad("unknown message $name")
+}
+
+fn ProtobufSchema.decode_at(s: ProtobufSchema, name: str, b: [u8], depth: u64) -> Val fails { ProtobufError } {
+    if depth > PROTOBUF_MAX_DEPTH { fail protobuf_bad("nested too deep") }
+    if known_type(name) is .Some(k) { return s.decode_known(k, b, depth)? }
+    let fields = s.message(name)?.fields.view_of()
+    let values: Vec<Option<Val>> = []
+    // Вхождения одиночного поля-сообщения склеиваются байтами и раскодируются один раз.
+    let pieces: Vec<Option<Vec<u8>>> = []
+    for _f in fields { values.push(.None); pieces.push(.None) }
+    let at: u64 = 0
+    while at < b.len() {
+        let key = protobuf_varint(b, mut at, "bad tag")?
+        let wire = key & 7
+        if wire == 3 {
+            // Группа чужого поля; объявленных групп в схеме не бывает.
+            protobuf_skip_group(b, mut at, key >> 3, 0)?
+            continue
+        }
+        let raw = protobuf_take(b, mut at, wire)?
+        let .Some(i) = field_at(fields, key >> 3) else { continue }
+        let f = fields[i]
+        if f.map {
+            check_wire(f, wire)?
+            let entries = Obj.new()
+            if std.mem.replace<Option<Val>>(mut values[i], .None) is .Some(old) { match move old { .Obj { value } => entries = value, _ => {} } }
+            let (k, v) = s.map_entry(f, b[raw.from..raw.to], depth)?
+            entries.set(k, move v)
+            values[i] = .Some(Val.object(move entries))
+            continue
+        }
+        if f.repeated {
+            let list: Vec<Val> = []
+            if std.mem.replace<Option<Val>>(mut values[i], .None) is .Some(old) { match move old { .List { items } => list = items, _ => {} } }
+            if wire == 2 && f.kind.wire() != 2 {
+                let packed = b[raw.from..raw.to]
+                let p: u64 = 0
+                while p < packed.len() {
+                    let one = protobuf_take(packed, mut p, f.kind.wire())?
+                    list.push(s.scalar(f, packed, one)?)
+                }
+            } else {
+                check_wire(f, wire)?
+                list.push(if f.kind == .Message { s.decode_at(f.link, b[raw.from..raw.to], depth + 1)? } else { s.scalar(f, b, raw)? })
+            }
+            values[i] = .Some(Val.List { items: move list })
+            continue
+        }
+        check_wire(f, wire)?
+        if !f.oneof.is_empty() {
+            for k in 0..fields.len() {
+                if k != i && fields[k].oneof == f.oneof { values[k] = .None; pieces[k] = .None }
+            }
+        }
+        if f.kind == .Message {
+            let joined = std.mem.replace<Option<Vec<u8>>>(mut pieces[i], .None) ?? []
+            for k in raw.from..raw.to { joined.push(b[k]) }
+            pieces[i] = .Some(move joined)
+        } else {
+            values[i] = .Some(s.scalar(f, b, raw)?)
+        }
+    }
+    let out = Obj.new()
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let v: Option<Val> = if pieces[i] is .Some(joined) { .Some(s.decode_at(f.link, joined, depth + 1)?) }
+            else { std.mem.replace<Option<Val>>(mut values[i], .None) }
+        if v is .None && f.required { fail protobuf_bad("required field ${f.name} is missing") }
+        if v is .None && !f.repeated && f.has_presence() { continue }
+        out.keys.push(f.name.clone())
+        out.vals.push(v ?? (if f.map { Val.object(Obj.new()) } else if f.repeated { Val.List { items: [] } } else { s.zero(f) }))
+    }
+    Val.object(move out)
+}
+
+/// Пара map: чего в ней нет, то нуль своего типа.
+priv fn ProtobufSchema.map_entry(s: ProtobufSchema, f: ProtobufField, b: [u8], depth: u64) -> (str, Val) fails { ProtobufError } {
+    let .Obj { value: pair } = s.decode_at(f.link, b, depth + 1)? else { fail protobuf_bad("map ${f.name} is not described") }
+    let key = match pair.get("key") {
+        .Some(.Str { value }) => value.clone()
+        .Some(x) => x.json()
+        .None => ""
+    }
+    if pair.get("value") is .Some(v) { return (key, v.to_owned()) }
+    let own = s.message(f.link)?.fields.view_of()
+    let at = field_named(own, "value") ?? fail protobuf_bad("map ${f.name} is not described")
+    (key, s.decode_at(own[at].link, [], depth + 1)?)
+}
+
+/// Группа чужого поля целиком, с вложенными.
+fn protobuf_skip_group(b: [u8], mut at: u64, number: u64, depth: u64) fails { ProtobufError } {
+    if depth > PROTOBUF_MAX_DEPTH { fail protobuf_bad("nested too deep") }
+    while at < b.len() {
+        let key = protobuf_varint(b, mut at, "bad tag")?
+        if key & 7 == 4 {
+            if key >> 3 != number { fail protobuf_bad("a group ends as another one") }
+            return
+        }
+        if key & 7 == 3 { protobuf_skip_group(b, mut at, key >> 3, depth + 1)? } else { let _ = protobuf_take(b, mut at, key & 7)? }
+    }
+    fail protobuf_bad("truncated group")
+}
+
+priv fn field_at(fields: [ProtobufField], number: u64) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn check_wire(f: ProtobufField, wire: u64) fails { ProtobufError } {
+    if wire != f.kind.wire() { fail protobuf_bad("field ${f.name} has wire type $wire") }
+}
+
+fn protobuf_varint(b: [u8], mut at: u64, why: str) -> u64 fails { ProtobufError } {
+    let v: u64 = 0
+    for k in 0..10 {
+        // Десятый байт несёт один бит, иначе число шире 64 бит.
+        if at >= b.len() || (k == 9 && b[at] > 1) { break }
+        let c = b[at].to_u64()
+        at += 1
+        v = v | ((c & 127) << (7 * k))
+        if c < 128 { return v }
+    }
+    fail protobuf_bad(why)
+}
+
+/// Снимает одно значение типа провода `wire`.
+fn protobuf_take(b: [u8], mut at: u64, wire: u64) -> ProtobufRaw fails { ProtobufError } {
+    if wire == 0 { return ProtobufRaw { bits: protobuf_varint(b, mut at, "bad varint")?, from: 0, to: 0 } }
+    if wire == 2 {
+        let len = protobuf_varint(b, mut at, "truncated length")?
+        if len > b.len() - at { fail protobuf_bad("truncated length") }
+        at += len
+        return ProtobufRaw { bits: 0, from: at - len, to: at }
+    }
+    if wire != 1 && wire != 5 { fail protobuf_bad("unsupported wire type $wire") }
+    let size: u64 = if wire == 1 { 8 } else { 4 }
+    if b.len() - at < size { fail protobuf_bad("truncated fixed value") }
+    let bits: u64 = 0
+    for k in 0..size { bits = bits | (b[at + k].to_u64() << (8 * k)) }
+    at += size
+    ProtobufRaw { bits, from: 0, to: 0 }
+}
+
+fn ProtobufSchema.scalar(s: ProtobufSchema, f: ProtobufField, b: [u8], raw: ProtobufRaw) -> Val fails { ProtobufError } {
+    let u = raw.bits
+    match f.kind {
+        .String => Val.Str { value: std.text.from_utf8_slice(b[raw.from..raw.to]) catch { _ => fail protobuf_bad("field ${f.name} is not UTF-8") } }
+        .Bytes => Val.Str { value: std.enc.base64_str(b[raw.from..raw.to], .Standard) }
+        .Double => protobuf_float(std.f64.from_bits(u))
+        .Float => protobuf_float(std.f32.from_bits(u.to_u32()).to_f64())
+        .Uint64 | .Fixed64 => Val.Str { value: "$u" }
+        .Int64 | .Sfixed64 => Val.Str { value: "${u.to_i64()}" }
+        .Sint64 => Val.Str { value: "${unzigzag(u).to_i64()}" }
+        .Uint32 | .Fixed32 => Val.num(u.to_u32().to_f64())
+        .Int32 | .Sfixed32 => Val.num(u.to_i32().to_f64())
+        .Sint32 => Val.num(unzigzag(u & 0xffffffff).to_i32().to_f64())
+        .Bool => Val.boolean(u != 0)
+        .Enum => s.enum_value(f, u.to_i32())
+        .Message => fail protobuf_bad("field ${f.name} has type message")
+    }
+}
+
+priv fn unzigzag(u: u64) -> u64 { if u & 1 == 1 { (u >> 1) ^ std.u64.MAX } else { u >> 1 } }
+
+/// Имя значения; числа без имени остаются числами.
+priv fn ProtobufSchema.enum_value(s: ProtobufSchema, f: ProtobufField, n: i32) -> Val {
+    if s.enums.get_view(f.link) is .Some(e) {
+        for i in 0..e.numbers.len() { if e.numbers[i] == n { return Val.str(e.names[i]) } }
+    }
+    Val.num(n.to_f64())
+}
+
+priv fn ProtobufSchema.enum_number(s: ProtobufSchema, f: ProtobufField, name: str) -> Option<i32> {
+    if s.enums.get_view(f.link) is .Some(e) {
+        for i in 0..e.names.len() { if e.names[i] == name { return .Some(e.numbers[i]) } }
+    }
+    .None
+}
+
+/// NaN и бесконечности — строками, как в JSON protobuf.
+fn protobuf_float(x: f64) -> Val { if std.f64.is_finite(x) { Val.num(x) } else { Val.Str { value: js_number(x) } } }
+
+fn ProtobufSchema.zero(s: ProtobufSchema, f: ProtobufField) -> Val {
+    match f.kind {
+        .Bool => Val.boolean(false)
+        .String | .Bytes => Val.str("")
+        .Int64 | .Uint64 | .Sint64 | .Fixed64 | .Sfixed64 => Val.str("0")
+        .Enum => s.enum_value(f, 0)
+        _ => Val.num(0.0)
+    }
+}
+
+// ---- кодирование ----
+
+/// Кодирует JSON как сообщение `name`: имена из .proto или lowerCamelCase, поля — по возрастанию номера.
+pub fn ProtobufSchema.encode(s: ProtobufSchema, name: str, v: Val) -> Vec<u8> fails { ProtobufError } {
+    let out = std.bytes.Bytes.new()
+    s.encode_at(mut out, name, v, 0) catch { e => fail if e.nested { protobuf_bad("${if e.path.is_empty() { "the message" } else { "field ${e.path}" }} ${e.detail}") } else { e } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn ProtobufSchema.encode_at(s: ProtobufSchema, mut out: std.bytes.Bytes, name: str, v: Val, depth: u64) fails { ProtobufError } {
+    if depth > PROTOBUF_MAX_DEPTH { fail protobuf_bad("nested too deep") }
+    if known_type(name) is .Some(k) {
+        s.encode_known(mut out, k, v, depth)?
+        return
+    }
+    let .Obj { value: o } = v else { fail protobuf_bad("a message value is not an object") }
+    let fields = s.message(name)?.fields.view_of()
+    // Место значения в объекте для каждого поля.
+    let given: Vec<Option<u64>> = []
+    for _f in fields { given.push(.None) }
+    for k in 0..o.len() {
+        let .Some(i) = field_named(fields, o.keys[k]) else { fail protobuf_bad("unknown field ${o.keys[k]}") }
+        // null — «поля нет»; только google.protobuf.Value хранит его как значение.
+        if o.vals[k] is .Null && (fields[i].repeated || fields[i].link != "google.protobuf.Value") { continue }
+        if given[i] is .Some(_) { fail protobuf_bad("field ${fields[i].name} given twice") }
+        for j in 0..fields.len() {
+            if given[j] is .Some(_) && !fields[j].oneof.is_empty() && fields[j].oneof == fields[i].oneof {
+                fail protobuf_bad("${fields[j].name} and ${fields[i].name} are members of one oneof")
+            }
+        }
+        given[i] = .Some(k)
+    }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let .Some(k) = given[i] else {
+            if f.required { fail ProtobufError { path: f.name.clone(), detail: "is required", nested: true } }
+            continue
+        }
+        let val = o.vals[k]
+        let tag = f.number << 3
+        if f.map {
+            s.put_map(mut out, f, val, depth)?
+            continue
+        }
+        if f.repeated {
+            let .List { items } = val else { fail protobuf_bad("field ${f.name} is repeated: give an array") }
+            if f.packed && f.kind.wire() != 2 && items.len() > 0 {
+                let packed = std.bytes.Bytes.new()
+                for n in 0..items.len() { s.put_value(mut packed, f, items[n], depth) catch { e => fail e.under(f.name, "$n") } }
+                put_varint(mut out, tag | 2)
+                put_sized(mut out, packed)
+                continue
+            }
+            for n in 0..items.len() {
+                put_varint(mut out, tag | f.kind.wire())
+                s.put_value(mut out, f, items[n], depth) catch { e => fail e.under(f.name, "$n") }
+            }
+            continue
+        }
+        // Неявное присутствие: нуль не пишется.
+        if !f.has_presence() && s.is_zero(f, val) { continue }
+        put_varint(mut out, tag | f.kind.wire())
+        s.put_value(mut out, f, val, depth)?
+    }
+}
+
+/// Ставит номер или ключ после имени поля, с которого начинается путь.
+priv fn ProtobufError.under(e: ProtobufError, field: str, key: str) -> ProtobufError {
+    if !e.nested { return e.clone() }
+    let rest = if e.path.len() > field.len() { e.path[field.len()..].clone() } else { "" }
+    ProtobufError { path: "$field/$key$rest", detail: e.detail.clone(), nested: true }
+}
+
+/// Пары map по возрастанию ключа; ключ и значение пишутся и нулевые.
+priv fn ProtobufSchema.put_map(s: ProtobufSchema, mut out: std.bytes.Bytes, f: ProtobufField, v: Val, depth: u64) fails { ProtobufError } {
+    let .Obj { value: o } = v else { fail ProtobufError { path: f.name.clone(), detail: "is a map: give an object", nested: true } }
+    let pair = s.message(f.link)?.fields.view_of()
+    let (Option.Some(key), Option.Some(value)) = (field_named(pair, "key"), field_named(pair, "value")) else { fail protobuf_bad("map ${f.name} is not described") }
+    let whole = pair[key].kind != .String && pair[key].kind != .Bool
+    let at: Vec<u64> = [ i for i in 0..o.len() ]
+    at.sort_by { (a: u64, b: u64) -> Ordering => if whole { (std.num.parse_i64(o.keys[a]) ?? 0).cmp(std.num.parse_i64(o.keys[b]) ?? 0) } else { o.keys[a].cmp(o.keys[b]) } }
+    for i in at {
+        let entry = std.bytes.Bytes.new()
+        put_varint(mut entry, (1 << 3) | pair[key].kind.wire())
+        let own = if pair[key].kind == .Bool && (o.keys[i] == "true" || o.keys[i] == "false") { Val.boolean(o.keys[i] == "true") } else { Val.str(o.keys[i]) }
+        s.put_value(mut entry, pair[key], own, depth) catch { e => fail ProtobufError { path: "${f.name}/${o.keys[i]}", detail: "has a key that ${e.detail}", nested: true } }
+        put_varint(mut entry, (2 << 3) | pair[value].kind.wire())
+        s.put_value(mut entry, pair[value], o.vals[i], depth) catch { e => fail ProtobufError { path: "${f.name}/${o.keys[i]}${if e.path.len() > 5 { e.path[5..].clone() } else { "" }}", detail: e.detail, nested: e.nested } }
+        put_varint(mut out, (f.number << 3) | 2)
+        put_sized(mut out, entry)
+    }
+}
+
+priv fn field_named(fields: [ProtobufField], key: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == key || fields[i].camel == key { return .Some(i) } }
+    .None
+}
+
+fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128 {
+        out.push_byte(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+fn put_sized(mut out: std.bytes.Bytes, bytes: [u8]) {
+    put_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+fn ProtobufSchema.is_zero(s: ProtobufSchema, f: ProtobufField, v: Val) -> bool {
+    match v {
+        .Bool { value } => !value
+        // Минус ноль — не ноль: его пишет и Go.
+        .Num { value } => value == 0.0 && !(std.f64.to_bits(value) != 0 && f.kind.is_float())
+        .Str { value } => match f.kind {
+            .String | .Bytes => value.is_empty()
+            .Enum => s.enum_number(f, value) is .Some(n) && n == 0
+            _ => parse_go_float(value) is .Some(x) && x == 0.0 && !(std.f64.to_bits(x) != 0 && f.kind.is_float())
+        }
+        _ => false
+    }
+}
+
+/// Значение поля без тега; у сообщения, строки и байтов — с длиной.
+fn ProtobufSchema.put_value(s: ProtobufSchema, mut out: std.bytes.Bytes, f: ProtobufField, v: Val, depth: u64) fails { ProtobufError } {
+    match f.kind {
+        .Message => {
+            let sub = std.bytes.Bytes.new()
+            s.encode_at(mut sub, f.link, v, depth + 1) catch { e => fail if e.nested { ProtobufError { path: if e.path.is_empty() { f.name.clone() } else { "${f.name}/${e.path}" }, detail: e.detail, nested: true } } else { e } }
+            put_sized(mut out, sub)
+            return
+        }
+        .String => { if v is .Str { value } { put_sized(mut out, value); return } }
+        .Bytes => { if v is .Str { value } && parse_go_base64(value) is .Some(bytes) { put_sized(mut out, bytes); return } }
+        .Bool => { if v is .Bool { value } { out.push_byte(if value { 1 } else { 0 }); return } }
+        .Double | .Float => {
+            let x: Option<f64> = match v {
+                .Num { value } => .Some(value)
+                .Str { value } => parse_go_float(value)
+                _ => .None
+            }
+            if x is .Some(n) {
+                // Бесконечность словом разрешена, а конечное число в неё превращаться не должно.
+                if f.kind == .Float && std.f64.is_finite(n) && !std.f32.is_finite(n.to_f32()) { fail out_of_range(f, v) }
+                if f.kind == .Float { out.push_u32_le(std.f32.to_bits(n.to_f32())) } else { out.push_u64_le(std.f64.to_bits(n)) }
+                return
+            }
+        }
+        .Enum => {
+            if v is .Str { value } {
+                let .Some(n) = s.enum_number(f, value) else { fail ProtobufError { path: f.name.clone(), detail: "takes ${f.link}, $value is not one of its values", nested: true } }
+                put_varint(mut out, n.to_i64().to_u64())
+                return
+            }
+            if v is .Num { .. } && protobuf_integer(v) is .Some(n) {
+                if !n.fits(f.kind) { fail out_of_range(f, v) }
+                put_varint(mut out, n.bits())
+                return
+            }
+        }
+        _ => {
+            if protobuf_integer(v) is .Some(whole) {
+                // Число JSON выше 2^53 уже могло потерять знаки: такое пишут строкой.
+                if v is .Num { .. } && whole.size > EXACT_NUMBER && f.kind.is_64() && whole.fits(f.kind) {
+                    fail ProtobufError { path: f.name.clone(), detail: "takes ${f.kind.name()}, a number above 2^53 is given as a string", nested: true }
+                }
+                if !whole.fits(f.kind) { fail out_of_range(f, v) }
+                let n = whole.bits()
+                match f.kind {
+                    .Sint32 => put_varint(mut out, zigzag(n.to_i32().to_i64()))
+                    .Sint64 => put_varint(mut out, zigzag(n.to_i64()))
+                    .Fixed32 | .Sfixed32 => out.push_u32_le(n.to_u32())
+                    .Fixed64 | .Sfixed64 => out.push_u64_le(n)
+                    _ => put_varint(mut out, n)
+                }
+                return
+            }
+        }
+    }
+    fail ProtobufError { path: f.name.clone(), detail: "takes ${f.kind.name()}, not ${v.json()}", nested: true }
+}
+
+priv fn out_of_range(f: ProtobufField, v: Val) -> ProtobufError {
+    ProtobufError { path: f.name.clone(), detail: "takes ${f.kind.name()}, ${if v is .Str { value } { value } else { v.json() }} is out of range", nested: true }
+}
+
+/// Целое со знаком отдельно от величины: `uint64` и `int64` вместе в 64 бита не помещаются.
+@derive(Copy)
+priv struct WholeNumber { negative: bool, size: u64, wide: bool = false }
+
+/// Дополнительный код.
+@overflow(wrap)
+priv fn WholeNumber.bits(n: WholeNumber) -> u64 { if n.negative { 0 - n.size } else { n.size } }
+
+priv fn WholeNumber.fits(n: WholeNumber, kind: ProtobufKind) -> bool {
+    let (below, above): (u64, u64) = match kind {
+        .Uint32 | .Fixed32 => (0, 0xffff_ffff)
+        .Uint64 | .Fixed64 => (0, std.u64.MAX)
+        .Int64 | .Sint64 | .Sfixed64 => (1 << 63, (1 << 63) - 1)
+        _ => (1 << 31, (1 << 31) - 1)
+    }
+    !n.wide && n.size <= if n.negative { below } else { above }
+}
+
+priv fn zigzag(x: i64) -> u64 { if x < 0 { (x.to_u64() << 1) ^ std.u64.MAX } else { x.to_u64() << 1 } }
+
+/// Целое из числа или десятичной строки.
+priv fn protobuf_integer(v: Val) -> Option<WholeNumber> {
+    match v {
+        .Num { value } => {
+            if value != std.f64.trunc(value) || !std.f64.is_finite(value) { return .None }
+            let size = std.f64.abs(value)
+            let wide = size >= 18446744073709551616.0
+            .Some(WholeNumber { negative: value < 0.0, size: if wide { 0 } else { size.to_u64() }, wide })
+        }
+        .Str { value } => {
+            let negative = value.starts_with("-")
+            let digits = if negative || value.starts_with("+") { value[1..].clone() } else { value.clone() }
+            if digits.starts_with("-") || digits.starts_with("+") { return .None }
+            let size = std.num.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .Some(WholeNumber { negative, size: 0, wide: true }) }
+            .Some(WholeNumber { negative: negative && size > 0, size })
+        }
+        _ => .None
+    }
+}
+
+/// Как `strconv.ParseFloat`: бесконечность годится словом, но не переполнением.
+priv fn parse_go_float(s: str) -> Option<f64> {
+    let x = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+    // NaN у Go с единицей в младшем бите; кадр обязан совпасть побайтно.
+    if std.f64.is_nan(x) { return .Some(std.f64.from_bits(0x7ff8000000000001)) }
+    if std.f64.is_infinite(x) && !s.contains("n") && !s.contains("N") { return .None }
+    .Some(x)
+}
+
+/// Обычный base64 и url, с выравниванием и без: переводы строк пропускаются, хвостовые биты не проверяются.
+priv fn parse_go_base64(s: str) -> Option<Vec<u8>> {
+    let clean = s.replace("\r", "").replace("\n", "").replace("-", "+").replace("_", "/")
+    if clean.contains("=") && clean.len() % 4 != 0 { return .None }
+    let end = clean.len()
+    for _k in 0..2 { if end > 0 && clean.byte(end - 1) == '=' { end -= 1 } }
+    if clean[0..end].contains("=") { return .None }
+    .Some(std.enc.base64_decode_vec_with(clean[0..end], .Standard, .Lenient) catch { std.Malformed { .. } => return .None })
+}

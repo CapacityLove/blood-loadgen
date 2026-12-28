@@ -1,0 +1,177 @@
+/// Закрытая модель на виртуальных часах: цель отвечает ровно через `answer`.
+namespace loadgen
+
+priv struct ClosedRun {
+    starts: Vec<Tick> = [],
+    /// Задержка от плана, нс.
+    latency: Vec<u64> = [],
+    capped: u64 = 0,
+}
+
+/// Гонит модель в `threads` потоках; `late` — на сколько позже срока просыпается пауза пользователя.
+priv fn closed_run(users: u64, rate_milli: u64, think_ms: u64, seconds: u64, threads: u64, late: u64) -> ClosedRun {
+    let answer: u64 = 100_000_000
+    let out = ClosedRun {}
+    for t in 0..threads {
+        let cfg = ClosedConfig {
+            users, interval: 1_000_000_000_000 / rate_milli, think_min: think_ms * 1_000_000, think_max: think_ms * 1_000_000,
+            ramp_up: 0, end: seconds * SECOND_NS, drain: SECOND_NS, own: Segment { shard: t, shards: threads },
+        }
+        let m = ClosedModel.new(cfg, [Phase { id: "s", duration_s: seconds, start_rate_milli: rate_milli, rate_milli }], "seed", SECOND_NS)
+        // Ответы идут в порядке стартов: у всех одна длительность.
+        let flying: Vec<(u64, u64, u64)> = []
+        let head: u64 = 0
+        let now = SECOND_NS
+        while true {
+            while m.step(now) is .Some(s) {
+                out.starts.push(s.tick)
+                flying.push((now + answer, s.user, s.tick.intended))
+            }
+            let next = m.next_due()
+            if head == flying.len() && next is .None { break }
+            let end = if head == flying.len() { std.u64.MAX } else { flying[head].0 }
+            let wake = if next is .Some(w) { w + late } else { std.u64.MAX }
+            now = std.num.max(now, std.num.min(end, wake))
+            while head < flying.len() && flying[head].0 <= now {
+                let f = flying[head]
+                head += 1
+                out.latency.push(f.0 - f.2)
+                m.finish(f.1, f.0)
+            }
+        }
+        out.capped += m.stages[0].rate_capped
+    }
+    out
+}
+
+test "closed: a pause is not latency under a rate cap" {
+    let r = closed_run(10, 100_000, 1000, 60, 1, 0)
+    assert r.starts.len() > 530 && r.starts.len() < 560
+    assert r.latency.all { x => x <= 110_000_000 }
+    // Первая волна выстраивается по потолку, дальше темп задают сами пользователи.
+    assert r.capped == 9
+    for i in 0..r.starts.len() { assert r.starts[i].sent >= SECOND_NS + i * 10_000_000 }
+}
+
+test "closed: the cap paces users that never pause" {
+    let r = closed_run(10, 5000, 0, 60, 1, 0)
+    assert r.starts.len() == 300 && r.latency.all { x => x == 100_000_000 }
+    assert r.capped * 10 > r.starts.len() * 9
+}
+
+test "closed: a late pause timer is dispatch delay" {
+    let r = closed_run(1, 1_000_000, 1000, 20, 1, 30_000_000)
+    for i in 1..r.starts.len() { assert r.starts[i].dispatch_delay == 30_000_000 && r.latency[i] == 130_000_000 }
+}
+
+test "closed: starts and capped starts do not depend on threads" {
+    let one = closed_run(80, 40_000, 0, 30, 1, 0)
+    let four = closed_run(80, 40_000, 0, 30, 4, 0)
+    assert one.starts.len() == four.starts.len() && one.capped == four.capped && one.starts.len() == 1200
+}
+
+/// Кто на месте раз в 10 мс и сколько стартов сделал каждый.
+priv fn closed_present(stages: [ClosedStage], threads: u64, answer: u64, grace: u64) -> (Vec<u64>, Vec<(u64, u64)>, u64, u64) {
+    let end = stages[stages.len() - 1].start + stages[stages.len() - 1].dur
+    let ticks = end / 10_000_000
+    let live: Vec<u64> = Vec.from_fn(ticks + 1) { _ => 0 }
+    let keys: Vec<(u64, u64)> = []
+    let cuts: u64 = 0
+    let user_ns: u64 = 0
+    for t in 0..threads {
+        let cfg = ClosedConfig { users: 100, interval: 1000, think_min: 0, think_max: 0, ramp_up: 0, end, drain: 0, own: Segment { shard: t, shards: threads }, stages: stages.to_vec(), grace }
+        let m = ClosedModel.new(cfg, [Phase { id: "s", duration_s: end / SECOND_NS, start_rate_milli: 1, rate_milli: 1 }], "seed", 0)
+        let flying: Vec<(u64, u64)> = []
+        for i in 0..ticks + 1 {
+            let now = i * 10_000_000
+            let still: Vec<(u64, u64)> = []
+            for f in flying { if f.0 <= now { m.finish(f.1, now) } else { still.push(f) } }
+            flying = still
+            while m.step(now) is .Some(s) {
+                flying.push((now + answer, s.user))
+                keys.push((s.who, s.iter))
+            }
+            while m.cut(now) is .Some(u) {
+                cuts += 1
+                flying = flying.filter({ f => f.1 != u })
+                m.finish(u, now)
+            }
+            live[i] += flying.len()
+        }
+        user_ns += m.stages[0].user_ns
+    }
+    (live, keys, cuts, user_ns)
+}
+
+test "closed: stages of users keep the planned number on any threads" {
+    let s = SECOND_NS
+    let stages: Vec<ClosedStage> = [
+        ClosedStage { start: 0, dur: 2 * s, from: 0, to: 20 }, ClosedStage { start: 2 * s, dur: 3 * s, from: 20, to: 20 },
+        ClosedStage { start: 5 * s, dur: 5 * s, from: 20, to: 100 }, ClosedStage { start: 10 * s, dur: 5 * s, from: 40, to: 40 },
+        ClosedStage { start: 15 * s, dur: 2 * s, from: 40, to: 0 }, ClosedStage { start: 17 * s, dur: 2 * s, from: 0, to: 10 },
+    ]
+    for threads in [1u64, 4] {
+        let (live, keys, cuts, user_ns) = closed_present(stages, threads, 50_000_000, 30 * s)
+        assert live[300] == 20 && live[450] == 20 && live[999] >= 99 && live[1010] == 40 && live[1490] == 40 && live[1700] <= 2 && cuts == 0
+        // Площадь под расписанием: 20 + 60 + 300 + 200 + 40 + 10 человеко-секунд, округление вниз и уход после итерации.
+        assert user_ns > 617 * s && user_ns < 643 * s
+        let seen: Map<(u64, u64), bool> = Map.new()
+        for k in keys { assert !seen.contains(k); seen.insert(k, true) }
+    }
+}
+
+test "closed: a long iteration of an extra user is cut after the grace" {
+    let s = SECOND_NS
+    let (live, _, cuts, _) = closed_present([ClosedStage { start: 0, dur: 2 * s, from: 10, to: 10 }, ClosedStage { start: 2 * s, dur: 10 * s, from: 4, to: 4 }], 1, 300 * s, 3 * s)
+    assert cuts == 6 && live[490] == 10 && live[510] == 4
+}
+
+test "closed: a number of iterations ends the model" {
+    let cases: Vec<(u64, u64, u64)> = [(1, 1000, 0), (3, 1000, 0), (4, 0, 7)]
+    for (threads, total, per) in cases {
+        let starts: Vec<u64> = []
+        for t in 0..threads {
+            let m = ClosedModel.new(ClosedConfig { users: 20, interval: 1000, think_min: 0, think_max: 0, ramp_up: 0, end: 600 * SECOND_NS, drain: 0, own: Segment { shard: t, shards: threads }, total, per_user: per },
+                [Phase { id: "s", duration_s: 600, start_rate_milli: 1, rate_milli: 1 }], "seed", 0)
+            let now: u64 = 0
+            while !m.over() {
+                let users: Vec<u64> = []
+                while m.step(now) is .Some(x) { starts.push(x.tick.index); users.push(x.user) }
+                now += 1_000_000
+                for u in users { m.finish(u, now) }
+            }
+        }
+        starts.sort()
+        assert starts.len() == (if per > 0 { 140 } else { 1000 })
+        if total > 0 { assert starts[0] == 0 && starts[999] == 999 }
+    }
+}
+
+/// Старты каждого человека: цель отвечает через `answer`, часы идут по миллисекунде.
+priv fn paced_starts(cfg: ClosedConfig, answer: u64) -> (Vec<Vec<u64>>, u64) {
+    let m = ClosedModel.new(cfg.clone(), [Phase { id: "s", duration_s: cfg.end / SECOND_NS, start_rate_milli: 1, rate_milli: 1 }], "seed", 0)
+    let starts: Vec<Vec<u64>> = Vec.from_fn(cfg.users) { _ => [] }
+    let flying: Vec<(u64, u64)> = []
+    let now: u64 = 0
+    while !m.over() {
+        while m.step(now) is .Some(s) { starts[s.user].push(now); flying.push((now + answer, s.user)) }
+        now += 1_000_000
+        let still: Vec<(u64, u64)> = []
+        for f in flying { if f.0 <= now { m.finish(f.1, now) } else { still.push(f) } }
+        flying = still
+    }
+    (starts, m.pace_missed)
+}
+
+test "closed: pace holds from start to start, a pause may only lengthen it" {
+    let s = SECOND_NS
+    let cfg = ClosedConfig { users: 4, interval: 1, think_min: 0, think_max: 0, pace_min: s, pace_max: s, ramp_up: 0, end: 20 * s, drain: 0 }
+    let (exact, none) = paced_starts(cfg, 200_000_000)
+    assert none == 0 && exact.all { t => t.len() == 20 && t[19] - t[0] == 19 * s }
+    let (slow, missed) = paced_starts(cfg, 1_500_000_000)
+    assert slow.all { t => t.len() == 14 && t[13] - t[0] == 19_500_000_000 } && missed == 56
+    let (rest, kept) = paced_starts(ClosedConfig { think_min: 2 * s, think_max: 2 * s, ..cfg.clone() }, 200_000_000)
+    assert kept == 0 && rest.all { t => t[1] - t[0] == 2_200_000_000 }
+    let (range, _) = paced_starts(ClosedConfig { pace_max: 3 * s, ..cfg.clone() }, 200_000_000)
+    for t in range { for i in 1..t.len() { assert t[i] - t[i - 1] >= s && t[i] - t[i - 1] <= 3 * s + 1_000_000 } }
+}

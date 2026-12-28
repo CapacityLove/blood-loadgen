@@ -1,0 +1,87 @@
+/// Прокси плана для движка: общие правила и то, что берётся из строки данных итерации.
+namespace loadgen
+
+/// Столбец таблицы: вход, где лежит её строка, и имя столбца.
+pub struct DetourCell { pub slot: u64, pub column: str }
+
+/// Правило, чей прокси собирается заново для каждой итерации.
+pub struct DetourPlan { pub rule: u64, pub url: Option<DetourCell> = .None, pub user: Option<DetourCell> = .None, pub password: Option<DetourCell> = .None, name: str = "", word: str = "" }
+
+/// Адреса и вход прокси плана; источники и общее правило — в [[Engine.detour_target]].
+fn Engine.add_detours(mut e: Engine, plan: Plan) fails { BadPlan } {
+    for p in plan.proxies {
+        let rule = DetourRule { bypass: p.bypass.clone(), headers: p.headers.clone() }
+        let user = if p.user is .Fixed { text } { text.clone() } else { "" }
+        let password = if p.password is .Secret { slot } { e.options.secrets.lookup_str(slot) ?? fail BadPlan { detail: "plan: proxy ${quoted(p.id)}: auth.password: the secret has no value" } } else { "" }
+        let named = p.user is .Fixed { .. } && p.password is .Secret { .. }
+        for text in p.urls {
+            let s = DetourServer.parse(text)?
+            if named { s.login = [(user.clone(), password.clone())] }
+            if s.kind is .Socks | .SocksRemote && p.headers.len() > 0 { fail BadPlan { detail: "plan: proxy ${quoted(p.id)}: SOCKS has no headers" } }
+            if detour_login_fault(s) is .Some(why) { fail BadPlan { detail: "plan: proxy ${quoted(p.id)}: $why" } }
+            rule.servers.push(s)
+        }
+        // Запросам без строки данных (вход OAuth, setup) такой прокси взять неоткуда.
+        if rule.servers.len() == 0 { rule.servers.push(DetourServer { host: "no-row-of-the-table.invalid", port: 1 }) }
+        e.detours.rules.push(move rule)
+    }
+    if plan.proxy != "" { e.detours.usual = e.detour_mark(plan, plan.proxy)? }
+}
+
+priv fn Engine.detour_mark(e: Engine, plan: Plan, id: str) -> u64 fails { BadPlan } { (plan.proxies.find_index({ p => p.id == id }) ?? fail BadPlan { detail: "plan: no proxy ${quoted(id)}" }) + 1 }
+
+/// Прокси источника сильнее общего; `none` — напрямую.
+fn Engine.detour_target(mut e: Engine, plan: Plan, id: str, host: str, port: u16) fails { BadPlan } {
+    let .Some(name) = plan.target_proxies.get_cloned(id) else { return }
+    let mark = if name == "none" { 0 } else { e.detour_mark(plan, name)? }
+    if e.detours.targets.any({ t => t.0 == host && t.1 == port && t.2 != mark }) { fail BadPlan { detail: "plan: targetOptions: two targets on ${quoted(host)} have different proxies" } }
+    e.detours.targets.push((host.clone(), port, mark))
+}
+
+/// Чьи столбцы нужны прокси этого сценария.
+fn Program.detours_of(p: Program, e: Engine, plan: Plan, id: str) -> Vec<DetourPlan> fails { BadPlan } {
+    let out: Vec<DetourPlan> = []
+    for k in 0..plan.proxies.len() {
+        let x = plan.proxies[k]
+        let one = DetourPlan { rule: k, url: p.detour_cell(x.cell, id, x.id)?, user: p.detour_cell(x.user, id, x.id)?, password: p.detour_cell(x.password, id, x.id)?, name: if x.user is .Fixed { text } { text.clone() } else { "" }, word: if x.password is .Secret { slot } { e.options.secrets.lookup_str(slot) ?? "" } else { "" } }
+        if one.url is .Some(_) || one.user is .Some(_) || one.password is .Some(_) { out.push(move one) }
+    }
+    out
+}
+
+priv fn Program.detour_cell(p: Program, x: ProxyText, id: str, proxy: str) -> Option<DetourCell> fails { BadPlan } {
+    let .Cell { table, column } = x else { return .None }
+    for slot in 0..p.wfs[p.entry].inputs.len() {
+        let .Some(g) = p.wfs[p.entry].inputs[slot] else { continue }
+        let from = match g.kind {
+            .Row { data, .. } => data.clone()
+            .Rows { plan } if !plan.list && !plan.all => plan.data.clone()
+            _ => continue
+        }
+        if from == table { return .Some(DetourCell { slot, column: column.clone() }) }
+    }
+    fail BadPlan { detail: "workflow $id: proxy ${quoted(proxy)} takes ${quoted("$table.$column")}, but the workflow has no input with a row of ${quoted(table)}" }
+}
+
+priv fn Flow.detour_value(mut f: Flow, e: Engine, p: Program, c: DetourCell) -> str fails { Fault } {
+    if f.frames[0].ins[c.slot].is_undefined() { f.materialize(e, p, 0, c.slot)? }
+    let v = f.frames[0].ins[c.slot].field(c.column) ?? fail plain_fault("proxy_invalid")
+    if v.as_str() is .Some(s) && s != "" { s.to_owned() } else { fail plain_fault("proxy_invalid") }
+}
+
+/// Прокси этой итерации; правила без столбцов сеть выбирает сама.
+fn Flow.detours(mut f: Flow, e: Engine, p: Program) -> Vec<DetourOwn> fails { Fault } {
+    let out: Vec<DetourOwn> = []
+    for d in p.detours {
+        let rule = e.detours.rules[d.rule]
+        let server = if d.url is .Some(c) { DetourServer.parse(f.detour_value(e, p, c)?) catch { _ => fail plain_fault("proxy_invalid") } } else { rule.servers[f.start.iteration % rule.servers.len()].clone() }
+        // Своё либо имя, либо пароль; второе — из плана.
+        let (user, password) = (d.name.clone(), d.word.clone())
+        if d.user is .Some(c) { user = f.detour_value(e, p, c)? }
+        if d.password is .Some(c) { password = f.detour_value(e, p, c)? }
+        if user != "" { server.login = [(user, password)] }
+        if detour_login_fault(server) is .Some(_) || (server.kind is .Socks | .SocksRemote && rule.headers.len() > 0) { fail plain_fault("proxy_invalid") }
+        out.push(DetourOwn { rule: d.rule, server })
+    }
+    out
+}

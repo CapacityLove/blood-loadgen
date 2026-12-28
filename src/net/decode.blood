@@ -1,0 +1,199 @@
+/// Распаковка тела ответа по `Content-Encoding`: без ввода-вывода, порциями, с пределом на результат.
+namespace loadgen
+
+@derive(Copy, std.Eq)
+enum Coding { Gzip, Deflate, Brotli, Zstd }
+
+/// Столько отдаёт один шаг распаковки: бомба не успевает занять память до проверки предела.
+const DECODE_STEP: u64 = 65_536
+/// Сжатое тело, которое разбирается только целиком (deflate, br и несколько слоёв), копится не больше этого.
+const WHOLE_MAX: u64 = 4_194_304
+/// Когда у тела считают длину, его распаковывают и дальше предела хранения, но не бесконечно.
+const COUNT_EXTRA: u64 = 67_108_864
+/// Предел распакованного, когда нужен хеш: память от него не растёт.
+const SUM_EXTRA: u64 = 8_589_934_592
+const MAX_CODINGS: u64 = 3
+
+/// Что распаковка дала запросу. `encoding` — заголовок ответа; `bytes` — `None`, если тело не распаковывали.
+pub struct Unpacked { pub encoding: str, pub bytes: Option<u64> = .None, pub partial: bool = false }
+
+enum UnpackKind {
+    Gzip { d: std.compress.gzip.Decoder },
+    Zstd { d: std.compress.zstd.Decoder },
+    /// Кодировки в порядке снятия.
+    Whole { codings: Vec<Coding>, raw: Vec<u8> },
+}
+
+pub struct BodyDecoder {
+    kind: UnpackKind,
+    /// Сколько байтов хранить и сколько распаковывать.
+    keep: u64,
+    most: u64,
+    lenient: bool,
+    fed: bool = false,
+    /// Ноль или один: хеши того, что вышло.
+    pub sums: Vec<BodySums> = [],
+    pub total: u64 = 0,
+    /// Почему дальше распаковывать нечего; пусто — всё в порядке.
+    pub why: str = "",
+    /// Результат больше предела: это предел тела, а не ошибка кодировки.
+    pub over: bool = false,
+}
+
+/// `Content-Encoding` одной строкой: нижний регистр, без `identity`, `x-gzip` — это `gzip`; пусто — тело как есть.
+pub fn body_encoding(headers: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, "Content-Encoding") { continue }
+        for part in h.1.split(",") {
+            let name = part.trim().lower()
+            if name.is_empty() || name == "identity" { continue }
+            names.push(if name == "x-gzip" { "gzip" } else { name })
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+/// Слои в порядке снятия: последний наложенный — первый. `Err` — почему такое тело не прочитать.
+priv fn codings_of(encoding: str) -> Result<Vec<Coding>, str> {
+    let out: Vec<Coding> = []
+    for name in encoding.split(", ") {
+        out.push(if name == "gzip" { .Gzip } else if name == "deflate" { .Deflate } else if name == "br" { .Brotli } else if name == "zstd" { .Zstd } else { return .Err("unknown content encoding ${quoted(name)}") })
+    }
+    if out.len() > MAX_CODINGS { return .Err("more than $MAX_CODINGS content encodings") }
+    out.reverse()
+    .Ok(out)
+}
+
+/// `count` — тело считают до конца, а хранят не больше `limit`.
+pub fn BodyDecoder.new(encoding: str, limit: u64, count: bool, lenient: bool) -> BodyDecoder {
+    let most = if count { limit + COUNT_EXTRA } else { limit }
+    match codings_of(encoding) {
+        .Ok(codings) => BodyDecoder { kind: if codings.len() == 1 { UnpackKind.of(codings[0]) } else { .Whole { codings, raw: [] } }, keep: limit, most, lenient }
+        .Err(why) => BodyDecoder { kind: .Whole { codings: [], raw: [] }, keep: limit, most, lenient, why },
+    }
+}
+
+/// Предел считает `take`; собственный предел gzip в стандартной библиотеке — 64 МиБ — не нужен.
+priv fn UnpackKind.of(c: Coding) -> UnpackKind {
+    match c {
+        .Gzip => .Gzip { d: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+        .Zstd => .Zstd { d: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, 8_388_608)) }
+        c => .Whole { codings: [c], raw: [] }
+    }
+}
+
+/// Ещё кусок сжатого тела; `true` — предел превышен, дальше читать незачем.
+pub fn BodyDecoder.feed(mut d: BodyDecoder, chunk: [u8], mut out: std.bytes.Bytes) -> bool {
+    if chunk.len() == 0 || d.over { return d.over }
+    d.fed = true
+    if d.why != "" { return false }
+    let kind = std.mem.replace<UnpackKind>(mut d.kind, .Whole { codings: [], raw: [] })
+    match kind {
+        .Whole { codings, raw } => {
+            if raw.len() + chunk.len() > WHOLE_MAX { d.why = "the compressed body is over $WHOLE_MAX bytes, the limit for deflate, br and several encodings" } else { raw.push_bytes(chunk) }
+            d.kind = .Whole { codings, raw }
+        }
+        .Gzip { d: z } => {
+            let rest = chunk
+            while true {
+                let step: Vec<u8> = []
+                let done: Result<u64, std.compress.gzip.Error> = try { .Ok(z.push_bounded(rest, DECODE_STEP, mut step)?.1) } catch { e => .Err(e) }
+                rest = chunk[chunk.len()..]
+                d.take(step, mut out)
+                if done is .Err(e) { d.why = "gzip: ${variant_name("$e")}" }
+                if d.over || !(done is .Ok(made) && made > 0) { break }
+            }
+            d.kind = .Gzip { d: z }
+        }
+        .Zstd { d: z } => {
+            let rest = chunk
+            while true {
+                let step: Vec<u8> = []
+                let done: Result<(u64, u64), std.compress.zstd.Error> = try { .Ok(z.push_bounded(rest, DECODE_STEP, mut step)?) } catch { e => .Err(e) }
+                d.take(step, mut out)
+                let .Ok(moved) = done else { if done is .Err(e) { d.why = "zstd: ${variant_name("$e")}" }; break }
+                rest = rest[moved.0..]
+                if d.over || (rest.len() == 0 && moved.1 == 0) { break }
+            }
+            d.kind = .Zstd { d: z }
+        }
+    }
+    d.over
+}
+
+/// Считать хеши распакованного: тогда предел не мешает целому файлу — если кодировка снимается кусками.
+pub fn BodyDecoder.with_sums(mut d: BodyDecoder, want: u8) {
+    if want == 0 { return }
+    d.sums.push(BodySums.new(want))
+    if !(d.kind is .Whole { .. }) { d.most = d.keep + SUM_EXTRA }
+}
+
+/// Сжатое тело кончилось.
+pub fn BodyDecoder.finish(mut d: BodyDecoder, mut out: std.bytes.Bytes) {
+    // Пустое тело — пустое в любой кодировке.
+    if !d.fed || d.why != "" || d.over { return }
+    let kind = std.mem.replace<UnpackKind>(mut d.kind, .Whole { codings: [], raw: [] })
+    match kind {
+        .Gzip { d: z } => {
+            while !z.is_finished() && !d.over {
+                let step: Vec<u8> = []
+                let done: Result<u64, std.compress.gzip.Error> = try { .Ok(z.finish_bounded(DECODE_STEP, mut step)?) } catch { e => .Err(e) }
+                d.take(step, mut out)
+                if done is .Err(e) { d.why = "gzip: ${variant_name("$e")}"; break }
+            }
+        }
+        .Zstd { d: z } => {
+            let step: Vec<u8> = []
+            let done: Result<u64, std.compress.zstd.Error> = try { .Ok(z.finish_reuse(mut step)?) } catch { e => .Err(e) }
+            d.take(step, mut out)
+            if done is .Err(e) { d.why = "zstd: ${variant_name("$e")}" }
+        }
+        .Whole { codings, raw } => {
+            let data = raw
+            for c in codings { data = d.whole(c, data) }
+            d.take(data, mut out)
+        }
+    }
+}
+
+/// Один слой целиком. Не вышло — то, что успело распаковаться.
+priv fn BodyDecoder.whole(mut d: BodyDecoder, c: Coding, data: Vec<u8>) -> Vec<u8> {
+    if d.why != "" && !d.lenient || d.over { return [] }
+    if c == .Gzip || c == .Zstd {
+        let one = BodyDecoder { kind: UnpackKind.of(c), keep: d.most, most: d.most, lenient: d.lenient }
+        let got = std.bytes.Bytes.new()
+        one.feed(data[..], mut got)
+        one.finish(mut got)
+        if one.why != "" { d.why = one.why.clone() }
+        d.over = d.over || one.over
+        return got.into_vec()
+    }
+    let out: Vec<u8> = []
+    if c == .Brotli {
+        let done: Result<u64, brotli.Error> = try { .Ok(brotli.decompress_into(data[..], d.most, mut out)?) } catch { e => .Err(e) }
+        if done is .Err(e) { if e is .OutputTooLarge { d.over = true } else { d.why = "br: ${variant_name("$e")}" } }
+        return out
+    }
+    let options = std.compress.deflate.Options { max_out: d.most }
+    // zlib по RFC 1950; часть серверов шлёт под этим именем голый deflate.
+    let zlib = data.len() >= 2 && (data[0] & 15) == 8 && ((data[0].to_u64() << 8) | data[1].to_u64()) % 31 == 0
+    let done: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try {
+        .Ok(if zlib { std.compress.deflate.inflate_zlib_prefix_into(data[..], options, mut out)? } else { std.compress.deflate.inflate_prefix_into(data[..], options, std.compress.deflate.WINDOW, mut out)? })
+    } catch { e => .Err(e) }
+    match done {
+        .Ok(.Complete { .. }) => {}
+        .Ok(.PrefixReached { .. }) => d.over = true
+        .Ok(.NeedInput { .. }) => d.why = "deflate: truncated"
+        .Err(e) => d.why = "deflate: ${variant_name("$e")}"
+    }
+    out
+}
+
+priv fn BodyDecoder.take(mut d: BodyDecoder, bytes: Vec<u8>, mut out: std.bytes.Bytes) {
+    let have = d.total
+    d.total += bytes.len()
+    if d.sums.len() > 0 { d.sums[0].feed(bytes[..]) }
+    if have < d.keep { out.push_bytes(bytes[..std.num.min(d.keep - have, bytes.len())]) }
+    if d.total > d.most { d.over = true }
+}

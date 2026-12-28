@@ -1,0 +1,151 @@
+/// JSON Pointer (RFC 6901) по значениям `Val`.
+namespace loadgen
+
+@derive(Copy, Eq, std.Show)
+pub struct PointerUnresolved {}
+
+/// Индекс массива без ведущих нулей.
+pub fn array_index(token: str) -> bool {
+    if token == "0" { return true }
+    if token.is_empty() || token.byte(0) == '0' { return false }
+    for i in 0..token.len() { if token.byte(i) < '0' || token.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn bad_escape(token: str) -> bool {
+    for i in 0..token.len() {
+        if token.byte(i) == '~' && (i + 1 >= token.len() || (token.byte(i + 1) != '0' && token.byte(i + 1) != '1')) { return true }
+    }
+    false
+}
+
+pub fn pointer_unescape(token: str) -> str { token.replace("~1", "/").replace("~0", "~") }
+pub fn pointer_escape(token: str) -> str { token.replace("~", "~0").replace("/", "~1") }
+
+pub fn pointer_valid(pointer: str) -> bool { (pointer == "" || pointer.starts_with("/")) && !bad_escape(pointer) }
+
+priv fn pointer_step(cur: Val, token: str) -> Option<u64> {
+    match cur {
+        .List { items } => {
+            if !array_index(token) { return .None }
+            let i = std.num.parse_u64(token) catch { _ => return .None }
+            if i < items.len() { .Some(i) } else { .None }
+        }
+        .Obj { value } => value.index(token)
+        _ => .None
+    }
+}
+
+/// Путь по индексам от корня; `None` — указатель никуда не ведёт.
+pub fn pointer_path(doc: Val, pointer: str) -> Option<Vec<u64>> {
+    if pointer == "" { return .Some([]) }
+    if !pointer.starts_with("/") { return .None }
+    let path: Vec<u64> = []
+    let tokens = pointer.split("/")
+    for t in 1..tokens.len() {
+        let encoded = tokens[t].clone()
+        if bad_escape(encoded) { return .None }
+        let .Some(i) = pointer_step(val_at(doc, path), pointer_unescape(encoded)) else { return .None }
+        path.push(i)
+    }
+    .Some(path)
+}
+
+/// Значение по пути индексов из [[pointer_path]].
+pub fn val_at(doc: Val, path: [u64]) -> view Val {
+    if path.len() == 0 { return doc }
+    match doc {
+        .List { items } => val_at(items[path[0]], path[1..path.len()])
+        .Obj { value } => val_at(value.vals[path[0]], path[1..path.len()])
+        _ => doc
+    }
+}
+
+pub fn resolve_pointer(doc: Val, pointer: str) -> Option<view Val> {
+    let .Some(path) = pointer_path(doc, pointer) else { return .None }
+    .Some(val_at(doc, path))
+}
+
+/// Полезную нагрузку enum нельзя править на месте: узел вынимается, правится и кладётся обратно.
+priv fn put_at(mut doc: Val, path: [u64], move v: Val) {
+    if path.len() == 0 { doc = move v; return }
+    let node = std.mem.replace<Val>(mut doc, Val.Null)
+    match move node {
+        .List { items } => {
+            let child = std.mem.replace<Val>(mut items[path[0]], Val.Null)
+            put_at(mut child, path[1..path.len()], move v)
+            items[path[0]] = move child
+            doc = Val.List { items: move items }
+        }
+        .Obj { value } => {
+            let child = std.mem.replace<Val>(mut value.vals[path[0]], Val.Null)
+            put_at(mut child, path[1..path.len()], move v)
+            value.vals[path[0]] = move child
+            doc = Val.object(move value)
+        }
+        other => { doc = move other }
+    }
+}
+
+/// Копия документа со значением по указателю; место должно уже быть.
+pub fn set_pointer(doc: Val, pointer: str, move v: Val) -> Val fails { PointerUnresolved } {
+    if pointer == "" { return v }
+    let copy = doc.json_clone()
+    let .Some(path) = pointer_path(copy, pointer) else { fail PointerUnresolved {} }
+    put_at(mut copy, path, move v)
+    copy
+}
+
+/// Новое место: `/-` — в конец списка, номер — вставка перед ним, имя — ключ объекта.
+pub fn add_pointer(mut doc: Val, pointer: str, move v: Val) fails { PointerUnresolved } {
+    let cut = last_slash(pointer) ?? fail PointerUnresolved {}
+    let token = pointer_unescape(pointer[cut + 1..pointer.len()].clone())
+    let .Some(path) = pointer_path(doc, pointer[0..cut].clone()) else { fail PointerUnresolved {} }
+    let parent = val_at(doc, path).json_clone()
+    match move parent {
+        .List { items } => {
+            let i = if token == "-" { items.len() } else if array_index(token) { std.num.parse_u64(token) ?? fail PointerUnresolved {} } else { fail PointerUnresolved {} }
+            if i > items.len() { fail PointerUnresolved {} }
+            items.insert(i, move v) ?? fail PointerUnresolved {}
+            put_at(mut doc, path, Val.List { items: move items })
+        }
+        .Obj { value } => {
+            value.set(token, move v)
+            put_at(mut doc, path, Val.object(move value))
+        }
+        _ => fail PointerUnresolved {}
+    }
+}
+
+/// Убирает место; если его нет — ничего.
+pub fn remove_pointer(mut doc: Val, pointer: str) {
+    let cut = last_slash(pointer) ?? return
+    let .Some(full) = pointer_path(doc, pointer) else { return }
+    let at = full[full.len() - 1]
+    let path = pointer_path(doc, pointer[0..cut].clone()) ?? return
+    let parent = val_at(doc, path).json_clone()
+    match move parent {
+        .List { items } => {
+            items.try_remove(at)
+            put_at(mut doc, path, Val.List { items: move items })
+        }
+        .Obj { value } => {
+            let left = Obj.new()
+            for i in 0..value.len() { if i != at { left.set(value.keys[i], value.vals[i].clone()) } }
+            put_at(mut doc, path, Val.object(move left))
+        }
+        _ => {}
+    }
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 { i -= 1; if s.byte(i) == '/' { return .Some(i) } }
+    .None
+}
+
+/// То же без копии: документ уже свой.
+pub fn set_pointer_in(mut doc: Val, pointer: str, move v: Val) fails { PointerUnresolved } {
+    let .Some(path) = pointer_path(doc, pointer) else { fail PointerUnresolved {} }
+    put_at(mut doc, path, move v)
+}

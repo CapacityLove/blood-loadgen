@@ -1,0 +1,289 @@
+/// Облачный вход `run` без флагов: разговор с Worker в своём потоке и со своим клиентом HTTP, нагрузка — в главном.
+namespace loadgen
+
+/// Снимки и решения нагрузки сеть не будит: их ждут не дольше этого.
+const CLOUD_POLL: u64 = 10_000_000
+/// Тело ответа на пакет журнала не нужно.
+const LOG_ANSWER_BYTES: u64 = 64 * 1024
+
+/// Чем машина прогона отличается от облачной: корни, секреты и цели — свои, а сигнал её останавливает.
+pub struct CloudOptions {
+    pub policy: AddressPolicy,
+    /// `None` — системные корни.
+    pub roots: Option<vtls.TrustStore> = .None,
+    pub identity: Option<vtls.ClientIdentity> = .None,
+    /// Системные корни рядом со своими `roots`.
+    pub system: Option<vtls.TrustStore> = .None,
+    pub guard: TargetGuard = TargetGuard {},
+    pub secrets: Map<str, str> = Map.new(),
+    /// Отпечаток сертификата координатора; пусто — обычный TLS.
+    pub pin: Vec<u8> = [],
+    /// Куда писать сводку своей части, что бы ни случилось с координатором.
+    pub keep: str = "",
+    /// Папка с файлами таблиц на своей машине.
+    pub data_dir: str = "",
+    pub crowd: RunCrowd = RunCrowd.Off,
+    /// Прокси окружения своей машины; у облачной его не спрашивают.
+    pub proxy_env: Vec<str> = [],
+}
+
+/// Весь облачный прогон; код выхода процесса.
+pub fn run_cloud(config: CloudConfig, opts: CloudOptions) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let desk = RunDesk.new()
+    // Облачную машину останавливает Worker командой; сигнал убивает процесс, как у движка на Go.
+    // Здесь сигналы только закрываются от остальных потоков; читает их поток разговора.
+    let signals = std.sys.Signals.open(if config.own() { [.Term, .Int] } else { [] }) catch { _ => {
+        desk.release()
+        return 1
+    } }
+    let log = LogRules {}
+    let levels = std.sys.Env.var("LOADGEN_LOG") ?? ""
+    // Опечатка в окружении машины прогон не отменяет.
+    if levels != "" && log.set_levels(levels) is .Some(why) { std.sys.Stdio.eprintln("engine: LOADGEN_LOG: $why") }
+    let code = scope {
+        let talk = fork { talk_to_service(config, opts, desk, log) }
+        let receivers: Vec<OtlpVerdict> = []
+        while true {
+            let order = desk.orders.recv() catch { _ => break }
+            match move order {
+                .Load { job, kind, outputs, leads } => {
+                    let result = load_part(job, kind, move outputs, leads, opts, desk, log, receivers)
+                    if kind == .Check { receivers = result.receivers.clone() }
+                    let _ = desk.reports.send(.Done { kind, result })
+                }
+                .Quit => break
+                // Нагрузка уже кончилась: приказ опоздал.
+                .Stop { .. } | .Cancel | .Stage { .. } | .Control { .. } => ()
+            }
+        }
+        std.tasks.Task.join_ok(move talk)
+    }
+    std.sys.Signals.close(move signals) ?? ()
+    desk.release()
+    code
+}
+
+priv fn load_part(job: str, kind: LoadKind, move outputs: Val, leads: bool, opts: CloudOptions, desk: RunDesk, log: LogRules, receivers: Vec<OtlpVerdict>) -> LoadResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let payload = JobPayload.parse(job) catch { e => return load_result(aborted(log, e.detail)) }
+    payload.site = Place.here().cloud
+    payload.proxy_env = opts.proxy_env.clone()
+    for k in opts.secrets.keys_view() { payload.secrets.insert(k.clone(), opts.secrets.get_cloned(k) ?? "") }
+    payload.site = Place.here().cloud
+    let roots = if opts.roots is .Some(own) { own.clone() } else { vtls.TrustStore.system() catch { _ => return load_result(aborted(log, "cannot read the system certificates")) } }
+    let given: Option<Obj> = if outputs.as_obj() is .Some(o) { .Some(o.to_owned()) } else { .None }
+    let data = DataTables.take(mut payload) catch { e => return load_result(aborted(log, redact(e.detail, payload.secrets))) }
+    data.read(opts.data_dir, data_memory_mb()) catch { e => return load_result(aborted(log, redact(e.detail, payload.secrets))) }
+    let end = (try run_job(payload, data, RunOptions { policy: opts.policy, roots: move roots, identity: opts.identity.clone(), guard: opts.guard.clone(), cloud: true, crowd: opts.crowd, kind, outputs: given, leads, log: log.clone(), receivers: receivers.clone(), profile: std.sys.Env.var("PROFILE_SELF") ?? "", system: opts.system.clone() }, desk))
+    match move end { .Ok(x) => load_result(move x), .Err(_) => load_result(aborted(log, "the machine's network failed")) }
+}
+
+priv fn load_result(move e: RunEnd) -> LoadResult {
+    LoadResult { summary: e.summary, outcome: e.outcome, reason: e.reason, outputs: e.outputs, setup_ok: e.setup_ok, journal: e.journal, samples: e.samples, files: e.files, receivers: e.receivers }
+}
+
+/// Поток разговора: исполняет действия `CloudRun` и отдаёт ему ответы, снимки и время.
+priv fn talk_to_service(config: CloudConfig, opts: CloudOptions, desk: RunDesk, log: LogRules) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals }
+{
+    let code: u8 = 1
+    try {
+        let roots = if config.own() { vtls.TrustStore.new() } else { vtls.TrustStore.system()? }
+        // Адрес Worker дан окружением машины, а не планом: запрет частных сетей — для цели.
+        let net = Net.open(.Any, move roots)?
+        let r = CloudRun.new(config.clone())
+        let signals = std.sys.Signals.open(if config.own() { [.Term, .Int] } else { [] }) catch { e => { Net.close(move net); fail e } }
+        let end = (try cloud_loop(mut net, mut r, opts, desk, signals, log))
+        std.sys.Signals.close(move signals) ?? ()
+        Net.close(move net)
+        if end is .Ok(c) { code = c } else { log.tell(.Error, .Run, "engine: the machine's network failed") }
+    } catch { _ => log.tell(.Error, .Run, "engine: cannot open sockets") }
+    let _ = desk.orders.send(.Quit)
+    code
+}
+
+/// Настенные часы, прочитанные один раз: их перевод посреди прогона не сдвигает ни старт, ни ступени.
+@derive(Copy)
+priv struct TalkClock { wall_ms: i64, at: u64 }
+
+priv fn TalkClock.start() -> TalkClock needs { std.sys.Clock } { TalkClock { wall_ms: std.sys.Clock.wall().ns / 1_000_000, at: std.sys.Clock.now() } }
+priv fn TalkClock.time(c: TalkClock) -> RunTime needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    RunTime { now, wall_ms: c.wall_ms + ((now - c.at) / 1_000_000).to_i64() }
+}
+
+priv fn cloud_loop(mut net: Net, mut r: CloudRun, opts: CloudOptions, desk: RunDesk, signals: std.sys.SignalWatcher, log: LogRules) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns, std.sys.Signals } fails { std.sys.IoError }
+{
+    net.pin = opts.pin.clone()
+    let pool = net.add_pool(false, if opts.pin.len() > 0 { .Pinned } else { .Service })
+    let clock = TalkClock.start()
+    let halted = false
+    let config_own = opts.keep != ""
+    let judged = false
+    let numbered = false
+    let lease = net.acquire(pool, std.sys.Clock.now())
+    // Запрос сети → номер запроса разговора.
+    let calls: Vec<(u64, u64)> = []
+    // Журнал — своим соединением: его зависший запрос снимков не держит. Программа `coordinate` журнала не берёт.
+    let log_lease = net.acquire(pool, std.sys.Clock.now())
+    let log_call: Option<u64> = .None
+    let book = RunLog.new(!r.service.config.own())
+    let held: Option<ServiceCall> = .None
+    r.tick(clock.time())
+    while true {
+        for a in move r.take_actions() {
+            let now = std.sys.Clock.now()
+            match move a {
+                .Call { call } => {
+                    if call.method == "PUT" && call.url.ends_with("/result") {
+                        // Сводка с итогами setup и teardown.
+                        keep_summary(opts.keep, call.body)
+                        // Приняв её, сервис уничтожает машину: журнал уходит раньше.
+                        book.close(now)
+                        held = .Some(move call)
+                        continue
+                    }
+                    calls.push((net.send(lease, service_net_call(call), now), call.id))
+                }
+                .Forget { id } => {
+                    for i in 0..calls.len() {
+                        if calls[i].1 != id { continue }
+                        net.cancel(calls[i].0, now)
+                        let _gone = take_at(mut calls, i)
+                        break
+                    }
+                }
+                .Log { text } => {
+                    let clean = redact(text, job_secrets(r.job, opts.secrets))
+                    log.tell(.Info, .Run, clean)
+                    book.line(clock.time().wall_ms, clean)
+                }
+                .Load { kind, outputs, leads } => { let _ = desk.orders.send(.Load { job: r.job.clone(), kind, outputs: move outputs, leads }) }
+                .Stop { lost, ask } => { let _ = desk.orders.send(.Stop { lost, ask: move ask }) }
+                .Cancel { .. } => { let _ = desk.orders.send(.Cancel) }
+                .Stage { command } => { let _ = desk.orders.send(.Stage { command: move command }) }
+                .Control { command, at } => { let _ = desk.orders.send(.Control { command: move command, at }) }
+                .Exit { code } => return code
+            }
+        }
+        let at = std.sys.Clock.now()
+        if book.over(at) && std.mem.replace<Option<ServiceCall>>(mut held, .None) is .Some(call) { calls.push((net.send(lease, service_net_call(call), at), call.id)) }
+        if book.packet(at) is .Some(body) {
+            log_call = .Some(net.send(log_lease, NetCall {
+                method: "POST", url: "${result_base(r.service.config.result_url)}/log", headers: [("Authorization", "Bearer ${r.service.config.run_token}"), ("Content-Type", "application/json")], body: NetBody.text(body),
+                sink: .Keep, body_limit: LOG_ANSWER_BYTES, timeout_ns: PROGRESS_CALL_NS,
+            }, at))
+        }
+        // Адресатов один-два: поток может подождать DNS сам.
+        for host in net.take_questions() {
+            net.resolved(look_up(host), std.sys.Clock.now())
+        }
+        let now = std.sys.Clock.now()
+        let due = now + CLOUD_POLL
+        if r.wake() is .Some(t) { due = std.num.min(due, t) }
+        if book.wake() is .Some(t) { due = std.num.min(due, t) }
+        if net.next_deadline() is .Some(t) { due = std.num.min(due, t) }
+        net.poll(if net.has_events() { 0 } else { due - std.num.min(due, now) })?
+        for e in move net.take_events() {
+            let .Done { call, reply, .. } = move e else { continue }
+            if log_call == .Some(call) {
+                log_call = .None
+                book.answered(if reply.error is .Some(_) { 0 } else { reply.status.to_u64() }, std.sys.Clock.now())
+                continue
+            }
+            let id: Option<u64> = .None
+            for i in 0..calls.len() {
+                if calls[i].0 != call { continue }
+                id = .Some(calls[i].1)
+                let _gone = take_at(mut calls, i)
+                break
+            }
+            if id is .Some(n) { r.answer(n, service_answer(reply), clock.time()) }
+            if r.job != "" && !numbered {
+                numbered = true
+                book.of_part(job_part(r.job))
+            }
+            if config_own && !judged && r.job != "" {
+                judged = true
+                if part_refusal(r.job, opts) is .Some(why) { r.refuse(why, clock.time()) }
+            }
+        }
+        while desk.reports.try_recv() is .Ok(x) {
+            match move x {
+                .Second { snapshot } => r.publish(move snapshot)
+                .Order { order } => r.order(move order)
+                // Что команда принята, сервис видит по снимку.
+                .Controlled { .. } => ()
+                .Told { events, lines } => {
+                    for e in move events { book.event(move e) }
+                    for (at, text) in lines { book.line(at, text) }
+                }
+                .Done { kind, result } => {
+                    if kind == .Body { keep_summary(opts.keep, result.summary) }
+                    if kind == .Whole || kind == .Body || result.outcome != .Completed {
+                        let why = if result.reason == "" { result.outcome.text() } else { "${result.outcome.text()}: ${result.reason}" }
+                        book.event(RunEvent { kind: "run_finished", at_ms: clock.time().wall_ms, text: redact(why, job_secrets(r.job, opts.secrets)) })
+                    }
+                    r.loaded(kind, move result, clock.time())
+                }
+            }
+        }
+        if std.sys.Signals.try_recv(signals)? is .Some(_) {
+            if halted { let _ = desk.orders.send(.Cancel); return EXIT_INTERRUPTED }
+            halted = true
+            r.halt(clock.time())
+        }
+        if r.wake() is .Some(t) && t <= std.sys.Clock.now() { r.tick(clock.time()) }
+    }
+    1
+}
+
+priv fn service_net_call(call: ServiceCall) -> NetCall {
+    NetCall {
+        method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: NetBody.text(call.body),
+        sink: .Keep, body_limit: JOB_MAX_BYTES + 1, timeout_ns: call.timeout_ns,
+    }
+}
+
+/// Номер машины в прогоне; у одиночной — 0.
+priv fn job_part(job: str) -> u64 {
+    let v = parse_val(job) ?? Val.Undefined
+    if v.field("part") is .Some(p) { std.f64.max(p.as_num() ?? 0.0, 0.0).to_u64() } else { 0 }
+}
+
+/// Почему эта машина не возьмёт задание: цели, частота, секреты. Лишнее имя секрета — предупреждение.
+priv fn part_refusal(job: str, opts: CloudOptions) -> Option<str> needs { std.sys.Stdio } {
+    let p = JobPayload.parse(job) catch { e => return .Some(e.detail.clone()) }
+    let needed = plan_names(p.plan, "requiredSecretEnv")
+    for k in opts.secrets.keys_view() { if !needed.contains(k) { std.sys.Stdio.eprintln("join: warning: the plan has no use for the secret $k") } }
+    if p.secrets.len() > 0 && !opts.guard.on() { return .Some("targets_required: the coordinator sends secrets, so name where this machine may send them: --allow-target HOST[:PORT]") }
+    for k in opts.secrets.keys_view() { p.secrets.insert(k.clone(), opts.secrets.get_cloned(k) ?? "") }
+    let data = DataTables.take(mut p) catch { e => return .Some(redact(e.detail, p.secrets)) }
+    if data.files.len() > 0 && opts.data_dir == "" { return .Some("data_file_missing: table ${quoted(data.files[0].name)} is a file: name its folder with --data-dir") }
+    let info = RunInfo.prepare(p, "", data, true) catch { e => return .Some(redact(e.detail, p.secrets)) }
+    info.guard_refusal(opts.guard)
+}
+
+/// Секреты задания для маскировки журнала; строк мало, разбор на каждую не мешает.
+priv fn job_secrets(job: str, own: Map<str, str>) -> Map<str, str> {
+    let out = own.clone()
+    if (try JobPayload.parse(job)) is .Ok(p) { for k in p.secrets.keys_view() { out.insert(k.clone(), p.secrets.get_cloned(k) ?? "") } }
+    out
+}
+
+/// Сводка части в её файле — страховка от потери последнего запроса.
+priv fn keep_summary(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "" || text == "" || text == "{}" { return }
+    std.sys.Fs.write_atomic(path, text) catch { e => std.sys.Stdio.eprintln("join: $path: cannot write (${e.kind})") }
+}
+
+priv fn service_answer(r: NetReply) -> ServiceAnswer {
+    if r.error is .Some(e) { return .Failed { error: e.detail.clone() } }
+    if r.status == 0 { return .Failed { error: "no answer" } }
+    if r.truncated || r.body.len() > JOB_MAX_BYTES { return .Failed { error: "response too large" } }
+    .Status { code: r.status.to_u64(), body: std.text.from_utf8_lossy(r.body.view_of()) }
+}

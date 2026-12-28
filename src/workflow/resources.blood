@@ -1,0 +1,197 @@
+/// Ресурсы страницы: что браузер запросил бы, разобрав её HTML. CSS и скрипты не разбираются.
+namespace loadgen
+
+const RESOURCES_MAX: u64 = 200
+/// Байтов на ресурсы одной страницы.
+pub const PAGE_BYTES_MAX: u64 = 52_428_800
+/// Части имени файла короче — слова, а не хеш.
+const HASH_PART: u64 = 8
+
+/// `http.resources` шага.
+pub struct StepResources { include: Vec<str>, exclude: Vec<str>, fail_step: bool, by_path: bool }
+
+/// Ресурсы одной страницы: их запрашивает драйвер, ответ — `Page { id }`.
+pub struct PageLoad {
+    /// Имя шага для журнала; без журнала пусто.
+    pub step: str,
+    pub operation: str,
+    pub items: Vec<PageItem> = [],
+    pub header: Vec<(str, str)> = [],
+    pub http: StepHttp,
+    pub timeout: u64,
+    pub shape: NetShape = NetShape {},
+    pub proxy: Option<ProxyLine> = .None,
+    pub certificate: u64 = 0,
+    /// Адреса не наших хостов: их не запрашивают.
+    pub foreign: Vec<str> = [],
+    pub filtered: u64 = 0,
+    pub over: u64 = 0,
+}
+/// `name` — строка учёта; пусто — общая строка шага.
+/// `header` — условия кеша, `ask` — чем запрос был для него.
+pub struct PageItem { pub url: str, pub cookies: Vec<(str, str)>, pub name: str, pub header: Vec<(str, str)> = [], pub ask: Option<CacheAsk> = .None }
+
+pub fn StepResources.of(v: Val, site: ExprSite) -> StepResources fails { BadPlan } {
+    for k in obj_keys(v) { if !(k is "include" | "exclude" | "failStep" | "names") { fail site.bad("http.resources: unknown field ${quoted(k)}") } }
+    let names = field_str(v, "names")
+    if !(names is "" | "one" | "path") { fail site.bad("http.resources.names is one or path") }
+    StepResources { include: plan_strs(v, "include")?, exclude: plan_strs(v, "exclude")?, fail_step: plan_bool(v, "failStep", false)?, by_path: names == "path" }
+}
+
+/// `*` — сколько угодно любых байт; без неё — весь путь целиком.
+fn path_matches(mask: str, path: str) -> bool {
+    let parts: Vec<str> = [x.clone() for x in mask.split("*")]
+    if parts.len() == 1 { return mask == path }
+    let last = parts[parts.len() - 1].clone()
+    if !path.starts_with(parts[0]) || !path.ends_with(last) || path.len() < parts[0].len() + last.len() { return false }
+    let at = parts[0].len()
+    let end = path.len() - last.len()
+    for i in 1..parts.len() - 1 {
+        if parts[i].is_empty() { continue }
+        let k = find_at(path, parts[i], at) ?? return false
+        at = k + parts[i].len()
+        if at > end { return false }
+    }
+    true
+}
+
+priv fn StepResources.takes(s: StepResources, path: str) -> bool {
+    (s.include.len() == 0 || s.include.any(|m| path_matches(m, path))) && !s.exclude.any(|m| path_matches(m, path))
+}
+
+/// Хеш, а не слово: шестнадцатеричное с цифрой или буквы и цифры вперемешку.
+priv fn looks_hashed(s: str) -> bool {
+    if s.len() < HASH_PART { return false }
+    let (hex, digits, turns) = (true, 0u64, 0u64)
+    let was: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let kind: u8 = if std.text.is_ascii_digit(c) { 1 } else if c >= 'A' && c <= 'Z' { 2 } else { 3 }
+        if kind == 1 { digits += 1 }
+        hex = hex && (kind == 1 || (c | 32) >= 'a' && (c | 32) <= 'f')
+        if was > 0 && was != kind { turns += 1 }
+        was = kind
+    }
+    (hex && digits > 0) || turns * 2 >= s.len()
+}
+
+/// Путь для учёта: хеш сборки в имени файла — `*`, иначе у каждого выпуска были бы свои строки.
+fn hashless(path: str) -> str {
+    let from = if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
+    let out = path[0..from].clone()
+    let at = from
+    for i in from..path.len() + 1 {
+        if i < path.len() && !one_of(path.byte(i), ".-_~") { continue }
+        out.push(if looks_hashed(path[at..i]) { "*" } else { path[at..i] })
+        if i < path.len() { out.push(path[i..i + 1]) }
+        at = i + 1
+    }
+    out
+}
+
+/// Первый адрес `srcset`.
+priv fn first_of_set(set: str) -> str {
+    let a: u64 = 0
+    while a < set.len() && (space_at(set, a) > 0 || set.byte(a) == ',') { a += 1 }
+    let b = a
+    while b < set.len() && space_at(set, b) == 0 { b += 1 }
+    while b > a && set.byte(b - 1) == ',' { b -= 1 }
+    set[a..b].clone()
+}
+
+/// Скрипт, который браузер исполнит: у данных `type` чужой, `nomodule` — для старых.
+priv fn HtmlPage.runs(p: HtmlPage, node: u32) -> bool {
+    if p.attribute(node, "nomodule") is .Some(_) { return false }
+    let kind = (p.attribute(node, "type") ?? "").trim().lower()
+    kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript")
+}
+
+/// Адреса, как они написаны, в порядке документа.
+priv fn HtmlPage.resource_links(p: HtmlPage) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < p.elements.len() {
+        let e = p.elements[i]
+        let tag = p.nodes[e.node.to_u64()].tag
+        i += 1
+        if tag == .Template { i = e.end.to_u64(); continue }
+        if tag == .Script {
+            if p.runs(e.node) && p.attribute(e.node, "src") is .Some(x) { out.push(x) }
+            continue
+        }
+        if tag != .Other && tag != .Void && tag != .HeadOnly && tag != .Scope { continue }
+        match p.name(p.nodes[e.node.to_u64()]) {
+            "img" => {
+                let one = first_of_set(p.attribute(e.node, "srcset") ?? "")
+                if one.is_empty() { one = p.attribute(e.node, "src") ?? "" }
+                out.push(move one)
+            }
+            "link" => {
+                let rel = " ${(p.attribute(e.node, "rel") ?? "").lower()} "
+                if [" stylesheet ", " icon ", " preload ", " modulepreload "].any(|x| rel.contains(x)) && p.attribute(e.node, "disabled") is .None && p.attribute(e.node, "href") is .Some(x) { out.push(x) }
+            }
+            // Из вариантов браузер берёт один: первый `source`, а картинка внутри — запасная.
+            "picture" | "video" | "audio" => {
+                let picture = p.name(p.nodes[e.node.to_u64()]) == "picture"
+                let one = if picture { "" } else { p.attribute(e.node, "src") ?? "" }
+                for k in i..e.end.to_u64() {
+                    if !one.is_empty() { break }
+                    let x = p.elements[k].node
+                    if p.nodes[x.to_u64()].tag == .Void && p.name(p.nodes[x.to_u64()]) == "source" { one = if picture { first_of_set(p.attribute(x, "srcset") ?? "") } else { p.attribute(x, "src") ?? "" } }
+                }
+                if one.is_empty() { continue }
+                if picture || p.attribute(e.node, "preload") != .Some("none") { out.push(move one) }
+                i = e.end.to_u64()
+            }
+            "object" => if p.attribute(e.node, "data") is .Some(x) { out.push(x); i = e.end.to_u64() }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Что странице `own` понадобится сверх неё самой: полные адреса без повторов.
+fn HtmlPage.resources(p: HtmlPage, own: str) -> Vec<(str, http.Url)> {
+    let from = p.links_from(own)
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<(str, http.Url)> = []
+    for raw in p.resource_links() {
+        let x = js_trim(raw)
+        if x.is_empty() { continue }
+        let cut = find_at(x, "?", 0) ?? find_at(x, "#", 0) ?? x.len()
+        let slashed = "${x[0..cut].clone().replace("\\", "/")}${x[cut..x.len()]}"
+        let clean = clean_location(slashed) ?? continue
+        let (url, u) = split_uri(resolve_reference(from, clean)).wire_url() ?? continue
+        if seen.contains(url) { continue }
+        seen.insert(url.clone(), true)
+        out.push((url.clone(), u.clone()))
+    }
+    out
+}
+
+/// Ресурсы принятой страницы; у ответа не HTML их нет.
+fn Flow.page_load(mut f: Flow, e: Engine, p: Program, r: StepRequest, x: StepResources, target: Option<Box<StepTarget>>, mut a: StepAnswer) -> PageLoad fails { Fault } {
+    let out = PageLoad { step: if f.start.traced { p.request_label(r.name) } else { "" }, operation: r.operation.clone(), http: r.http.clone(), timeout: f.step_timeout(p, r)?, shape: f.net_shape(r.http), proxy: f.proxy(e, p)?, certificate: f.certificate(e, p)? }
+    out.timeout = if out.timeout == 0 { REQUEST_TIMEOUT } else { std.num.min(out.timeout, MAX_REQUEST_TIMEOUT) }
+    if !(header_value(a.header, "content-type") ?? "").lower().contains("html") { return out }
+    let own = a.url[0..find_at(a.url, "#", 0) ?? a.url.len()].clone()
+    let page = a.build_tree(false)?
+    let home = Origin.of(http.parse_url(own) catch { _ => return out })
+    // Учётные данные шага картинкам не нужны: с ними идёт только то, чем клиент себя называет, и cookie.
+    let sent = e.ops[r.op].headers.clone()
+    if target is .Some(t) { for h in t.view().headers { sent.push(h.clone()) } }
+    for h in sent { if h.0.eq_ignore_ascii_case("user-agent") || h.0.eq_ignore_ascii_case("accept-language") { set_pair(mut out.header, h.0, h.1.clone()) } }
+    set_pair(mut out.header, e.run_header, e.options.load_run_id.clone())
+    out.header.push(("Referer", "${home.key()}/"))
+    for (url, u) in a.page[page].resources(own) {
+        let origin = Origin.of(u)
+        if e.allowed(origin) != .Target { out.foreign.push(url.clone()); continue }
+        let path = u.target[0..find_at(u.target, "?", 0) ?? u.target.len()].clone()
+        if !x.takes(path) { out.filtered += 1; continue }
+        if out.items.len() >= RESOURCES_MAX { out.over += 1; continue }
+        let one = PageItem { url: url.clone(), cookies: f.jar_at(r.cookies.bank).matching(origin.site(), u.target, f.wall_ms()), name: if x.by_path { "${r.operation} ${hashless(path)}" } else { "" } }
+        if p.cache != .Off && f.page_from_cache(p, out, mut one) { continue }
+        out.items.push(move one)
+    }
+    out
+}

@@ -1,0 +1,747 @@
+/// Прогон от setup до сводки: порядок шагов, секунда, остановка, исход. Перенос execute, everySecond и conclude.
+namespace loadgen
+
+pub const TRACE_SALT_BYTES: u64 = 16
+
+pub struct RunOptions {
+    pub policy: AddressPolicy,
+    pub roots: vtls.TrustStore,
+    /// Сертификат клиента для целей с mTLS, только офлайн-вход.
+    pub identity: Option<vtls.ClientIdentity> = .None,
+    pub guard: TargetGuard = TargetGuard {},
+    /// Печатать снимок каждой секунды.
+    pub snapshots: bool = true,
+    pub cloud: bool = false,
+    pub kind: LoadKind = LoadKind.Whole,
+    /// Эта часть прогона судит полки по замерам всех частей.
+    pub leads: bool = false,
+    /// Outputs setup, который исполнила другая машина или прошлый вызов.
+    pub outputs: Option<Obj> = .None,
+    /// Файл журнала отладки офлайн-входа.
+    pub journal_path: str = "",
+    /// Файл подробностей офлайн-входа.
+    pub detail_path: str = "",
+    pub raw_path: str = "",
+    pub log: LogRules = LogRules {},
+    /// Потоков нагрузки; 0 — по ядрам или LOADGEN_THREADS.
+    pub threads: u64 = 0,
+    /// Данные приготовил другой прогон: ни setup, ни teardown.
+    pub no_setup: bool = false,
+    /// Данные ещё понадобятся: teardown сделает другой прогон.
+    pub defer_teardown: bool = false,
+    pub crowd: RunCrowd = RunCrowd.Off,
+    /// `--source-addresses`; пусто — адрес выбирает ядро.
+    pub sources: Vec<std.sys.IpAddr> = [],
+    /// `--response-memory`, байт на весь процесс; 0 — половина памяти.
+    pub response_memory: u64 = 0,
+    /// `--profile-self`: файл, куда потоки пишут, на что ушло их время.
+    pub profile: str = "",
+    /// `--tls-keylog`: файл, куда дописываются ключи соединений с целями.
+    pub keylog: str = "",
+    /// `--stop-grace`: сколько доработать после сигнала, нс.
+    pub stop_grace: u64 = STOP_GRACE_COMMAND,
+    /// Проверка приёмников OTLP, сделанная отдельным вызовом.
+    pub receivers: Vec<OtlpVerdict> = [],
+    /// Системные корни без `--ca-cert`: к ним прибавляется `telemetry.otlp.tls.ca`; `None` — `roots`.
+    pub system: Option<vtls.TrustStore> = .None,
+}
+
+pub fn Runner.new(info: RunInfo, move opts: RunOptions, now: u64) -> Runner
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { BadPlan, std.sys.IoError }
+{
+    let col = info.collector()
+    let reply_ops: Map<str, Vec<str>> = Map.new()
+    for sc in info.scenarios {
+        if info.engine.scenario(sc.id) is .Some(p) { reply_ops.insert(sc.id.clone(), p.stream_reply_ops()) }
+    }
+    let search: Vec<SearchHold> = []
+    let rooms: Vec<RoomSearch> = []
+    let hold = Hold {}
+    let roomed = if info.search is .Some(c) { c.rooms } else { false }
+    if roomed && info.search is .Some(c) {
+        let conds = if info.slo is .Some(s) { s.conditions.clone() } else { [] }
+        let barrier = info.scenarios.any { sc => !sc.background && !sc.barriers.is_empty() }
+        let (every, names): (u64, Option<SummaryUnitNames>) = if info.plan.search is .Some(p) { (p.room_start_every_ms, unit_names(p)) } else { (0, .None) }
+        let min = if info.plan.adaptive_hold is .Some(a) { a.min_seconds } else { 0 }
+        if info.shard == 0 { rooms.push(RoomSearch.new(c, conds, RoomSearchOptions { hold_min_s: min, barrier, start_every_ms: every, names })?) }
+    } else {
+        hold = Hold.new(info.plan, info.slo, HoldOptions { stages: info.stages.clone(), stream_reply_ops: reply_ops, partial: info.segment.partial(), coordinated: info.coordinated, role: info.role, labels: col.label_names(), metrics: info.sets.metrics.clone(), checks: info.engine.ops.map { o => o.check_names.clone() } })?
+        for i in 0..info.stages.len() { if hold.holds(i) { col.set_hold(i) } }
+        // Разгон прямо перед полкой нужной длины окна не судят: провал на его частоте ловит полка.
+        for i in 1..std.num.max(info.stages.len(), 1) {
+            if hold.holds(i) && info.stages[i - 1].start_rps != info.stages[i - 1].target_rps { col.set_hold_ramp(i - 1) }
+        }
+        if info.search is .Some(c) { search.push(SearchHold.new(c, mut hold)?) }
+    }
+    let RunOptions { policy, roots, identity, guard, snapshots, cloud, log, no_setup, defer_teardown, crowd, sources, keylog, response_memory, stop_grace, receivers, detail_path, raw_path, .. } = move opts
+    let wall_s = std.sys.Clock.wall().ns / 1_000_000_000
+    if identity is .Some(id) && identity_stale(id, wall_s) is .Some(why) { fail BadPlan { detail: "client-cert: $why" } }
+    let own_tls: Vec<(Option<vtls.TrustStore>, Option<vtls.ClientIdentity>)> = []
+    for t in info.engine.target_tls { own_tls.push((t.trust(roots) catch { e => fail BadPlan { detail: "target ${t.host}: ${e.detail}" } }, t.client(wall_s) catch { e => fail BadPlan { detail: "target ${t.host}: ${e.detail}" } })) }
+    let identities = info.engine.identities(wall_s)?
+    if info.engine.detours.on() && policy is .Public { fail BadPlan { detail: "proxy_not_allowed: a proxy works only on your own machine" } }
+    if info.plan.dns_servers.len() > 0 && policy is .Public { fail BadPlan { detail: "dns_servers_not_allowed: dns.servers works only on your own machine" } }
+    let net = Net.open(policy, move roots)?
+    for (trust, id) in move own_tls { net.add_profile(move trust, move id) }
+    net.stale_retry = info.plan.stale_retry
+    let room = if response_memory > 0 { response_memory } else { (data_memory_mb() * 1_048_576.0 / 2.0).to_u64() }
+    net.limit_bodies(room / std.num.max(info.shard_count, 1))
+    col.cfg.body_room = room
+    col.cfg.body_room_named = response_memory > 0
+    net.h2 = info.plan.http2
+    net.dns = DnsBook.new(info.plan.dns_select, info.shard, schedule_seed([info.seed.clone(), "dns"]), info.plan.dns_ttl)
+    net.dns.by_record = info.plan.dns_by_record
+    net.own_names = info.plan.dns_servers.len() > 0
+    net.dns.family = info.plan.dns_family ?? .Auto
+    net.identity = identity
+    net.identities = move identities
+    net.sources = SourceBook.new(sources, info.shard)
+    net.tls = info.plan.tls.clone()
+    net.tls.keylog = keylog != ""
+    net.sites = info.engine.sites.clone()
+    net.guard = guard.of_thread(info.shard, info.shard_count)
+    net.noted = NetNotes { net: log.on(.Net, .Debug), tls: log.on(.Tls, .Debug), dns: log.on(.Dns, .Debug) }
+    net.hosts = info.plan.hosts.clone()
+    net.detours = info.engine.detours.clone()
+    net.target_tls = info.engine.target_tls.clone()
+    net.rules = info.plan.pool
+    net.target_rules = info.engine.pools.clone()
+    let r = Runner {
+        redactor: info.engine.redactor.clone(), book: EngineLog { rules: move log, thread: info.shard }, tokens: TokenCache.new(), logins: LoginDesk.new(schedule_seed([info.run_id.clone(), "logins", "${info.shard}"])),
+        net, col, hold, search, rooms, roomed, det: Detector.watching(info.engine.balanced.map({ b => b.spots.map({ s => s.addr.clone() }) })), todo: std.VecDeque.new(), alarms: std.BinaryHeap.new(),
+        stage_cancelled: Vec.filled(info.stages.len(), false), sampler: Sampler.new(now), strain: OverloadWatch.new(info.plan.overload_after, info.plan.overload_stops), made_at: now, messages: MessageQuota.new(info.engine.messages.len(), info.shard, info.shard_count), samples: if info.engine.captures { [FailureSamples.new(info.shard_count)] } else { [] }, snapshots, cloud, coordinated: info.coordinated, shard: info.shard, shard_count: info.shard_count, part_share: info.segment.share(), crowd,
+    }
+    let target: PoolPeer = if info.plan.insecure_skip_tls_verify { .Unchecked } else { .Target }
+    r.rtc.io.ips = local_ips6()
+    r.no_setup = no_setup
+    r.open_bulk(info, detail_path)
+    r.open_raw(info, raw_path)
+    r.links = info.engine.reads_links()
+    r.defer_teardown = defer_teardown
+    r.keylog = keylog
+    r.quit.grace = stop_grace
+    r.receivers = receivers
+    r.col.role_rows.reused = no_setup
+    for sc in info.scenarios {
+        r.pools.push(r.net.add_pool(sc.connections == "per-iteration", target, sc.connections == "per-request", sc.reset, sc.per_host))
+        r.counts.push(0)
+        r.arrive.push(.None)
+    }
+    r.sampler.ports.watched = info.shard == 0 && info.scenarios.any({ sc => sc.connections.starts_with("per-") })
+    r.open_tables(info)
+    // Последний пул — setup, teardown и запросы токенов.
+    r.pools.push(r.net.add_pool(false, target))
+    r.login_lease = r.net.acquire(r.pools[r.pools.len() - 1], now)
+    r.wall_base = std.sys.Clock.wall().ns.to_u64() - now
+    r.book.tick(r.wall_base + now)
+    if info.plan.request_caps.len() > 0 { r.throttle.push(Throttle.new(info.plan.request_caps, info.segment.share() / info.shard_count.to_f64(), now)) }
+    r.open_wires(info, target, now)
+    for h in info.plan.helpers { r.helpers.push(HelperDesk.new(wire_share(h.concurrency, info.shard, info.shard_count), now)) }
+    if info.shard == 0 && info.engine.save_files.len() > 0 { r.saved.push(SavedRows.new(info.engine.save_files, info.segment)) }
+    if info.engine.stores.len() + info.engine.deliveries.len() > 0 {
+        r.storing = true
+        r.alone = info.segment.lo == 0 && info.segment.hi == info.segment.l
+        if info.shard == 0 {
+            let all = Stores.new(info.engine.stores, schedule_seed([info.seed.clone(), "stores"]))
+            all.books = info.engine.deliveries.map { d => DeliveryBook.new(d) }
+            r.stores.push(move all)
+        }
+    }
+    r
+}
+
+priv fn unit_names(s: Search) -> Option<SummaryUnitNames> {
+    let .Some(u) = s.units else { return .None }
+    if u.one == "" || u.many == "" { .None } else { .Some(SummaryUnitNames { one: u.one.clone(), many: u.many.clone() }) }
+}
+
+/// Диспетчеры, пулы и закрытые модели; `lead` — сколько до начала расписания готовятся сеансы.
+priv fn Runner.open_load(mut r: Runner, info: RunInfo, start: u64, lead: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    r.start = start
+    if r.throttle.len() > 0 { r.throttle[0].begin(start, std.sys.Clock.now()) }
+    r.avg_at = start
+    r.avg_from = start
+    r.people = info.scenarios.map { sc => sc.people }
+    r.begun = Vec.filled(info.scenarios.len(), 0)
+    if info.gathers.len() > 0 {
+        r.gather_alive = Vec.filled(info.scenarios.len(), .None)
+        if r.shard == 0 { r.gather.push(GatherDesk.new(info.gathers.clone(), r.shard_count)) }
+    }
+    r.chained = info.scenarios.any { sc => sc.after is .Some(_) }
+    if r.chained {
+        r.ended = Vec.filled(info.scenarios.len(), false)
+        if r.shard == 0 {
+            let links = info.scenarios.map { sc => if sc.after is .Some(a) { ChainLink { on: .Some(a.0), max_wait: a.1, length: sc.length, lead: sc.pool_over } } else { ChainLink { length: sc.length } } }
+            let chain = ScenarioChain.new(links, r.shard_count, start)
+            // За сценарием, чья подготовка не прошла, никто не идёт.
+            for i in 0..info.scenarios.len() { if r.col.role_rows.dropped.any({ d => d.workflow == info.scenarios[i].id }) { chain.drop(i, "", mut r.chain_todo) } }
+            r.chain.push(move chain)
+        }
+    }
+    for i in 0..info.scenarios.len() { if info.scenarios[i].after is .Some(_) { r.arrive[i] = .Waits } else { r.open_scenario(info, i, start, lead) } }
+    r.hold.run_start = start
+    let own = r.sampler.limits
+    r.happened("run_started", start, "engine blood $ENGINE_VERSION, ${js_number(r3(own.cpus))} cores, ${r.shard_count} threads")
+    if r.narrates {
+        r.stage_told = r.stage_at(0)
+        r.happened("stage_started", start, r.stage_told.clone())
+        r.herald_start(start)
+        r.herald_stage(r.stage_told.clone(), start)
+    }
+    if r.search.len() > 0 {
+        let fx = r.search[0].begin(mut r.hold, start)
+        r.apply(fx, start)
+    }
+    if r.rooms.len() > 0 {
+        let fx = r.rooms[0].begin(start)
+        r.apply(fx, start)
+    }
+}
+
+/// Диспетчер или закрытая модель сценария с началом расписания `start`; сеансы пула готовятся перед ним.
+fn Runner.open_scenario(mut r: Runner, info: RunInfo, i: u64, start: u64, lead: u64) {
+    let sc = info.scenarios[i]
+    r.begun[i] = start
+    r.arrive[i] = .None
+    if sc.skip { return }
+    if sc.closed is .Some(c) {
+        r.arrive[i] = .Closed { at: r.closed.len() }
+        r.closed_of.push(i)
+        r.closed_rows.push(sc.stage_of.clone())
+        r.closed.push(ClosedModel.new(c.clone(), sc.phases.clone(), "${info.seed}:${sc.id}", start))
+        return
+    }
+    if r.roomed && !sc.background {
+        r.arrive[i] = .Rooms
+        return
+    }
+    // Комната занимает size слотов сразу или ни одного.
+    let slots = if sc.room_size > 0 && sc.in_flight > 0 { std.num.max(1, sc.in_flight / sc.room_size) } else { sc.in_flight }
+    r.arrive[i] = .Open { at: r.open.len() }
+    r.open_of.push(i)
+    r.open_rows.push(sc.stage_of.clone())
+    r.open_names.push(if sc.background { "" } else { sc.id.clone() })
+    r.crowds.push(if sc.pool == 0 { [] } else {
+        [Crowd.new(CrowdConfig { own: info.ticks, total: sc.pool, start: start - lead, over: sc.pool_over, care: sc.care })]
+    })
+    r.open.push(Dispatcher.new(DispatchConfig {
+        phases: sc.phases.clone(), start, in_flight: slots, segment: info.ticks, poisson: sc.poisson, seed: sc.seed,
+        assigned: r.search.len() > 0 && !sc.background, cuts: info.plan.adaptive_hold is .Some(_) && !sc.background, limit: sc.limit, skip_busy: sc.skip_busy,
+    }))
+}
+
+/// Прибытия кончились и никого в полёте.
+priv fn Runner.load_over(r: Runner, info: RunInfo, background: bool) -> bool {
+    for i in 0..info.scenarios.len() {
+        if info.scenarios[i].background != background { continue }
+        if !r.scenario_over(i) { return false }
+    }
+    true
+}
+
+/// Тиков сценария больше не будет, и в полёте никого; кто ждёт очереди — не кончился.
+fn Runner.scenario_over(r: Runner, i: u64) -> bool {
+    match r.arrive[i] {
+        .Open { at } => r.open[at].drained() && r.open[at].in_flight() == 0 && r.crowds[at].all { c => c.over() }
+        .Closed { at } => r.closed[at].over()
+        .Rooms => (if r.rooms.len() > 0 { r.rooms[0].over() } else { r.rooms_over || r.stopped_at is .Some(_) }) && r.rooms_live == 0
+        .None => true
+        .Waits => false
+    }
+}
+
+/// Весь прогон. Отказ — сеть самой машины, а не цель.
+pub fn Runner.execute(mut r: Runner, mut info: RunInfo, kind: LoadKind, move outputs: Option<Obj>, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> RunEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+{
+    if outputs is .Some(o) { info.engine.set_setup_outputs(o.clone()) }
+    if kind == .Teardown {
+        r.run_teardowns(mut info, desk, crew, signals)?
+        r.uploads_settle(info, desk, crew, signals)?
+        // Облаку итог teardown говорит сводка; у офлайн-прогона из одной уборки другого исхода нет.
+        let failed = !r.cloud && ((r.teardown is .Some(x) && !x.ok) || r.col.role_rows.teardowns.any(|x| !x.ok && x.outcome != "skipped"))
+        return RunEnd { summary: r.only_roles(), outcome: if failed { .Aborted } else { .Completed }, reason: if failed { "teardown failed" } else { "" } }
+    }
+    if r.receivers_first(info, kind, desk, crew, signals)? is .Some(why) {
+        if kind == .Whole { r.say(.Error, .Telemetry, "engine: $why") }
+        return RunEnd { summary: roles_summary(.None, .None, r.captured(), .None, [x.report() for x in r.tel]), outcome: .Aborted, reason: why }
+    }
+    if kind == .Check { return RunEnd { summary: "{}", outcome: .Completed, reason: "", receivers: r.receivers.clone() } }
+    let signed = std.sys.Clock.now()
+    if r.names_first(info, desk, crew, signals)? is .Some(why) {
+        if kind == .Whole { r.log("engine: $why") }
+        return RunEnd { summary: roles_summary(.None, .None, r.captured(), .Some(TargetStop { reason: "no_response" })), outcome: .Aborted, reason: why }
+    }
+    if kind != .Body && !r.no_setup && r.ready_first(info, desk, crew, signals)? is .Some(said) {
+        let why = r.redactor.text(said)
+        if kind == .Whole { r.say(.Error, .Run, "engine: $TARGET_NOT_READY: $why") }
+        return RunEnd { summary: roles_summary(.None, .None, r.captured(), .Some(TargetStop { reason: "not_ready", detail: why.clone() })), outcome: .Aborted, reason: "$TARGET_NOT_READY: $why" }
+    }
+    signed = std.sys.Clock.now()
+    r.login_first(info, signed)
+    // Остальные потоки берут свой токен уже со стартом: их первые шаги его подождут.
+    while r.shard == 0 && r.logins.pending(info.engine.logins) is .Some(why) {
+        let late = std.sys.Clock.now() >= signed + LOGIN_LIMIT
+        if why.is_empty() && !late && !r.stop_asked && !r.expired { r.turn(info, desk, crew, signals)?; continue }
+        let reason = if !why.is_empty() { why.clone() } else if late { "sign-in: no token in ${LOGIN_LIMIT / SECOND_NS} s" } else { STOP_COMMAND.clone() }
+        if kind == .Whole { r.log("engine: $reason") }
+        // Вход — подготовка сценария, а не генератор: CLI отвечает кодом 5.
+        return RunEnd { summary: roles_summary(.Some(RoleResult { step: .Some("sign-in") }), .None, r.captured()), outcome: .Aborted, reason }
+    }
+    let login_took = std.sys.Clock.now() - signed
+    if kind != .Body && !r.no_setup {
+        if r.run_setups(mut info, desk, crew, signals)? is .Some(why) {
+            // У отдельного setup причину пишет облачный вход.
+            if kind == .Whole { r.say(.Error, .Workflow, "engine: $why") }
+            // Из списка что-то могло успеть создать данные; единственная setup уборку за собой не звала и раньше.
+            if info.role_lists() && !r.defer_teardown { r.run_teardowns(mut info, desk, crew, signals)? }
+            r.uploads_settle(info, desk, crew, signals)?
+            return RunEnd { summary: r.only_roles(), outcome: .Aborted, reason: why, outputs: .Obj { value: info.engine.setup_outputs.clone() } }
+        }
+    }
+    if kind == .Setup {
+        r.uploads_settle(info, desk, crew, signals)?
+        return RunEnd { summary: r.only_roles(), outcome: .Completed, reason: "", outputs: .Obj { value: info.engine.setup_outputs.clone() }, setup_ok: true }
+    }
+    r.col.role_rows.dropped = info.drop_workflows()
+    if r.shard == 0 { for d in r.col.role_rows.dropped { r.say(.Warn, .Workflow, "engine: workflow ${d.workflow} does not run: ${d.reason}") } }
+    let warmed = std.sys.Clock.now()
+    r.warm_up(info, if r.start_at > 0 { r.start_at } else { DNS_FOREVER }, desk, crew, signals)?
+    let warm_took = if info.plan.dns_warmup > 0 { (std.sys.Clock.now() - warmed) * 2 + 50_000_000 } else { 0 }
+    // Остальным потокам нужен свой токен: даём им на него вдвое больше, чем ушло здесь.
+    let ahead = if r.shard_count == 1 { 0 } else { warm_took + (if info.engine.logins.any(|s| s.shared) { login_took * 2 + 50_000_000 } else { 0 }) }
+    let warm_from = std.sys.Clock.now()
+    r.warm_wires(info, warm_from)
+    // Остальные потоки открывают свою долю, пока ждут старта.
+    while r.shard == 0 && r.wire.warming > 0 && r.wire.warm_fault == "" && !r.stop_asked && !r.expired { r.turn(info, desk, crew, signals)? }
+    if r.shard == 0 && r.wire.warm_fault != "" {
+        let why = "setup failed: a pool of connections did not open: ${r.wire.warm_fault}"
+        if kind == .Whole { r.say(.Error, .Workflow, "engine: $why") }
+        return RunEnd { summary: roles_summary(.Some(RoleResult { step: .Some("pool") }), .None, r.captured()), outcome: .Aborted, reason: why }
+    }
+    if r.shard_count > 1 && r.wire.pools.len() > 0 { ahead += (std.sys.Clock.now() - warm_from) * 2 + 50_000_000 }
+    let start = if r.start_at > 0 { r.start_at } else { std.sys.Clock.now() + ahead }
+    // Обмен setup — в итоге прогона, но не в ступенях.
+    r.col.add_net(.None, r.net.take_counts())
+    if r.shard == 0 {
+        for _ in 1..r.shard_count {
+            r.views.push(ShardView {})
+            let _ = crew.begin.send(ShardStart { go: true, start, outputs: info.engine.setup_outputs.clone(), wall: r.wall_base, names: r.names.known.clone(), receivers: r.receivers.clone() })
+        }
+    }
+    r.start_at = start
+    while std.sys.Clock.now() < start && !r.stop_twice { r.turn(info, desk, crew, signals)? }
+    let lead: u64 = 0
+    for sc in info.scenarios { if sc.pool > 0 && sc.after is .None { lead = std.num.max(lead, sc.pool_over) } }
+    let prelude = start
+    start += lead
+    r.seed_stores(info, start)
+    r.open_load(info, start, lead)
+    // Диспетчер знает свой следующий срок только после первого шага.
+    r.arrivals(info, prelude)
+    r.drain(info, prelude)
+    let background_cut = false
+    let expired = false
+    let told = false
+    while !r.stop_twice {
+        r.turn(info, desk, crew, signals)?
+        let now = std.sys.Clock.now()
+        // Соединения и байты подготовки пула — не первой ступени.
+        if lead > 0 && now >= start {
+            r.col.add_net(.None, r.net.take_counts())
+            lead = 0
+        }
+        if r.stop_asked { r.halt(STOP_COMMAND, now) }
+        if r.shard == 0 && r.paused_s is .Some(s) && now >= r.start + (s + PAUSE_MAX_S) * SECOND_NS { r.halt(PAUSED_TOO_LONG, now) }
+        if r.expired && !expired {
+            expired = true
+            r.stop_load(now)
+            r.grace_at = .Some(now)
+        }
+        r.arrivals(info, now)
+        r.drain(info, now)
+        if r.raw_full() { r.raw_flush(crew, false) }
+        while now >= r.start + (r.sec + 1) * SECOND_NS && r.shards_ready(r.sec) {
+            let was = r.net.prof.enter(PART_RECORD)
+            if r.shard == 0 { r.every_second(desk, crew, now) } else {
+                r.shard_second(crew, r.sec, now)
+                r.sec += 1
+            }
+            let _ = r.net.prof.enter(was)
+            r.raw_flush(crew, false)
+        }
+        r.share_rooms(crew)
+        if r.chained { r.chain_step(info, crew, now) }
+        if info.gathers.len() > 0 { r.gather_step(info, crew, now) }
+        if r.shard == 0 && r.shard_count > 1 && r.stopped_at is .Some(_) {
+            crew.grace.store(r.quit.grace, .Release)
+            crew.stop.store(if r.expired { CREW_EXPIRED } else if r.halted == .Some(STOP_COMMAND) { CREW_COMMAND } else if r.cut_now { CREW_NOW } else { CREW_STOP }, .Release)
+        }
+        for sc in move std.mem.take(mut r.told_lost) { let _ = crew.notes.send(.Lost { sc }) }
+        for sc in move std.mem.take(mut r.dried) { let _ = crew.notes.send(.Dry { sc }) }
+        for c in move std.mem.take(mut r.asked) { let _ = crew.notes.send(.Asked { call: move c }) }
+        if r.heard.len() > 0 { let _ = crew.notes.send(.Heard { seen: std.mem.take(mut r.heard) }) }
+        if r.shard > 0 && !told && r.halted is .Some(why) && why != STOP_COMMAND {
+            told = true
+            let _ = crew.notes.send(.Halt { reason: why.clone() })
+        }
+        r.drain(info, now)
+        if r.grace_at is .Some(t) && now >= t {
+            r.grace_at = .None
+            for c in 0..r.closed.len() { r.closed[c].shut(now) }
+            for d in 0..r.crowds.len() { if r.crowds[d].len() > 0 { r.crowds[d][0].shut(now) } }
+            for i in 0..r.iters.len() { if r.iters[i].live { r.todo.push_back(.Cancel { iter: iter_ref(r.iters[i].gen, i), hard: true }) } }
+            r.drain(info, now)
+        }
+        r.share_rooms(crew)
+        r.share_stores(crew, now)
+        r.share_saves(crew)
+        if !r.load_over(info, false) || r.todo.len() > 0 { continue }
+        // С полкой нужной длины нагрузка кончается раньше плана: фон кончается вместе с ней.
+        if (info.plan.adaptive_hold is .Some(_) || r.steering.len() > 0) && !background_cut {
+            background_cut = true
+            for d in 0..r.open.len() { if info.scenarios[r.open_of[d]].background { r.stop_open(d, now) } }
+        }
+        if r.load_over(info, true) && !r.wires_cancelling() && r.shards_done() { break }
+    }
+    if r.stop_twice {
+        r.uploads_tell(info)
+        return RunEnd { summary: "", outcome: .Stopped, reason: STOP_COMMAND }
+    }
+    let end = std.num.max(std.sys.Clock.now(), r.start)
+    // Отправленное ещё в пути: каждое ждут не дольше его срока, а длительность нагрузки это не меняет.
+    while r.stores.len() > 0 && r.stores[0].in_transit() > 0 && !r.stop_twice && !r.expired && !r.cut_now { r.turn(info, desk, crew, signals)? }
+    r.uploads_settle(info, desk, crew, signals)?
+    r.wire_part_all(info, end)
+    r.close_stores(crew, end)
+    r.share_saves(crew)
+    r.close_helpers(end)
+    r.col.add_tail(r.sec, r.net.take_counts())
+    r.count_missed(info)
+    if r.shard > 0 {
+        r.save_keys()
+        r.raw_flush(crew, true)
+        r.count_addresses(info)
+        let stats = r.stage_stats(info)
+        let part = std.mem.replace<Collector>(mut r.col, Collector.new(SummaryConfig {}))
+        let _ = crew.notes.send(.Done { shard: r.shard, part, iterations: r.iterations, stats, samples: std.mem.take(mut r.samples), ends: r.quit.ends })
+        if r.tel.len() > 0 { let _ = crew.notes.send(.Exported { otlp: r.telemetry_flush(info, desk, crew, signals)? }) }
+        return RunEnd { summary: "", outcome: .Completed, reason: "" }
+    }
+    if r.gather.len() > 0 { r.col.role_rows.gathers = r.gather[0].rows() }
+    if r.chain.len() > 0 { r.col.role_rows.chain = r.chain[0].rows(info.scenarios.map({ s => s.id.clone() }), r.start) }
+    r.hold.finish(r.halted is .None && !r.expired, end)
+    r.end_stage(end)
+    // План кончился раньше границы, на которой останавливал провал полки.
+    if !r.expired { r.stop_failed(end) }
+    let duration = end - r.start
+    if r.net.prof.path != "" { r.save_profile(true); r.net.prof = LoopProfile {} }
+    if kind == .Whole && !r.no_setup && !r.defer_teardown {
+        r.run_teardowns(mut info, desk, crew, signals)?
+        r.uploads_settle(info, desk, crew, signals)?
+    }
+    r.look_around()
+    let done = r.conclude(info, duration, end, desk, crew, signals)?
+    done.outputs = .Obj { value: info.engine.setup_outputs.clone() }
+    done
+}
+
+/// Сосед по машине мог появиться посреди прогона.
+priv fn Runner.look_around(mut r: Runner) needs { std.sys.Fs } {
+    r.crowd = r.crowd.look()
+    r.col.role_rows.parallel = r.crowd == .Shared
+}
+
+/// Секунда: самоконтроль, окна SLO, полки, поиск, снимок — в этом порядке.
+priv fn Runner.every_second(mut r: Runner, desk: RunDesk, crew: Crew, now: u64) needs { std.sys.Stdio, std.sys.Fs } {
+    let sec = r.sec
+    r.sec += 1
+    r.col.add_net(.Some(sec), r.net.take_counts())
+    let sample = r.sampler.sample(now)
+    r.look_around()
+    let own = r.load_average(now)
+    let avg = own
+    let peak = r.peak
+    r.peak = r.in_flight
+    for v in r.views {
+        avg += v.average
+        peak += v.peak
+    }
+    r.col.record_second(sec, sample, if r.views.len() > 0 { peak } else { r.in_flight }, .Some(r2(avg)))
+    // Среди нескольких машин счёт складывает ведущая.
+    let totals = r.col.scope_totals()
+    if !r.coordinated { r.col.judge_totals(totals, sec) }
+    r.wire_second(sec)
+    let (rooms, members) = r.playing()
+    if rooms > 0 { r.col.record_rooms(now - r.start, rooms, members) }
+    r.telemetry_second(sec, sample)
+    let seen: Option<Evidence> = .None
+    let strain: Vec<Strain> = if r.col.strain(sec, r.strain.span()) is .Some(x) { [x.clone()] } else { [] }
+    if !r.coordinated { r.note_strain(Evidence { k: sec, strain: strain.clone() }, now) } else if !r.hold.on { seen = .Some(Evidence { k: sec, strain: strain.clone() }) }
+    if r.hold.on {
+        let all = r.collect_holds(sec, now, sample, own)
+        for e in move std.mem.replace<Vec<Evidence>>(mut r.seen, []) { all.add(move e) }
+        r.hold.note_own(all)
+        // Среди нескольких машин судит ведущая — по замерам всех, когда их пришлёт координатор.
+        if !r.coordinated {
+            let order = r.judge(now, if r.shard_count > 1 { r.start + (sec + 1) * SECOND_NS } else { now }, all)
+            r.issue(order, crew, now)
+        }
+        all.compact(r.hold.own_row)
+        all.strain = strain.clone()
+        seen = .Some(all)
+    }
+    if r.coordinated && totals.len() > 0 && seen is .Some(x) { seen = .Some(Evidence { totals: move totals, ..x.clone() }) }
+    if r.rooms.len() > 0 && !r.rooms[0].over() {
+        let more = r.rooms[0].second(now)
+        r.apply(more, now)
+    }
+    r.detail_second(crew)
+    if r.col.slo_stop() is .Some(_) { r.halt("slo_stop", now) }
+    if r.cloud || r.herald.len() > 0 { r.narrate(sec, sample) }
+    if r.cloud { let _ = desk.reports.send(.Second { snapshot: r.snapshot(sec + 1, sample, seen) }) } else if r.snapshots { let _ = (try std.sys.Stdio.write_out("${r.snapshot(sec + 1, sample, .None).line()}\n")) }
+}
+
+pub fn Runner.snapshot(mut r: Runner, sec: u64, sample: SelfSample, seen: Option<Evidence>) -> Snapshot {
+    let p = r.col.progress(sec, PROGRESS_RECENT)
+    let live = r.col.live(sec, PROGRESS_RECENT)
+    let game = r.col.live_game(sec, PROGRESS_RECENT)
+    let (rooms, members) = r.playing()
+    if game is .Some(g) { game = .Some(LiveGame { rooms, players: members, ..g.clone() }) }
+    Snapshot {
+        elapsed_s: sec, iterations: r.views.fold(r.iterations) { x, v => x + v.iterations }, in_flight: r.views.fold(r.in_flight) { x, v => x + v.in_flight }, sent: p.sent, failed: p.failed, p99_ms: p.p99_ms,
+        stopping: if r.stopped_at is .Some(_) { .Some(true) } else { .None },
+        transactions_total: live.transactions_total, transactions: live.transactions, operations: live.operations,
+        stages: if r.rooms.len() > 0 { r.rooms[0].live_stages() } else { r.hold.live_stages() },
+        control: r.control_seen.clone(),
+        room_members: nonzero(members), game, media_failed: live.media_failed, queue_buildup: r.hold.queue_buildup(),
+        second: if r.coordinated {
+            SnapshotSecond {
+                latency_hist: r.col.take_arrivals(), stage_id: r.stage_at((sec - 1) * SECOND_NS),
+                health: .Some(Health { thread_pct: nonzero_real(r.col.thread_pct(sec - 1)), cpu_pct: sample.cpu_pct, rss_mb: sample.rss_mb, sched_p99_ms: sample.sched_p99_ms }),
+                dispatch_delay_p99_ms: .Some(r.col.dispatch_p99(sec - 1)), evidence: if seen is .Some(e) { e.to_val() } else { .Undefined },
+            }
+        } else { SnapshotSecond {} },
+    }
+}
+
+/// Что закрытая секунда добавила к ленте прогона.
+priv fn Runner.narrate(mut r: Runner, sec: u64, sample: SelfSample) {
+    if r.strained.len() == STRAINED_RUN { r.strained.drop_front(1) }
+    r.strained.push(SelfSecond { late_ms: r.col.late_start_ms(sec), ..sample.second() })
+    let own = overload(r.strained, StageStarts {})
+    if own.bad[own.bad.len() - 1] {
+        let why = std.text.join(["${c.code} ${js_number(c.worst)}" for c in own.causes], ", ")
+        r.happened("invalid_seconds", r.start + sec * SECOND_NS, if why == "" { "the machine ran short" } else { why })
+    }
+    let at = (sec + 1) * SECOND_NS
+    if !r.narrates || r.stopped_at is .Some(_) { return }
+    let stage = r.stage_at(at)
+    if stage == r.stage_told { return }
+    r.end_stage(r.start + at)
+    r.stage_told = move stage
+    r.happened("stage_started", r.start + at, r.stage_told.clone())
+    r.herald_stage(r.stage_told.clone(), r.start + at)
+}
+
+/// Конец ступени: числа есть у полок и поиска, их раннер уже подвёл.
+priv fn Runner.end_stage(mut r: Runner, at: u64) {
+    if r.stage_told == "" { return }
+    let id = std.mem.replace<str>(mut r.stage_told, "")
+    let text = id.clone()
+    let decision: Option<SearchDecision> = .None
+    for s in if r.rooms.len() > 0 { r.rooms[0].live_stages() } else { r.hold.live_stages() } {
+        if s.id != id { continue }
+        text = "$id: ${s.requests} requests, ${s.failed} failed, p95 ${js_number(s.p95_ms)} ms${if s.verdict == "" { "" } else { ", ${s.verdict}" }}"
+        decision = s.decision.clone()
+    }
+    r.happened("stage_finished", at, text)
+    if decision is .Some(d) {
+        let next = if d.next_rps is .Some(x) { ", next ${js_number(x)}/s" } else if d.next_level is .Some(n) { ", next level $n" } else { ", the search ends" }
+        r.happened("search_decision", at, "$id: ${d.outcome}$next")
+    }
+}
+
+/// Ступень, идущая через `at` от начала нагрузки.
+priv fn Runner.stage_at(r: Runner, at: u64) -> str {
+    if r.search.len() > 0 { return r.search[0].run.stage_at(r.start + at) }
+    let stages = r.col.stages()
+    for k in 0..stages.len() {
+        let s = stages[stages.len() - 1 - k]
+        if !s.waits && at >= s.start && (s.duration == 0 || at < s.start + s.duration) { return s.id.clone() }
+    }
+    if stages.len() > 0 { stages[stages.len() - 1].id.clone() } else { "default" }
+}
+
+/// Учёт диспетчеров по ступеням прогона.
+priv fn Runner.stage_stats(r: Runner, info: RunInfo) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    for i in 0..r.col.stages().len() { let s = r.col.stages()[i]; out.push(Stage { id: s.id.clone() }) }
+    for d in 0..r.open.len() { add_stats(mut out, info, r.open_of[d], r.open[d].stages) }
+    add_stats(mut out, info, NO_STAGE, r.shard_stats)
+    for c in 0..r.closed.len() { add_stats(mut out, info, r.closed_of[c], r.closed[c].stages) }
+    out
+}
+
+priv fn add_stats(mut out: Vec<Stage>, info: RunInfo, sc: u64, stages: Vec<Stage>) {
+    // У других потоков фон уже отброшен.
+    if sc != NO_STAGE && info.scenarios[sc].background { return }
+    for s in stages {
+        for i in 0..out.len() {
+            if out[i].id != s.id { continue }
+            out[i].planned += s.planned
+            out[i].sent += s.sent
+            out[i].unsent_dispatch += s.unsent_dispatch
+            out[i].unsent_slot += s.unsent_slot
+            out[i].rate_capped += s.rate_capped
+            out[i].dispatch_delay.merge(s.dispatch_delay)
+            out[i].slot_wait.merge(s.slot_wait)
+            out[i].merge_bursts(s.bursts)
+            out[i].user_ns += s.user_ns
+            out[i].limited_by_in_flight = out[i].limited_by_in_flight || s.limited_by_in_flight
+        }
+    }
+}
+
+/// Счёт адресов из сети — в сборщик.
+fn Runner.count_addresses(mut r: Runner, info: RunInfo) {
+    r.col.add_addresses(r.net.take_reached(), r.net.spread)
+    let (addresses, ciphers) = r.net.row_names()
+    r.col.name_links(addresses, ciphers)
+    r.count_pools(info)
+    r.col.tls.merge(r.net.take_tls())
+    r.col.add_families(r.net.families)
+    r.net.families = SummaryFamilies {}
+    if !info.plan.dns_early { return }
+    let rows = std.mem.take(mut r.net.dns.stats)
+    for s in mut rows { for c in mut s.changes { c.0 = std.u64.saturating_sub(c.0, r.start) / SECOND_NS } }
+    r.col.add_dns(rows)
+}
+
+priv fn Runner.conclude(mut r: Runner, info: RunInfo, duration: u64, now: u64, desk: RunDesk, crew: Crew, signals: std.sys.SignalWatcher) -> RunEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SockSys, std.sys.Stdio, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError }
+{
+    r.col.set_roles(r.setup.clone(), r.teardown.clone())
+    r.col.add_net(.None, r.net.take_counts())
+    r.count_addresses(info)
+    // Число итераций кончает прогон раньше срока: последняя начатая ступень длилась до этого мига.
+    if info.scenarios.any({ s => s.budget > 0 }) { for i in 0..info.stages.len() { r.col.cut_stage(i, duration) } }
+    let stats = r.stage_stats(info)
+    let detail = r.detail_end(crew)
+    let raw = r.raw_end(crew)
+    let limit = SUMMARY_MAX_BYTES
+    let otlp: Vec<Otlp> = []
+    let exported = false
+    let warned = false
+    // Сборщик меряет сводку без блоков полок и поиска: не поместились — она собирается грубее, а блоки остаются, пока
+    // сводка не ужата до минимальной.
+    loop {
+        let built = (try r.col.build_within(stats, duration, limit))
+        let .Ok(b) = built else {
+            r.say(.Error, .Run, "engine: summary: does not fit ${SUMMARY_MAX_BYTES} bytes")
+            return RunEnd { summary: roles_summary(.None, .None, r.captured()), outcome: .Aborted, reason: "summary: does not fit ${SUMMARY_MAX_BYTES} bytes" }
+        }
+        let s = b.summary
+        // Нарушение нашла только сборка: последнее окно кончилось вместе с нагрузкой. Это тоже остановка по SLO.
+        for sc in 0..info.scenarios.len() {
+            if info.scenarios[sc].people == 0 || r.people[sc] > 0 { continue }
+            for w in mut s.workflows { if w.workflow == info.scenarios[sc].id && w.user_setup is .Some(x) { w.user_setup = .Some(UserSetupRow { all_lost: true, ..x.clone() }) } }
+        }
+        if r.halted is .None && s.slo_stop is .Some(_) { r.halted = .Some("slo_stop") }
+        if r.search.len() > 0 { r.search[0].apply(r.hold, mut s, now) }
+        r.hold.apply(mut s)
+        if r.rooms.len() > 0 { r.rooms[0].apply(mut s, now) }
+        if r.halted is .Some(why) && why.starts_with("target_stop: ") { s.target_stop = .Some(TargetStop { reason: why["target_stop: ".len..].clone() }) }
+        if r.halted == .Some(GENERATOR_OVERLOADED.clone()) && r.strain.fired is .Some(x) { s.generator_gave_up(x) }
+        if r.halted == .Some(PROXY_DOWN.clone()) && r.proxy_stop is .Some(x) { s.generator_gave_up(x) }
+        s.name_shortage(r.strain)
+        if r.stopped_by is .Some(x) {
+            let count: u64 = 0
+            for t in r.stops { if t.workflow == x.workflow && t.action == x.action { count = t.count } }
+            s.scenario_stop = .Some(ScenarioStop { count, ..x.clone() })
+        }
+        if !exported {
+            exported = true
+            otlp = r.telemetry_finish(info, s, duration, desk, crew, signals)?
+        }
+        s.set_otlp(otlp)
+        s.stop = r.stop_row()
+        s.engine = .Some(EngineBuild { name: "blood", version: ENGINE_VERSION.clone(), commit: ENGINE_COMMIT.clone() })
+        if info.segment.partial() {
+            s.part = .Some(PartMark { segment: info.plan.execution_segment.clone(), sequence: info.plan.execution_segment_sequence.clone(), plan_digest: info.plan.load_plan_digest.clone(), run_id: info.run_id.clone(), name: info.part_name.clone() })
+        }
+        s.started_at = r.utc(r.start)
+        if s.control.len() > 0 { s.stages = in_turn(s.stages) }
+        if r.sampler.ports.watched && r.sampler.ports.limit > 0 {
+            s.ports = .Some(PortsUse { in_use_max: r.sampler.ports.most, limit: r.sampler.ports.limit * std.num.max(r.net.sources.v4.len() + r.net.sources.v6.len(), 1) })
+        }
+        s.seed = info.seed.clone()
+        if s.generator is .Some(g) {
+            let own = r.sampler.limits
+            s.generator = .Some(GeneratorHealth { cpus: .Some(r3(own.cpus)), memory_mb: if own.memory_mb > 0.0 { .Some(own.memory_mb) } else { .None }, ..g.clone() })
+        }
+        if r.samples.len() > 0 {
+            s.captured = r.captured()
+            for i in 0..s.exemplars.len() { if s.exemplars[i].kind == "error" && r.samples[0].has(s.exemplars[i].trace_id, s.exemplars[i].operation) { s.exemplars[i].captured = .Some(true) } }
+        }
+        s.detail = detail.clone()
+        s.samples = raw.clone()
+        if r.saved.len() > 0 { s.captures = r.saved[0].totals() }
+        s.ended_at = r.utc(r.start + duration)
+        if !r.cloud && !warned { for w in s.warnings { r.say(.Warn, .Run, "engine: ${w.text()}") } }
+        warned = true
+        let text = go_json(s)
+        if text.len > SUMMARY_MAX_BYTES {
+            if !b.minimal { limit = limit.saturating_sub(text.len - SUMMARY_MAX_BYTES); continue }
+            text = s.drop_blocks(SUMMARY_MAX_BYTES)
+        }
+        let (outcome, reason) = r.ended()
+        return RunEnd { summary: text, outcome, reason }
+    }
+}
+
+/// Чем кончилась нагрузка и почему.
+fn Runner.ended(r: Runner) -> (RunOutcome, str) {
+    let why = r.halted.clone() ?? ""
+    if why == "" { return if r.expired { (.Aborted, "max_seconds reached") } else { (.Completed, "") } }
+    (if why == STOP_COMMAND { .Stopped } else if why == COORDINATOR_LOST || why.starts_with(EXPORT_LOST) { .Aborted } else { .SelfStop }, why)
+}
+
+/// Ступени по порядку начала; те, до которых после команд не дошло, лишние.
+priv fn in_turn(stages: Vec<StageSummary>) -> Vec<StageSummary> {
+    let out = stages.filter { s => s.duration_s > 0.0 }
+    out.sort_by { (a: StageSummary, b: StageSummary) -> Ordering => ((a.start_s ?? 0.0) * 1000.0).to_u64().cmp(((b.start_s ?? 0.0) * 1000.0).to_u64()) }
+    out
+}
+
+fn Runner.captured(r: Runner) -> Option<CapturedTotals> { if r.samples.len() > 0 { .Some(r.samples[0].totals()) } else { .None } }
+
+/// Сводка без измерений: только итоги setup и teardown.
+priv fn Runner.only_roles(mut r: Runner) -> str {
+    let c = Collector.new(SummaryConfig {})
+    c.set_roles(r.setup.clone(), r.teardown.clone())
+    c.role_rows = std.mem.replace<RoleRows>(mut r.col.role_rows, RoleRows {})
+    roles_text(mut c, r.captured(), .None)
+}
+
+fn roles_summary(move setup: Option<RoleResult>, move teardown: Option<RoleResult>, captured: Option<CapturedTotals> = .None, target_stop: Option<TargetStop> = .None, otlp: Vec<Otlp> = []) -> str {
+    let c = Collector.new(SummaryConfig {})
+    c.set_roles(move setup, move teardown)
+    roles_text(mut c, captured, target_stop, otlp)
+}
+
+priv fn roles_text(mut c: Collector, captured: Option<CapturedTotals>, target_stop: Option<TargetStop>, otlp: Vec<Otlp> = []) -> str {
+    let .Ok(b) = (try c.build([], 0)) else { return "{}" }
+    if captured is .None && target_stop is .None && otlp.len() == 0 { return b.json }
+    let s = b.summary
+    s.target_stop = target_stop.clone()
+    s.captured = captured
+    s.set_otlp(otlp)
+    go_json(s)
+}
+
+priv fn Summary.set_otlp(mut s: Summary, list: Vec<Otlp>) {
+    if list.len() == 0 { return }
+    s.otlp = .Some(Otlp { name: "", ..list[0].clone() })
+    if list.len() > 1 { s.otlp_by_receiver = list.clone() }
+}

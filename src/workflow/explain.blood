@@ -1,0 +1,254 @@
+/// Почему запрос провалился: что проверяли, что ждали и что пришло. Любой текст отсюда — уже после маскировки.
+namespace loadgen
+
+/// Ожидаемое, полученное и окрестность, символов.
+pub const DETAIL_CHARS: u64 = 200
+const NEAR_CHARS: u64 = 80
+/// Столько байт по сторонам окрестности видит маскировка: секрет, начатый раньше, не останется половиной.
+const NEAR_MASK_BYTES: u64 = 65536
+/// Где ищется место, больше всего похожее на ожидаемый текст: байт тела и байт образца.
+const NEAR_SCAN_BYTES: u64 = 1048576
+const NEAR_WANT_BYTES: u64 = 256
+
+/// Провал проверки, критерия (`name` — текст условия) или выхода (`output:<имя>`). `expected` и `actual` записаны как JSON.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CheckDetail {
+    pub name: str = "",
+    @std.Json(omit_empty: true) pub selector: str = "",
+    pub condition: str = "",
+    @std.Json(omit_empty: true) pub expected: Option<str> = .None,
+    @std.Json(omit_empty: true) pub actual: Option<str> = .None,
+    /// Место тела у расхождения; у «не содержит» — у найденного.
+    @std.Json(omit_empty: true) pub near: Option<str> = .None,
+    pub why: str = "",
+    @std.Json(omit_empty: true) pub actual_type: str = "",
+}
+
+/// Не длиннее `chars` символов, с многоточием на месте отрезанного.
+pub fn short_text(s: str, chars: u64) -> str {
+    if s.len() <= chars { return s.clone() }
+    let out = ""
+    let last = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == chars { return "$out…" }
+        out.push(last)
+        last = std.text.from_scalar(c)
+        n += 1
+    }
+    s.clone()
+}
+
+/// Значение для показа: JSON после маскировки; `secret` — скрывается целиком.
+pub fn Redactor.shown(r: Redactor, secret: bool, v: Val) -> str {
+    let text = v.json()
+    if secret { return redacted_label(if v.as_str() is .Some(s) { s.len() } else { text.len() }) }
+    // Хвост в [[REDACT_AHEAD_BYTES]] режется после маскировки: секрет на границе не останется половиной.
+    let from = std.num.min(text.len(), DETAIL_CHARS * 4 + REDACT_AHEAD_BYTES)
+    while from < text.len() && from > 0 && std.bytes.of_str(text)[from] & 0xc0 == 0x80 { from -= 1 }
+    let part = text[0..from].clone()
+    short_text(r.text(part), DETAIL_CHARS)
+}
+
+/// Имя поля, на которое показывает указатель, — секретное.
+pub fn Redactor.hides_pointer(r: Redactor, pointer: str) -> bool { pointer.split("/").any { x => !x.is_empty() && r.hides(x) } }
+
+/// Граница символа UTF-8 на `n` символов левее или правее `at`.
+priv fn chars_before(t: [u8], at: u64, n: u64) -> u64 {
+    let i = at
+    for _ in 0..n {
+        if i == 0 { return 0 }
+        i -= 1
+        while i > 0 && t[i] & 0xc0 == 0x80 { i -= 1 }
+    }
+    i
+}
+priv fn chars_after(t: [u8], at: u64, n: u64) -> u64 {
+    let i = at
+    for _ in 0..n {
+        if i >= t.len() { return t.len() }
+        i += 1
+        while i < t.len() && t[i] & 0xc0 == 0x80 { i += 1 }
+    }
+    i
+}
+
+/// Место тела, где ожидаемый текст расходится с ним: конец самого длинного совпавшего начала. `None` — ничего похожего.
+priv fn differs_at(t: [u8], want: [u8]) -> Option<u64> {
+    if want.len() == 0 { return .None }
+    let most = std.num.min(want.len(), NEAR_WANT_BYTES)
+    let best: u64 = 0
+    let at: u64 = 0
+    for i in 0..std.num.min(t.len(), NEAR_SCAN_BYTES) {
+        if t[i] != want[0] { continue }
+        let n: u64 = 1
+        while n < most && i + n < t.len() && t[i + n] == want[n] { n += 1 }
+        if n > best { best = n; at = i + n }
+    }
+    if best == 0 { .None } else { .Some(at) }
+}
+
+priv fn find_bytes(t: [u8], want: [u8]) -> Option<u64> {
+    if want.len() == 0 || want.len() > t.len() { return .None }
+    for i in 0..t.len() - want.len() + 1 { if t[i] == want[0] && bytes_at(t, i, want) { return .Some(i) } }
+    .None
+}
+
+/// Окрестность места `at` в теле.
+fn near_text(r: Redactor, body: Vec<u8>, at: u64) -> str {
+    if binary_body(body) { return r.window(body, 0, 0) }
+    let from = chars_before(body, std.num.min(at, body.len()), NEAR_CHARS / 2)
+    r.window(body, from, chars_after(body, from, NEAR_CHARS))
+}
+
+priv fn check_selector(c: Check) -> str {
+    match c.kind {
+        "json_pointer_equals" => if c.pointer.is_empty() { "body" } else { c.pointer.clone() }
+        "body_bytes_equals" => "body size"
+        "body_sha256_equals" => "body sha256"
+        "text_matches" => if c.on.is_empty() { "body" } else { c.on.clone() }
+        "duration" => if c.first_byte { "first byte, ms" } else { "duration, ms" }
+        "body_size" => if c.size_received { "body size on the wire" } else { "body size" }
+        "content_type" => "Content-Type"
+        "xml" => if c.xpath is .Some(x) { field_str(x, "selector") } else { "body" }
+        "bytes" => if c.offset is .Some(n) { "bytes from $n" } else { "body" }
+        "hash" => "body ${c.algorithm}${if c.wire { " on the wire" } else { "" }}"
+        "json_schema" => "body"
+        "cache" => "Cf-Cache-Status, X-Vercel-Cache, Cache-Status, X-Cache, Age"
+        _ => "body"
+    }
+}
+
+fn check_condition(c: Check) -> str {
+    let plain = match c.kind { "text_contains" => "contains", "text_matches" => if c.full { "matches in full" } else { "matches" }, "duration" => "<=", "body_size" => "within", "json_schema" => "matches the schema", "xml" => if c.xpath is .None { "is well-formed XML" } else if c.expected.is_undefined() { "exists" } else { "==" }, "bytes" => if c.offset is .None { "contains" } else { "==" }, _ => "==" }
+    if !c.negate { return plain }
+    if plain == "==" { "!=" } else { "not $plain" }
+}
+
+/// Подробности проваленной проверки; у `any` — о первой ветке. `input` — посчитанное для неё.
+pub fn Program.explain_check(p: Program, r: Redactor, wf: u64, c: StepCheck, input: CheckInput, why: CheckWhy, a: StepAnswer) -> CheckDetail {
+    let t = c.tests[0].check.clone()
+    let hidden = c.tests[0].expected is .Some(x) && r.expr_hides(p.secrets, p, wf, .None, x)
+    let secret = hidden || (t.kind == "json_pointer_equals" && r.hides_pointer(t.pointer))
+    let on = Val.Undefined
+    let on_secret = c.tests[0].on is .Some(x) && r.expr_hides(p.secrets, p, wf, .None, x)
+    if input.on.len() > 0 {
+        on = input.on[0].clone()
+        if c.tests[0].expected is .Some(_) { t.expected = input.expected[0].clone() }
+    }
+    let out = CheckDetail { name: c.name.clone(), selector: r.text(check_selector(t)), condition: check_condition(t), why: why.text() }
+    let want = match t.kind {
+        "text_matches" => Val.str(t.pattern)
+        "duration" => Val.num(t.max_ms.to_f64())
+        "bytes" => Val.str(t.hex)
+        "hash" => Val.str(plain_hash(t.expected.js_string()))
+        _ => t.expected.clone()
+    }
+    let breach: Option<(str, u64)> = if t.kind == "body_size" { size_breach(t, check_size(t, a)) } else { .None }
+    if breach is .Some(b) { out.condition = b.0.clone(); want = Val.num(b.1.to_f64()) }
+    if t.kind == "json_schema" {
+        out.selector = "body"
+        if a.breach is .Some(b) {
+            let hidden_at = r.hides_pointer(b.path)
+            if !b.path.is_empty() { out.selector = short_text(r.text(b.path), DETAIL_CHARS) }
+            out.condition = b.rule.clone()
+            out.expected = .Some(r.shown(false, b.expected))
+            out.set_actual(r, hidden_at, b.actual)
+        } else if why == .Unparsable || why == .BrokenXml { out.near = .Some(near_text(r, a.body, 0)) }
+        return out
+    }
+    // Ожидаемое не посчиталось — показать нечего, кроме места.
+    if why == .ExpressionFailed { return out }
+    if !want.is_undefined() { out.expected = .Some(r.shown(secret, want)) }
+    if why == .Unread || why == .NotFound || why == .Truncated { return out }
+    if why == .BrokenXml {
+        let (line, at) = xml_stopped(std.text.from_utf8_lossy(a.body))
+        out.selector = "line $line"
+        out.near = .Some(near_text(r, a.body, at))
+        return out
+    }
+    if why == .Unparsable || why == .BrokenXml { out.near = .Some(near_text(r, a.body, 0)); return out }
+    match t.kind {
+        "text_contains" => {
+            let text = if t.expected.as_str() is .Some(s) { s.to_owned() } else { "" }
+            let at = if t.negate { find_bytes(a.body, std.bytes.of_str(text)) } else { differs_at(a.body, std.bytes.of_str(text)) }
+            out.near = .Some(near_text(r, a.body, at ?? 0))
+        }
+        "text_matches" => if t.on.is_empty() { out.near = .Some(near_text(r, a.body, 0)) } else { out.set_actual(r, on_secret, on) }
+        "json_pointer_equals" => if resolve_pointer(a.doc, t.pointer) is .Some(v) { out.set_actual(r, secret, v) }
+        "body_bytes_equals" => out.set_actual(r, false, Val.num(a.body.len().to_f64()))
+        "body_sha256_equals" => out.set_actual(r, false, Val.str("sha256:${std.enc.hex_32(std.crypto.sha256(a.body))}"))
+        "hash" => if a.sum(t.sum()) is .Some(s) { out.set_actual(r, false, Val.str(s)) }
+        "bytes" => if t.offset is .Some(n) {
+            let body = a.sent_body()
+            let from = std.num.min(n, body.len())
+            out.set_actual(r, false, Val.str(std.text.to_hex(body[from..std.num.min(from + t.hex.len() / 2, body.len())].to_vec())))
+        }
+        "xml" => if c.tests[0].pick is .Some(x) && a.page.find_index({ p => p.xml }) is .Some(at) && (try x.values(a.page[at])) is .Ok(found) && found.len() > 0 { out.set_actual(r, secret, found[0]) }
+        "duration" => out.set_actual(r, false, Val.num(((if t.first_byte { a.first_byte } else { a.duration }) / 1_000_000).to_f64()))
+        "body_size" => out.set_actual(r, false, Val.num(check_size(t, a).to_f64()))
+        "content_type" => for h in a.header { if h.0.eq_ignore_ascii_case("content-type") { out.set_actual(r, false, Val.str(h.1)); break } }
+        "cache" => out.set_actual(r, false, Val.str(answer_cache(a.header)))
+        _ => {}
+    }
+    out
+}
+
+pub fn CheckDetail.set_actual(mut d: CheckDetail, r: Redactor, secret: bool, v: Val) {
+    if v.is_undefined() { return }
+    d.actual = .Some(r.shown(secret, v))
+    d.actual_type = val_type(v)
+}
+
+fn val_type(v: Val) -> str {
+    match v {
+        .Str { .. } => "string"
+        .Bool { .. } => "boolean"
+        .Null => "null"
+        _ => if v.as_num() is .Some(_) { "number" } else if v.as_obj() is .Some(_) { "object" } else { "array" }
+    }
+}
+
+/// Почему значение не прочиталось из ответа.
+pub fn read_trouble(a: StepAnswer, code: str) -> CheckWhy {
+    if code == "value_rejected" { return .Unread }
+    if code == "extract_context" { return .Context }
+    if code == "extract_transform" { return .Transform }
+    if code == "extract_limit" { return .Limit }
+    if code == "xml_broken" { return .BrokenXml }
+    if code == "xml_doctype" { return .Doctype }
+    if code != "read_failed" && code != "output_unavailable" && code != "workflow_value_unavailable" { return .ExpressionFailed }
+    if a.unread || a.too_long() || (code == "read_failed" && a.max_bytes == 0 && a.body.len() > HTML_MAX_BYTES) { return .Unread }
+    if a.bad { .Unparsable } else { .NotFound }
+}
+
+/// Текст критерия, как его написали.
+pub fn criterion_text(c: Criterion) -> str {
+    if !c.condition.is_empty() { return c.condition.clone() }
+    if c.kind == "expression" {
+        let out: Vec<str> = []
+        for t in c.tokens {
+            if t.kind == "literal" { out.push(t.value.json()); continue }
+            if t.kind == "reference" { out.push(t.expression.clone()); continue }
+            let right = out.pop() ?? ""
+            if t.op == "!" { out.push("!$right"); continue }
+            let left = out.pop() ?? ""
+            out.push(if t.op == "&&" || t.op == "||" { "($left ${t.op} $right)" } else { "$left ${t.op} $right" })
+        }
+        return out.pop() ?? ""
+    }
+    if c.op == "exists" || c.op == "not_exists" { "${c.left} ${c.op}" } else { "${c.left} ${c.op} ${c.right.json()}" }
+}
+
+/// Условие читает поле или заголовок с секретным именем.
+pub fn Redactor.hides_expression(r: Redactor, text: str) -> bool {
+    let word = ""
+    for c in text.chars() {
+        let s = std.text.from_scalar(c)
+        if s == "/" || s == "." || s == "#" || s == " " || s == "'" || s == "[" || s == "]" {
+            if !word.is_empty() && r.hides(word) { return true }
+            word = ""
+        } else { word.push(s) }
+    }
+    !word.is_empty() && r.hides(word)
+}

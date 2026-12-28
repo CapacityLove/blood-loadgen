@@ -1,0 +1,207 @@
+/// Пакеты MQTT 3.1.1 и 5: сборка, разбор, свойства и имена кодов.
+namespace loadgen
+
+pub const MQTT_CONNECT: u8 = 1
+pub const MQTT_CONNACK: u8 = 2
+pub const MQTT_PUBLISH: u8 = 3
+pub const MQTT_PUBACK: u8 = 4
+pub const MQTT_PUBREC: u8 = 5
+pub const MQTT_PUBREL: u8 = 6
+pub const MQTT_PUBCOMP: u8 = 7
+pub const MQTT_SUBSCRIBE: u8 = 8
+pub const MQTT_SUBACK: u8 = 9
+pub const MQTT_UNSUBSCRIBE: u8 = 10
+pub const MQTT_UNSUBACK: u8 = 11
+pub const MQTT_PINGREQ: u8 = 12
+pub const MQTT_PINGRESP: u8 = 13
+pub const MQTT_DISCONNECT: u8 = 14
+
+fn push_varint(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push((left & 127 | 128).to_u8())
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+/// Пакет вида `kind` с младшими битами `flags`.
+pub fn mqtt_packet(kind: u8, flags: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind << 4 | flags]
+    push_varint(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+fn push_field(mut out: Vec<u8>, b: [u8]) {
+    out.push_u16_be(std.num.min(b.len(), 65_535).to_u16())
+    out.push_bytes(b[..std.num.min(b.len(), 65_535)])
+}
+fn push_text(mut out: Vec<u8>, s: str) { push_field(mut out, std.bytes.of_str(s)) }
+
+/// Пакет во входных байтах: вид, флаги, где тело и сколько байт снять.
+@derive(Copy)
+pub struct MqttHead { pub kind: u8, pub flags: u8, pub from: u64, pub to: u64 }
+
+/// `Ok(None)` — пакет ещё не пришёл; `Err(true)` — он больше предела, `Err(false)` — длина записана с ошибкой.
+pub fn mqtt_head(b: [u8], at: u64) -> Result<Option<MqttHead>, bool> {
+    let size: u64 = 0
+    for i in 0..4 {
+        if at + 1 + i >= b.len() { return .Ok(.None) }
+        let x = b[at + 1 + i]
+        size |= (x & 127).to_u64() << (7 * i)
+        if x < 128 {
+            if size > WIRE_MAX_MESSAGE + 65_536 { return .Err(true) }
+            let from = at + 2 + i
+            if from + size > b.len() { return .Ok(.None) }
+            return .Ok(.Some(MqttHead { kind: b[at] >> 4, flags: b[at] & 15, from, to: from + size }))
+        }
+    }
+    .Err(false)
+}
+
+/// Чтение тела пакета; за концом — нули и флаг `bad`.
+pub struct MqttReader { b: Vec<u8>, at: u64 = 0, pub bad: bool = false }
+
+pub fn MqttReader.left(r: MqttReader) -> u64 { r.b.len() - r.at }
+pub fn MqttReader.byte(mut r: MqttReader) -> u8 {
+    if r.at >= r.b.len() { r.bad = true; return 0 }
+    r.at += 1
+    r.b[r.at - 1]
+}
+pub fn MqttReader.word(mut r: MqttReader) -> u16 { (r.byte().to_u16() << 8) | r.byte().to_u16() }
+pub fn MqttReader.long(mut r: MqttReader) -> u32 { (r.word().to_u32() << 16) | r.word().to_u32() }
+pub fn MqttReader.varint(mut r: MqttReader) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 {
+        let x = r.byte()
+        n |= (x & 127).to_u64() << (7 * i)
+        if x < 128 { return n }
+    }
+    r.bad = true
+    0
+}
+pub fn MqttReader.bytes(mut r: MqttReader, n: u64) -> Vec<u8> {
+    if n > r.left() { r.bad = true; return [] }
+    r.at += n
+    r.b[r.at - n..r.at].to_vec()
+}
+pub fn MqttReader.field(mut r: MqttReader) -> Vec<u8> { let n = r.word().to_u64(); r.bytes(n) }
+pub fn MqttReader.text(mut r: MqttReader) -> str { std.text.from_utf8_lossy(r.field()) }
+pub fn MqttReader.rest(mut r: MqttReader) -> Vec<u8> { r.bytes(r.left()) }
+
+/// Имя кода отказа; `v5` — коды MQTT 5, иначе код возврата CONNACK 3.1.1.
+pub fn mqtt_code(code: u8, v5: bool) -> str {
+    if !v5 {
+        return match code {
+            1 => "unacceptable_protocol_version"
+            2 => "identifier_rejected"
+            3 => "server_unavailable"
+            4 => "bad_user_name_or_password"
+            5 => "not_authorized"
+            0x80 => "subscription_refused"
+            _ => "code_$code"
+        }
+    }
+    let names: [str; 35] = [
+        "unspecified_error", "malformed_packet", "protocol_error", "implementation_specific_error", "unsupported_protocol_version",
+        "client_identifier_not_valid", "bad_user_name_or_password", "not_authorized", "server_unavailable", "server_busy", "banned",
+        "server_shutting_down", "bad_authentication_method", "keep_alive_timeout", "session_taken_over", "topic_filter_invalid",
+        "topic_name_invalid", "packet_identifier_in_use", "packet_identifier_not_found", "receive_maximum_exceeded", "topic_alias_invalid",
+        "packet_too_large", "message_rate_too_high", "quota_exceeded", "administrative_action", "payload_format_invalid", "retain_not_supported",
+        "qos_not_supported", "use_another_server", "server_moved", "shared_subscriptions_not_supported", "connection_rate_exceeded",
+        "maximum_connect_time", "subscription_identifiers_not_supported", "wildcard_subscriptions_not_supported",
+    ]
+    if code >= 0x80 && code < 0x80 + 35 { names[(code - 0x80).to_u64()].clone() } else if code == 0x10 { "no_matching_subscribers" } else { "code_$code" }
+}
+
+fn prop_text(mut p: Vec<u8>, v: Val, id: u8, key: str) {
+    if v.field(key) is .Some(x) && !x.is_absent() { p.push(id); push_text(mut p, x.js_string()) }
+}
+fn prop_long(mut p: Vec<u8>, v: Val, id: u8, key: str) {
+    if v.field(key) is .Some(x) && x.as_num() is .Some(n) { p.push(id); p.push_u32_be(std.f64.clamp(n, 0.0, 4294967295.0).to_u64().to_u32()) }
+}
+
+/// Свойства MQTT 5 из полей объекта; чужие поля не трогает.
+pub fn mqtt_props(v: Val) -> Vec<u8> {
+    let p: Vec<u8> = []
+    prop_long(mut p, v, 0x02, "messageExpiry")
+    prop_text(mut p, v, 0x03, "contentType")
+    prop_text(mut p, v, 0x08, "responseTopic")
+    if v.field("correlationData") is .Some(x) && wire_bytes(x) is .Some(b) { p.push(0x09); push_field(mut p, b) }
+    if v.field("subscriptionIdentifier") is .Some(x) && x.as_num() is .Some(n) { p.push(0x0b); push_varint(mut p, n.to_u64()) }
+    prop_long(mut p, v, 0x11, "sessionExpiry")
+    if v.field("receiveMaximum") is .Some(x) && x.as_num() is .Some(n) { p.push(0x21); p.push_u16_be(std.f64.clamp(n, 1.0, 65535.0).to_u64().to_u16()) }
+    if v.field("userProperties") is .Some(x) && x is .Obj { value } {
+        for i in 0..value.len() { p.push(0x26); push_text(mut p, value.keys[i]); push_text(mut p, value.vals[i].js_string()) }
+    }
+    let out: Vec<u8> = []
+    push_varint(mut out, p.len())
+    out.push_bytes(p)
+    out
+}
+
+/// Свойства пакета объектом; имена — те же, что в сценарии.
+pub fn MqttReader.props(mut r: MqttReader) -> Val {
+    let size = r.varint()
+    let out = Obj.new()
+    if size > r.left() { r.bad = true; return Val.object(move out) }
+    let end = r.at + size
+    let users = Obj.new()
+    while r.at < end && !r.bad {
+        let id = r.byte()
+        match id {
+            0x01 => { let _ = r.byte() }
+            0x02 => out.set("messageExpiry", Val.num(r.long().to_f64()))
+            0x03 => out.set("contentType", Val.str(r.text()))
+            0x08 => out.set("responseTopic", Val.str(r.text()))
+            0x09 => out.set("correlationData", wire_value(r.field()))
+            0x0b => out.set("subscriptionIdentifier", Val.num(r.varint().to_f64()))
+            0x11 => out.set("sessionExpiry", Val.num(r.long().to_f64()))
+            0x12 => out.set("assignedClientId", Val.str(r.text()))
+            0x13 => out.set("serverKeepAlive", Val.num(r.word().to_f64()))
+            0x15 => { let _ = r.field() }
+            0x16 => { let _ = r.field() }
+            0x17 => { let _ = r.byte() }
+            0x18 => { let _ = r.long() }
+            0x19 => { let _ = r.byte() }
+            0x1a => out.set("responseInformation", Val.str(r.text()))
+            0x1c => out.set("serverReference", Val.str(r.text()))
+            // Текст причины может нести данные: его пропускаем.
+            0x1f => { let _ = r.field() }
+            0x21 => out.set("receiveMaximum", Val.num(r.word().to_f64()))
+            0x22 => { let _ = r.word() }
+            0x23 => { let _ = r.word() }
+            0x24 => { let _ = r.byte() }
+            0x25 => { let _ = r.byte() }
+            0x26 => { let k = r.text(); users.set(k, Val.str(r.text())) }
+            0x27 => { let _ = r.long() }
+            0x28 => { let _ = r.byte() }
+            0x29 => { let _ = r.byte() }
+            0x2a => { let _ = r.byte() }
+            _ => r.bad = true
+        }
+    }
+    if r.at != end { r.bad = true }
+    if users.len() > 0 { out.set("userProperties", Val.object(move users)) }
+    Val.object(move out)
+}
+
+/// Подходит ли тема под фильтр; `$$share/группа/` у фильтра уже снят. `#` и `+` темы на `$$` не берут.
+pub fn mqtt_matches(filter: str, topic: str) -> bool {
+    let f = filter.split("/")
+    let t = topic.split("/")
+    if topic.starts_with("$$") && (f[0] == "#" || f[0] == "+") { return false }
+    for i in 0..f.len() {
+        if f[i] == "#" { return true }
+        if i >= t.len() || (f[i] != "+" && f[i] != t[i]) { return false }
+    }
+    f.len() == t.len()
+}
+
+/// Фильтр без приставки общей подписки.
+pub fn mqtt_bare(filter: str) -> str {
+    if !filter.starts_with("$$share/") { return filter.clone() }
+    let at = find_at(filter, "/", 7) ?? return filter.clone()
+    filter[at + 1..filter.len()].clone()
+}

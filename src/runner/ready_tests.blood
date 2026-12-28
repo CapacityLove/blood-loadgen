@@ -1,0 +1,20 @@
+namespace loadgen
+
+priv fn ready_ok(status: Vec<u8>) -> ReadyState { health_state(200, false, false, [("content-type", "application/grpc")], [("grpc-status", "0")], grpc_frame(status), "") }
+priv fn ready_code(code: str) -> ReadyState { health_state(200, false, false, [("content-type", "application/grpc"), ("grpc-status", code.clone())], [], [], "") }
+
+test "ready: only SERVING goes on, a service that rises is waited for, a missing one is not" {
+    assert ready_ok([8, 1]) is .Serving
+    for x in [ready_ok([8, 2]), ready_ok([]), ready_code("14"), health_state(0, false, false, [], [], [], "UNAVAILABLE: connection_refused"), health_state(0, true, false, [], [], [], ""), health_state(503, false, false, [("content-type", "text/html")], [], [], "")] { assert x is .Wait { .. } }
+    for x in [ready_ok([8, 3]), ready_code("5"), ready_code("12"), ready_code("16")] { assert x is .Never { .. } }
+    std.test.assert_eq("request", health_request("a.B"), [0u8, 0, 0, 0, 5, 10, 3, 97, 46, 66])
+    std.test.assert_eq("the whole server", health_request(""), [0u8, 0, 0, 0, 0])
+}
+
+priv fn ready_plan(rows: str) -> Result<Vec<PlanReady>, BadPlan> { try { .Ok(plan_ready(parse_val("{\"targets\":{\"api\":\"https://a.example\"},\"ready\":$rows}")?)?) } catch { _ => .Err(BadPlan { detail: "refused" }) } }
+
+test "ready: the plan names a target, at most eight probes and two minutes" {
+    let one = r#"{"kind":"grpc","deploymentId":"api","service":"a.B","timeoutMs":60000}"#
+    assert ready_plan("[$one,$one]") is .Ok(_)
+    for bad in ["[$one,$one,$one]", r#"[{"kind":"http","deploymentId":"api","service":"","timeoutMs":1000}]"#, r#"[{"kind":"grpc","deploymentId":"no","service":"","timeoutMs":1000}]"#, r#"[{"kind":"grpc","deploymentId":"api","service":"","timeoutMs":999}]"#] { assert ready_plan(bad) is .Err(_) }
+}

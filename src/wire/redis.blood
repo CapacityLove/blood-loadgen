@@ -1,0 +1,289 @@
+/// Redis: разбор RESP2 и RESP3, вход при открытии и конвейер команд шага.
+namespace loadgen
+
+const REDIS_MAX_DEPTH: u64 = 32
+const REDIS_MAX_COMMANDS: u64 = 100
+/// Разных имён команд со своим временем у операции.
+pub const WIRE_MAX_TIMES: u64 = 16
+
+pub struct RedisReply { value: Val, next: u64, error: str = "", push: bool = false }
+
+priv enum RespFault { More, Broken, Large }
+
+/// Конец строки `\r\n`, начиная с `at`.
+priv fn resp_line(b: [u8], at: u64) -> (u64, u64) fails { RespFault } {
+    let i = at
+    while i + 1 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' { return (i, i + 2) }
+        if i - at > WIRE_MAX_MESSAGE { fail RespFault.Large }
+        i += 1
+    }
+    fail RespFault.More
+}
+
+priv fn resp_int(b: [u8]) -> i64 fails { RespFault } {
+    if b.len() == 0 || b.len() > 20 { fail RespFault.Broken }
+    let minus = b[0] == '-'
+    let n: u64 = 0
+    let from: u64 = if minus || b[0] == '+' { 1 } else { 0 }
+    for i in from..b.len() {
+        if !std.text.is_ascii_digit(b[i]) || n > 922_337_203_685_477_580 { fail RespFault.Broken }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    let top: u64 = 9_223_372_036_854_775_807
+    if n > top + (if minus { 1 } else { 0 }) { fail RespFault.Broken }
+    if minus && n > 0 { 0 - (n - 1).to_i64() - 1 } else { n.to_i64() }
+}
+
+/// Строка ответа: текст, если это UTF-8, иначе `{base64}`.
+fn redis_text(b: [u8]) -> Val {
+    let s = std.text.from_utf8(b.to_vec()) catch { _ => {
+        let out = Obj.new()
+        out.set("base64", Val.Str { value: std.enc.base64_str(b, .Standard) })
+        return Val.object(move out)
+    } }
+    Val.Str { value: s }
+}
+
+/// Целое вне точности f64 остаётся строкой.
+priv fn redis_int(n: i64, text: [u8]) -> Val {
+    if n > 9_007_199_254_740_991 || n < -9_007_199_254_740_991 { return Val.Str { value: std.text.from_utf8_lossy(text) } }
+    Val.Num { value: n.to_f64() }
+}
+
+/// Код ошибки — первое слово из больших букв; остальной текст может нести данные.
+pub fn redis_code(line: [u8]) -> str {
+    let n: u64 = 0
+    while n < line.len() && n < 32 && ((line[n] >= 'A' && line[n] <= 'Z') || line[n] == '_' || std.text.is_ascii_digit(line[n])) { n += 1 }
+    if n == 0 || (n < line.len() && line[n] != ' ') { return "ERR" }
+    std.text.from_utf8_lossy(line[0..n])
+}
+
+priv fn redis_reply(b: [u8], at: u64, depth: u64) -> RedisReply fails { RespFault } {
+    if at >= b.len() { fail RespFault.More }
+    if depth > REDIS_MAX_DEPTH { fail RespFault.Large }
+    let (end, next) = resp_line(b, at + 1)?
+    let line = b[at + 1..end]
+    match b[at] {
+        '+' => RedisReply { value: redis_text(line), next }
+        '-' => redis_failed(line, next)
+        ':' => RedisReply { value: redis_int(resp_int(line)?, line), next }
+        '_' => RedisReply { value: Val.Null, next }
+        '#' => RedisReply { value: Val.Bool { value: line.len() == 1 && line[0] == 't' }, next }
+        ',' => {
+            let s = std.text.from_utf8_lossy(line)
+            let x = std.num.parse_f64(s) catch { _ => return RedisReply { value: Val.Str { value: s }, next } }
+            RedisReply { value: Val.Num { value: x }, next }
+        }
+        '(' => RedisReply { value: Val.Str { value: std.text.from_utf8_lossy(line) }, next }
+        '$' | '!' | '=' => {
+            let n = resp_int(line)?
+            if n < 0 { return RedisReply { value: Val.Null, next } }
+            if n.to_u64() > WIRE_MAX_MESSAGE { fail RespFault.Large }
+            let to = next + n.to_u64()
+            if to + 2 > b.len() { fail RespFault.More }
+            if b[to] != '\r' || b[to + 1] != '\n' { fail RespFault.Broken }
+            if b[at] == '!' { return redis_failed(b[next..to], to + 2) }
+            // `=`: три буквы формата и двоеточие перед текстом.
+            RedisReply { value: redis_text(b[next + if b[at] == '=' && n >= 4 { 4 } else { 0 }..to]), next: to + 2 }
+        }
+        '*' | '~' | '>' | '%' | '|' => {
+            let n = resp_int(line)?
+            if n < 0 { return RedisReply { value: Val.Null, next } }
+            if n.to_u64() > WIRE_MAX_MESSAGE { fail RespFault.Large }
+            if b[at] == '%' || b[at] == '|' {
+                let out = Obj.new()
+                for _ in 0..n.to_u64() {
+                    let key = redis_reply(b, next, depth + 1)?
+                    let value = redis_reply(b, key.next, depth + 1)?
+                    next = value.next
+                    out.set(key.value.js_string(), value.value)
+                }
+                // Атрибуты (`|`) — приписка к следующему значению.
+                if b[at] == '|' { return redis_reply(b, next, depth + 1)? }
+                return RedisReply { value: Val.object(move out), next }
+            }
+            let items: Vec<Val> = []
+            for _ in 0..n.to_u64() {
+                let x = redis_reply(b, next, depth + 1)?
+                next = x.next
+                items.push(x.value)
+            }
+            RedisReply { value: Val.List { items }, next, push: b[at] == '>' }
+        }
+        _ => fail RespFault.Broken
+    }
+}
+
+priv fn redis_failed(line: [u8], next: u64) -> RedisReply {
+    let out = Obj.new()
+    out.set("error", redis_text(line))
+    RedisReply { value: Val.object(move out), next, error: redis_code(line) }
+}
+
+/// Один ответ целиком; `None` — ещё не пришёл.
+pub fn redis_parse(b: [u8]) -> Result<Option<RedisReply>, bool> {
+    let r = redis_reply(b, 0, 0) catch { e => return match e { .More => if b.len() > WIRE_MAX_MESSAGE + 64 { .Err(true) } else { .Ok(.None) }, .Large => .Err(true), .Broken => .Err(false) } }
+    if r.next > WIRE_MAX_MESSAGE + 64 { return .Err(true) }
+    .Ok(.Some(r))
+}
+
+pub fn redis_command(args: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("*${args.len()}\r\n"))
+    for a in args {
+        out.push_bytes(std.bytes.of_str("$$${a.len()}\r\n"))
+        out.push_bytes(std.bytes.of_str(a))
+        out.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    out
+}
+
+/// Соединение с Redis.
+pub struct RedisLine {
+    rx: Vec<u8> = [],
+    /// Ответов входа ещё ждём.
+    login: u64 = 0,
+    ready: bool = false,
+    job: Option<u64> = .None,
+    names: Vec<str> = [],
+    replies: Vec<Val> = [],
+    one: bool = false,
+    result: WireResult = WireResult {},
+}
+
+pub fn RedisLine.opened(mut l: RedisLine, ep: WireEndpoint, mut out: Vec<WireAct>) {
+    let first: Vec<u8> = []
+    let auth: Vec<str> = if ep.password == "" { [] } else if ep.user == "" { [ep.password.clone()] } else { [ep.user.clone(), ep.password.clone()] }
+    if ep.version == 3 {
+        let hello: Vec<str> = ["HELLO", "3"]
+        if auth.len() > 0 {
+            hello.push("AUTH")
+            if auth.len() == 1 { hello.push("default") }
+            for a in auth { hello.push(a.clone()) }
+        }
+        first.push_bytes(redis_command(hello))
+        l.login += 1
+    } else if auth.len() > 0 {
+        let cmd: Vec<str> = ["AUTH"]
+        for a in auth { cmd.push(a.clone()) }
+        first.push_bytes(redis_command(cmd))
+        l.login += 1
+    }
+    if ep.database != "" && ep.database != "0" {
+        first.push_bytes(redis_command(["SELECT", ep.database.clone()]))
+        l.login += 1
+    }
+    if l.login == 0 {
+        l.ready = true
+        out.push(.Ready)
+        return
+    }
+    out.push(.Write { bytes: first })
+}
+
+/// `input` — список команд, каждая — список аргументов.
+pub fn RedisLine.begin(mut l: RedisLine, one: bool, job: u64, input: Val, now: u64, mut out: Vec<WireAct>) {
+    l.job = .Some(job)
+    l.names = []
+    l.replies = []
+    l.one = one
+    l.result = WireResult { began: now, ended: now }
+    let bytes: Vec<u8> = []
+    let bad = true
+    if input is .List { items } && items.len() > 0 && items.len() <= REDIS_MAX_COMMANDS {
+        bad = false
+        for x in items {
+            let args: Vec<str> = []
+            if x is .List { items: parts } {
+                for p in parts {
+                    // Объект и `null` аргументом не бывают: значение шага не то, что думали.
+                    if p is .Obj { .. } || p is .List { .. } || p is .Null || p is .Undefined { bad = true }
+                    args.push(p.js_string())
+                }
+            }
+            if args.len() == 0 { bad = true; continue }
+            l.names.push(args[0].upper())
+            bytes.push_bytes(redis_command(args))
+        }
+    }
+    if bad {
+        l.done("value_rejected", now, mut out)
+        return
+    }
+    l.result.sent = l.names.len()
+    l.result.bytes_out = bytes.len()
+    out.push(.Write { bytes })
+}
+
+priv fn RedisLine.done(mut l: RedisLine, reason: str, now: u64, mut out: Vec<WireAct>) {
+    let .Some(job) = l.job else { return }
+    l.job = .None
+    let r = std.mem.replace<WireResult>(mut l.result, WireResult {})
+    r.reason = reason.clone()
+    r.ended = now
+    let all = std.mem.take(mut l.replies)
+    r.messages = Val.List { items: all.clone() }
+    r.body = if l.one && all.len() == 1 { all[0].clone() } else { Val.List { items: all } }
+    out.push(.Done { job, result: r })
+}
+
+pub fn RedisLine.receive(mut l: RedisLine, bytes: [u8], now: u64, mut out: Vec<WireAct>) {
+    l.rx.push_bytes(bytes)
+    if l.job is .Some(_) {
+        l.result.bytes_in += bytes.len()
+        l.result.answered = true
+        if l.result.first == 0 { l.result.first = now }
+    }
+    let at: u64 = 0
+    while at < l.rx.len() {
+        match redis_parse(l.rx[at..]) {
+            .Ok(.None) => break
+            .Err(large) => {
+                l.rx = []
+                if l.ready {
+                    l.done(if large { WIRE_TOO_LARGE } else { WIRE_PROTOCOL }, now, mut out)
+                    out.push(.Close { polite: false })
+                } else { out.push(.Refused { reason: WIRE_PROTOCOL.clone(), code: "" }) }
+                return
+            }
+            .Ok(.Some(x)) => {
+                at += x.next
+                if !l.ready {
+                    if x.error != "" {
+                        out.push(.Refused { reason: WIRE_AUTH.clone(), code: x.error.clone() })
+                        return
+                    }
+                    l.login -= 1
+                    if l.login == 0 {
+                        l.ready = true
+                        out.push(.Ready)
+                    }
+                    continue
+                }
+                if l.job is .None {
+                    if x.push { continue }
+                    // Ответа никто не ждёт: сбой счёта, дальше соединению верить нельзя.
+                    out.push(.Close { polite: false })
+                    return
+                }
+                // Известие сервера; ответ на подписку в RESP3 приходит таким же.
+                if x.push && !l.names[l.replies.len()].ends_with("SUBSCRIBE") { continue }
+                l.result.received += 1
+                if x.error != "" { l.result.codes.push(x.error.clone()) }
+                if l.names.len() > 1 { l.result.times.push((l.names[l.replies.len()].clone(), now - l.result.began)) }
+                l.replies.push(x.value)
+                if l.replies.len() == l.names.len() { l.done(if l.result.codes.len() > 0 { WIRE_PROTOCOL } else { "" }, now, mut out) }
+            }
+        }
+    }
+    l.rx = l.rx[at..].to_vec()
+}
+
+/// Опоздавший ответ достался бы чужой команде: соединение закрывается.
+pub fn RedisLine.expire(mut l: RedisLine, now: u64, mut out: Vec<WireAct>) {
+    l.done(WIRE_TIMEOUT, now, mut out)
+    out.push(.Close { polite: false })
+}
+
+pub fn RedisLine.closed(mut l: RedisLine, now: u64, mut out: Vec<WireAct>) { l.done(WIRE_CLOSED, now, mut out) }

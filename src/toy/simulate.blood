@@ -1,0 +1,126 @@
+/// Прогон в виртуальном времени: тот же `Dispatcher`, а вместо сервера — модель с очередью. Время
+/// перескакивает к следующему событию, поэтому часы нагрузки занимают доли секунды.
+namespace loadgen
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Target {
+    /// Сколько запросов сервер обслуживает одновременно; 0 — без предела.
+    pub workers: u64 = 0,
+    @std.Json(rename: "serviceMs")
+    pub service_ms: u64 = 10,
+    /// Разброс времени обслуживания, ± процентов.
+    @std.Json(rename: "jitterPercent")
+    pub jitter_percent: u64 = 0,
+    /// С этой секунды сервер отклоняет соединения; 0 — никогда.
+    @std.Json(rename: "downAfterSeconds")
+    pub down_after_s: u64 = 0,
+    pub seed: u64 = 1,
+}
+
+@derive(Copy)
+priv struct Completion {
+    at: u64,
+    seq: u64,
+    tick: Tick,
+    ok: bool,
+}
+
+impl std.Eq for Completion {
+    fn eq(a: Completion, b: Completion) -> bool { a.at == b.at && a.seq == b.seq }
+}
+
+/// `BinaryHeap` отдаёт наибольший элемент, а нужен самый ранний.
+impl std.Ord for Completion {
+    fn cmp(a: Completion, b: Completion) -> Ordering {
+        if a.at == b.at { b.seq.cmp(a.seq) } else { b.at.cmp(a.at) }
+    }
+    fn unordered(_a: Completion) -> bool { false }
+}
+
+priv struct Model {
+    target: Target,
+    timeout_ns: u64,
+    free_at: std.BinaryHeap<std.Reverse<u64>>,
+    seq: u64 = 0,
+}
+
+/// Время обслуживания запроса `seq`, нс. Разброс зависит только от seed и номера запроса.
+pub fn Target.service_ns(t: Target, seq: u64) -> u64 {
+    let base = t.service_ms * 1_000_000
+    let span = base / 100 * t.jitter_percent
+    if span == 0 { return base }
+    base - span + std.rand.splitmix_mix(t.seed * 1_000_003 + seq) % (2 * span + 1)
+}
+
+priv fn Model.serve(mut m: Model, tick: Tick) -> Completion {
+    let seq = m.seq
+    m.seq += 1
+    let now = tick.sent
+    if m.target.down_after_s > 0 && now >= m.target.down_after_s * SECOND_NS {
+        return Completion { at: now, seq, tick, ok: false }
+    }
+    let deadline = now + m.timeout_ns
+    let free = if m.target.workers == 0 { now } else {
+        match m.free_at.pop() { .Some(r) => std.Reverse.into_inner(move r), .None => now }
+    }
+    let begin = std.num.max(now, free)
+    // Таймаут в очереди: обработчик запросу так и не достался.
+    if begin >= deadline {
+        m.free_at.push(std.Reverse.new(free))
+        return Completion { at: deadline, seq, tick, ok: false }
+    }
+    let end = std.num.min(begin + m.target.service_ns(seq), deadline)
+    if m.target.workers > 0 { m.free_at.push(std.Reverse.new(end)) }
+    Completion { at: end, seq, tick, ok: end < deadline }
+}
+
+pub fn simulate(plan: ToyPlan, target: Target) -> Vec<StageReport> fails { BadPlan } {
+    let d = Dispatcher.new(DispatchConfig {
+        phases: plan.phases.clone(), in_flight: plan.in_flight, segment: Segment.parse(plan.segment, plan.sequence)?,
+        poisson: plan.poisson, seed: plan.seed, cuts: plan.cuts.len() > 0,
+    })
+    let model = Model { target: target.clone(), timeout_ns: plan.timeout_ms * 1_000_000, free_at: std.BinaryHeap.new<std.Reverse<u64>>() }
+    for _ in 0..target.workers { model.free_at.push(std.Reverse.new(0u64)) }
+    let toy = plan.phases.map { _p => ToyStage {} }
+    let pending = std.BinaryHeap.new<Completion>()
+    let now: u64 = 0
+    let cut: u64 = 0
+    let stop: Option<u64> = if plan.stop_at_us > 0 { .Some(plan.stop_at_us * 1000) } else { .None }
+    while true {
+        while cut < plan.cuts.len() && plan.cuts[cut].at_us * 1000 <= now {
+            d.close_phase(plan.cuts[cut].id, plan.cuts[cut].at_us * 1000)
+            cut += 1
+        }
+        if stop is .Some(at) && at <= now { d.stop(now) }
+        let next: Option<u64> = match d.step(now) {
+            .Send { tick } => {
+                pending.push(model.serve(tick))
+                continue
+            }
+            .Sleep { until } | .AwaitSlot { until } => .Some(until)
+            .AwaitPhase { .. } | .Drained => .None
+        }
+        if next is .Some(n) {
+            if cut < plan.cuts.len() { next = .Some(std.num.min(n, plan.cuts[cut].at_us * 1000)) }
+            if stop is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
+        }
+        let first: Option<u64> = match pending.peek_view() { .Some(c) => .Some(c.at), .None => .None }
+        now = match (first, next) {
+            (.Some(a), .Some(b)) => std.num.min(a, b)
+            (.Some(a), .None) => a
+            (.None, .Some(b)) => b
+            (.None, .None) => break
+        }
+        while pending.peek_view() is .Some(c) && c.at <= now {
+            let .Some(done) = pending.pop() else { break }
+            d.finish()
+            let i = done.tick.stage
+            if done.ok { toy[i].ok += 1 } else { toy[i].failed += 1 }
+            toy[i].latency.record_ns(done.at - done.tick.sent)
+            toy[i].intended.record_ns(done.at - done.tick.intended)
+        }
+    }
+    let out: Vec<StageReport> = []
+    for i in 0..toy.len() { out.push(toy[i].report(d.stages[i])) }
+    out
+}

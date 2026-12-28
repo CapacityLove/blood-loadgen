@@ -1,0 +1,37 @@
+/// Вторая отправка запроса, которого сервер не исполнял: пока ответ не начался, сценарий её не видит. Сети здесь нет.
+namespace loadgen
+
+/// Лишних отправок на запрос: сервер, отказывающий всегда, получает три.
+const RESEND_MAX: u32 = 2
+
+/// Почему запрос остался без соединения.
+@derive(Copy, std.Eq, std.Show)
+pub enum Loss {
+    /// Готовое соединение оборвалось до первого байта ответа: дошёл ли запрос, неизвестно.
+    Stale,
+    /// Сервер сказал, что запрос не начинал: GOAWAY с меньшим номером потока или REFUSED_STREAM.
+    Refused,
+    /// Ответ 417: `Expect` этот сервер не понимает.
+    Rejected,
+    /// Соединение было новым, или ответ уже начался.
+    Final,
+}
+
+/// Лишние отправки запроса по причинам.
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub struct Resent { pub stale: u32 = 0, pub refused: u32 = 0, pub expect: u32 = 0 }
+
+pub fn Resent.total(r: Resent) -> u32 { r.stale + r.refused + r.expect }
+pub fn Resent.plus(r: Resent, o: Resent) -> Resent { Resent { stale: r.stale + o.stale, refused: r.refused + o.refused, expect: r.expect + o.expect } }
+
+/// Отправить ли ещё раз: `Some` — да, с новым счётом. `stale` — разрешён ли повтор после обрыва: метод его допускает и
+/// план не выключил.
+fn Resent.again(r: Resent, loss: Loss, stale: bool) -> Option<Resent> {
+    if r.total() >= RESEND_MAX { return .None }
+    match loss {
+        .Refused => .Some(Resent { refused: r.refused + 1, ..r })
+        .Stale => if stale { .Some(Resent { stale: r.stale + 1, ..r }) } else { .None }
+        .Rejected => .Some(Resent { expect: r.expect + 1, ..r })
+        .Final => .None
+    }
+}

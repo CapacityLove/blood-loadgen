@@ -1,0 +1,41 @@
+/// Строки, на которых ломаются приложения. Номер строки — её место здесь, с единицы: новые дописываются в конец,
+/// иначе номера в старых отчётах укажут не туда.
+namespace loadgen
+
+/// Число строк одного вида подряд.
+const NAUGHTY_SETS: [(str, u64); 5] = [("unicode", 50), ("control", 36), ("numbers", 52), ("markup", 56), ("paths", 35)]
+
+fn naughty_strings() -> Vec<str> {
+    let out: Vec<str> = []
+    // unicode
+    for s in ["Zoë Müller", "Ünal Çelik", "Łukasz Żółć", "Иван Петров", "Ёжик", "Δημήτρης", "ירושלים", "القاهرة", "مرحبا 123 world", "\u{202e}evil.txt"] { out.push(s.clone()) }
+    for s in ["\u{202d}abc\u{202c}", "東京都", "上海市浦东新区", "서울특별시", "กรุงเทพ", "नमस्ते", "தமிழ்", "ភ្នំពេញ", "👍", "👩\u{200d}👩\u{200d}👧\u{200d}👦"] { out.push(s.clone()) }
+    for s in ["🇺🇳", "👋🏿", "☃\u{fe0f}", "e\u{301}", "é", "A\u{30a}", "Z\u{351}\u{327}\u{300}\u{310}a\u{310}\u{327}l\u{315}g\u{31b}o\u{322}", "ﬁne", "ß", "SS ß ẞ"] { out.push(s.clone()) }
+    for s in ["İstanbul", "ı", "ǆ", "Ⅷ", "½", "①", "１２３", "ｆｕｌｌ ｗｉｄｔｈ", "𝒽𝑒𝓁𝓁𝑜", "𐍈"] { out.push(s.clone()) }
+    for s in ["\u{10fffd}", "\u{fffd}", "\u{fdfa}", "“quotes” ‘single’", "—–‐", "naïve café", "¿Qué?", "Ω≈ç√∫", "€100", "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"] { out.push(s.clone()) }
+    // control
+    for s in ["", " ", "   ", "\u{9}", "\u{a}", "\u{d}\u{a}", " leading", "trailing ", "a\u{9}b", "line one\u{a}line two"] { out.push(s.clone()) }
+    for s in ["line one\u{d}\u{a}line two", "\u{0}", "a\u{0}b", "\u{1}", "\u{7}", "\u{8}", "\u{b}", "\u{c}", "\u{1b}[31mred\u{1b}[0m", "\u{1f}"] { out.push(s.clone()) }
+    for s in ["\u{7f}", "\u{85}", "\u{a0}", "\u{2028}", "\u{2029}", "\u{feff}", "\u{feff}name", "\u{200b}", "a\u{200b}b", "\u{200e}"] { out.push(s.clone()) }
+    for s in ["\u{2060}", "\u{ad}", "a".repeat(300), "x ".repeat(200), "0".repeat(1000), "\u{3000}"] { out.push(s.clone()) }
+    // numbers
+    for s in ["0", "-0", "00", "007", "1", "-1", "+1", "1.0", "0.1", ".5"] { out.push(s.clone()) }
+    for s in ["5.", "1,5", "1 000", "1,000.00", "1e3", "1E400", "-1e-400", "0x1F", "0b101", "0o17"] { out.push(s.clone()) }
+    for s in ["127", "128", "255", "256", "-129", "32768", "65536", "2147483647", "2147483648", "-2147483649"] { out.push(s.clone()) }
+    for s in ["4294967296", "9007199254740993", "9223372036854775807", "9223372036854775808", "-9223372036854775809", "18446744073709551616", "99999999999999999999999999999999", "0.30000000000000004", "NaN", "Infinity"] { out.push(s.clone()) }
+    for s in ["-Infinity", "null", "undefined", "true", "false", "None", "nil", "[]", "{}", "2026-02-30"] { out.push(s.clone()) }
+    for s in ["9999-12-31T23:59:60Z", "1970-01-01"] { out.push(s.clone()) }
+    // markup
+    for s in ["'", "\"", "`", "''", "O'Brien", "say \"hi\"", "\\", "\\\\", "\\n", "\\u0000"] { out.push(s.clone()) }
+    for s in ["a\\", "<", ">", "&", "&amp;", "&lt;b&gt;", "&#0;", "<b>bold</b>", "<b>open", "</div>"] { out.push(s.clone()) }
+    for s in ["<!-- note", "]]>", "<![CDATA[x]]>", "<script>void 0</script>", "\"><i>x</i>", "javascript:void(0)", "' OR 'a'='a", "'; --", "\") OR (\"1\"=\"1", "1; SELECT 1"] { out.push(s.clone()) }
+    for s in ["%' --", "/* x */", "{{7*7}}", "$${7*7}", "#{7*7}", "<%= 7 %>", "$$(true)", "`true`", "| true", "; true"] { out.push(s.clone()) }
+    for s in ["&& true", "%s%s%n", "%d", "{0}", "*", "?", "[a-z", "(((", "^$$", "a=b&c=d"] { out.push(s.clone()) }
+    for s in ["=1+1", "@SUM(1)", "+1+1", "key: value", "#comment", "---"] { out.push(s.clone()) }
+    // paths
+    for s in ["/", "//", ".", "..", "../", "../../x", "..\\..\\x", "/dev/null", "C:\\x", "\\\\host\\share"] { out.push(s.clone()) }
+    for s in ["~", "~/x", "file:///x", "a/b", "a//b", "a b/c", "%2e%2e%2f", "%00", "%", "%zz"] { out.push(s.clone()) }
+    for s in ["%25", "a?b=c", "a#b", "a;b", "a+b", "name.tar.gz", ".hidden", "CON", "NUL.txt", "a:b"] { out.push(s.clone()) }
+    for s in ["a|b", "a<b>c", "-rf", "--help", "x".repeat(255)] { out.push(s.clone()) }
+    out
+}

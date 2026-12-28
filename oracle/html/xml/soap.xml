@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <s:Header><auth xmlns="urn:auth" s:mustUnderstand="1"><token>abc&amp;def==</token></auth></s:Header>
+  <s:Body>
+    <o:Orders xmlns:o="urn:orders" count="3">
+      <o:Order state="old"><o:Id>1</o:Id><o:Sum cur="EUR">10.50</o:Sum></o:Order>
+      <o:Order state="new"><o:Id>2</o:Id><o:Sum cur="USD">7</o:Sum></o:Order>
+      <o:Order state='new' xsi:nil="true"><o:Id>3</o:Id></o:Order>
+    </o:Orders>
+  </s:Body>
+</s:Envelope>

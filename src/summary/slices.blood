@@ -1,0 +1,384 @@
+/// Общий предел рядов: сочетания меток шага или своей метрики. Остаются `limit` сочетаний с наименьшим местом
+/// (устойчивым хешем), остальные вливаются в `_other`. Порог только убывает, поэтому у оставшихся счёт полный с начала
+/// прогона, а части потоков и машин, слитые в любом порядке, дают то же, что один поток. Тот же алгоритм — в
+/// `src/merge.ts` capacitylab-edge, общие примеры — oracle/summary/slices.json.
+namespace loadgen
+
+/// Сочетаний на прогон, разрезаемых шагов и метрик, меток на ряд, сочетаний на набор.
+const SLICE_RUN_ROWS: u64 = 512
+pub const SLICE_SETS: u64 = 128
+pub const SLICE_NAMES: u64 = 4
+const SLICE_ROWS: u64 = 64
+const SLICE_VALUE_BYTES: u64 = 64
+const SLICE_EXAMPLES: u64 = 3
+/// Соль хеша: меняется вместе с правилом, чтобы сводки разных правил не складывались молча.
+const SLICE_VERSION: u8 = 1
+/// Старший бит места: у закреплённых сочетаний его нет, поэтому хеш остальных их не вытесняет.
+const SLICE_FREE: u64 = 0x8000_0000_0000_0000
+const SLICE_MARKS: u64 = 64
+const SLICE_GONE: u64 = 0xffff_ffff_ffff_ffff
+const SLICE_DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// Набор: `of` — шаг или метрика, `values` — объявленные значения имени (пусто — не объявлены).
+@derive(std.Eq, std.Show)
+pub struct SliceSpec {
+    pub of: str,
+    pub kind: str = "step",
+    pub names: Vec<str>,
+    pub values: Vec<Vec<str>> = [],
+    /// Вид своей метрики.
+    pub metric: str = "",
+}
+
+/// Предел сочетаний на набор.
+pub fn slice_limit(sets: u64) -> u64 { std.num.clamp(SLICE_RUN_ROWS / std.num.max(sets, 1), 4, SLICE_ROWS) }
+
+/// Значение метки: опасные для JSON и терминала знаки заменены, длина до 64 байт по границе символа.
+pub fn slice_value(raw: str) -> (str, bool) {
+    let b: [u8] = raw
+    let end = b.len()
+    if end > SLICE_VALUE_BYTES {
+        end = SLICE_VALUE_BYTES
+        while end > 0 && b[end] & 0xc0 == 0x80 { end -= 1 }
+    }
+    let out = ""
+    let from: u64 = 0
+    for i in 0..end {
+        let c = b[i]
+        if c >= 0x20 && c != 0x7f && c != '<' && c != '>' && c != '&' && c != '"' && c != '\\' { continue }
+        out.push(raw[from..i])
+        out.push("_")
+        from = i + 1
+    }
+    out.push(raw[from..end])
+    (out, end < b.len())
+}
+
+/// FNV-1a 64 по именам и значениям с перемешиванием: у коротких строк старшие биты FNV почти одинаковы.
+@overflow(wrap)
+fn slice_hash(names: Vec<str>, v: Vec<str>) -> u64 {
+    let h = fnv_step(0xcbf2_9ce4_8422_2325, SLICE_VERSION)
+    for i in 0..v.len() {
+        for b in std.bytes.of_str(names[i]) { h = fnv_step(h, b) }
+        h = fnv_step(h, 0x1f)
+        for b in std.bytes.of_str(v[i]) { h = fnv_step(h, b) }
+        h = fnv_step(h, 0x1e)
+    }
+    h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
+    h = (h ^ (h >> 27)) * 0x94d0_49bb_1331_11eb
+    h ^ (h >> 31)
+}
+
+/// Номер счётчика и место первой единицы в битах после него.
+fn slice_mark(hash: u64) -> (u64, u8) {
+    let rank: u64 = 1
+    while rank < 59 && (hash >> (58 - rank)) & 1 == 0 { rank += 1 }
+    (hash >> 58, rank.to_u8())
+}
+
+/// Что копит одно сочетание.
+struct SliceStat { requests: u64 = 0, failed: u64 = 0, actual: Histogram = Histogram {}, own: CustomStat = CustomStat {} }
+
+fn SliceStat.merge(mut s: SliceStat, o: SliceStat) {
+    s.requests += o.requests
+    s.failed += o.failed
+    s.actual.merge(o.actual)
+    s.own.merge(o.own)
+}
+
+struct SliceRow { key: str, v: Vec<str>, place: u64, stat: SliceStat = SliceStat {} }
+
+struct SliceSet {
+    spec: SliceSpec,
+    limit: u64,
+    /// Ключ сочетания → номер строки, [[SLICE_GONE]] — строка вытеснена. Вытесненных немного: порядка `limit * ln(n / limit)`.
+    at: Map<str, u64> = Map.new(),
+    rows: Vec<SliceRow> = [],
+    other: SliceStat = SliceStat {},
+    /// Наименьшее выброшенное место.
+    cut: Option<u64> = .None,
+    examples: Vec<(u64, Vec<str>)> = [],
+    /// HyperLogLog по всем виденным сочетаниям: счёт свёрнутых без их хранения.
+    marks: Vec<u8> = [],
+}
+
+fn SliceSet.new(move spec: SliceSpec, limit: u64) -> SliceSet { SliceSet { spec: move spec, limit, marks: Vec.filled(SLICE_MARKS, 0) } }
+
+/// Все ли значения объявлены; `None` — есть незнакомое при объявленном списке.
+fn SliceSet.pinned(s: SliceSet, v: Vec<str>) -> Option<bool> {
+    let all = true
+    for i in 0..v.len() {
+        if i >= s.spec.values.len() || s.spec.values[i].len() == 0 { all = false; continue }
+        if !s.spec.values[i].contains(v[i]) { return .None }
+    }
+    .Some(all)
+}
+
+/// Строка сочетания; `None` — оно свёрнуто в `_other`.
+fn SliceSet.row(mut s: SliceSet, v: Vec<str>) -> Option<u64> {
+    let key = std.text.join(v, "\u{1f}")
+    if s.at.lookup(key) is .Some(i) { return if i == SLICE_GONE { .None } else { .Some(i) } }
+    let hash = slice_hash(s.spec.names, v)
+    let (slot, rank) = slice_mark(hash)
+    s.marks[slot] = std.num.max(s.marks[slot], rank)
+    let .Some(pinned) = s.pinned(v) else { s.example(hash, v); return .None }
+    let place = if pinned { hash >> 1 } else { (hash >> 1) | SLICE_FREE }
+    if s.cut is .Some(cut) && place >= cut { s.example(hash, v); return .None }
+    s.at.insert(key.clone(), s.rows.len())
+    s.rows.push(SliceRow { key: key.clone(), v: v.clone(), place })
+    if s.rows.len() > s.limit { s.evict() }
+    let i = s.at.lookup(key) ?? SLICE_GONE
+    if i == SLICE_GONE { .None } else { .Some(i) }
+}
+
+fn SliceSet.example(mut s: SliceSet, hash: u64, v: Vec<str>) {
+    let at = hash >> 1
+    if s.examples.any({ x => x.0 == at }) || (s.examples.len() == SLICE_EXAMPLES && at > s.examples[SLICE_EXAMPLES - 1].0) { return }
+    s.examples.insert_top_k((at, v.clone()), SLICE_EXAMPLES) { (a: (u64, Vec<str>), b: (u64, Vec<str>)) -> bool => a.0 < b.0 }
+}
+
+/// Вливает в `_other` строку с наибольшим местом.
+fn SliceSet.evict(mut s: SliceSet) {
+    let worst: u64 = 0
+    for i in 1..s.rows.len() { if s.rows[i].place > s.rows[worst].place { worst = i } }
+    let row = s.rows.swap_remove(worst) catch { _ => return }
+    s.at.insert(row.key.clone(), SLICE_GONE)
+    if worst < s.rows.len() { s.at.insert(s.rows[worst].key.clone(), worst) }
+    s.cut = .Some(std.num.min(s.cut ?? row.place, row.place))
+    s.example(row.place << 1, row.v)
+    s.other.merge(row.stat)
+}
+
+/// Предел строк и порог стали строже.
+fn SliceSet.tighten(mut s: SliceSet, limit: u64, cut: Option<u64>) {
+    s.limit = std.num.min(s.limit, limit)
+    if cut is .Some(c) { s.cut = .Some(std.num.min(s.cut ?? c, c)) }
+    while s.rows.len() > s.limit { s.evict() }
+    let least = s.cut ?? return
+    while s.rows.any({ r => r.place >= least }) { s.evict() }
+}
+
+fn SliceSet.record(mut s: SliceSet, v: Vec<str>, took: HistValue, failed: bool) {
+    let i = s.row(v)
+    if i is .Some(k) { s.rows[k].stat.put(took, failed) } else { s.other.put(took, failed) }
+}
+
+/// Запись своей метрики с метками: строка считает записи, а не запросы.
+fn SliceSet.record_metric(mut s: SliceSet, v: Vec<str>, value: f64, at: u64) {
+    let i = s.row(v)
+    if i is .Some(k) { s.rows[k].stat.requests += 1; s.rows[k].stat.own.put(s.spec.metric, value, at) } else { s.other.requests += 1; s.other.own.put(s.spec.metric, value, at) }
+}
+
+fn SliceStat.put(mut s: SliceStat, took: HistValue, failed: bool) {
+    s.requests += 1
+    if failed { s.failed += 1 }
+    s.actual.put(took)
+}
+
+fn SliceSet.merge(mut s: SliceSet, o: SliceSet) {
+    s.tighten(o.limit, o.cut)
+    for r in o.rows {
+        let i = s.row(r.v)
+        if i is .Some(k) { s.rows[k].stat.merge(r.stat) } else { s.other.merge(r.stat) }
+    }
+    s.other.merge(o.other)
+    for x in o.examples { s.example(x.0 << 1, x.1) }
+    for i in 0..SLICE_MARKS { s.marks[i] = std.num.max(s.marks[i], o.marks[i]) }
+}
+
+/// Сколько разных сочетаний встретилось: оценка, погрешность около 13 %.
+fn marks_estimate(marks: Vec<u8>) -> u64 {
+    let sum = 0.0
+    let empty: u64 = 0
+    for m in marks {
+        sum += 1.0 / (1u64 << m.to_u64()).to_f64()
+        if m == 0 { empty += 1 }
+    }
+    let n = SLICE_MARKS.to_f64()
+    let raw = 0.709 * n * n / sum
+    std.f64.round(if raw <= 2.5 * n && empty > 0 { n * std.f64.log2(n / empty.to_f64()) * 0.6931471805599453 } else { raw }).to_u64()
+}
+
+/// Что свёрнуто при `rows` оставшихся строках. Без строк и примеры не нужны: это последняя ступень ужатия.
+fn SliceSet.label_folded(s: SliceSet, rows: u64, named: bool) -> LabelFolded {
+    let marks = ""
+    for m in s.marks { marks.push(SLICE_DIGITS[m.to_u64()..m.to_u64() + 1]) }
+    let examples: Vec<Vec<str>> = []
+    if named { for x in s.examples { examples.push(x.1.clone()) } }
+    LabelFolded { values: std.num.max(marks_estimate(s.marks).saturating_sub(rows), s.examples.len()), examples: move examples, cut: if s.cut is .Some(c) { slice_hex(c) } else { "" }, marks }
+}
+
+fn slice_hex(v: u64) -> str {
+    let out = ""
+    for i in 0..16 { let d = (v >> (60 - 4 * i)) & 15; out.push(SLICE_DIGITS[d..d + 1]) }
+    out
+}
+
+fn slice_digit(b: u8) -> u8 {
+    let all: [u8] = SLICE_DIGITS
+    for i in 0..all.len() { if all[i] == b { return i.to_u8() } }
+    0
+}
+
+fn slice_unhex(text: str) -> u64 {
+    let out: u64 = 0
+    for b in std.bytes.of_str(text) { out = out << 4 | (slice_digit(b) & 15).to_u64() }
+    out
+}
+
+/// Строка сочетания; у `_other` значений нет.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LabelRow {
+    @std.Json(omit_empty: true) pub v: Vec<str> = [],
+    /// Все значения объявлены: хеш остальных строку не вытесняет.
+    @std.Json(omit_empty: true) pub pinned: Option<bool> = .None,
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub p50_ms: f64 = 0.0,
+    pub p95_ms: f64 = 0.0,
+    pub p99_ms: f64 = 0.0,
+    pub max_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub hist: Option<Hist> = .None,
+    /// Строка своей метрики: времени у неё нет.
+    @std.Json(omit_empty: true) pub value: Option<CustomCell> = .None,
+}
+
+/// Что свёрнуто: `values` — оценка числа сочетаний, `cut` и `marks` нужны, чтобы сложить части.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LabelFolded {
+    pub values: u64 = 0,
+    @std.Json(omit_empty: true) pub examples: Vec<Vec<str>> = [],
+    @std.Json(omit_empty: true) pub cut: str = "",
+    pub marks: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LabelSet {
+    pub of: str = "",
+    pub kind: str = "",
+    pub names: Vec<str> = [],
+    pub limit: u64 = 0,
+    pub rows: Vec<LabelRow> = [],
+    @std.Json(omit_empty: true) pub other: Option<LabelRow> = .None,
+    @std.Json(omit_empty: true) pub folded: Option<LabelFolded> = .None,
+}
+
+fn SliceStat.label(s: SliceStat, move v: Vec<str>, pinned: bool, scale: i64, metric: str) -> LabelRow {
+    if metric != "" { return LabelRow { v: move v, pinned: if pinned { .Some(true) } else { .None }, requests: s.requests, value: .Some(s.own.cell(metric, scale)) } }
+    let h = s.actual
+    LabelRow {
+        v: move v, pinned: if pinned { .Some(true) } else { .None }, requests: s.requests, failed: s.failed,
+        p50_ms: h.quantile_ms(0.5), p95_ms: h.quantile_ms(0.95), p99_ms: h.quantile_ms(0.99), max_ms: r3(h.max / 1000.0), hist: h.encode(scale),
+    }
+}
+
+/// Набор для сводки: частые строки выше.
+fn SliceSet.build(s: SliceSet, scale: i64) -> LabelSet {
+    let order = Vec.from_fn(s.rows.len()) { i => i }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let (x, y) = (s.rows[a].stat.requests, s.rows[b].stat.requests)
+        if x == y { s.rows[a].place.cmp(s.rows[b].place) } else { y.cmp(x) }
+    }
+    let out = LabelSet {
+        of: s.spec.of.clone(), kind: s.spec.kind.clone(), names: s.spec.names.clone(), limit: s.limit,
+        rows: order.map { i => s.rows[i].stat.label(s.rows[i].v.clone(), s.rows[i].place < SLICE_FREE, scale, s.spec.metric) },
+    }
+    if s.other.requests == 0 { return out }
+    out.other = .Some(s.other.label([], false, scale, s.spec.metric))
+    out.folded = .Some(s.label_folded(s.rows.len(), s.limit > 0))
+    out
+}
+
+// --- Склейка готовых наборов: `mergeLabelSets` сервиса.
+
+/// Сумма строк; гистограммы нет хоть у одной — её нет и у суммы, а перцентиль — худший из известных.
+fn label_sum(rows: Vec<LabelRow>) -> LabelRow {
+    let out = LabelRow {}
+    let hists: Vec<Hist> = []
+    for r in rows {
+        out.requests += r.requests
+        out.failed += r.failed
+        out.p50_ms = std.num.max(out.p50_ms, r.p50_ms)
+        out.p95_ms = std.num.max(out.p95_ms, r.p95_ms)
+        out.p99_ms = std.num.max(out.p99_ms, r.p99_ms)
+        out.max_ms = std.num.max(out.max_ms, r.max_ms)
+        if r.hist is .Some(h) { hists.push(h.clone()) }
+    }
+    let cells: Vec<CustomCell> = []
+    for r in rows { if r.value is .Some(x) { cells.push(x.clone()) } }
+    if cells.len() > 0 { out.value = .Some(sum_cells(cells)); return out }
+    if hists.len() < rows.len() { return out }
+    out.hist = add_hists(hists)
+    if rows.len() < 2 { return out }
+    let .Some(h) = out.hist else { return out }
+    if h.report_quantile(0.5) is .Some(x) { out.p50_ms = std.num.min(x, out.max_ms) }
+    if h.report_quantile(0.95) is .Some(x) { out.p95_ms = std.num.min(x, out.max_ms) }
+    if h.report_quantile(0.99) is .Some(x) { out.p99_ms = std.num.min(x, out.max_ms) }
+    out
+}
+
+/// Набор без строк: только предел.
+fn LabelSet.bare(s: LabelSet) -> LabelSet { LabelSet { of: s.of.clone(), kind: s.kind.clone(), names: s.names.clone(), limit: s.limit } }
+
+priv struct LabelPlace { place: u64, row: LabelRow }
+
+/// Один набор из наборов частей.
+fn merge_label_sets(sets: Vec<LabelSet>) -> LabelSet {
+    let out = LabelSet { of: sets[0].of.clone(), kind: sets[0].kind.clone(), names: sets[0].names.clone(), limit: sets[0].limit }
+    // Пустой набор строк держит только порог, примеры и счётчики имён.
+    let frame = SliceSet.new(SliceSpec { of: "", names: out.names.clone() }, 0)
+    let groups: Map<str, Vec<LabelRow>> = Map.new()
+    let rest: Vec<LabelRow> = []
+    for s in sets {
+        out.limit = std.num.min(out.limit, s.limit)
+        if s.other is .Some(o) { rest.push(o.clone()) }
+        for r in s.rows {
+            let key = std.text.join(r.v, "\u{1f}")
+            let had = groups.get_cloned(key) ?? []
+            had.push(r.clone())
+            groups.insert(key, had)
+        }
+        let .Some(f) = s.folded else { continue }
+        if f.cut != "" { let c = slice_unhex(f.cut); frame.cut = .Some(std.num.min(frame.cut ?? c, c)) }
+        for x in f.examples { frame.example(slice_hash(out.names, x), x) }
+        let digits: [u8] = f.marks
+        for i in 0..std.num.min(digits.len(), SLICE_MARKS) {
+            let at = slice_digit(digits[i])
+            frame.marks[i] = std.num.max(frame.marks[i], at)
+        }
+    }
+    let rows: Vec<LabelPlace> = []
+    for g in groups.entries() {
+        let (v, pinned) = (g.1[0].v.clone(), g.1[0].pinned)
+        let hash = slice_hash(out.names, v)
+        let (slot, rank) = slice_mark(hash)
+        frame.marks[slot] = std.num.max(frame.marks[slot], rank)
+        rows.push(LabelPlace { place: if pinned == .Some(true) { hash >> 1 } else { (hash >> 1) | SLICE_FREE }, row: LabelRow { v, pinned, ..label_sum(g.1) } })
+    }
+    rows.sort_by { (a: LabelPlace, b: LabelPlace) -> Ordering => a.place.cmp(b.place) }
+    let kept: Vec<LabelPlace> = []
+    for r in move rows {
+        if kept.len() < out.limit && (frame.cut is .None || r.place < (frame.cut ?? 0)) { kept.push(r); continue }
+        frame.cut = .Some(std.num.min(frame.cut ?? r.place, r.place))
+        frame.example(r.place << 1, r.row.v)
+        rest.push(LabelRow { v: [], pinned: .None, ..r.row.clone() })
+    }
+    kept.sort_by { (a: LabelPlace, b: LabelPlace) -> Ordering => if a.row.requests == b.row.requests { a.place.cmp(b.place) } else { b.row.requests.cmp(a.row.requests) } }
+    out.rows = kept.map { r => r.row.clone() }
+    if rest.len() == 0 { return out }
+    out.other = .Some(label_sum(rest))
+    out.folded = .Some(frame.label_folded(kept.len(), out.limit > 0))
+    out
+}
+
+/// `labels` частей: наборы одного шага или метрики — вместе.
+fn merged_labels(move items: Vec<Val>) -> Option<Val> {
+    let out: Vec<Val> = []
+    for g in grouped_by(move items, { r => "${row_text(r, "kind")} ${row_text(r, "of")}" }) {
+        let sets: Vec<LabelSet> = []
+        for v in g { if (try std.json.decode<LabelSet>(v.json())) is .Ok(s) { sets.push(s) } }
+        if sets.len() == 0 { continue }
+        if (try parse_val(go_json(merge_label_sets(sets)))) is .Ok(v) { out.push(v) }
+    }
+    list_or_none(move out)
+}

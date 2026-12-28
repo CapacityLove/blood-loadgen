@@ -1,0 +1,81 @@
+/// Файл сырых запросов: что в него попадает и сколько места ему дано.
+namespace loadgen
+
+const MIB: u64 = 1_048_576
+
+/// Поля строки по порядку; за ними — `label.<имя>` и `meta.<имя>`.
+pub const RAW_FIELDS: [str; 23] = ["t", "stage", "workflow", "step", "iteration", "attempt", "method", "path", "status", "reason", "ms", "intended_ms", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "download_ms", "body_in", "new_conn", "trace_id", "in_flight", "role", "kept_by"]
+
+/// `Slow` — ответы дольше стольких миллисекунд.
+@derive(Copy)
+pub enum RawOnly { All, Errors, Slow { ms: u64 } }
+
+pub struct PlanSamples {
+    pub csv: bool = false,
+    pub share: f64 = 1.0,
+    /// Долю назвал автор: при отборе она добавляется к отобранному.
+    pub shared: bool = false,
+    pub only: RawOnly = .All,
+    /// Операции; пусто — все.
+    pub steps: Vec<str> = [],
+    pub fields: Vec<str> = [],
+    pub max_bytes: u64 = 1_073_741_824,
+    pub split_bytes: u64 = 268_435_456,
+    /// 0 — по времени не делится.
+    pub split_s: u64 = 0,
+}
+
+fn PlanSamples.from_val(v: Val) -> Option<PlanSamples> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "samples", ["format", "share", "only", "steps", "fields", "maxBytes", "split"])?
+    let s = PlanSamples { csv: plan_choice(v, "format", ["jsonl", "csv"])? == "csv", steps: plan_strs(v, "steps")?, fields: plan_strs(v, "fields")? }
+    if v.field("share") is .Some(x) && !x.is_absent() {
+        s.share = plan_float(v, "share")?
+        s.shared = true
+        if s.share < 0.0001 || s.share > 1.0 { fail BadPlan { detail: "plan: samples: share must be 0.0001…1" } }
+    }
+    if v.field("only") is .Some(x) && !x.is_absent() {
+        if x is .Str { .. } {
+            if plan_choice(v, "only", ["all", "errors"])? == "errors" { s.only = .Errors }
+        } else {
+            plan_struct(x, "samples.only", ["slowerThanMs"])?
+            s.only = .Slow { ms: plan_count(x, "slowerThanMs")? }
+        }
+    }
+    s.max_bytes = raw_between(v, "maxBytes", MIB, 50 * 1024 * MIB, s.max_bytes)?
+    if plan_part(v, "split")? is .Some(x) {
+        plan_struct(x, "samples.split", ["bytes", "seconds"])?
+        s.split_bytes = raw_between(x, "bytes", MIB, 50 * 1024 * MIB, s.split_bytes)?
+        s.split_s = raw_between(x, "seconds", 10, 86_400, 0)?
+    }
+    .Some(move s)
+}
+
+priv fn raw_between(v: Val, key: str, least: u64, most: u64, absent: u64) -> u64 fails { BadPlan } {
+    if !(v.field(key) is .Some(x) && !x.is_absent()) { return absent }
+    let n = plan_count(v, key)?
+    if n < least || n > most { fail BadPlan { detail: "plan: samples: $key must be $least…$most" } }
+    n
+}
+
+/// Все столбцы плана: метки и метаданные — только названные в нём.
+pub fn Plan.raw_columns(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in RAW_FIELDS { out.push(f.clone()) }
+    for x in p.labels { out.push("label.${x.name}") }
+    for w in p.workflows {
+        for s in w.program.steps {
+            let .Some(o) = s.metadata.as_obj() else { continue }
+            for k in o.keys { if !out.contains("meta.$k") { out.push("meta.$k") } }
+        }
+    }
+    out
+}
+
+/// Неизвестный шаг или поле — опечатка: файл вышел бы пустым.
+fn Plan.check_samples(p: Plan) fails { BadPlan } {
+    let .Some(s) = p.samples else { return }
+    let known = p.raw_columns()
+    for f in s.fields { if !known.contains(f) { fail BadPlan { detail: "plan: samples: there is no field ${quoted(f)}, the fields are ${std.text.join(known, ", ")}" } } }
+    for x in s.steps { if !p.operations.any({ o => o.id == x }) { fail BadPlan { detail: "plan: samples: there is no step ${quoted(x)}, the steps are ${std.text.join(p.operations.map { o => o.id.clone() }, ", ")}" } } }
+}

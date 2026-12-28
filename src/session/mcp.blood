@@ -1,0 +1,472 @@
+/// Шаг MCP поверх Streamable HTTP: рукопожатие старых версий, вызов, страницы списка, возобновление потока и ответы серверу.
+/// Автомат без ввода-вывода: каждое сообщение — свой POST, ответ — JSON или поток событий, это решает `Content-Type`.
+namespace loadgen
+
+/// Версия без сессии: каждый запрос говорит о себе сам.
+pub const MCP_SESSIONLESS: str = "2026-07-28"
+priv const MCP_WITH_SESSION: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+/// С этой версии сервер ждёт `MCP-Protocol-Version` в каждом запросе после рукопожатия.
+priv const MCP_VERSION_HEADER_SINCE: str = "2025-06-18"
+
+pub const MCP_DEFAULT_TIMEOUT: u64 = 60 * SECOND
+const MCP_MAX_PAGES: u64 = 100
+const MCP_MAX_RESUMES: u64 = 5
+/// Ответ уже есть, а сервер ещё не закрыл поток: столько ждём конца, чтобы соединение осталось живым. Во время шага не входит.
+const MCP_DRAIN: u64 = 50 * MS
+const MCP_SAID_CHARS: u64 = 300
+const MCP_FIELD_BYTES: u64 = 16
+
+pub const END_MCP_TOOL: str = "mcp_tool_error"
+pub const END_MCP_ERROR: str = "mcp_error"
+pub const END_MCP_INPUT: str = "mcp_input_required"
+pub const END_MCP_VERSION: str = "mcp_version"
+
+/// Код в счёте ошибок, когда ответ — не JSON-RPC или список ходит по кругу.
+const MCP_NOT_RPC: str = "invalid"
+
+pub struct McpSpec {
+    pub version: str,
+    /// Параметры инструмента, которые клиент обязан повторить заголовком: имя и место в `arguments`.
+    pub headers: Vec<(str, str)> = [],
+    pub timeout: u64 = MCP_DEFAULT_TIMEOUT,
+}
+
+pub fn McpSpec.parse(v: Val) -> Option<McpSpec> fails { BadPlan } {
+    if v.is_absent() { return .None }
+    plan_struct(v, "mcp", ["version", "headers", "timeoutMs"])?
+    let s = McpSpec { version: field_str(v, "version") }
+    if s.version != MCP_SESSIONLESS && !MCP_WITH_SESSION.any(|x| x == s.version) { fail BadPlan { detail: "mcp: unknown version ${quoted(s.version)}" } }
+    if v.field("headers") is .Some(x) {
+        let .Obj { value: list } = x else { fail BadPlan { detail: "mcp: headers must be an object" } }
+        for i in 0..list.len() { s.headers.push(("Mcp-Param-${list.keys[i]}", (list.vals[i].as_str() ?? "").to_owned())) }
+    }
+    if v.field("timeoutMs") is .Some(_) { s.timeout = plan_count(v, "timeoutMs")? * MS }
+    if s.timeout < SECOND || s.timeout > 600 * SECOND { fail BadPlan { detail: "mcp: timeoutMs is 1000 to 600000" } }
+    .Some(s)
+}
+
+/// Открытая сессия итерации: у сервера старой версии она одна на все шаги с этим адресом.
+pub struct McpLink {
+    /// Запрос, которым её откроют или закроют: адрес, заголовки автора, сертификат.
+    pub call: NetCall,
+    pub version: str,
+    /// `Mcp-Session-Id`; пусто — сервер сессий не ведёт.
+    pub session: str = "",
+    /// Номер следующего запроса: внутри сессии он не повторяется.
+    pub next: u64 = 1,
+    /// Сервер не принял `notifications/initialized`: сессию осталось только закрыть.
+    pub half: bool = false,
+}
+
+/// Что шаг оставил сводке; времена в нс.
+pub struct McpResult {
+    pub end: str = "",
+    pub status: u64 = 0,
+    pub header: Vec<(str, str)> = [],
+    pub took: u64 = 0,
+    /// Сколько ушло на рукопожатие: это не время инструмента.
+    pub aside: u64 = 0,
+    /// Ответ JSON-RPC целиком.
+    pub body: str = "",
+    /// Что сервер написал об ошибке.
+    pub said: str = "",
+    pub code: str = "",
+    pub answered: bool = false,
+    pub notifications: u64 = 0,
+    pub first_notification: Option<u64> = .None,
+    pub json: u64 = 0,
+    pub sse: u64 = 0,
+    pub sessions: u64 = 0,
+    pub lost: u64 = 0,
+    pub resumed: u64 = 0,
+    pub link: Option<McpLink> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum McpPhase { Opening, Announcing, Calling, Backoff { until: u64 }, Finished }
+
+pub struct McpSession {
+    priv request: NetCall,
+    priv limit: u64,
+    priv timeout: u64,
+    /// Сообщение шага: `id` и курсор меняются от запроса к запросу.
+    priv message: Val,
+    priv method: str,
+    priv phase: McpPhase = McpPhase.Calling,
+    priv began: u64,
+    /// Начало текущего запроса и его срок.
+    priv asked: u64 = 0,
+    priv until: u64 = 0,
+    priv id: u64 = 0,
+    priv status: u64 = 0,
+    priv events: bool = false,
+    /// `Mcp-Session-Id` из ответа на `initialize`.
+    priv session_id: str = "",
+    priv raw: Vec<u8> = [],
+    priv spec: StreamSpec = StreamSpec { format: "jsonrpc" },
+    priv reader: StreamReader,
+    /// Ответ пришёл, поток ещё открыт.
+    priv got: Option<Val> = .None,
+    priv got_at: u64 = 0,
+    priv resumes: u64 = 0,
+    /// Запрос — GET, который продолжает оборванный поток.
+    priv resuming: bool = false,
+    priv items: Vec<Val> = [],
+    priv cursors: Vec<str> = [],
+    priv replies: Vec<str> = [],
+    /// Байт в страницах списка и в ответах серверу, которые ждут отправки: вместе не больше `limit`.
+    priv held: u64 = 0,
+    priv replying: bool = false,
+    pub result: McpResult = McpResult {},
+}
+
+/// Значение заголовка: что сеть исказила бы, уходит в base64 с меткой.
+pub fn mcp_header_value(s: str) -> str {
+    let plain = s.trim_view().len() == s.len() && !(s.starts_with("=?base64?") && s.ends_with("?="))
+    for b in std.bytes.of_str(s) { plain = plain && b >= 0x20 && b <= 0x7e }
+    if plain { s.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(s), .Standard)}?=" }
+}
+
+pub fn McpSession.start(spec: McpSpec, move request: NetCall, move link: Option<McpLink>, limit: u64, timeout: u64, now: u64, mut out: Vec<SessionAct>) -> McpSession {
+    let message = parse_val_bytes(request.body.flat([])) catch { _ => Val.Undefined }
+    request.sink = .Stream
+    request.body = NetBody {}
+    let s = McpSession {
+        method: field_str(message, "method"), message, request, limit, began: now,
+        timeout: if timeout > 0 { std.num.min(timeout, spec.timeout) } else { spec.timeout },
+        reader: StreamReader.new(StreamSpec { format: "jsonrpc" }, Map.new(), 0, now),
+    }
+    s.result.link = move link
+    if spec.version == MCP_SESSIONLESS || s.result.link is .Some(_) { s.call(spec, now, mut out) } else { s.open(spec, now, mut out) }
+    s
+}
+
+pub fn McpSession.finished(s: McpSession) -> bool { s.phase == .Finished }
+
+pub fn McpSession.wake_at(s: McpSession) -> Option<u64> {
+    if s.phase == .Finished { return .None }
+    if s.got is .Some(_) { return .Some(s.got_at + MCP_DRAIN) }
+    .Some(if s.phase is .Backoff { until } { std.num.min(until, s.until) } else { s.until })
+}
+
+priv fn McpSession.finish(mut s: McpSession, end: str, now: u64, mut out: Vec<SessionAct>) {
+    s.result.end = end.clone()
+    s.result.status = s.status
+    s.result.took = now - s.began - s.result.aside
+    s.phase = .Finished
+    out.push(.Close)
+}
+
+/// Шлёт `body` и забывает прошлый ответ.
+priv fn McpSession.post(mut s: McpSession, move call: NetCall, now: u64, mut out: Vec<SessionAct>) {
+    s.asked = now
+    s.until = now + s.timeout
+    s.status = 0
+    s.events = false
+    s.resuming = false
+    s.resumes = 0
+    s.raw.clear()
+    s.reader = StreamReader.new(s.spec, Map.new(), 0, now)
+    // Предел один, телом пришёл ответ или событием; запас — на `data: ` и конец строки.
+    s.reader.event_limit = s.limit + 1
+    s.reader.line_limit = s.limit + MCP_FIELD_BYTES
+    out.push(.Open { call })
+}
+
+/// Запрос с общими заголовками протокола.
+priv fn McpSession.message_call(s: McpSession, body: str) -> NetCall {
+    let call = copy_call(s.request)
+    put_header(mut call.headers, "Accept", "application/json, text/event-stream")
+    put_header(mut call.headers, "Content-Type", "application/json")
+    call.body = NetBody.text(body)
+    if s.result.link is .Some(k) { k.mark(mut call) }
+    call
+}
+
+/// Заголовки сессии: её id и согласованная версия.
+fn McpLink.mark(k: McpLink, mut call: NetCall) {
+    if !k.session.is_empty() { put_header(mut call.headers, "Mcp-Session-Id", k.session.clone()) }
+    if k.version >= MCP_VERSION_HEADER_SINCE { put_header(mut call.headers, "MCP-Protocol-Version", k.version.clone()) }
+}
+
+priv fn McpSession.open(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.phase = .Opening
+    s.id = 0
+    let call = s.message_call("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${spec.version}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"capacitylab-load\",\"version\":\"1\"}}}")
+    s.post(call, now, mut out)
+}
+
+priv fn McpSession.call(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    s.phase = .Calling
+    s.id += 1
+    if s.result.link is .Some(k) { s.id = k.next }
+    let after = s.id + 1
+    with_some(mut s.result.link) { mut k => k.next = after }
+    let id = Val.num(s.id.to_f64())
+    set_pointer_in(mut s.message, "/id", id) catch { _ => {} }
+    if s.cursors.len() > 0 { add_pointer(mut s.message, "/params/cursor", Val.str(s.cursors[s.cursors.len() - 1])) catch { _ => {} } }
+    let call = s.message_call(s.message.json())
+    if spec.version == MCP_SESSIONLESS {
+        // Сервер сверяет заголовки с телом: и то и другое — из одного сообщения.
+        put_header(mut call.headers, "MCP-Protocol-Version", spec.version.clone())
+        put_header(mut call.headers, "Mcp-Method", s.method.clone())
+        let params: view Val = s.message.field("params") ?? NO_PARAMS
+        let named = field_str(params, if s.method == "resources/read" { "uri" } else { "name" })
+        if !named.is_empty() { put_header(mut call.headers, "Mcp-Name", mcp_header_value(named)) }
+        if params.field("arguments") is .Some(own) {
+            for h in spec.headers {
+                let .Some(v) = resolve_pointer(own, h.1) else { continue }
+                if v.is_absent() || v.is_container() { continue }
+                put_header(mut call.headers, h.0, mcp_header_value(v.js_string()))
+            }
+        }
+    }
+    s.post(call, now, mut out)
+}
+
+priv const NO_PARAMS: Val = Val.Undefined
+
+/// Служебный запрос рукопожатия кончился: он идёт отдельной строкой, а время шага его не видит.
+priv fn McpSession.aside(mut s: McpSession, name: str, why: str, at: u64, now: u64, mut out: Vec<SessionAct>) {
+    out.push(.Aside { name: name.clone(), took: at - s.asked, why: why.clone() })
+    s.result.aside += now - s.asked
+}
+
+pub fn McpSession.opened(mut s: McpSession, status: u64, headers: Vec<(str, str)>, _now: u64) {
+    if s.phase == .Finished { return }
+    s.status = status
+    let kind = (header_value(headers, "content-type") ?? "").lower()
+    s.events = kind.starts_with("text/event-stream")
+    if s.resuming && status == 200 { s.result.resumed += 1 }
+    if s.phase == .Opening { s.session_id = header_value(headers, "mcp-session-id") ?? "" }
+    if s.phase == .Calling && !s.resuming { s.result.header = headers.clone() }
+}
+
+pub fn McpSession.receive(mut s: McpSession, spec: McpSpec, bytes: [u8], now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if !s.events {
+        s.raw.push_bytes(bytes)
+        if s.raw.len() > s.limit { s.fail(END_BROKEN, END_BROKEN, now, mut out) }
+        return
+    }
+    s.reader.feed(bytes)
+    s.read(spec, now, mut out)
+}
+
+/// Тело кончилось; `broken` — соединение оборвалось или не открылось.
+pub fn McpSession.closed(mut s: McpSession, spec: McpSpec, broken: bool, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if s.got is .Some(_) { return s.settle(spec, now, mut out) }
+    if s.status == 0 {
+        if s.resuming { return s.cut(spec, now, mut out) }
+        return s.fail(END_DONE, "no_response", now, mut out)
+    }
+    if s.events {
+        if !broken { s.reader.feed_eof(); s.read(spec, now, mut out) }
+        if s.phase == .Finished { return }
+        return if s.got is .Some(_) { s.settle(spec, now, mut out) } else { s.cut(spec, now, mut out) }
+    }
+    if broken { return s.fail(END_CLOSED_EARLY, END_CLOSED_EARLY, now, mut out) }
+    s.whole(spec, now, mut out)
+}
+
+/// Чтение событий; ответ на наш `id` кончает его.
+priv fn McpSession.read(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    while s.got is .None && s.phase != .Finished {
+        match s.reader.next(s.spec, now, mut out) {
+            .More => return
+            .Event { frame } => if frame.docs.len() > 0 { s.heard(frame.docs[0], frame.text, now, mut out) }
+            .Ended => {
+                if s.reader.framing_err { s.fail(END_BROKEN, END_BROKEN, now, mut out) }
+                return
+            }
+        }
+    }
+    let _ = spec
+}
+
+/// Сообщение потока: ответ, уведомление или запрос сервера.
+priv fn McpSession.heard(mut s: McpSession, doc: Val, text: str, now: u64, mut out: Vec<SessionAct>) {
+    let method = field_str(doc, "method")
+    if method.is_empty() {
+        let own = if doc.field("id") is .Some(id) && !id.is_absent() { id.as_num() == .Some(s.id.to_f64()) } else { doc.field("error") is .Some(_) }
+        if own { s.take(doc.clone(), text, now) }
+        return
+    }
+    if doc.field("id") is .Some(id) && !id.is_absent() {
+        let rest = if method == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+        let answer = "{\"jsonrpc\":\"2.0\",\"id\":${id.json()},$rest}"
+        s.held += answer.len()
+        if s.held > s.limit { return s.fail(END_BROKEN, END_BROKEN, now, mut out) }
+        s.replies.push(answer)
+        s.reply(mut out)
+        return
+    }
+    if s.phase != .Calling || !method.starts_with("notifications/") { return }
+    s.result.notifications += 1
+    if s.result.first_notification is .None { s.result.first_notification = .Some(now - s.asked) }
+}
+
+priv fn McpSession.take(mut s: McpSession, move doc: Val, text: str, now: u64) {
+    s.got = .Some(doc)
+    s.got_at = now
+    if s.phase == .Calling { s.result.body = text.clone() }
+}
+
+/// Ответ серверу — отдельным POST, по одному за раз.
+priv fn McpSession.reply(mut s: McpSession, mut out: Vec<SessionAct>) {
+    if s.replying || s.replies.len() == 0 { return }
+    s.replying = true
+    let body = s.replies[0].clone()
+    s.replies.drop_front(1)
+    s.held -= body.len()
+    let call = s.message_call(body)
+    out.push(.Side { call: SideCall { method: "POST", url: call.url.clone(), headers: call.headers.clone(), body: .Some(body), proxy: call.proxy.clone(), certificate: call.certificate, mode: call.mode, authority: call.authority.clone(), timeout_ns: call.timeout_ns } })
+}
+
+pub fn McpSession.replied(mut s: McpSession, mut out: Vec<SessionAct>) {
+    s.replying = false
+    if s.phase != .Finished { s.reply(mut out) }
+}
+
+/// Поток оборвался до ответа: старые версии продолжают его с последнего события, новая — нет, и вызов никто не повторяет.
+priv fn McpSession.cut(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    if spec.version == MCP_SESSIONLESS || s.phase != .Calling || s.reader.last_event_id.is_empty() || s.resumes >= MCP_MAX_RESUMES {
+        return s.fail(END_CLOSED_EARLY, END_CLOSED_EARLY, now, mut out)
+    }
+    s.phase = .Backoff { until: now + (s.reader.server_retry ?? SECOND) }
+}
+
+priv fn McpSession.resume(mut s: McpSession, mut out: Vec<SessionAct>) {
+    s.resumes += 1
+    s.resuming = true
+    s.phase = .Calling
+    s.status = 0
+    s.events = false
+    s.raw.clear()
+    s.reader.reopen()
+    let call = copy_call(s.request)
+    call.method = "GET"
+    put_header(mut call.headers, "Accept", "text/event-stream")
+    put_header(mut call.headers, "Last-Event-ID", s.reader.last_event_id.clone())
+    if s.result.link is .Some(k) { k.mark(mut call) }
+    out.push(.Open { call })
+}
+
+/// Тело без событий пришло целиком.
+priv fn McpSession.whole(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    let good = s.status >= 200 && s.status < 300
+    if s.phase == .Announcing {
+        if !good { return s.fail(END_DONE, "${s.status}", now, mut out) }
+        s.aside("mcp.initialized", "", now, now, mut out)
+        return s.call(spec, now, mut out)
+    }
+    if s.resuming { return s.cut(spec, now, mut out) }
+    if s.phase == .Calling && s.status == 404 && s.result.link is .Some(k) && !k.session.is_empty() {
+        // Сервер забыл сессию: новая и тот же запрос, но один раз.
+        if s.result.lost > 0 { return s.fail(END_DONE, "404", now, mut out) }
+        s.result.lost = 1
+        s.result.link = .None
+        return s.open(spec, now, mut out)
+    }
+    let text = std.text.from_utf8_lossy(s.raw)
+    let doc = parse_val_bytes(s.raw) catch { _ => Val.Undefined }
+    let answers = doc.field("result") is .Some(_) || doc.field("error") is .Some(_)
+    // На отказ сервер вправе ответить без нашего `id`: он мог его не прочесть.
+    let ours = doc.field("id") is .Some(id) && id.as_num() == .Some(s.id.to_f64())
+    if answers && (ours || !good) {
+        s.take(doc, text, now)
+        return s.settle(spec, now, mut out)
+    }
+    if !good { return s.fail(END_DONE, "${s.status}", now, mut out) }
+    s.result.code = MCP_NOT_RPC
+    s.result.said = "the answer is not a JSON-RPC message of this request"
+    s.fail(END_MCP_ERROR, END_MCP_ERROR, now, mut out)
+}
+
+/// Провал: у рукопожатия он ещё и причина служебной строки.
+priv fn McpSession.fail(mut s: McpSession, end: str, why: str, now: u64, mut out: Vec<SessionAct>) {
+    match s.phase { .Opening => s.aside("mcp.initialize", why, now, now, mut out), .Announcing => {
+            s.aside("mcp.initialized", why, now, now, mut out)
+            with_some(mut s.result.link) { mut k => k.half = true }
+        }, _ => {} }
+    s.finish(end, now, mut out)
+}
+
+/// Ответ на запрос прочитан, соединение свободно.
+priv fn McpSession.settle(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    let doc = std.mem.replace<Option<Val>>(mut s.got, .None) ?? return
+    let at = s.got_at
+    if s.phase == .Calling { if s.events { s.result.sse += 1 } else { s.result.json += 1 } }
+    if doc.field("error") is .Some(e) {
+        let code = if e.field("code") is .Some(n) && n.as_num() is .Some(_) { n.js_string() } else { MCP_NOT_RPC }
+        s.result.said = short_text(field_str(e, "message"), MCP_SAID_CHARS)
+        let supported = e.field("data") is .Some(d) && d.field("supported") is .Some(_)
+        // Сервер старой версии отвечает новой «нет сессии» или «плохой запрос» своими общими кодами.
+        let foreign = spec.version == MCP_SESSIONLESS && s.status >= 400 && (code == "-32600" || code == "-32000")
+        if supported || foreign { return s.fail(END_MCP_VERSION, END_MCP_VERSION, at, mut out) }
+        if s.phase == .Calling { s.result.code = move code }
+        return s.fail(END_MCP_ERROR, END_MCP_ERROR, at, mut out)
+    }
+    let result: view Val = doc.field("result") ?? NO_PARAMS
+    if s.phase == .Opening {
+        let version = field_str(result, "protocolVersion")
+        if !MCP_WITH_SESSION.any(|x| x == version) {
+            s.result.said = short_text("the server chose the version ${quoted(version)}", MCP_SAID_CHARS)
+            return s.fail(END_MCP_VERSION, END_MCP_VERSION, at, mut out)
+        }
+        s.aside("mcp.initialize", "", at, now, mut out)
+        s.result.sessions += 1
+        s.result.link = .Some(McpLink { call: copy_call(s.request), version, session: std.mem.take(mut s.session_id) })
+        s.phase = .Announcing
+        let call = s.message_call("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        return s.post(call, now, mut out)
+    }
+    if s.status < 200 || s.status >= 300 { return s.fail(END_DONE, "", at, mut out) }
+    if field_str(result, "resultType") == "input_required" { return s.fail(END_MCP_INPUT, "", at, mut out) }
+    if result.field("isError") is .Some(.Bool { value }) && value {
+        if result.field("content") is .Some(c) && c.as_list() is .Some(parts) && parts.len() > 0 { s.result.said = short_text(field_str(parts[0], "text"), MCP_SAID_CHARS) }
+        return s.fail(END_MCP_TOOL, "", at, mut out)
+    }
+    let next = field_str(result, "nextCursor")
+    let list = match s.method { "tools/list" => "tools", "resources/list" => "resources", "prompts/list" => "prompts", _ => "" }
+    if !list.is_empty() && (s.items.len() > 0 || s.cursors.len() > 0 || !next.is_empty()) {
+        s.held += s.result.body.len()
+        if s.held > s.limit { return s.fail(END_BROKEN, END_BROKEN, at, mut out) }
+        if result.field(list) is .Some(x) && x.as_list() is .Some(page) { for one in page { s.items.push(one.clone()) } }
+        if !next.is_empty() {
+            if s.cursors.contains(next) || s.cursors.len() + 1 >= MCP_MAX_PAGES {
+                s.result.code = MCP_NOT_RPC
+                s.result.said = if s.cursors.contains(next) { "the list repeats its cursor" } else { "the list is longer than $MCP_MAX_PAGES pages" }
+                return s.fail(END_MCP_ERROR, "", at, mut out)
+            }
+            s.cursors.push(next)
+            return s.call(spec, now, mut out)
+        }
+        // Страницы — одним ответом: шагу виден весь список.
+        let whole = Obj.new()
+        whole.set(list, Val.List { items: std.mem.take(mut s.items) })
+        let answer = Obj.new()
+        answer.set("jsonrpc", Val.str("2.0"))
+        answer.set("id", Val.num(s.id.to_f64()))
+        answer.set("result", Val.object(whole))
+        s.result.body = Val.object(answer).json()
+    }
+    s.result.answered = true
+    s.finish(END_DONE, at, mut out)
+}
+
+/// Время пришло; лишний вызов безвреден.
+pub fn McpSession.wake(mut s: McpSession, spec: McpSpec, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase == .Finished { return }
+    if s.got is .Some(_) {
+        if now >= s.got_at + MCP_DRAIN { s.settle(spec, now, mut out) }
+        return
+    }
+    if now >= s.until { return s.fail(END_TIMEOUT, END_TIMEOUT, now, mut out) }
+    if s.phase is .Backoff { until } && now >= until { s.resume(mut out) }
+}
+
+pub fn McpSession.cancel(mut s: McpSession, now: u64, mut out: Vec<SessionAct>) {
+    if s.phase != .Finished { s.finish(END_ABORTED, now, mut out) }
+}

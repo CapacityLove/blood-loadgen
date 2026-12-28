@@ -1,0 +1,96 @@
+/// Таблицы прогона: одни на машину. Потоки держат ссылку, поэтому живут таблицы дольше любого [[Engine]].
+namespace loadgen
+
+pub struct DataTables {
+    tables: Map<str, RowTable> = Map.new(),
+    /// Таблицы в файлах.
+    pub files: Vec<DataFilePlan> = [],
+    /// Закрытые ячейки таблиц учётных записей: их прячет отчёт.
+    pub secrets: Vec<str> = [],
+}
+
+/// Для планов без таблиц.
+pub const NO_TABLES: DataTables = DataTables { tables: Map.new(), files: [], secrets: [] }
+
+pub struct RowTable {
+    rows: Vec<Val>,
+    /// Строки в файле, а не в плане.
+    file: Option<DataFile> = .None,
+}
+
+pub fn DataTables.get(t: DataTables, name: str) -> Option<view RowTable> { t.tables.get_view_str(name) }
+
+/// Забирает строки из задания: второй копии в плане не остаётся, имена остаются.
+pub fn DataTables.take(mut job: JobPayload) -> DataTables fails { BadPlan } {
+    let out = DataTables {}
+    let plan = std.mem.replace<Val>(mut job.plan, .Undefined)
+    if move plan is .Obj { value } {
+        if value.index("data") is .Some(at) {
+            let held = std.mem.replace<Val>(mut value.vals[at], .Null)
+            match move held {
+                .Obj { value: all } => {
+                    for i in 0..all.len() {
+                        let one = std.mem.replace<Val>(mut all.vals[i], .List { items: [] })
+                        match move one {
+                            .List { items } => { out.tables.insert(all.keys[i].clone(), RowTable { rows: move items }) }
+                            .Null | .Undefined => { out.tables.insert(all.keys[i].clone(), RowTable { rows: [] }) }
+                            // Не список: откажет разбор плана.
+                            other => { all.vals[i] = move other }
+                        }
+                    }
+                    value.vals[at] = Val.object(move all)
+                }
+                other => { value.vals[at] = move other }
+            }
+        }
+        job.plan = Val.object(move value)
+    }
+    for t in secret_tables(job.plan)? {
+        if out.get(t.name) is .Some(_) { fail BadPlan { detail: "plan: ${quoted(t.name)} is in data and in secretData" } }
+        let .Some(text) = job.secrets.get_view_str(t.env) else { fail BadPlan { detail: "secret table ${quoted(t.name)}: no rows given (${t.env})" } }
+        let rows: Vec<Val> = []
+        for cells in t.rows(text)? {
+            let o = Obj.new()
+            for i in 0..cells.len() {
+                o.set(t.columns[i], Val.str(cells[i]))
+                if !t.open.contains(t.columns[i]) { out.secrets.push(cells[i].clone()) }
+            }
+            rows.push(Val.object(move o))
+        }
+        out.tables.insert(t.name.clone(), RowTable { rows: move rows })
+    }
+    for f in data_files(job.plan)? {
+        if out.get(f.name) is .Some(_) { fail BadPlan { detail: "plan: ${quoted(f.name)} is in data and in dataFiles" } }
+        out.tables.insert(f.name.clone(), RowTable { rows: [], file: .Some(DataFile { plan: f.clone() }) })
+        out.files.push(f.clone())
+    }
+    out
+}
+
+/// Читает файлы таблиц до нагрузки. `memory_mb` — память машины; 0 — неизвестна.
+pub fn DataTables.read(mut t: DataTables, dir: str, memory_mb: f64) needs { std.sys.Fs } fails { BadPlan } {
+    if t.files.len() == 0 { return }
+    if dir == "" { fail BadPlan { detail: "data_file_missing: table ${quoted(t.files[0].name)} is a file: name its folder with --data-dir" } }
+    if data_memory(t.files, memory_mb) is .Some(why) { fail BadPlan { detail: why } }
+    for p in t.files { t.tables.insert(p.name.clone(), RowTable { rows: [], file: .Some(DataFile.read(p, dir)?) }) }
+}
+
+pub fn RowTable.len(t: RowTable) -> u64 { if t.file is .Some(f) { f.plan.rows } else { t.rows.len() } }
+
+/// Строки есть: у файла они появляются только перед прогоном.
+fn RowTable.loaded(t: RowTable) -> bool { if t.file is .Some(f) { f.starts.len() > 0 } else { true } }
+
+pub fn RowTable.row(t: RowTable, i: u64) -> Val fails { Fault } {
+    let .Some(f) = t.file else { return t.rows[i].clone() }
+    if !t.loaded() { fail plain_fault("input_unavailable") }
+    f.row(i) ?? fail Fault { kind: .Step, code: "data_row_invalid:${f.plan.name}:${i + 1}" }
+}
+
+/// Число из столбца каждой строки; −1 — там не число.
+fn RowTable.weights(t: RowTable, field: str) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(t.len())
+    for i in 0..t.len() { out.push(if !t.loaded() { 1.0 } else if t.file is .None { row_weight(t.rows[i], field) } else { row_weight(t.row(i) ?? Val.Undefined, field) }) }
+    out
+}
+
+fn row_weight(v: Val, field: str) -> f64 { if v.field(field) is .Some(x) { numeric(x) ?? -1.0 } else { -1.0 } }

@@ -1,0 +1,199 @@
+/// Сценарий реплик звонка: автомат без ввода-вывода. Драйвер каждые 20 мс берёт у него кадр, отдаёт громкость речи агента и
+/// события транспорта. Перенос voiceSession из internal/media/voice.go.
+namespace loadgen
+
+pub const VOICE_FRAME: u64 = 20 * MS
+priv const VOICE_SILENCE: u64 = 2 * SECOND
+priv const VOICE_LISTEN_TIMEOUT: u64 = 10 * SECOND
+priv const VOICE_THRESHOLD_DB: f64 = -40.0
+/// Кадр тишины Opus (DTX, 20 мс).
+pub const SILENCE_FRAME: [u8; 3] = [0xf8, 0xff, 0xfe]
+
+/// Клип: кадры Opus подряд и границы каждого. Один на все звонки.
+pub struct VoiceClip {
+    pub name: str,
+    /// Шаг кадра.
+    pub every: u64 = VOICE_FRAME,
+    priv bytes: Vec<u8> = [],
+    priv ends: Vec<u64> = [],
+}
+
+pub fn VoiceClip.new(name: str, frames: Vec<Vec<u8>>) -> VoiceClip {
+    let c = VoiceClip { name: name.clone() }
+    for f in frames {
+        c.bytes.push_bytes(f.view_of())
+        c.ends.push(c.bytes.len())
+    }
+    c
+}
+
+pub fn VoiceClip.len(c: VoiceClip) -> u64 { c.ends.len() }
+pub fn VoiceClip.frame(c: VoiceClip, i: u64) -> [u8] { c.bytes[(if i == 0 { 0 } else { c.ends[i - 1] })..c.ends[i]] }
+
+/// Итог звонка; времена в мс.
+pub struct VoiceResult {
+    pub turns: u64 = 0,
+    pub completed: u64 = 0,
+    pub no_audio: u64 = 0,
+    pub timeout: u64 = 0,
+    pub turn_ms: Vec<f64> = [],
+    pub speech_ms: Vec<f64> = [],
+    /// Причина провала; "" — звонок прошёл.
+    pub fail_reason: str = "",
+}
+
+priv enum VoiceWait {
+    /// Реплика идёт до этого момента: `say` играет клип, `hold` молчит.
+    Until { at: u64 }
+    /// `armed` — хвост прошлого ответа кончился; `speech` — начало речи агента, 0 — ещё молчит.
+    Listen { from: u64, deadline: u64, silence: u64, threshold: f64, armed: bool, speech: u64, turn_ms: f64 }
+    Over
+}
+
+pub struct VoiceScript {
+    pub result: VoiceResult = VoiceResult {},
+    priv turn: u64 = 0,
+    priv wait: VoiceWait = VoiceWait.Over,
+    /// Номер клипа и следующего кадра.
+    priv clip: Option<u64> = .None,
+    priv frame: u64 = 0,
+    /// Последний громкий кадр агента; 0 — агент ещё не говорил.
+    priv last_active: u64 = 0,
+}
+
+pub fn VoiceScript.start(spec: VoiceSpec, clips: Vec<VoiceClip>, now: u64) -> VoiceScript {
+    let s = VoiceScript {}
+    s.begin(spec, clips, now)
+    s
+}
+
+pub fn VoiceScript.finished(s: VoiceScript) -> bool { s.wait is .Over }
+
+/// Когда звать `wake`; `None` — звонок кончился.
+pub fn VoiceScript.wake_at(s: VoiceScript) -> Option<u64> {
+    match s.wait {
+        .Until { at } => .Some(at)
+        .Listen { deadline, silence, armed, speech, .. } =>
+            .Some(if speech > 0 || !armed { std.num.min<u64>(deadline, s.last_active + silence) } else { deadline })
+        .Over => .None
+    }
+}
+
+/// Кадр Opus, который пора отправить; `None` — `SILENCE_FRAME`.
+pub fn VoiceScript.next_frame(mut s: VoiceScript, clips: Vec<VoiceClip>) -> Option<[u8]> from { clips } {
+    if s.clip is .Some(c) && s.frame < clips[c].len() {
+        s.frame += 1
+        return .Some(clips[c].frame(s.frame - 1))
+    }
+    .None
+}
+
+priv fn VoiceScript.finish(mut s: VoiceScript, why: str) {
+    s.wait = .Over
+    s.result.fail_reason = why.clone()
+}
+
+/// Начинает текущую реплику; реплики неизвестного вида пропускаются, как в Go.
+priv fn VoiceScript.begin(mut s: VoiceScript, spec: VoiceSpec, clips: Vec<VoiceClip>, now: u64) {
+    while s.turn < spec.turns.len() && spec.turns[s.turn].kind == .Unknown { s.turn += 1 }
+    if s.turn >= spec.turns.len() {
+        s.wait = .Over
+        return
+    }
+    let t = spec.turns[s.turn]
+    match t.kind {
+        .Say => {
+            s.clip = .None
+            for i in 0..clips.len() { if clips[i].name == t.clip && clips[i].len() > 0 { s.clip = .Some(i) } }
+            let .Some(c) = s.clip else {
+                s.finish(FAIL_CONNECT)
+                return
+            }
+            s.frame = 0
+            s.wait = .Until { at: now + (if t.duration > 0 { t.duration } else { clips[c].len() * VOICE_FRAME }) }
+        }
+        .Listen => {
+            let silence = if t.silence > 0 { t.silence } else { VOICE_SILENCE }
+            s.wait = .Listen {
+                from: now, deadline: now + (if t.timeout > 0 { t.timeout } else { VOICE_LISTEN_TIMEOUT }), silence,
+                threshold: if t.threshold_db == 0.0 { VOICE_THRESHOLD_DB } else { t.threshold_db },
+                armed: s.last_active == 0 || now - s.last_active >= silence, speech: 0, turn_ms: 0.0,
+            }
+        }
+        _ => s.wait = .Until { at: now + t.duration }
+    }
+}
+
+priv fn VoiceScript.next_turn(mut s: VoiceScript, spec: VoiceSpec, clips: Vec<VoiceClip>, now: u64) {
+    s.clip = .None
+    s.turn += 1
+    s.begin(spec, clips, now)
+}
+
+/// Ход агента закончен: речь считается до конца последнего громкого кадра.
+priv fn VoiceScript.complete(mut s: VoiceScript, speech: u64, turn_ms: f64) {
+    s.result.turns += 1
+    s.result.completed += 1
+    s.result.turn_ms.push(turn_ms)
+    s.result.speech_ms.push((s.last_active + VOICE_FRAME - speech).to_f64() / 1e6)
+}
+
+/// Время пришло.
+pub fn VoiceScript.wake(mut s: VoiceScript, spec: VoiceSpec, clips: Vec<VoiceClip>, now: u64) {
+    match s.wait {
+        .Until { at } => if now >= at { s.next_turn(spec, clips, now) }
+        .Listen { from, deadline, silence, threshold, armed, speech, turn_ms } => {
+            let quiet = s.last_active == 0 || now >= s.last_active + silence
+            if speech > 0 && quiet {
+                s.complete(speech, turn_ms)
+                s.next_turn(spec, clips, now)
+                return
+            }
+            if now >= deadline {
+                s.result.turns += 1
+                if speech > 0 { s.result.timeout += 1; s.finish(VOICE_TIMEOUT) } else { s.result.no_audio += 1; s.finish(VOICE_NO_AUDIO) }
+                return
+            }
+            if !armed && quiet { s.wait = .Listen { from, deadline, silence, threshold, armed: true, speech, turn_ms } }
+        }
+        .Over => {}
+    }
+}
+
+/// Громкость очередных 20 мс речи агента, пришедших в `at`.
+pub fn VoiceScript.heard(mut s: VoiceScript, spec: VoiceSpec, clips: Vec<VoiceClip>, db: f64, at: u64) {
+    s.wake(spec, clips, at)
+    let limit = if s.wait is .Listen { threshold, .. } { threshold } else { VOICE_THRESHOLD_DB }
+    if db <= limit { return }
+    s.last_active = at
+    if s.wait is .Listen { from, deadline, silence, threshold, armed, speech, .. } && armed && speech == 0 {
+        s.wait = .Listen { from, deadline, silence, threshold, armed, speech: at, turn_ms: (at - from).to_f64() / 1e6 }
+    }
+}
+
+/// Дорожка агента кончилась: договоривший агент завершает ход, молчавший — ещё может заговорить с другой дорожки.
+pub fn VoiceScript.track_ended(mut s: VoiceScript, spec: VoiceSpec, clips: Vec<VoiceClip>, now: u64) {
+    match s.wait {
+        .Until { .. } => s.finish(VOICE_CLOSED_EARLY)
+        .Listen { speech, turn_ms, .. } => if speech > 0 {
+            s.complete(speech, turn_ms)
+            s.next_turn(spec, clips, now)
+        }
+        .Over => {}
+    }
+}
+
+/// Звонок закрыт агентом или сетью. После начатого ответа это обычный конец звонка: оставшиеся реплики не идут.
+pub fn VoiceScript.call_ended(mut s: VoiceScript) {
+    match s.wait {
+        .Until { .. } => s.finish(VOICE_CLOSED_EARLY)
+        .Listen { speech, turn_ms, .. } => if speech > 0 {
+            s.complete(speech, turn_ms)
+            s.wait = .Over
+        } else { s.finish(VOICE_CLOSED_EARLY) }
+        .Over => {}
+    }
+}
+
+/// Звонок сорван с причиной `why`.
+pub fn VoiceScript.abort(mut s: VoiceScript, why: str) { if !s.finished() { s.finish(why) } }

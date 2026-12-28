@@ -1,0 +1,158 @@
+/// Нормализованный итог потока: текст, рассуждения, вызовы инструментов, расход токенов, причина конца.
+namespace loadgen
+
+pub const FINAL_STREAM_LIMIT: u64 = 65536
+
+priv struct ToolCall { key: str, id: str, name: str, args: str }
+
+pub struct StreamFinal {
+    priv text: str = "",
+    priv reasoning: str = "",
+    priv tools: Vec<ToolCall> = [],
+    priv tool_index: Map<str, u64> = Map.new(),
+    pub input: Option<u64> = .None,
+    pub output: Option<u64> = .None,
+    pub detail: TokenDetail = TokenDetail {},
+    pub finish: str = "",
+    priv provider_seen: bool = false,
+}
+
+/// Что событие добавило к итогу.
+@derive(Copy)
+pub struct Absorbed {
+    /// Текст ответа.
+    pub text: bool,
+    /// Вызов инструмента или его часть.
+    pub tool: bool,
+    /// Любой вывод.
+    pub output: bool,
+}
+
+/// Складывает событие в итог; правила accumulate заменяют автоматическое извлечение своего поля.
+pub fn StreamFinal.absorb(mut f: StreamFinal, spec: StreamSpec, st: SessionState, ev: StreamEvent, frame: Frame) -> Absorbed {
+    // Неузнанное событие — вывод целиком; строка не в JSON посреди потока провайдера — нет.
+    let is_object = frame.docs.len() == 1 && frame.docs[0] is .Obj { .. }
+    let whole = ev.generic && (is_object || !f.provider_seen)
+    f.provider_seen = f.provider_seen || ev.provider
+    let was_text = f.text.len()
+    let was_reasoning = f.reasoning.len()
+    if spec.accumulate_text.is_empty() { f.text.push(if whole { frame.text } else { ev.text }) }
+    else { accumulate(mut f.text, spec.accumulate_text, st, frame) }
+    if spec.accumulate_reasoning.is_empty() { f.reasoning.push(ev.reasoning) }
+    else { accumulate(mut f.reasoning, spec.accumulate_reasoning, st, frame) }
+    for part in ev.tools { f.add_tool(part) }
+    if ev.input is .Some(_) { f.input = ev.input }
+    if ev.output is .Some(_) { f.output = ev.output }
+    // Начало и конец потока Anthropic называют одно и то же: последнее слово, а не сумма.
+    if ev.detail.cache_read is .Some(_) || ev.detail.cache_write is .Some(_) {
+        if ev.detail.cache_read is .Some(_) { f.detail.cache_read = ev.detail.cache_read }
+        if ev.detail.cache_write is .Some(_) { f.detail.cache_write = ev.detail.cache_write }
+        f.detail.cache_apart = ev.detail.cache_apart
+    }
+    if ev.detail.reasoning is .Some(_) { f.detail.reasoning = ev.detail.reasoning; f.detail.reasoning_apart = ev.detail.reasoning_apart }
+    if !ev.finish.is_empty() { f.finish = ev.finish.clone() }
+    let text = f.text.len() > was_text
+    let tool = !ev.tools.is_empty()
+    Absorbed { text, tool, output: text || tool || f.reasoning.len() > was_reasoning }
+}
+
+priv fn accumulate(mut into: str, rules: Vec<AccumulateRule>, st: SessionState, frame: Frame) {
+    for r in rules {
+        if !r.when.is_empty() && !st.matches(r.when, frame) { continue }
+        if frame.resolve(r.pointer) is .Some(v) {
+            if v is .Str { value } { into.push(value) }
+        } else if r.pointer.is_empty() {
+            into.push(frame.text)
+        }
+    }
+}
+
+priv fn StreamFinal.add_tool(mut f: StreamFinal, part: ToolPart) {
+    let key = if part.numbered { "${part.key}${f.tools.len()}" } else { part.key.clone() }
+    let i = f.tool_index.ensure(key.clone(), f.tools.len())
+    let at = f.tool_index.values_view()[i]
+    if at == f.tools.len() { f.tools.push(ToolCall { key, id: "", name: "", args: "" }) }
+    if !part.id.is_empty() { f.tools[at].id = part.id.clone() }
+    f.tools[at].name.push(part.name)
+    if part.args.is_empty() { return }
+    if part.replace { f.tools[at].args = "" }
+    f.tools[at].args.push(part.args)
+}
+
+pub fn StreamFinal.tool_calls(f: StreamFinal) -> u64 { f.tools.len() }
+
+pub fn StreamFinal.normalized(f: StreamFinal) -> Val {
+    let out = Obj.new()
+    out.set("text", Val.str(f.text))
+    out.set("reasoning", Val.str(f.reasoning))
+    let calls: Vec<Val> = []
+    for t in f.tools {
+        let c = Obj.new()
+        if !t.id.is_empty() { c.set("id", Val.str(t.id)) }
+        if !t.name.is_empty() { c.set("name", Val.str(t.name)) }
+        let args = t.args.trim()
+        c.set("arguments", parse_val(args) catch { BadJson { .. } => Val.str(args) })
+        calls.push(Val.object(move c))
+    }
+    out.set("tool_calls", Val.List { items: move calls })
+    let usage = Obj.new()
+    if f.input is .Some(n) { usage.set("input_tokens", Val.num(n.to_f64())) }
+    if f.output is .Some(n) { usage.set("output_tokens", Val.num(n.to_f64())) }
+    for x in [("cache_read_tokens", f.detail.cache_read), ("cache_write_tokens", f.detail.cache_write), ("reasoning_tokens", f.detail.reasoning)] {
+        if x.1 is .Some(n) { usage.set(x.0, Val.num(n.to_f64())) }
+    }
+    if usage.len() > 0 { out.set("usage", Val.object(move usage)) }
+    if !f.finish.is_empty() { out.set("finish", Val.str(f.finish)) }
+    Val.object(move out)
+}
+
+/// Держится ли условие на итоге.
+pub fn StreamAssert.holds(a: StreamAssert, doc: Val) -> bool {
+    let .Some(v) = resolve_pointer(doc, a.pointer) else { return a.kind is .Present { yes } && !yes }
+    match a.kind {
+        .Present { yes } => yes
+        .Equals { value } => v.equal(value)
+        .In { values } => {
+            for x in values { if v.equal(x) { return true } }
+            false
+        }
+        .Contains { text } => v is .Str { value } && value.contains(text)
+    }
+}
+
+/// Причина завершения для отчёта: пустая не считается, непохожая на слово — "other".
+pub fn normalize_finish(raw: str) -> str {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.len() > 32 { return "other" }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') { return "other" }
+    }
+    v
+}
+
+/// Весь вход и весь выход потока, у какого провайдера он бы ни был.
+pub fn StreamFinal.totals(f: StreamFinal) -> (Option<u64>, Option<u64>) {
+    let cached = if f.detail.cache_apart { (f.detail.cache_read ?? 0) + (f.detail.cache_write ?? 0) } else { 0 }
+    let thought = if f.detail.reasoning_apart { f.detail.reasoning ?? 0 } else { 0 }
+    (f.input.map { move n => n + cached }, f.output.map { move n => n + thought })
+}
+
+/// Стоимость в миллионных доллара; `None` — поток не назвал нужных токенов. Кеш и рассуждения без своей цены идут по общей.
+pub fn StreamPricing.cost_micros(p: StreamPricing, f: StreamFinal) -> Option<u64> {
+    let (input, output) = f.totals()
+    let cost = 0.0
+    if p.input_per_mtok is .Some(_) || p.cache_read_per_mtok is .Some(_) || p.cache_write_per_mtok is .Some(_) {
+        let usual = p.input_per_mtok ?? 0.0
+        let read = f.detail.cache_read ?? 0
+        let write = f.detail.cache_write ?? 0
+        cost += (input ?? return .None).saturating_sub(read + write).to_f64() * usual
+        cost += read.to_f64() * (p.cache_read_per_mtok ?? usual) + write.to_f64() * (p.cache_write_per_mtok ?? usual)
+    }
+    if p.output_per_mtok is .Some(_) || p.reasoning_per_mtok is .Some(_) {
+        let usual = p.output_per_mtok ?? 0.0
+        let thought = f.detail.reasoning ?? 0
+        cost += (output ?? return .None).saturating_sub(thought).to_f64() * usual + thought.to_f64() * (p.reasoning_per_mtok ?? usual)
+    }
+    .Some(std.f64.min(std.f64.round(cost), 1e15).to_u64())
+}

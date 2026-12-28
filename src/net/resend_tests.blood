@@ -1,0 +1,18 @@
+/// Таблица решения «отправить заново или закончить».
+namespace loadgen
+
+test "resend: refused always, stale only when allowed, twice at most" {
+    let none = Resent {}
+    for (had, loss, stale, want) in [
+        (none, Loss.Stale, true, Option<Resent>.Some(Resent { stale: 1 })),
+        (none, .Stale, false, .None),
+        (none, .Refused, false, .Some(Resent { refused: 1 })),
+        (none, .Final, true, .None),
+        (Resent { stale: 1 }, .Refused, false, .Some(Resent { stale: 1, refused: 1 })),
+        (Resent { stale: 1, refused: 1 }, .Refused, true, .None),
+        (Resent { stale: 2 }, .Stale, true, .None),
+        (Resent { refused: 2 }, .Stale, true, .None),
+    ] {
+        assert had.again(loss, stale) == want
+    }
+}

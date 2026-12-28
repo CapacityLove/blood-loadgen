@@ -1,0 +1,206 @@
+/// Поиск в прогоне: какая ступень когда назначена и что решено для сводки. Каналов нет: назначенные ступени драйвер
+/// забирает `take_assigned` после каждого вызова, а диспетчер спрашивает `phase`.
+namespace loadgen
+
+/// Пауза перед ступенью поиска комнат после провала.
+pub const SEARCH_ROOMS_PAUSE_NS: u64 = 10_000_000_000
+
+/// Верхняя граница паузы восстановления, секунд: 10…30, не больше половины hold.max.
+pub fn search_pause_max_s(hold_max_s: u64) -> u64 { std.num.clamp<u64>(hold_max_s / 2, 10, 30) }
+
+/// Ступень назначена: полке, ступени сводки и детектору target_stop — частота и начало.
+@derive(Copy, std.Eq, std.Show)
+pub struct SearchAssigned {
+    pub stage: u64,
+    pub rps: f64,
+    pub at: u64,
+}
+
+/// Ответ диспетчеру о ступени `i`.
+pub enum SearchPhase {
+    /// Фаза и её начало; смещение самой фазы — ноль.
+    Ready { phase: Phase, at: u64 }
+    /// Ступень ещё не назначена.
+    Wait
+    /// Ступеней больше не будет.
+    Over
+}
+
+/// Цель остывает после провала: пауза кончается по двум секундам тишины или на пределе.
+priv struct SearchPause {
+    next: u64,
+    started: u64,
+    elapsed: u64 = 0,
+    quiet: u64 = 0,
+}
+
+pub struct SearchRun {
+    pub config: SearchConfig,
+    pub alg: SearchAlg,
+    pub decisions: Vec<SearchDecision> = [],
+    /// Частота и начало назначенных ступеней.
+    priv assigned: Vec<Option<(u64, u64)>>,
+    priv fresh: Vec<SearchAssigned> = [],
+    priv pause: Option<SearchPause> = .None,
+    priv cur: u64 = 0,
+    priv start: u64 = 0,
+    priv over: bool = false,
+    /// Следующую ступень начинает команда, одна для всех потоков и частей ([[SearchRun.take_order]]), а не сам поиск.
+    priv ordered: bool,
+    priv order: Option<StageStart> = .None,
+}
+
+pub fn SearchRun.new(move c: SearchConfig, ordered: bool) -> SearchRun {
+    let assigned: Vec<Option<(u64, u64)>> = []
+    for _i in 0..c.stages { assigned.push(.None) }
+    SearchRun { alg: SearchAlg.new(c), assigned: move assigned, ordered, config: move c }
+}
+
+/// Идёт ли пауза восстановления перед следующей ступенью.
+pub fn SearchRun.pausing(r: SearchRun) -> bool { r.pause is .Some(_) }
+/// Последняя назначенная ступень.
+pub fn SearchRun.current(r: SearchRun) -> u64 { r.cur }
+
+/// Почему поиск кончился; пусто — идёт.
+pub fn SearchRun.end(r: SearchRun) -> str {
+    if r.alg.end is .Some(e) { e.text() } else { "" }
+}
+
+/// Ступени, назначенные с прошлого вызова.
+pub fn SearchRun.take_assigned(mut r: SearchRun) -> Vec<SearchAssigned> { std.mem.replace<Vec<SearchAssigned>>(mut r.fresh, []) }
+
+priv fn SearchRun.set(mut r: SearchRun, i: u64, rate: u64, at: u64) {
+    r.cur = std.num.max(r.cur, i)
+    r.assigned[i] = .Some((rate, at))
+    r.fresh.push(SearchAssigned { stage: i, rps: r.config.rps(rate), at })
+}
+
+/// Следующая ступень: сразу или просьбой ведущему.
+priv fn SearchRun.start_next(mut r: SearchRun, i: u64, rate: u64, at: u64) {
+    if r.ordered { r.order = .Some(StageStart { index: i, rate_milli: rate }) } else { r.set(i, rate, at) }
+}
+
+/// Решение о следующей ступени, которое исполнит команда.
+pub fn SearchRun.take_order(mut r: SearchRun) -> Option<StageStart> { std.mem.replace<Option<StageStart>>(mut r.order, .None) }
+
+/// Первая ступень в момент старта нагрузки: он у всех один.
+pub fn SearchRun.begin(mut r: SearchRun, start: u64) {
+    r.start = start
+    r.set(0, r.config.from, start)
+}
+
+/// Команда: ступень `i` с общей частотой `rate` и началом `at`; повтор безвреден.
+pub fn SearchRun.stage(mut r: SearchRun, i: u64, rate: u64, at: u64) {
+    if i < r.assigned.len() && r.assigned[i] is .None { r.set(i, rate, at) }
+}
+
+/// Ступеней больше не будет.
+pub fn SearchRun.finish(mut r: SearchRun) { r.over = true }
+
+/// Id ступени, начавшейся не позже `at`: в паузе — предыдущей, а не следующей.
+pub fn SearchRun.stage_at(r: SearchRun, at: u64) -> str {
+    for back in 0..r.assigned.len() {
+        let i = r.assigned.len() - 1 - back
+        if r.assigned[i] is .Some(a) && at >= a.1 { return search_stage_id(i) }
+    }
+    search_stage_id(r.cur)
+}
+
+/// Фаза ступени `i` для workflow.
+pub fn SearchRun.phase(r: SearchRun, i: u64, workflow: str) -> SearchPhase {
+    if i < r.assigned.len() {
+        if r.assigned[i] is .Some(a) { return .Ready { phase: r.config.phase(i, workflow, a.0), at: a.1 } }
+        if !r.over { return .Wait }
+    }
+    .Over
+}
+
+priv fn SearchRun.decision(r: SearchRun, i: u64, o: SearchOutcome) -> SearchDecision {
+    let (rate, at) = r.assigned[i] ?? (0, r.start)
+    SearchDecision { stage: search_stage_id(i), start_s: seconds_ms(at - std.num.min(r.start, at)), rps: positive(r.config.rps(rate)), outcome: o.text() }
+}
+
+/// Ступень `i` закрылась в момент `at` с исходом `o`: решение записано, следующая ступень назначена. После провала
+/// при поиске частоты сначала идёт пауза ([[SearchRun.tick_pause]]). Поиск кончился — `end` не пуст.
+pub fn SearchRun.decide(mut r: SearchRun, i: u64, o: SearchOutcome, at: u64, m: StepMetrics) -> SearchDecision {
+    let d = r.decision(i, o)
+    let (rate, _) = r.assigned[i] ?? (0, 0)
+    let next = r.alg.next(rate, o, m)
+    if next is .Some(n) && i + 1 < r.assigned.len() {
+        d.next_rps = .Some(r.config.rps(n.rate))
+        if n.pause && !r.config.rooms {
+            r.pause = .Some(SearchPause { next: n.rate, started: at })
+        } else {
+            if n.pause { d.pause_s = .Some(10.0) }
+            r.start_next(i + 1, n.rate, if n.pause { at + SEARCH_ROOMS_PAUSE_NS } else { at })
+        }
+    } else {
+        if r.alg.end is .None { r.alg.end = .Some(.Precision) }
+        r.over = true
+    }
+    r.decisions.push(d.clone())
+    d
+}
+
+/// Раз в секунду: кончилась ли пауза восстановления. Ответ — решение с её длиной.
+pub fn SearchRun.tick_pause(mut r: SearchRun, now: u64, in_flight: u64) -> Option<SearchDecision> {
+    let .Some(p) = r.pause.clone() else { return .None }
+    let elapsed = (now - std.num.min(p.started, now)) / SECOND_NS
+    if elapsed <= p.elapsed { return .None }
+    p.elapsed = elapsed
+    p.quiet = if in_flight == 0 { p.quiet + 1 } else { 0 }
+    let max = search_pause_max_s(r.config.hold_max_s)
+    let calm = p.quiet >= 2
+    if !(elapsed >= 3 && calm) && elapsed < max {
+        r.pause = .Some(move p)
+        return .None
+    }
+    let last = r.decisions.len() - 1
+    // Две секунды тишины — фактическая длина, иначе — предел, даже если тик опоздал.
+    r.decisions[last].pause_s = .Some((if calm { elapsed } else { max }).to_f64())
+    r.decisions[last].recovery_timeout = if calm { .None } else { .Some(true) }
+    r.pause = .None
+    r.start_next(r.cur + 1, p.next, now)
+    .Some(r.decisions[last].clone())
+}
+
+/// Прогон остановлен во время паузы: поиск кончается, следующей ступени не будет.
+pub fn SearchRun.stop_pause(mut r: SearchRun, now: u64) -> Option<SearchDecision> {
+    let .Some(p) = r.pause.clone() else { return .None }
+    r.pause = .None
+    let last = r.decisions.len() - 1
+    r.decisions[last].pause_s = positive(seconds_ms(now - std.num.min(p.started, now)))
+    r.alg.end = .Some(.Stopped)
+    r.over = true
+    .Some(r.decisions[last].clone())
+}
+
+/// Блок `search` сводки. `used` — сколько ступеней начато (остальные владелец сводки отбрасывает); открытая ступень и
+/// поиск без конца — «stopped».
+pub fn SearchRun.report(mut r: SearchRun, used: u64, now: u64) -> SummarySearch {
+    let _ = r.stop_pause(now)
+    if r.alg.end is .None {
+        if r.cur < used { r.decisions.push(r.decision(r.cur, .Stopped)) }
+        r.alg.end = .Some(.Stopped)
+    }
+    SummarySearch {
+        from: r.config.from.to_f64() / 1000.0,
+        to: r.config.to.to_f64() / 1000.0,
+        precision: r.config.precision,
+        last_pass: r.boundary(r.alg.last_pass),
+        first_fail: r.boundary(r.alg.first_fail),
+        end: r.end(),
+        decisions: r.decisions.clone(),
+    }
+}
+
+priv fn SearchRun.boundary(r: SearchRun, rate: u64) -> Option<f64> {
+    if rate == 0 { return .None }
+    .Some(r.config.rps(rate))
+}
+
+/// `omitempty` у дробных полей Go.
+priv fn positive(v: f64) -> Option<f64> { if v == 0.0 { .None } else { .Some(v) } }
+
+/// Секунды с точностью до миллисекунды.
+pub fn seconds_ms(ns: u64) -> f64 { std.f64.round(ns_to_s(ns) * 1000.0) / 1000.0 }

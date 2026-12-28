@@ -1,0 +1,350 @@
+/// Граница интерпретатора: что итерация просит у драйвера и что получает назад.
+namespace loadgen
+
+/// Имя неудобных строк среди провалов выражений: у учёта одна таблица.
+pub const NAUGHTY: str = "naughty"
+
+/// Запрос шага к цели.
+pub struct HttpCall {
+    pub method: str,
+    pub url: str,
+    pub header: Vec<(str, str)> = [],
+    /// Уже выбранные банкой куки: драйвер склеивает их в один заголовок Cookie.
+    pub cookies: Vec<(str, str)> = [],
+    pub body: NetBody = NetBody {},
+    pub has_body: bool = false,
+    /// Номер готового сжатого тела среди файлов прогона ([[body_files]]).
+    pub packed: Option<u64> = .None,
+    /// 0 — шаг срока не задаёт.
+    pub timeout: u64 = 0,
+    /// Через сколько от отправки запрос оборвёт сам сценарий; 0 — не оборвёт.
+    pub abort: u64 = 0,
+    pub shape: NetShape = NetShape {},
+    /// Номер своего сертификата клиента в [[Engine.identities]] с единицы; 0 — общий.
+    pub certificate: u64 = 0,
+    pub detours: Vec<DetourOwn> = [],
+    /// Срок назвал сам шаг: он может быть больше минуты.
+    pub own_timeout: bool = false,
+    pub http: StepHttp = StepHttp {},
+    pub proxy: Option<ProxyLine> = .None,
+    /// Интерпретатор читает тело ответа.
+    pub read_body: bool = false,
+    /// Посчитать всё тело, даже длиннее предела хранения.
+    pub count_body: bool = false,
+    /// Какие хеши тела посчитать ([[BodySums]]).
+    pub sums: u8 = 0,
+    pub grpc: Option<GrpcCall> = .None,
+    pub operation: str,
+    pub step: str,
+    pub kind: CallKind = CallKind.Plain,
+    pub expected_statuses: Vec<u64> = [],
+    pub base_url: str = "",
+    pub capture: Option<FailureCapture> = .None,
+    /// Статусы, при которых тело для текста ошибки не нужно; пусто — оно не нужно вовсе.
+    pub quiet_statuses: Vec<u64> = [],
+    /// Заголовки операции с секретами, в нижнем регистре: на другой источник они не идут.
+    pub secret_headers: Vec<str> = [],
+    /// Переход: номер запроса, за ответом которого он идёт, и начало всей цепочки.
+    pub after: Option<u64> = .None,
+    pub began: u64 = 0,
+    /// Чем оказался прошлый запрос: переходом или входом.
+    pub aside: Purpose = Purpose.Hop,
+    /// Почему запрос не уйдёт: он учтён как проваленный, а сеть его не увидит.
+    pub refused: Option<NetFault> = .None,
+    /// Чем подписать запрос перед самой отправкой.
+    pub sign: Option<SignJob> = .None,
+    /// Id этого запроса в трассе; `untraced` — заголовков трассы на проводе нет.
+    pub span: str = "",
+    pub untraced: bool = false,
+    /// У шага свой `trace`: чужие хосты, которым она уходит.
+    pub trace_hosts: Option<Vec<AllowedHost>> = .None,
+    /// Вопрос CORS перед настоящим запросом.
+    pub asks: bool = false,
+    /// Начало или конец загрузки S3 частями ([[UploadCall]]).
+    pub upload: bool = false,
+}
+
+/// Сколько ждать ответа обычному запросу.
+pub fn HttpCall.patience(c: HttpCall) -> u64 {
+    if c.own_timeout { std.num.min(c.timeout, MAX_REQUEST_TIMEOUT) } else if c.timeout > 0 { std.num.min(c.timeout, REQUEST_TIMEOUT) } else { REQUEST_TIMEOUT }
+}
+
+/// `spec` — номер описания в `Program`: спецификации не копируются в запрос.
+pub enum CallKind {
+    Plain
+    /// Долгая сессия: поток, WebSocket. `hold` — поток закрывается тогда, это не провал; `seat` — место в комнате или -1.
+    Session { spec: SessionSpec, values: Map<str, Val>, seat: i64, hold: u64 }
+    /// Шаг на открытой сессии `name`: `spec` — номер её сценария, нет — закрыть.
+    Part { name: str, spec: Option<u64>, values: Map<str, Val> }
+    /// Шаг не по HTTP: `spec` — номер для `Program.wire_spec(spec)`, `input` — его вычисленные значения.
+    Wire { spec: u64, input: Val }
+}
+
+/// Ответ цели. `status` 0 — ответа нет (`timed_out` — по сроку).
+pub struct HttpAnswer {
+    pub status: u64 = 0,
+    pub header: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub timed_out: bool = false,
+    /// Почему ответа нет или он оборван.
+    pub fault: Option<NetFault> = .None,
+    pub duration: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub unpacked: Option<Unpacked> = .None,
+    pub sums: Vec<(u8, str)> = [],
+    /// Время до первого байта ответа, от отправки.
+    pub first_byte: u64 = 0,
+    /// В куче: итог сессии вчетверо больше всего остального ответа, а нужен редко.
+    pub session: Option<Box<SessionResult>> = .None,
+    pub voice: Option<VoiceResult> = .None,
+    pub trailers: Vec<(str, str)> = [],
+    /// Чем кончился вызов gRPC; нет — это не он или соединение не состоялось.
+    pub grpc: Option<GrpcEnd> = .None,
+    pub wire: Option<WireResult> = .None,
+    pub link: Option<LinkFacts> = .None,
+    /// Чужой сертификат или запрещённый адрес: повтор уткнётся в тот же отказ.
+    pub non_retryable: bool = false,
+    /// Для провала нужны подробности: они стоят времени, поэтому собираются для первых примеров.
+    pub explain: bool = false,
+    /// Запрос попадёт в пример или span: всегда и если провалится. Только ему вычисляют метаданные.
+    pub noted: NoteWant = NoteWant {},
+    /// `charset` ответа движок не знает: тело прочитано как UTF-8.
+    pub charset_unknown: bool = false,
+}
+
+@derive(Copy)
+pub struct NoteWant { pub any: bool = false, pub failed: bool = false }
+
+/// Длина тела, каким его видит шаг.
+pub fn HttpAnswer.length(a: HttpAnswer) -> u64 { if a.unpacked is .Some(u) { u.bytes ?? a.bytes_in } else { a.bytes_in } }
+
+/// Запрос не ушёл, потому что у генератора кончились файлы, порты или память.
+pub fn HttpAnswer.own_fault(a: HttpAnswer) -> Option<FaultCode> { if a.fault is .Some(f) && f.code.side() == "generator" { .Some(f.code) } else { .None } }
+
+/// Голосовой звонок шага, на запрос которого цель уже ответила. `spec` — номер для `Program.voice_spec(spec)`; токен и
+/// адреса — готовые значения.
+pub struct VoiceCall {
+    pub spec: u64,
+    pub step: str,
+    pub token: str = "",
+    pub url: str = "",
+    pub signaling: str = "",
+    pub ice_get: str = "",
+    /// Заголовки и cookies запроса шага: с ними идёт сигналинг.
+    pub headers: Vec<(str, str)> = [],
+    pub cookies: Vec<(str, str)> = [],
+}
+
+/// Учёт одного запроса `id` (тот же, что в `Send`); ответ отдаётся назад в `answer`, тело в нём может быть пустым.
+pub struct CallRecord {
+    pub id: u64,
+    pub operation: str,
+    pub step: str,
+    pub failed: bool,
+    pub reason: str,
+    pub refused: bool = false,
+    /// Внутри закодированного значения ответа есть секрет: само тело не показывать.
+    pub veiled: bool = false,
+    /// Неудобные строки запроса: вход и номер.
+    pub naughty: Vec<(str, u64)> = [],
+    pub output_limit: Option<OutputLimit> = .None,
+    /// Попытка шага с `client.retry`; у остальных шагов — `None`.
+    pub attempt: Option<StepAttempt> = .None,
+    /// Ответ получен, а проверка или критерий шага ложны.
+    pub unmet: bool = false,
+    /// Исходы проверок шага; `blamed` — строка той, что провалила запрос.
+    pub checks: Vec<CheckMark> = [],
+    pub blamed: Option<u64> = .None,
+    pub detail: Option<CheckDetail> = .None,
+    /// Текст ошибки сервера ([[error_shape]]) или пусто.
+    pub error_text: str = "",
+    pub misses: Vec<OutputMiss> = [],
+    pub largest: u64 = 0,
+    pub graphql: Option<GraphqlCount> = .None,
+    /// Ответов с переходом и сделанных переходов.
+    pub redirects: RedirectCount = RedirectCount {},
+    pub labels: Vec<(str, str)> = [],
+    /// Путь группы шага.
+    pub group: str = "",
+    pub records: Vec<MetricValue> = [],
+    pub metadata: Vec<(str, str)> = [],
+    /// Узел шага ([[node_word]]) и ветка: 0 — основная.
+    pub node: u32 = NOBODYS_BAR,
+    pub branch: u16 = 0,
+    pub answer: HttpAnswer,
+}
+
+/// Номер попытки с 1 и будет ли следующая.
+@derive(Copy)
+pub struct StepAttempt { pub n: u64, pub again: bool }
+
+pub struct OutputLimit { pub step: str, pub output: str, pub bytes: u64, pub limit: u64 }
+
+pub enum FlowAction {
+    /// Большое — в куче: действие несколько раз переходит из рук в руки.
+    Send { id: u64, call: Box<HttpCall> }
+    /// Провести звонок; ответ — `Voice { id }`.
+    Voice { id: u64, call: Box<VoiceCall> }
+    /// Разрешение CORS нашлось в памяти вкладки; в нём отказано, и запрос `id` — тот вопрос.
+    PreflightKept
+    PreflightRefused { id: u64, operation: str, why: str }
+    /// Что сделал кеш браузера.
+    Cache { what: CacheNote, n: u64 }
+    /// Загрузить ресурсы страницы; ответ — `Page { id }`.
+    Page { id: u64, load: Box<PageLoad> }
+    /// Разбудить `Woke { id }` в момент `until`.
+    Sleep { id: u64, until: u64 }
+    /// Ждать партию точки сбора `point` программы; ответ — `Woke { id }`.
+    Gather { id: u64, point: u64 }
+    Record { record: Box<CallRecord> }
+    /// Сдвинуть intended первого запроса на `by` (pause.before).
+    ShiftIntended { by: u64 }
+    /// Комната: ждать выход `name` шага `step` своего места; ответ — `RoomOutput { id }`.
+    RoomOutput { id: u64, step: str, name: str }
+    /// Просьба к хранилищу `store`; ответ — `Stored { id }`, при `id` 0 ответа не ждут.
+    Store { id: u64, store: u64, ask: StoreAsk }
+    /// Строка файла `file` из полученных значений.
+    Save { file: u64, row: str }
+    /// Комната: выходы шага готовы.
+    RoomPublish { step: str, outputs: Obj }
+    /// Следующий запрос итерации — уже по новым соединениям.
+    RenewConnections
+    /// Есть ли в потоке токен `key`; ответ — `Token { id }`.
+    FindToken { id: u64, key: str }
+    KeepToken { token: JwtToken }
+    /// Токен OAuth входа `ident`; `bad` — тот, что цель отвергла. Ответ — `Token { id }`.
+    FindLogin { id: u64, ident: str, values: Vec<str>, bad: str }
+    /// Пора ли проходу `key`: `every` чаще срока или уже идёт — нет. Ответ — `Claimed { id }`.
+    ClaimBlock { id: u64, key: str, user: bool }
+    /// Проход кончился: следующий — не раньше `until`; провал срок и выходы не меняет.
+    BlockDone { key: str, user: bool, ok: bool, until: u64, values: Vec<Val> }
+    /// Блок с транзакцией на соединении `name` кончился раньше её конца.
+    LeaveTransaction { name: str }
+    /// Счётчик узла структурной программы для таблицы `flow_nodes` сводки.
+    NodeCount { workflow: str, step: str, what: NodeStat, n: u64 }
+    /// Проход группы кончился; `response` — чистое время ответов, `None` — запросов не было.
+    Group { path: str, end: GroupEnd, took: u64, response: Option<u64> }
+    /// Сработало действие `stop`.
+    StopRun { call: StopCall }
+    /// Сообщение шага номер `no`; без текста — только в счёт.
+    Say { no: u64, text: Option<str> }
+    /// Ветка простояла с `since` до сих пор ([[IterationStart]]`.timed`).
+    Stood { node: u32, branch: u16, kind: BarKind, since: u64 }
+    /// Только для журнала ([[IterationStart]]`.traced`).
+    Trace { fact: TraceFact }
+    /// Итерация кончилась; других действий после неё нет.
+    Done { outcome: IterationOutcome }
+}
+
+/// Чем кончился проход группы; `Cut` — оборван остановкой.
+@derive(Copy, Eq)
+pub enum GroupEnd { Completed, Failed, Refused, Cut }
+
+/// `User` — уходит только этот пользователь, прогона это не касается.
+@derive(Copy, Eq)
+pub enum StopMode { Graceful, Now, Mark, User }
+pub fn StopMode.of(s: str) -> StopMode { match s { "now" => .Now, "mark" => .Mark, "user" => .User, _ => .Graceful } }
+pub fn StopMode.name(m: StopMode) -> str { match m { .Graceful => "graceful", .Now => "now", .Mark => "mark", .User => "user" } }
+
+/// Одно срабатывание действия `stop`; причина уже без секретов.
+pub struct StopCall { pub workflow: str, pub step: str, pub action: str, pub mode: StopMode, pub after: u64, pub inconclusive: bool, pub reason: str }
+
+/// Что считает таблица `flow_nodes`.
+@derive(Copy, Eq)
+pub enum NodeStat { Passes, Limit, PaceMissed, Skipped, Retried, Recovered, Missed, Executed, Allowed, Simulated, SimulatedFailed }
+
+pub fn NodeStat.name(s: NodeStat) -> str { match s { .Passes => "passes", .Limit => "limit", .PaceMissed => "pace_missed", .Skipped => "skipped", .Retried => "retried", .Recovered => "recovered", .Missed => "missed", .Executed => "executed", .Allowed => "allowed", .Simulated => "simulated", .SimulatedFailed => "simulated_failed" } }
+
+pub enum FlowEvent {
+    /// Ответ на `Send { id }`.
+    Answer { id: u64, answer: Box<HttpAnswer> }
+    /// Запрос не состоялся вовсе (не собрался или прогон остановлен): шаг провален без учёта.
+    Unsent { id: u64 }
+    /// Звонок кончился.
+    Voice { id: u64, result: VoiceResult }
+    /// Ресурсы страницы кончились.
+    Page { id: u64, failed: u64, answers: Vec<PageAnswer> }
+    Woke { id: u64 }
+    RoomOutput { id: u64, value: Option<Val> }
+    Stored { id: u64, store: u64, got: StoreGot }
+    /// `values` — выходы последнего удачного прохода, если их не было — пусто.
+    Claimed { id: u64, go: bool, values: Vec<Val> }
+    Token { id: u64, text: Option<str>, why: str }
+    /// Прогон, ступень или комната остановлены: новых запросов нет. Ответы уже отправленных ещё могут прийти.
+    Cancel
+}
+
+pub struct IterationOutcome {
+    /// "completed" или вид обрыва, как Outcome.Outcome в Go.
+    pub outcome: str,
+    pub breaking_step: str = "",
+    pub failure_scope: str = "",
+    /// Причина провала самой программы: loop_limit, loop_count_invalid, condition_failed.
+    pub code: str = "",
+    /// Пользователь закрытой модели больше не вернётся.
+    pub user_leaves: bool = false,
+    pub outputs: Obj = Obj.new(),
+    /// Go вернул бы err: итерация оборвана остановкой.
+    pub interrupted: bool = false,
+    /// Текст этой ошибки, без значений секретов.
+    pub error: str = "",
+    pub fn_failures: Vec<FnFailure> = [],
+    pub encode_fail: str = "",
+    /// Когда кончились основные шаги, если спутник ещё дожидался ответа.
+    pub ended: Option<u64> = .None,
+    /// Сколько шёл хоть один запрос: параллельные не складываются, сеансы WebSocket не входят.
+    pub active: u64 = 0,
+}
+
+pub struct IterationStart {
+    pub iteration: u64 = 0,
+    pub iteration_in_instance: u64 = 0,
+    /// По чему выбран адрес каждой цели ([[Engine.place]]); `None` — первый.
+    pub spin: Option<u64> = .None,
+    /// Пользователь закрытой модели и номер его итерации.
+    pub user: Option<(u64, u64)> = .None,
+    /// Его память с прошлого раза; пусто — начинается с начальной.
+    pub memory: Vec<UserState> = [],
+    pub phase: str = "",
+    /// "", "setup" или "teardown".
+    pub role: str = "",
+    /// Строка `setups` или `teardowns`; "" — единственная роль.
+    pub role_id: str = "",
+    /// 32 hex.
+    pub trace_id: str,
+    /// Ожидания нужны спанам итерации.
+    pub spans: bool = false,
+    /// Итерация — кандидат в `iterations` сводки.
+    pub timed: bool = false,
+    pub trace_seed: str,
+    pub unsampled: bool = false,
+    /// Засев случайных входов этой итерации: от зерна прогона.
+    pub seed: u64 = 0,
+    /// Засев uuid: от соли процесса.
+    pub unique: u64 = 0,
+    pub wall_ms: u64 = 0,
+    /// Срок setup и teardown; 0 — минута от начала.
+    pub deadline: u64 = 0,
+    /// Комната: id и место; "" — без комнаты.
+    pub room_id: str = "",
+    pub seat: u64 = 0,
+    pub iteration_key: str = "",
+    /// Сценарий рассказывает журналу о паузах и итогах шагов.
+    pub traced: bool = false,
+    /// Сообщения, которые уже незачем вычислять: биты [[message_bit]].
+    pub hushed: u64 = 0,
+    /// Выходы без предела размера: только для `extract`.
+    pub roomy: bool = false,
+    /// Для `$run.*`; пусто, если сценарий их не читает.
+    pub moment: RunMoment = RunMoment {},
+}
+
+/// То, что известно о прогоне при загрузке: `secrets` — CAPACITYLAB_SECRET_n → значение.
+pub struct EngineOptions {
+    pub load_run_id: str, pub secrets: Map<str, str> = Map.new(), pub place: RunPlace = RunPlace {},
+    /// Отладка: ветки `шаг/ветка`, которые надо взять, и пройти ли все.
+    pub branches: Vec<str> = [],
+    pub all_branches: bool = false,
+    /// `HTTP_PROXY`, `HTTPS_PROXY` и `NO_PROXY` этой машины; пусто — окружение не в счёт.
+    pub proxy_env: Vec<str> = [],
+}

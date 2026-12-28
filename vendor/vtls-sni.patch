@@ -1,0 +1,70 @@
+--- a/vendor/vtls/handshake.blood
++++ b/vendor/vtls/handshake.blood
+@@ -600,7 +600,7 @@
+ 
+ priv fn hs_push_extensions_with_transport(plan: HelloPlan, group: Group, cookie: [u8], transport_params: [u8], include_transport: bool, mut out: std.bytes.Bytes) {
+     match plan.cfg.server_name {
+-        ServerName.Dns { name } => {
++        ServerName.Dns { name } => if !plan.cfg.hide_name {
+             let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
+             let list: u64 = hs_open_len(mut out, 2)
+             // NameType host_name.
+@@ -982,9 +982,9 @@
+ priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
+ 
+ priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
+-    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate } = cfg
++    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate, hide_name } = cfg
+     ClientHandshakeConfig {
+-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups, client_identity, accept_any_certificate,
++        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups, client_identity, accept_any_certificate, hide_name,
+     }
+ }
+ 
+@@ -997,6 +997,7 @@
+         groups: cfg.groups.clone(),
+         client_identity: match cfg.client_identity { .Some(id) => .Some(id.duplicate()), .None => .None },
+         accept_any_certificate: cfg.accept_any_certificate,
++        hide_name: cfg.hide_name,
+         offer: cfg.offer.clone(),
+     }
+ }
+@@ -1023,15 +1024,16 @@
+     move groups: Vec<Group> = [],
+     move client_identity: Option<ClientIdentity> = .None,
+     accept_any_certificate: bool = false,
++    hide_name: bool = false,
+     move offer: Offer = Offer {},
+ ) -> Client {
+-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate, offer } }
++    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate, hide_name, offer } }
+ }
+ 
+ /// Takes ownership of a reusable client configuration without cloning its trust store.
+ pub fn Client.from_config(move config: ClientConfig) -> Client {
+-    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate } = config
+-    Client.from_shared(server_name, std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups, client_identity, accept_any_certificate)
++    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, accept_any_certificate, hide_name } = config
++    Client.from_shared(server_name, std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups, client_identity, accept_any_certificate, hide_name)
+ }
+ 
+ /// Starts a handshake that shares this client's trust store. The client remains usable for more
+--- a/vendor/vtls/types.blood
++++ b/vendor/vtls/types.blood
+@@ -1106,6 +1106,8 @@
+     /// fork: take the server's leaf without judging its path, names or dates. The handshake
+     /// signature is still checked under the leaf's key. Off by default: it disables server authentication.
+     pub accept_any_certificate: bool = false
++    /// fork: judge the certificate by `server_name` without telling it to the server (no SNI).
++    pub hide_name: bool = false
+ }
+ 
+ /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
+@@ -1118,6 +1120,7 @@
+     priv groups: Vec<Group> = []
+     priv client_identity: Option<ClientIdentity> = .None
+     priv accept_any_certificate: bool = false
++    priv hide_name: bool = false
+     priv offer: Offer = Offer {}
+ }
+ 

@@ -1,0 +1,70 @@
+namespace loadgen
+
+priv fn sent_log(body: str, key: str) -> u64 {
+    let v = parse_val(body) ?? Val.Undefined
+    if v.field(key) is .Some(.List { items }) { items.len() } else if v.field(key) is .Some(x) { (x.as_num() ?? 0.0).to_u64() } else { 0 }
+}
+
+test "пакет журнала: не чаще раза в 5 с, повтор — с тем же seq" {
+    let l = RunLog.new(true)
+    l.of_part(3)
+    assert l.packet(0) is .None
+    l.event(RunEvent { kind: "run_started", at_ms: 1000, text: "engine" })
+    l.line(1_700_000_000_000, "engine: \"a\"\n<b>")
+    let first = l.packet(10) ?? ""
+    assert first == "{\"part\":3,\"seq\":1,\"events\":[{\"type\":\"run_started\",\"at_ms\":1000,\"text\":\"engine\"}],\"lines\":[${go_json("2023-11-14T22:13:20Z engine: \"a\"\n<b>")}],\"lost\":0}"
+    assert l.packet(10 + LOG_EVERY) is .None
+    l.answered(500, 20)
+    l.event(RunEvent { kind: "stage_started", at_ms: 2000, text: "s1" })
+    assert l.packet(30) is .None
+    assert l.packet(10 + LOG_EVERY) == .Some(first)
+    l.answered(200, 10 + LOG_EVERY)
+    let next = l.packet(10 + 2 * LOG_EVERY) ?? ""
+    assert sent_log(next, "seq") == 2 && sent_log(next, "events") == 1 && sent_log(next, "lines") == 0
+}
+
+test "повторы события — одна запись со счётом" {
+    let l = RunLog.new(true)
+    for i in 0..37i64 { l.event(RunEvent { kind: "invalid_seconds", at_ms: 1000 * i, text: "cpu" }) }
+    l.event(RunEvent { kind: "stage_started", at_ms: 5, text: "a" })
+    l.event(RunEvent { kind: "stage_started", at_ms: 6, text: "b" })
+    let body = l.packet(0) ?? ""
+    assert sent_log(body, "events") == 3 && body.contains("\"count\":37,\"last_ms\":36000")
+}
+
+test "пакет до 64 КиБ, очередь до 256 КиБ, остальное — счётом" {
+    let l = RunLog.new(true)
+    for _i in 0..1000u64 { l.line(0, "я".repeat(1500)) }
+    let (now, lines, lost, packets): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while l.packet(now) is .Some(body) {
+        assert body.len <= LOG_PACKET_BYTES && packets < 10
+        lines += sent_log(body, "lines")
+        lost += sent_log(body, "lost")
+        packets += 1
+        l.answered(200, now)
+        now += LOG_EVERY
+    }
+    assert packets >= 4 && lines + lost == 1000 && lines > 100
+}
+
+test "конец: журнал задерживает выход не дольше 5 с, а сервис без журнала — ни на миг" {
+    let l = RunLog.new(true)
+    l.event(RunEvent { kind: "run_finished", at_ms: 1, text: "completed" })
+    l.close(100)
+    assert !l.over(100)
+    let (now, tries): (u64, u64) = (100, 0)
+    while !l.over(now) {
+        if l.packet(now) is .Some(_) { tries += 1; l.answered(500, now) }
+        now = l.wake() ?? now + 1
+    }
+    assert now == 100 + LOG_LAST_WAIT && tries == 5
+    let old = RunLog.new(true)
+    old.event(RunEvent { kind: "run_finished", at_ms: 1, text: "completed" })
+    old.close(100)
+    let _ = old.packet(100)
+    old.answered(404, 100)
+    assert old.over(100)
+    let done = RunLog.new(true)
+    done.close(5)
+    assert done.over(5)
+}

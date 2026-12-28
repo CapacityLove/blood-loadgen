@@ -1,0 +1,478 @@
+/// Разговор движка с Worker: забрать задание, слать снимки, сдать сводку. Ввода-вывода нет: [[CloudRun]] отдаёт
+/// действия (`take_actions`), а исполнитель возвращает ответы (`answer`), итог нагрузки (`loaded`), снимки
+/// (`publish`) и время (`tick`, не позже `wake`).
+namespace loadgen
+
+/// Предел тела любого ответа сервиса; больше — `Failed { error: "response too large" }`.
+pub const JOB_MAX_BYTES: u64 = 32 << 20
+const SERVICE_RETRIES: u64 = 3
+const SERVICE_RETRY_NS: u64 = 2_000_000_000
+const SERVICE_CALL_NS: u64 = 20_000_000_000
+const PROGRESS_CALL_NS: u64 = 3_000_000_000
+/// Новый снимок уходит сразу; если нового нет дольше этого, повторяется прежний: в ответе может быть команда stop.
+const RESEND_NS: u64 = 1_200_000_000
+/// Столько без ответа на снимок — и одиночная машина прекращает нагрузку: команда stop до неё не дойдёт.
+const SERVICE_LOST_NS: u64 = 30_000_000_000
+
+/// Монотонное время и часы машины.
+@derive(Copy)
+pub struct RunTime { pub now: u64, pub wall_ms: i64 }
+
+/// Окружение машины. `run_token` не печатается.
+pub struct CloudConfig {
+    pub job_url: str,
+    pub result_url: str,
+    /// Пусто — снимки не шлются.
+    pub progress_url: str,
+    pub run_token: str,
+    pub max_seconds: u64,
+    /// Прогон на своих машинах: сколько ждать старта; 0 — облако.
+    pub own_wait_ns: u64 = 0,
+}
+
+/// Координатор — программа `coordinate`, а не сервис: его некому поднять, и исход части нужен тому, кто её запустил.
+pub fn CloudConfig.own(c: CloudConfig) -> bool { c.own_wait_ns > 0 }
+
+/// Читает переменные машины; `get` отвечает пустой строкой, если переменной нет.
+pub fn CloudConfig.from_env(get: (str) -> str) -> CloudConfig fails { BadJob } {
+    let need: Vec<str> = ["JOB_URL", "RESULT_URL", "RUN_TOKEN"]
+    for name in need { if get(name) == "" { fail BadJob { detail: "$name is not set" } } }
+    let max = std.num.parse_u64(get("MAX_SECONDS")) ?? 0
+    if max == 0 { fail BadJob { detail: "MAX_SECONDS must be a positive integer" } }
+    let result = get("RESULT_URL")
+    let progress = get("PROGRESS_URL")
+    // Снимки — соседний путь того же прогона.
+    if progress == "" && result.ends_with("/result") { progress = "${result_base(result)}/progress" }
+    CloudConfig { job_url: get("JOB_URL"), result_url: move result, progress_url: move progress, run_token: get("RUN_TOKEN"), max_seconds: max }
+}
+
+fn result_base(url: str) -> str {
+    if url.ends_with("/result") { return url[0..url.len - 7].clone() }
+    url.clone()
+}
+
+/// Запрос к сервису; перенаправлений нет. В заголовках токен прогона: не печатать.
+pub struct ServiceCall {
+    pub id: u64,
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+    pub timeout_ns: u64,
+}
+
+pub enum ServiceAnswer {
+    Status { code: u64, body: str }
+    /// Обрыв, срок, DNS: причина без адреса с секретами.
+    Failed { error: str }
+}
+
+/// Какую часть прогона исполнить.
+@derive(Copy, std.Eq, std.Show)
+pub enum LoadKind {
+    /// Только проверка приёмника OTLP, до сверки часов частей.
+    Check
+    /// setup, нагрузка и teardown: одиночная машина.
+    Whole
+    /// Только setup (лидер частей).
+    Setup
+    /// Нагрузка без setup и teardown; ступени назначает координатор.
+    Body
+    Teardown
+}
+
+pub struct LoadResult {
+    pub summary: str,
+    pub outcome: RunOutcome,
+    pub reason: str = "",
+    /// Только у `Setup`: outputs шагов и прошёл ли он.
+    pub outputs: Val = .Undefined,
+    pub setup_ok: bool = false,
+    /// Журнал отладки целиком; пусто — его нет.
+    pub journal: str = "",
+    /// Образцы провалов: один или несколько файлов подряд (setup, нагрузка, teardown); пусто — их нет.
+    pub samples: str = "",
+    /// Файлы из полученных значений.
+    pub files: Vec<CaptureFile> = [],
+    /// Только у `Check`.
+    pub receivers: Vec<OtlpVerdict> = [],
+}
+
+pub enum RunAction {
+    Call { call: ServiceCall }
+    /// Ответ больше не нужен: оборвать запрос.
+    Forget { id: u64 }
+    Log { text: str }
+    /// Запустить нагрузку над `CloudRun.job`; `outputs` — outputs setup, `Undefined` — их нет.
+    /// `leads` — часть судит ступени за весь прогон.
+    Load { kind: LoadKind, outputs: Val, leads: bool }
+    /// Нагрузка встаёт и отдаёт сводку того, что успела: команда stop или, если `lost`, пропала связь с сервисом.
+    /// `ask` — кто просит и сколько доработать.
+    Stop { lost: bool, ask: StopAsk }
+    /// Срок вышел: оборвать; итог (`loaded`) всё равно ждут.
+    Cancel { kind: LoadKind }
+    /// Команда ступени координатора.
+    Stage { command: CoordCommand }
+    /// Команда на ходу; `at` — общий для машин миг.
+    Control { command: ControlCommand, at: Option<u64> }
+    /// Код выхода процесса.
+    Exit { code: u8 }
+}
+
+/// Общее для одиночной машины и части: очередь действий и номера запросов.
+pub struct Service {
+    pub config: CloudConfig,
+    pub actions: Vec<RunAction> = [],
+    pub wake: Option<u64> = .None,
+    priv calls: u64 = 0,
+}
+
+pub fn Service.log(mut s: Service, text: str) { s.actions.push(.Log { text: text.clone() }) }
+pub fn Service.wake_at(mut s: Service, at: u64) { s.wake = .Some(std.num.min(s.wake ?? at, at)) }
+
+pub fn Service.call(mut s: Service, method: str, url: str, timeout_ns: u64, move body: str, more: Vec<(str, str)>) -> u64 {
+    s.calls += 1
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.config.run_token}")]
+    if method != "GET" { headers.push(("Content-Type", "application/json")) }
+    headers.append_cloned(more)
+    s.actions.push(.Call { call: ServiceCall { id: s.calls, method: method.clone(), url: url.clone(), headers: move headers, body: move body, timeout_ns } })
+    s.calls
+}
+
+@derive(Copy, std.Eq)
+priv enum CloudStep { Claim, Load, Journal, Samples, Files, Summary, Coordinated, Done }
+
+/// Облачный прогон машины: задание, нагрузка под сроком MAX_SECONDS, сводка. Прогон из нескольких машин ведёт
+/// [[CoordRun]] внутри.
+pub struct CloudRun {
+    /// Тело задания; есть к действию `Load`.
+    pub job: str = "",
+    service: Service,
+    priv step: CloudStep = .Claim,
+    /// Запрос в полёте.
+    priv call: Option<u64> = .None,
+    priv tries: u64 = 0,
+    priv due: u64 = 0,
+    priv latest: Option<Snapshot> = .None,
+    /// `latest` ещё не отправляли.
+    priv fresh: bool = false,
+    priv next_tick: u64 = 0,
+    priv deadline: Option<u64> = .None,
+    priv stopped: bool = false,
+    /// Срок последней команды stop.
+    priv stop_grace: Option<u64> = .None,
+    /// Последний ответ на снимок; до первого — когда отправлен первый снимок.
+    priv heard: Option<u64> = .None,
+    /// Последний отказ снимку, о котором уже написали.
+    priv rejected: u64 = 0,
+    priv snapshot_bytes: u64 = 0,
+    priv result: Option<LoadResult> = .None,
+    priv refused: bool = false,
+    /// Образцы, ждущие отправки.
+    priv samples: str = "",
+    /// Сколько файлов уже ушло и какие не дошли.
+    priv filed: u64 = 0,
+    priv unfiled: Vec<(str, str)> = [],
+    /// Идёт при шаге `Coordinated`.
+    priv coord: CoordRun = CoordRun.new(0, "", RunTime { now: 0, wall_ms: 0 }, false, 0),
+}
+
+pub fn CloudRun.new(move config: CloudConfig) -> CloudRun { CloudRun { service: Service { config: move config } } }
+
+/// Действия, накопленные с прошлого вызова, по порядку.
+pub fn CloudRun.take_actions(mut r: CloudRun) -> Vec<RunAction> { std.mem.replace<Vec<RunAction>>(mut r.service.actions, []) }
+
+/// Когда нужен следующий `tick`, если раньше ничего не случится.
+pub fn CloudRun.wake(r: CloudRun) -> Option<u64> { r.service.wake }
+
+/// Снимок закрытой секунды.
+pub fn CloudRun.publish(mut r: CloudRun, move s: Snapshot) {
+    if r.step != .Coordinated {
+        r.latest = .Some(move s)
+        r.fresh = true
+        r.service.wake = .Some(0)
+        return
+    }
+    r.coord.publish(move s)
+    r.service.wake = .Some(0)
+}
+
+/// Решение ведущей части: уходит, не дожидаясь снимка.
+pub fn CloudRun.order(mut r: CloudRun, move o: StageOrder) {
+    if r.step != .Coordinated { return }
+    r.coord.order(move o)
+    r.service.wake = .Some(0)
+}
+
+/// Сигнал этой машине прогона на своих машинах: её нагрузка встаёт, остальных остановит координатор.
+pub fn CloudRun.halt(mut r: CloudRun, at: RunTime) {
+    if r.step == .Coordinated { r.coord.halt(mut r.service, at) } else if r.step == .Claim { r.exit(EXIT_INTERRUPTED); return }
+    r.tick(at)
+}
+
+/// План этой машине не подходит: нагрузки не было, остальным скажет координатор.
+pub fn CloudRun.refuse(mut r: CloudRun, why: str, at: RunTime) {
+    r.service.actions = []
+    r.service.log("join: $why")
+    r.refused = true
+    r.call = .None
+    r.send(LoadResult { summary: "", outcome: .Aborted, reason: why.clone() })
+    r.tick(at)
+}
+
+/// Нагрузка вернулась.
+pub fn CloudRun.loaded(mut r: CloudRun, kind: LoadKind, move res: LoadResult, at: RunTime) {
+    if r.step == .Coordinated { r.coord.loaded(kind, move res) } else { r.result = .Some(move res) }
+    r.tick(at)
+}
+
+/// Ответ на запрос `id`; ответ на забытый запрос не важен.
+pub fn CloudRun.answer(mut r: CloudRun, id: u64, a: ServiceAnswer, at: RunTime) {
+    if r.step == .Coordinated { r.coord.answer(mut r.service, id, a, at) }
+    if r.call == .Some(id) {
+        r.call = .None
+        match r.step {
+            .Claim => r.claimed(a, at)
+            .Load => r.progressed(a, at)
+            .Summary => r.delivered(a, at)
+            .Journal | .Samples => r.extra_sent(a)
+            .Files => r.file_sent(a)
+            _ => {}
+        }
+    }
+    r.tick(at)
+}
+
+/// Первый вызов начинает прогон; дальше — по `wake`.
+pub fn CloudRun.tick(mut r: CloudRun, at: RunTime) {
+    r.service.wake = .None
+    if r.step == .Coordinated {
+        r.coord.advance(mut r.service, at)
+        match r.coord.take_end() {
+            .None => return
+            .Some(.Exit { code }) => { r.exit(code); return }
+            .Some(.Send { result }) => r.send(move result)
+        }
+    }
+    match r.step {
+        .Claim | .Summary => {
+            if r.call is .Some(_) { return }
+            if at.now < r.due { r.service.wake_at(r.due); return }
+            r.call = .Some(if r.step == .Claim { r.service.call("GET", r.service.config.job_url.clone(), SERVICE_CALL_NS, "", []) } else { r.put_summary() })
+        }
+        .Load => r.follow(at)
+        _ => {}
+    }
+}
+
+priv fn CloudRun.exit(mut r: CloudRun, code: u8) {
+    r.step = .Done
+    r.service.actions.push(.Exit { code })
+}
+
+/// Временный сбой: повторить позже; `false` — попытки кончились.
+priv fn CloudRun.again(mut r: CloudRun, at: RunTime) -> bool {
+    if r.tries == SERVICE_RETRIES { return false }
+    r.tries += 1
+    r.due = at.now + SERVICE_RETRY_NS
+    true
+}
+
+/// Потерянный первый 200 повтором станет 410: машина уходит без нагрузки, а прогон закроет срок Worker.
+priv fn CloudRun.claimed(mut r: CloudRun, a: ServiceAnswer, at: RunTime) {
+    let why = match a {
+        .Status { code, body } => {
+            if code >= 200 && code < 300 { r.start(body, at); return }
+            if code < 500 {
+                r.service.log("job not granted, no load: HTTP $code")
+                r.exit(0)
+                return
+            }
+            "HTTP $code"
+        }
+        .Failed { error } => error.clone()
+    }
+    if r.again(at) { return }
+    r.service.log("job claim failed: $why")
+    r.exit(1)
+}
+
+/// План шлёт метрики или трассы приёмнику.
+priv fn exports(job: Val) -> bool { job.field("plan") is .Some(p) && p.field("telemetry") is .Some(t) && !t.is_absent() }
+
+/// `start.max_wait_s` плана; без него — 0.
+priv fn start_wait_ns(job: Val) -> u64 { if job.field("plan") is .Some(p) && p.field("start") is .Some(s) { command_count(s, "max_wait_s") * SECOND_NS } else { 0 } }
+
+priv fn CloudRun.start(mut r: CloudRun, job: str, at: RunTime) {
+    r.job = job.clone()
+    r.tries = 0
+    r.due = 0
+    let meta = parse_val(job) ?? Val.Undefined
+    if meta.field("coordinator") is .Some(.Bool { value }) && value {
+        let part = if meta.field("part") is .Some(p) { p.as_num() ?? 0.0 } else { 0.0 }
+        r.coord = CoordRun.new(part.to_u64(), "${result_base(r.service.config.result_url)}/bucket", at, exports(meta), start_wait_ns(meta))
+        r.step = .Coordinated
+        return
+    }
+    r.step = .Load
+    r.next_tick = at.now + RESEND_NS
+    r.deadline = .Some(at.now + r.service.config.max_seconds * SECOND_NS)
+    r.service.actions.push(.Load { kind: .Whole, outputs: .Undefined, leads: false })
+}
+
+/// Пока идёт нагрузка: срок и снимок каждой секунды.
+priv fn CloudRun.follow(mut r: CloudRun, at: RunTime) {
+    if std.mem.replace<Option<LoadResult>>(mut r.result, .None) is .Some(res) {
+        // Сводка не ждёт ответа на снимок.
+        if r.call is .Some(id) { r.service.actions.push(.Forget { id }) }
+        r.call = .None
+        r.send(move res)
+        r.tick(at)
+        return
+    }
+    if r.deadline is .Some(d) {
+        if at.now >= d {
+            r.deadline = .None
+            r.service.actions.push(.Cancel { kind: .Whole })
+        } else {
+            r.service.wake_at(d)
+        }
+    }
+    // Со сроком доработки снимки идут дальше: с ответом может прийти срок короче.
+    if r.stopped && r.stop_grace is .None { return }
+    if r.heard is .Some(t) {
+        let lost_at = t + SERVICE_LOST_NS
+        if at.now >= lost_at { r.stop("engine: no answer from the service for 30 s, stopping", true, StopAsk { by: STOP_BY_SERVICE }); return }
+        r.service.wake_at(lost_at)
+    }
+    if r.service.config.progress_url == "" || r.call is .Some(_) { return }
+    if r.fresh || at.now >= r.next_tick {
+        r.fresh = false
+        r.next_tick = at.now + RESEND_NS
+        if r.latest is .Some(s) {
+            let body = s.line()
+            r.snapshot_bytes = body.len
+            r.heard = .Some(r.heard ?? at.now)
+            r.call = .Some(r.service.call("PUT", r.service.config.progress_url.clone(), PROGRESS_CALL_NS, move body, []))
+            return
+        }
+    }
+    r.service.wake_at(r.next_tick)
+}
+
+priv fn CloudRun.progressed(mut r: CloudRun, a: ServiceAnswer, at: RunTime) {
+    let .Status { code, body } = a else { return }
+    if code >= 500 { return }
+    r.heard = .Some(at.now)
+    if code == 409 { r.stop("engine: run is no longer in progress, stopping", false, StopAsk { by: STOP_BY_SERVICE }); return }
+    if code >= 400 {
+        // Без ответа нет и команды stop; пишем раз на код и шлём дальше: следующий снимок может пройти.
+        if code != r.rejected {
+            r.service.log("engine: progress snapshot rejected with HTTP $code (${r.snapshot_bytes} bytes): no stop command until one is accepted")
+        }
+        r.rejected = code
+        return
+    }
+    if code < 200 || code >= 300 { return }
+    r.rejected = 0
+    let v = parse_val(body) ?? Val.Undefined
+    if v.field("command") is .Some(c) && c.as_str() == .Some("stop") { r.stop("engine: stop command", false, stop_ask(v)); return }
+    if v.field("command") is .Some(c) && ControlCommand.of_val(c) is .Some(command) { r.service.actions.push(.Control { command, at: .None }) }
+}
+
+/// Команда `stop` с необязательным `grace_ms`.
+fn stop_ask(v: Val) -> StopAsk {
+    if v.field("grace_ms") is .None { return StopAsk { by: STOP_BY_COMMAND } }
+    StopAsk { by: STOP_BY_COMMAND, grace: .Some(std.num.min(command_count(v, "grace_ms"), STOP_GRACE_MAX_MS) * 1_000_000) }
+}
+
+/// Остановка; повторная только сокращает срок и в журнал не пишет.
+priv fn CloudRun.stop(mut r: CloudRun, why: str, lost: bool, move ask: StopAsk) {
+    let again = r.stopped
+    if again && (ask.grace is .None || ask.grace == r.stop_grace) { return }
+    if !again { r.service.log(why) }
+    r.stopped = true
+    r.stop_grace = ask.grace
+    r.service.actions.push(.Stop { lost, ask: move ask })
+}
+
+/// Журнал отладки и образцы провалов идут раньше сводки, по одному разу: приняв сводку, сервис сразу уничтожает машину.
+priv fn CloudRun.send(mut r: CloudRun, move res: LoadResult) {
+    let journal = std.mem.replace<str>(mut res.journal, "")
+    r.samples = std.mem.replace<str>(mut res.samples, "")
+    r.result = .Some(move res)
+    if journal == "" { r.send_samples(); return }
+    r.step = .Journal
+    r.call = .Some(r.service.call("PUT", "${result_base(r.service.config.result_url)}/debug", SERVICE_CALL_NS, move journal, []))
+}
+
+priv fn CloudRun.send_samples(mut r: CloudRun) {
+    if r.samples == "" { r.send_file(); return }
+    r.step = .Samples
+    r.call = .Some(r.service.call("PUT", "${result_base(r.service.config.result_url)}/debug?kind=failures", SERVICE_CALL_NS, std.mem.replace<str>(mut r.samples, ""), []))
+}
+
+/// Без журнала и образцов прогон всё равно удался.
+priv fn CloudRun.extra_sent(mut r: CloudRun, a: ServiceAnswer) {
+    let ok = a is .Status { code, .. } && code >= 200 && code < 300
+    let what = if r.step == .Journal { "debug journal" } else { "failed requests" }
+    if !ok { r.service.log("engine: $what not delivered: ${match a { .Status { code, .. } => "HTTP $code", .Failed { error } => error.clone() }}") }
+    if r.step == .Journal { r.send_samples() } else { r.send_file() }
+}
+
+/// Файлы — по одному; недоставленный помечается в сводке.
+priv fn CloudRun.send_file(mut r: CloudRun) {
+    r.step = .Files
+    if r.result is .Some(res) && r.filed < res.files.len() {
+        let f = res.files[r.filed]
+        r.call = .Some(r.service.call("PUT", "${result_base(r.service.config.result_url)}/captures/${f.name}?format=${f.format()}", SERVICE_CALL_NS, f.body.clone(), []))
+        return
+    }
+    r.step = .Summary
+    if r.unfiled.len() == 0 { return }
+    let .Some(res) = std.mem.replace<Option<LoadResult>>(mut r.result, .None) else { return }
+    res.summary = with_capture_errors(res.summary, r.unfiled)
+    r.result = .Some(move res)
+}
+
+priv fn CloudRun.file_sent(mut r: CloudRun, a: ServiceAnswer) {
+    let ok = a is .Status { code, .. } && code >= 200 && code < 300
+    let name = if r.result is .Some(res) { res.files[r.filed].name.clone() } else { "" }
+    if !ok {
+        let why = match a { .Status { code, .. } => "HTTP $code", .Failed { error } => error.clone() }
+        r.service.log("engine: file $name not delivered: $why")
+        r.unfiled.push((move name, "not delivered: $why"))
+    }
+    r.filed += 1
+    r.send_file()
+}
+
+priv fn CloudRun.put_summary(mut r: CloudRun) -> u64 {
+    let .Some(res) = r.result else { return 0 }
+    let more: Vec<(str, str)> = [("X-Capacitylab-Exit-Code", "${res.outcome.result_code()}")]
+    let reason = safe_reason(res.reason)
+    if reason != "" { more.push(("X-Capacitylab-Error", move reason)) }
+    r.service.call("PUT", r.service.config.result_url.clone(), SERVICE_CALL_NS, res.summary.clone(), more)
+}
+
+priv fn CloudRun.delivered(mut r: CloudRun, a: ServiceAnswer, at: RunTime) {
+    let why = match a {
+        .Status { code, body: _ } => {
+            // 409 на повторе: прежняя попытка дошла и прогон закрыт, потерялся лишь ответ.
+            if (code >= 200 && code < 300) || (code == 409 && r.tries > 0) {
+                let failed = r.service.config.own() && r.result is .Some(x) && x.outcome == .Aborted
+                r.exit(if r.refused { OFFLINE_USAGE } else if failed { 1 } else { 0 })
+                return
+            }
+            if code >= 500 && r.again(at) { return }
+            "HTTP $code"
+        }
+        .Failed { error } => {
+            if r.again(at) { return }
+            error.clone()
+        }
+    }
+    r.service.log("summary not delivered: $why")
+    r.exit(1)
+}
+

@@ -1,0 +1,80 @@
+/// Помощники сценария (`scripting.helper-step`): свои сервисы рядом с нагрузкой. У каждого `concurrency` мест на машину,
+/// лишние запросы ждут в очереди потока. В итоги цели их запросы и их время не входят.
+namespace loadgen
+
+priv struct HelperAsk { iter: u64, id: u64, since: u64, held: u64, call: HttpCall }
+
+/// Доля потока; `busy_ns` — занятость мест, сложенная по времени до `last`.
+pub struct HelperDesk { priv slots: u64, priv busy: u64 = 0, priv last: u64, priv waiting: std.VecDeque<HelperAsk> = std.VecDeque.new() }
+
+pub fn HelperDesk.new(slots: u64, now: u64) -> HelperDesk { HelperDesk { slots, last: now } }
+
+/// Потоков не больше, чем мест: лишние остались бы без помощника.
+pub fn RunInfo.helper_threads(info: RunInfo, n: u64) -> u64 {
+    let out = n
+    for h in info.plan.helpers { out = std.num.min(out, h.concurrency) }
+    out
+}
+
+fn Runner.helper_changes(mut r: Runner, h: u64, now: u64) {
+    let passed = now.saturating_sub(r.helpers[h].last)
+    r.col.record_helper_time(h, passed * r.helpers[h].busy, passed * r.helpers[h].slots)
+    r.helpers[h].last = std.num.max(r.helpers[h].last, now)
+}
+
+/// Встаёт ли запрос в очередь; ответ — запрос, если место есть.
+fn Runner.helper_gate(mut r: Runner, i: u64, h: u64, id: u64, move call: HttpCall, held: u64, now: u64) -> Option<HttpCall> {
+    if r.helpers[h].busy < r.helpers[h].slots && r.helpers[h].waiting.len() == 0 { r.col.record_helper_wait(h, 0); return .Some(move call) }
+    r.iters[i].helper_waits += 1
+    r.helpers[h].waiting.push_back(HelperAsk { iter: iter_ref(r.iters[i].gen, i), id, since: now, held, call: move call })
+    .None
+}
+
+fn Runner.helper_enter(mut r: Runner, h: u64, now: u64) { r.helper_changes(h, now); r.helpers[h].busy += 1 }
+
+fn Runner.helper_leave(mut r: Runner, h: u64, now: u64) {
+    r.helper_changes(h, now)
+    r.helpers[h].busy -= 1
+    if r.helpers[h].waiting.len() > 0 { r.todo.push_back(.Helper { at: h }) }
+}
+
+/// Освободилось место: идёт первый в очереди, чья итерация жива.
+fn Runner.helper_next(mut r: Runner, info: RunInfo, h: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while r.helpers[h].busy < r.helpers[h].slots {
+        let HelperAsk { iter, id, since, held, call } = r.helpers[h].waiting.pop_front() ?? return
+        let .Some(i) = r.iter_of(iter) else { continue }
+        r.iters[i].helper_waits -= 1
+        r.col.record_helper_wait(h, now - since)
+        r.send_now(info, i, id, move call, held, now)
+        r.helper_clock(i, now)
+    }
+}
+
+/// Итерация кончена или остановлена: её запросы из очередей уходят; ответ — их номера.
+fn Runner.helper_forget(mut r: Runner, i: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if r.iters[i].helper_waits == 0 { return ids }
+    let me = iter_ref(r.iters[i].gen, i)
+    for d in mut r.helpers {
+        for _ in 0..d.waiting.len() {
+            let x = d.waiting.pop_front() ?? break
+            if x.iter == me { ids.push(x.id) } else { d.waiting.push_back(move x) }
+        }
+    }
+    r.iters[i].helper_waits = 0
+    ids
+}
+
+/// Часы времени, когда в работе у итерации одни помощники.
+fn Runner.helper_clock(mut r: Runner, i: u64, now: u64) {
+    if r.helpers.len() == 0 { return }
+    let asked = r.iters[i].helper_waits > 0 || r.iters[i].calls.len() > 0
+    let only = asked && r.iters[i].calls.all(|c| c.helper is .Some(_))
+    if r.iters[i].helper_since is .Some(t) {
+        if only { return }
+        r.iters[i].helper_ns += now.saturating_sub(t)
+        r.iters[i].helper_since = .None
+    } else if only { r.iters[i].helper_since = .Some(now) }
+}
+
+fn Runner.close_helpers(mut r: Runner, now: u64) { for h in 0..r.helpers.len() { r.helper_changes(h, now) } }

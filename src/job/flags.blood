@@ -1,0 +1,134 @@
+/// Флаги команд, как у `flag` в Go: `-plan x`, `--plan x`, `--plan=x`; флаг со значением может повторяться.
+namespace loadgen
+
+pub struct Flags { priv values: Vec<(str, str)> = [], pub rest: Vec<str> = [] }
+
+/// `switches` — флаги без значения.
+pub fn Flags.read(args: Vec<str>, named: Vec<str>, switches: Vec<str>) -> Flags fails { UsageError } {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") || a == "-" { f.rest.push(a); continue }
+        while a.starts_with("-") { a = a[1..].clone() }
+        let eq = a.find("=") ?? a.len()
+        let name = a[..eq].clone()
+        if switches.contains(name) {
+            f.values.push((name, if eq < a.len() { a[eq + 1..].clone() } else { "" }))
+            continue
+        }
+        if !named.contains(name) { fail UsageError { detail: "unknown flag --$name" } }
+        if eq < a.len() { f.values.push((name, a[eq + 1..].clone())); continue }
+        if i == args.len() { fail UsageError { detail: "--$name needs a value" } }
+        f.values.push((name, args[i].clone()))
+        i += 1
+    }
+    f
+}
+
+pub fn Flags.has(f: Flags, name: str) -> bool { f.values.any { v => v.0 == name } }
+/// Последнее значение; пусто — флага нет.
+pub fn Flags.one(f: Flags, name: str) -> str { f.values.fold("") { x, v => if v.0 == name { v.1.clone() } else { x.clone() } } }
+pub fn Flags.all(f: Flags, name: str) -> Vec<str> { f.values.filter({ v => v.0 == name }).map({ v => v.1.clone() }) }
+
+pub fn Flags.need(f: Flags, name: str) -> str fails { UsageError } {
+    let v = f.one(name)
+    if v == "" { fail UsageError { detail: "--$name is required" } }
+    v
+}
+
+pub fn Flags.count(f: Flags, name: str, or: u64, least: u64, most: u64) -> u64 fails { UsageError } {
+    let v = f.one(name)
+    if v == "" { return or }
+    let n = std.num.parse_u64(v) catch { _ => 0xffff_ffff_ffff_ffff }
+    if n < least || n > most { fail UsageError { detail: "--$name must be a whole number from $least to $most" } }
+    n
+}
+
+/// `250ms`, `30s`, `5m`, `1h`; ответ в миллисекундах.
+pub fn Flags.duration_ms(f: Flags, name: str, or: u64, most: u64) -> u64 fails { UsageError } {
+    let v = f.one(name)
+    if v == "" { return or }
+    let bad = UsageError { detail: "--$name must be a duration such as 30s or 5m, up to ${most / 1000}s" }
+    let (cut, scale): (u64, u64) = if v.ends_with("ms") { (2, 1) } else if v.ends_with("s") { (1, 1_000) } else if v.ends_with("m") { (1, 60_000) } else if v.ends_with("h") { (1, 3_600_000) } else { fail bad }
+    let n = std.num.parse_u64(v[..v.len() - cut]) catch { _ => fail bad }
+    if n == 0 || n > most / scale { fail bad }
+    n * scale
+}
+
+/// `--stop-grace`: от `0s` до двух минут, в миллисекундах.
+pub fn Flags.stop_grace(f: Flags, or: u64) -> u64 fails { UsageError } {
+    let v = f.one("stop-grace")
+    if v == "0s" || v == "0ms" || v == "0" { 0 } else { f.duration_ms("stop-grace", or, STOP_GRACE_MAX_MS)? }
+}
+
+/// `system` — системные корни без `--ca-cert`; `None` — это и есть `roots`.
+pub struct TlsInputs { pub roots: vtls.TrustStore, pub identity: Option<vtls.ClientIdentity>, pub system: Option<vtls.TrustStore> = .None }
+
+/// `--ca-cert`, `--client-cert`, `--client-key`; корпоративный корень — к системным.
+pub fn tls_inputs(ca: str, cert: str, key: str) -> TlsInputs needs { std.sys.Fs, std.sys.TlsRoots } fails { UsageError } {
+    let roots = vtls.TrustStore.new()
+    if ca == "" { roots = vtls.TrustStore.system() catch { _ => fail UsageError { detail: "cannot read the system certificates" } } } else {
+        let pem = std.sys.Fs.read(ca) catch { _ => fail UsageError { detail: "ca-cert: cannot read $ca" } }
+        let own = vtls.TrustStore.from_pem(pem) catch { _ => fail UsageError { detail: "ca-cert: no PEM certificate in $ca" } }
+        if own.len() == 0 { fail UsageError { detail: "ca-cert: no PEM certificate in $ca" } }
+        let all = std.bytes.Bytes.new()
+        if (try std.sys.TlsRoots.system_roots()) is .Ok(.Pem { bytes }) { all.push_bytes(bytes.view_of()) }
+        all.push_str("\n")
+        all.push_bytes(pem)
+        roots = vtls.TrustStore.from_pem(all.view_of()) catch { _ => fail UsageError { detail: "ca-cert: no PEM certificate in $ca" } }
+    }
+    if (cert == "") != (key == "") { fail UsageError { detail: "--client-cert and --client-key go together" } }
+    let identity: Option<vtls.ClientIdentity> = .None
+    if cert != "" {
+        // Причину отказа не печатаем: в ней мог бы оказаться ключ.
+        let (chain, secret) = try { (std.sys.Fs.read(cert)?, std.sys.Fs.read(key)?) } catch { _ => fail UsageError { detail: "client-cert/client-key: cannot read the files" } }
+        identity = .Some(client_identity(chain, secret, "") catch { why => fail UsageError { detail: "client-cert/client-key: ${why.detail}" } })
+    }
+    TlsInputs { roots, identity, system: if ca == "" { .None } else { try vtls.TrustStore.system() } }
+}
+
+/// Секреты машины: файл JSON важнее папки, где на секрет — файл с его именем; вторым — предупреждения.
+pub fn machine_secrets(path: str, dir: str) -> (Map<str, str>, Vec<str>) needs { std.sys.Fs } fails { UsageError } {
+    let out: Map<str, str> = Map.new()
+    let notes: Vec<str> = []
+    if dir != "" {
+        for e in std.sys.Fs.list(dir) catch { e => fail UsageError { detail: "secrets-dir: ${file_error("open", e)}" } } {
+            // Kubernetes держит рядом служебные `..data` и `..2026_…`.
+            if e.name.starts_with(".") { continue }
+            let at = "$dir/${e.name}"
+            if !((try std.sys.Fs.stat(std.sys.Fs.resolve(at) ?? at)) is .Ok(st) && st.kind == .File) { continue }
+            let text = std.sys.Fs.read_text(at) catch { _ => fail UsageError { detail: "secrets-dir: cannot read ${e.name} as text" } }
+            if text.ends_with("\n") { text = text[..text.len() - 1].clone() }
+            if text.ends_with("\r") { text = text[..text.len() - 1].clone() }
+            out.insert(e.name.clone(), text)
+        }
+    }
+    if path != "" {
+        let (own, open) = read_secrets(path)?
+        for k in own.keys_view() { out.insert(k.clone(), own.get_cloned(k) ?? "") }
+        if open != "" { notes.push(open) }
+    }
+    (out, notes)
+}
+
+/// Файл секретов: значения и предупреждение о правах (пусто — права верные).
+pub fn read_secrets(path: str) -> (Map<str, str>, str) needs { std.sys.Fs } fails { UsageError } {
+    // Текст ошибки разбора не печатаем: в нём мог бы оказаться кусок значения.
+    let bad = UsageError { detail: "secrets: $path must be a JSON object of strings" }
+    let raw = std.sys.Fs.read(path) catch { e => fail UsageError { detail: "secrets: ${file_error("open", e)}" } }
+    let v = parse_val_bytes(raw) catch { _ => fail bad }
+    let secrets = secret_map(v) ?? fail bad
+    // stat не идёт по ссылке, а права нужны у самого файла.
+    if (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path)) is .Ok(st) {
+        let mode = st.mode.to_u64() & 0o777
+        if mode & 0o077 != 0 { return (secrets, "secrets file $path is readable by group or others (mode 0${mode >> 6}${mode >> 3 & 7}${mode & 7}): chmod 600 it") }
+    }
+    (secrets, "")
+}
+
+/// `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`: строчное имя сильнее, как у curl.
+pub fn proxy_env() -> Vec<str> needs { std.sys.Env } {
+    [std.sys.Env.var(name.lower()) ?? std.sys.Env.var(name) ?? "" for name in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]]
+}

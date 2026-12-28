@@ -1,0 +1,100 @@
+/// Предел памяти на тела ответов, которые копятся целиком. Ответ с известной длиной занимает место сразу и дочитывается
+/// без остановок; когда места нет, остальные не читаются, пока оно не освободится. Самый старый из них читается всегда:
+/// у ответов без длины место кончается посреди тела, и иначе оно не освободилось бы никогда.
+namespace loadgen
+
+/// Чтение возобновляется, когда занято не больше стольких процентов предела.
+const MEMORY_RESUME_PCT: u64 = 80
+
+/// Тела одного потока исполнения.
+struct BodyRoom {
+    /// 0 — предела нет.
+    limit: u64 = 0,
+    kept: u64 = 0,
+    /// Место ответов, отданных сценарию: свободно с началом следующего прохода.
+    parting: u64 = 0,
+    tight: bool = false,
+    /// До какого мига учтено время тесноты.
+    since: u64 = 0,
+    /// Ответ, который читается несмотря на тесноту.
+    eldest: u64 = NO_CALL,
+    stalled: Vec<u64> = [],
+}
+
+pub fn Net.limit_bodies(mut n: Net, bytes: u64) { n.room.limit = bytes }
+
+priv fn Net.keeps_body(n: Net, i: u64) -> bool { n.calls[i].phase is .Body && n.calls[i].req.sink is .Keep }
+
+/// Ответу велено ждать места.
+fn Net.must_stall(mut n: Net, id: u64) -> bool {
+    if !n.room.tight || id == n.room.eldest || n.calls[id & 0xffff_ffff].booked || !n.keeps_body(id & 0xffff_ffff) { return false }
+    if !n.calls[id & 0xffff_ffff].stalled {
+        n.calls[id & 0xffff_ffff].stalled = true
+        n.room.stalled.push(id)
+        n.counts.held_reads += 1
+    }
+    true
+}
+
+/// Тело запроса `i` выросло или освободилось.
+fn Net.weigh(mut n: Net, i: u64, now: u64) {
+    if n.room.limit == 0 { return }
+    if !n.calls[i].booked && !n.room.tight && n.calls[i].size > n.calls[i].reply.body.len() && n.keeps_body(i) {
+        n.calls[i].booked = true
+        if n.calls[i].decoder.len() == 0 {
+            // Место — сразу целиком: растущий буфер держал бы вдвое больше и копировал бы себя.
+            let whole = std.bytes.Bytes.with_capacity(n.calls[i].size)
+            whole.push_bytes(n.calls[i].reply.body.view_of())
+            n.calls[i].reply.body = whole
+        }
+    }
+    let size = std.num.max(n.calls[i].reply.body.len(), if n.calls[i].booked { n.calls[i].size } else { 0 })
+    n.room.kept += size - n.calls[i].kept
+    n.calls[i].kept = size
+    n.counts.bodies = std.num.max(n.counts.bodies, n.room.kept)
+    if n.room.tight || n.room.kept < n.room.limit { return }
+    n.room.tight = true
+    n.room.since = now
+    n.room.eldest = NO_CALL
+}
+
+/// Начало прохода: место отданных ответов свободно, ждущие читаются дальше.
+fn Net.ease(mut n: Net, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    n.room.kept -= n.room.parting
+    n.room.parting = 0
+    if !n.room.tight { return }
+    n.counts.held_ns += now.saturating_sub(n.room.since)
+    n.room.since = now
+    if n.room.kept * 100 <= n.room.limit * MEMORY_RESUME_PCT {
+        n.room.tight = false
+        let queue = std.mem.take(mut n.room.stalled)
+        let at: u64 = 0
+        while at < queue.len() && !n.room.tight { n.resume(queue[at], now); at += 1 }
+        while at < queue.len() { n.room.stalled.push(queue[at]); at += 1 }
+        return
+    }
+    if n.room.eldest != NO_CALL && n.live_call(n.room.eldest) is .Some(i) && n.keeps_body(i) { return }
+    n.room.eldest = NO_CALL
+    let oldest = std.u64.MAX
+    for i in 0..n.calls.len() {
+        if n.calls[i].started >= oldest || !n.keeps_body(i) { continue }
+        oldest = n.calls[i].started
+        n.room.eldest = (n.calls[i].gen.to_u64() << 32) | i
+    }
+    if n.room.eldest != NO_CALL { n.resume(n.room.eldest, now) }
+}
+
+priv fn Net.resume(mut n: Net, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = n.live_call(id) else { return }
+    if !n.calls[i].stalled { return }
+    n.calls[i].stalled = false
+    if !n.keeps_body(i) { return }
+    let c = n.calls[i].conn.to_u64()
+    let (stream, owed) = (n.calls[i].stream, n.calls[i].owed)
+    n.calls[i].owed = 0
+    if owed > 0 { with_h2(mut n.conns[c]) { mut h, mut out => h.release_stream_capacity(stream, owed, mut out) ?? () } }
+    n.on_ready(c, now)
+}
+
+/// Соединение HTTP/1.1, чей ответ ждёт места: сокет не слушают.
+fn Net.stuck(n: Net, c: u64) -> bool { n.conns[c].h2 is .None && n.conns[c].call != NO_CALL && n.calls[n.conns[c].call & 0xffff_ffff].stalled }

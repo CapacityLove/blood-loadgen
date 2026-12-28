@@ -1,0 +1,197 @@
+/// Снимок хода прогона: `line` уходит Worker и печатается офлайн-раннером, часть собирает из него кадр координатора
+/// ([[bucket_frame]]).
+namespace loadgen
+
+pub const PROGRESS_SCHEMA: str = "capacitylab.progress/2"
+/// Предел JSON снимка с запасом до 16 KB Worker: на больший ответ — 413, и команда stop не дошла бы.
+pub const SNAPSHOT_MAX: u64 = 15 * 1024
+
+/// sent и failed — с начала нагрузки, p99_ms — по ответам последних секунд.
+pub struct Snapshot {
+    pub schema: str = PROGRESS_SCHEMA,
+    pub elapsed_s: u64 = 0,
+    pub iterations: u64 = 0,
+    pub in_flight: u64 = 0,
+    pub sent: u64 = 0,
+    pub failed: u64 = 0,
+    pub p99_ms: f64 = 0.0,
+    pub stopping: Option<bool> = .None,
+    pub transactions_total: u64 = 0,
+    pub transactions: Vec<LiveTransaction> = [],
+    pub operations: Vec<LiveOperation> = [],
+    /// Последние закрытые полки нужной длины и ступени поиска.
+    pub stages: Vec<LiveStage> = [],
+    pub room_members: Option<u64> = .None,
+    pub game: Option<LiveGame> = .None,
+    pub media_failed: Map<str, u64> = Map.new(),
+    pub queue_buildup: Option<QueueBuildup> = .None,
+    /// id последней прочитанной команды на ходу: следующую сервис отдаёт после него.
+    pub control: str = "",
+    pub second: SnapshotSecond,
+}
+
+/// Только что закрытая секунда: идёт только в кадр координатора, в строке снимка её нет.
+pub struct SnapshotSecond {
+    pub latency_hist: Option<Hist> = .None,
+    pub stage_id: str = "",
+    pub health: Option<Health> = .None,
+    /// Опоздание генератора за секунду.
+    pub dispatch_delay_p99_ms: Option<f64> = .None,
+    /// Замеры полок; их судит ведущая часть.
+    pub evidence: Val = .Undefined,
+}
+
+/// Самоконтроль машины.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Health {
+    pub cpu_pct: f64 = 0.0,
+    pub rss_mb: f64 = 0.0,
+    pub sched_p99_ms: f64 = 0.0,
+    /// Самый занятый поток, % ядра.
+    @std.Json(omit_empty: true) pub thread_pct: Option<f64> = .None,
+}
+
+pub fn nonzero_real(x: f64) -> Option<f64> { if x > 0.0 { .Some(x) } else { .None } }
+
+/// Ползущий рост очереди на полке.
+@derive(std.Json, std.Eq, std.Show)
+pub struct QueueBuildup {
+    pub stage_id: str,
+    pub windows: u64,
+    pub p95_rise_ms: f64,
+    pub p95_rise_pct: f64,
+    @std.Json(omit_empty: true) pub in_flight_rise_pct: Option<f64> = .None,
+}
+
+/// Закрытая ступень: ответы, ошибки и p95 после перехода.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LiveStage {
+    pub id: str = "",
+    pub start_s: f64 = 0.0,
+    pub duration_s: f64 = 0.0,
+    pub rps: f64 = 0.0,
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    pub p95_ms: f64 = 0.0,
+    @std.Json(omit_empty: true) pub first_event_p95_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub verdict: str = "",
+    pub end: str = "",
+    @std.Json(omit_empty: true) pub decision: Option<SearchDecision> = .None,
+    /// Как назвать уровень ступени поиска комнат.
+    @std.Json(omit_empty: true) pub units: Option<SummaryUnitNames> = .None,
+    /// [запросы, ошибки, p95 мс] по `operations` снимка.
+    @std.Json(omit_empty: true) pub steps: Vec<Vec<f64>> = [],
+}
+
+/// JSON снимка не больше [[SNAPSHOT_MAX]]: уходят `steps` старых ступеней, сами старые ступени, последняя, затем
+/// причины провалов операций. Ход прогона и ряды остаются всегда.
+pub fn Snapshot.line(s: Snapshot) -> str {
+    let x = s.clone()
+    x.media_failed = sorted_map(x.media_failed)
+    for op in mut x.operations { op.reasons = cap_counts(op.reasons, LIVE_REASONS) }
+    let out = x.fit()
+    if out.len <= SNAPSHOT_MAX { return out }
+    for op in mut x.operations { op.reasons = Map.new() }
+    x.fit()
+}
+
+priv fn Snapshot.fit(s: Snapshot) -> str {
+    let out = s.text()
+    if out.len <= SNAPSHOT_MAX || s.stages.len() == 0 { return out }
+    let x = s.clone()
+    let last = x.stages.len() - 1
+    for i in 0..last {
+        if x.stages[i].steps.len() == 0 { continue }
+        x.stages[i].steps = []
+        out = x.text()
+        if out.len <= SNAPSHOT_MAX { return out }
+    }
+    while x.stages.len() > 1 {
+        x.stages.drop_front(1)
+        out = x.text()
+        if out.len <= SNAPSHOT_MAX { return out }
+    }
+    x.stages[0].steps = []
+    out = x.text()
+    if out.len <= SNAPSHOT_MAX { return out }
+    x.stages = []
+    x.text()
+}
+
+/// Поля по порядку Go, пустые необязательные — не пишутся.
+priv fn Snapshot.text(s: Snapshot) -> str {
+    let out = "{\"schema\":${go_json(s.schema)},\"elapsed_s\":${s.elapsed_s},\"iterations\":${s.iterations},\"in_flight\":${s.in_flight},\"sent\":${s.sent},\"failed\":${s.failed},\"p99_ms\":${js_number(s.p99_ms)}"
+    if s.stopping == .Some(true) { out.push(",\"stopping\":true") }
+    out.push(",\"transactions_total\":${s.transactions_total}")
+    if s.transactions.len() > 0 { out.push(",\"transactions\":${plain_html(go_json(s.transactions))}") }
+    if s.operations.len() > 0 { out.push(",\"operations\":${plain_html(go_json(s.operations))}") }
+    if s.stages.len() > 0 { out.push(",\"stages\":${plain_html(go_json(s.stages))}") }
+    if s.room_members is .Some(n) { out.push(",\"room_members\":$n") }
+    if s.game is .Some(g) { out.push(",\"game\":${plain_html(go_json(g))}") }
+    if s.media_failed.len() > 0 { out.push(",\"media_failed\":${plain_html(go_json(s.media_failed))}") }
+    if s.queue_buildup is .Some(q) { out.push(",\"queue_buildup\":${plain_html(go_json(q))}") }
+    if s.control != "" { out.push(",\"control\":${go_json(s.control)}") }
+    out.push("}")
+    out
+}
+
+/// `<`, `>` и `&` как есть: id плана с ними иначе раздули бы снимок за предел Worker.
+priv fn plain_html(move src: str) -> str {
+    if !src.contains("\\u00") { return src }
+    let b: [u8] = src
+    let out = ""
+    let (from, i): (u64, u64) = (0, 0)
+    while i < b.len() {
+        if b[i] != '\\' { i += 1; continue }
+        let plain = if b[i + 1] != 'u' { "" } else {
+            match src[i + 2..i + 6] { "003c" => "<", "003e" => ">", "0026" => "&", _ => "" }
+        }
+        if plain == "" { i += 2; continue }
+        out.push(src[from..i])
+        out.push(plain)
+        i += 6
+        from = i
+    }
+    out.push(src[from..src.len])
+    out
+}
+
+/// Исход прогона, каким его видит Worker.
+@derive(Copy, std.Eq, std.Show)
+pub enum RunOutcome {
+    /// План выполнен до конца.
+    Completed
+    /// Движок остановился сам: цель или условие клиента, причина — в сводке.
+    SelfStop
+    /// Поломка: прогон оборван.
+    Aborted
+    /// Остановлен командой stop.
+    Stopped
+}
+
+/// Причина конца, когда пропала связь с сервисом или координатором.
+pub const COORDINATOR_LOST: str = "coordinator_lost"
+
+/// Значение `x-capacitylab-exit-code`.
+pub fn RunOutcome.result_code(o: RunOutcome) -> u64 {
+    match o { .SelfStop => 99, .Aborted => 1, .Completed | .Stopped => 0 }
+}
+
+/// Исход в последней строке офлайн-раннера.
+pub fn RunOutcome.text(o: RunOutcome) -> str {
+    match o { .Completed => "completed", .SelfStop => "self_stop", .Stopped => "stopped", .Aborted => "aborted" }
+}
+
+/// Причина, какой её хранит Worker: только безопасные символы, до 300 знаков.
+pub fn safe_reason(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    for i in 0..b.len() {
+        if out.len == 300 { break }
+        let c = b[i]
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        // Многобайтный символ целиком из байтов ≥ 0x80: выпадает весь.
+        if safe || (c < 0x80 && " :._,()/=-".contains(s[i..i + 1])) { out.push(s[i..i + 1]) }
+    }
+    out
+}

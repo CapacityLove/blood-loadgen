@@ -1,0 +1,149 @@
+/// Почта хранилищ: просьбы итераций идут главному потоку теми же письмами, что заметки и приказы, ответы — обратно.
+/// Письмо самому себе идёт мимо каналов.
+namespace loadgen
+
+/// Просьба итерации; ответ придёт событием `Stored`.
+fn Runner.ask_store(mut r: Runner, iter: u64, id: u64, store: u64, move ask: StoreAsk, now: u64) {
+    if ask is .Track { key, began, .. } && r.iter_of(iter) is .Some(i) { ask = .Track { key: key.clone(), began, stage: r.iters[i].stage } }
+    let ticket = if id == 0 { 0 } else { r.waiter(.Store { iter, id }) }
+    r.post_store(StoreLetter { store, shard: r.shard, ticket, ask: move ask }, now)
+}
+
+fn Runner.post_store(mut r: Runner, move l: StoreLetter, now: u64) {
+    if r.stores.len() == 0 { r.store_asks.push(move l); return }
+    r.stores[0].handle(move l, now)
+    r.sort_replies()
+    r.delivery_marks(now)
+}
+
+/// Ответы: свои — итерациям, чужие — в почту потоков.
+priv fn Runner.sort_replies(mut r: Runner) {
+    for x in move r.stores[0].replies() { if x.shard == 0 { r.store_replied(move x) } else { r.store_out.push(move x) } }
+}
+
+fn Runner.store_replied(mut r: Runner, move x: StoreReply) {
+    if r.waiters.remove(x.ticket) is .Some(.Store { iter, id }) { r.todo.push_back(.Flow { iter, ev: .Stored { id, store: x.store, got: move x.got } }) }
+}
+
+/// Итерации уже нет: забранный для неё элемент возвращается.
+fn Runner.store_orphan(mut r: Runner, ev: FlowEvent, now: u64) {
+    if ev is .Stored { store, got: .Value { value, taken: true }, .. } { r.post_store(StoreLetter { store, shard: r.shard, ticket: 0, ask: .Back { value: value.clone() } }, now) }
+}
+
+/// Раз за проход: сроки ждущих и накопленные письма.
+fn Runner.share_stores(mut r: Runner, crew: Crew, now: u64) {
+    if !r.storing { return }
+    if r.shard > 0 {
+        if r.store_asks.len() > 0 { let _ = crew.notes.send(.Stores { asks: std.mem.take(mut r.store_asks) }) }
+        return
+    }
+    if r.stopped_at is .Some(_) { r.stores[0].close(now) }
+    r.stores[0].tick(now)
+    r.sort_replies()
+    r.delivery_marks(now)
+    if r.store_out.len() == 0 { return }
+    let mail: Vec<Vec<StoreReply>> = [[] for _ in crew.orders]
+    for x in move std.mem.take(mut r.store_out) { let to = x.shard - 1; mail[to].push(move x) }
+    let to: u64 = 0
+    for m in move mail {
+        if m.len() > 0 { let _ = crew.orders[to].send(.Stores { replies: move m }) }
+        to += 1
+    }
+}
+
+/// Потоки кончили, а ответы им ещё лежат в почте: забранное ими возвращается, и счёт сходится.
+fn Runner.close_stores(mut r: Runner, crew: Crew, now: u64) {
+    if !r.storing || r.shard > 0 { return }
+    r.stores[0].close(now)
+    for x in move r.stores[0].replies() { r.store_unread(x, now) }
+    for x in move std.mem.take(mut r.store_out) { r.store_unread(x, now) }
+    for ch in crew.orders { while ch.try_recv() is .Ok(o) { if move o is .Stores { replies } { for x in replies { r.store_unread(x, now) } } } }
+    r.col.stores = r.stores[0].rows()
+    for b in mut r.stores[0].books {
+        b.close()
+        r.col.deliveries.push(DeliveryUse { name: b.spec.name.clone(), alone: r.alone, n: std.mem.take(mut b.n) })
+    }
+}
+
+priv fn Runner.store_unread(mut r: Runner, x: StoreReply, now: u64) {
+    if x.got is .Value { value, taken: true } { r.stores[0].handle(StoreLetter { store: x.store, shard: 0, ticket: 0, ask: .Back { value: value.clone() } }, now) }
+}
+
+/// Посев перед нагрузкой. Очередь делится между машинами, иначе два региона взяли бы одно и то же; карта у всех одна.
+fn Runner.seed_stores(mut r: Runner, info: RunInfo, now: u64) {
+    if r.stores.len() == 0 { return }
+    for i in 0..info.plan.stores.len() {
+        let s = info.plan.stores[i]
+        let queue = s.kind == "queue"
+        if s.seed_data != "" && info.engine.data.get(s.seed_data) is .Some(rows) {
+            for k in 0..info.segment.owned_below(rows.len()) {
+                let row = rows.row(info.segment.global(k)) catch { _ => continue }
+                r.stores[0].seed(i, "", row.json(), now)
+            }
+        }
+        if s.seed_step == "" { continue }
+        let .Some(outs) = info.engine.setup_outputs.get(s.seed_step) else { continue }
+        let .Some(v) = outs.field(s.seed_output) else { continue }
+        if queue && v.as_list() is .Some(items) {
+            for k in 0..info.segment.owned_below(items.len()) { r.stores[0].seed(i, "", items[info.segment.global(k)].json(), now) }
+            continue
+        }
+        if !queue || info.segment.owned_below(1) > 0 { r.stores[0].seed(i, s.seed_key, v.json(), now) }
+    }
+}
+
+/// Исходы доставок — условиям SLO.
+priv fn Runner.delivery_marks(mut r: Runner, now: u64) {
+    for i in 0..r.stores[0].books.len() {
+        for m in r.stores[0].books[i].take_marks() { r.col.record_delivery(r.stores[0].books[i].spec.name, m.0, m.1, m.2, now - std.num.min(now, r.start)) }
+    }
+}
+
+/// Сообщение дошло до получателя.
+fn Runner.delivered(mut r: Runner, at: u64, key: str, now: u64) {
+    if r.stores.len() == 0 || at >= r.stores[0].books.len() { return }
+    r.stores[0].arrived(at, key, now)
+    r.sort_replies()
+    r.delivery_marks(now)
+}
+
+/// Получатели брокеров MQTT: подписаны до первой отправки, у каждой доставки своё соединение.
+fn Runner.listen_deliveries(mut r: Runner, info: RunInfo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if r.shard > 0 { return }
+    for i in 0..info.engine.deliveries.len() {
+        if info.engine.endpoints[info.engine.deliveries[i].endpoint].kind != .Mqtt { continue }
+        r.listen_delivery(info, i, now)
+        r.wire.warming += 1
+    }
+}
+
+fn Runner.listen_delivery(mut r: Runner, info: RunInfo, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let k = r.wire_dial(info, info.engine.deliveries[i].endpoint, WIRE_OF_USER, "", now)
+    r.wire.lines[k].listener = .Some(i)
+    r.alarm(now + DELIVERY_READY_NS, .Listen { delivery: i, line: k, gen: r.wire.lines[k].gen })
+}
+
+fn Runner.listen_due(mut r: Runner, info: RunInfo, i: u64, k: u64, gen: u32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if gen == 0 { r.listen_delivery(info, i, now); return }
+    if r.wire.lines[k].gen != gen || !r.wire.lines[k].used || r.wire.lines[k].listening { return }
+    r.wire_refused(info, k, WIRE_TIMEOUT, "the broker did not confirm the subscription in ${DELIVERY_READY_NS / SECOND_NS} s", now)
+}
+
+/// Подписка встала: первая разрешает прогону начаться.
+fn Runner.delivery_ready(mut r: Runner, i: u64) needs { std.sys.Stdio } {
+    if r.deaf.contains(i) { r.say(.Info, .Run, "engine: the receiver of delivery ${r.stores[0].books[i].spec.name} is subscribed again") }
+    else if r.wire.warming > 0 { r.wire.warming -= 1 }
+    let _ = r.deaf.insert(i)
+}
+
+/// Получатель не подписался или потерял соединение. До нагрузки это отказ прогона, после — повод подписаться заново.
+fn Runner.delivery_lost(mut r: Runner, i: u64, why: str, now: u64) needs { std.sys.Stdio } {
+    let name = r.stores[0].books[i].spec.name.clone()
+    if !r.deaf.contains(i) {
+        if r.wire.warming > 0 { r.wire.warming -= 1 }
+        r.wire.warm_fault = "the receiver of delivery $name: $why"
+        return
+    }
+    r.say(.Error, .Run, "engine: the receiver of delivery $name lost its connection ($why): what comes until it is back counts as lost")
+    r.alarm(now + DELIVERY_AGAIN_NS, .Listen { delivery: i, line: 0, gen: 0 })
+}

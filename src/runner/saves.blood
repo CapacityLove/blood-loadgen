@@ -1,0 +1,86 @@
+/// Файлы из полученных значений (`data.capture-file`): строки итераций копит главный поток, на диск и в сеть они уходят
+/// после нагрузки. Строк или байтов больше доли машины — лишние только считаются.
+namespace loadgen
+
+/// На прогон, между машинами — по их долям.
+const CAPTURE_FILES_BYTES: u64 = 16_777_216
+
+/// Файл, который пишут сценарии; `columns` — первая строка CSV, у JSONL пусто.
+pub struct CaptureSpec { pub name: str, pub csv: bool, pub rows: u64, pub bytes: u64, pub columns: Vec<str> = [] }
+
+/// Готовый файл: `body` целиком, с первой строкой.
+pub struct CaptureFile { pub name: str, pub csv: bool, pub body: str, pub rows: u64 = 0, pub dropped: u64 = 0 }
+
+pub fn CaptureFile.format(f: CaptureFile) -> str { if f.csv { "csv" } else { "jsonl" } }
+
+/// `room` — сколько байтов ещё влезет во все файлы машины.
+pub struct SavedRows { priv specs: Vec<CaptureSpec>, priv files: Vec<CaptureFile>, priv room: u64 }
+
+pub fn SavedRows.new(specs: Vec<CaptureSpec>, at: Segment) -> SavedRows {
+    let s = SavedRows { specs: [], files: [], room: at.machine_below(CAPTURE_FILES_BYTES) }
+    for x in specs {
+        let head = if x.csv { "${csv_line(x.columns)}\n" } else { "" }
+        s.room = s.room.saturating_sub(head.len)
+        s.specs.push(CaptureSpec { name: x.name.clone(), csv: x.csv, rows: at.machine_below(x.rows), bytes: at.machine_below(x.bytes) })
+        s.files.push(CaptureFile { name: x.name.clone(), csv: x.csv, body: move head })
+    }
+    s
+}
+
+/// Строка без перевода строки в конце. Файл, раз отказавший строке, дальше не пишется: короткие строки не обгоняют длинные.
+pub fn SavedRows.add(mut s: SavedRows, file: u64, row: str) {
+    let f = s.files[file]
+    let need = row.len + 1
+    if f.dropped > 0 || f.rows >= s.specs[file].rows || f.body.len + need > s.specs[file].bytes || need > s.room { s.files[file].dropped += 1; return }
+    s.room -= need
+    s.files[file].rows += 1
+    s.files[file].body.push(row)
+    s.files[file].body.push("\n")
+}
+
+pub fn SavedRows.totals(s: SavedRows) -> Vec<CaptureTotals> {
+    s.files.map { f => CaptureTotals { name: f.name.clone(), format: f.format(), rows: f.rows, bytes: f.body.len, dropped: f.dropped } }
+}
+
+pub fn SavedRows.take(mut s: SavedRows) -> Vec<CaptureFile> { std.mem.take(mut s.files) }
+
+/// Строка CSV: в кавычках — всё, что без них прочлось бы иначе.
+fn csv_line(cells: Vec<str>) -> str { std.text.join(cells.map { c => csv_quoted(c) }, ",") }
+
+fn csv_quoted(c: str) -> str {
+    let bare = c != "" && !c.contains("\"") && !c.contains(",") && !c.contains("\n") && !c.contains("\r") && !c.starts_with(" ") && !c.ends_with(" ")
+    if bare { c.clone() } else { "\"${c.replace("\"", "\"\"")}\"" }
+}
+
+/// Значение ячейки: список и объект — текстом JSON, `null` — пусто.
+fn csv_value(v: Val) -> str { if v is .Null { "" } else if v.is_container() { v.json() } else { v.js_string() } }
+
+/// Причины, по которым файлы не дошли, — в готовую сводку.
+pub fn with_capture_errors(summary: str, errors: Vec<(str, str)>) -> str {
+    if errors.len() == 0 { return summary.clone() }
+    let v = parse_val(summary) ?? Val.Undefined
+    let .Obj { value: o } = move v else { return summary.clone() }
+    let rows: Vec<Val> = []
+    if o.get("captures") is .Some(.List { items }) {
+        for x in items {
+            let .Some(own) = x.as_obj() else { continue }
+            let row = own.to_owned()
+            let name = field_str(x, "name")
+            for e in errors { if e.0 == name { row.set("error", Val.str(e.1)) } }
+            rows.push(Val.object(move row))
+        }
+    }
+    o.set("captures", Val.List { items: move rows })
+    Val.object(move o).json()
+}
+
+// --- Поток нагрузки.
+
+fn Runner.save_row(mut r: Runner, file: u64, row: str) {
+    let safe = r.redactor.text(row)
+    if r.saved.len() > 0 { r.saved[0].add(file, safe) } else { r.save_out.push((file, move safe)) }
+}
+
+fn Runner.share_saves(mut r: Runner, crew: Crew) {
+    if r.save_out.len() > 0 { let _ = crew.notes.send(.Saved { rows: std.mem.take(mut r.save_out) }) }
+}
