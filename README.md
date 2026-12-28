@@ -8,7 +8,7 @@ of systems you are allowed to load, not as a TLS library.
 
 ## Run it
 
-Linux or macOS, x86_64 or arm64. `tools/setup.sh` downloads the pinned Blood 0.0.22 into `.toolchain/` and checks its sum.
+Linux x86_64 or arm64, or a Mac with Apple silicon. `tools/setup.sh` downloads the pinned Blood 0.0.22 into `.toolchain/` and checks its sum.
 
 ```bash
 tools/setup.sh
